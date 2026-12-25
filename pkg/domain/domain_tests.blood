@@ -1,16 +1,119 @@
 namespace recolo.domain
 
-test "hlc handles forward ticks and clock rollback" {
+test "uuid v4 and v7 validation, normalization, and formatting" {
+    let v4_upper = "550E8400-E29B-41D4-A716-446655440000"
+    let v4_norm = validate_uuid_v4(v4_upper)?
+    assert v4_norm == "550e8400-e29b-41d4-a716-446655440000"
+    assert uuid_version(v4_upper) == .Some(4)
+    let vault = VaultUid.parse_v4(v4_upper)?
+    assert vault.raw == v4_norm
+
+    let v7_raw = "0194A000-0001-7000-8000-000000000001"
+    let v7_norm = validate_uuid_v7(v7_raw)?
+    assert v7_norm == "0194a000-0001-7000-8000-000000000001"
+    assert uuid_version(v7_raw) == .Some(7)
+    let ev = EventUid.parse_v7(v7_raw)?
+    assert ev.raw == v7_norm
+
+    // Version mismatch must fail with WrongVersion.
+    let v4_as_v7 = try {
+        let _ = validate_uuid_v7(v4_norm)?
+        false
+    } catch {
+        UidError.WrongVersion { expected: 7, actual: 4 } => true,
+        e => fail e,
+    }
+    assert v4_as_v7
+
+    // Non-RFC-4122 variant nibble (0x0 instead of 0x8..0xb) must fail with InvalidVariant.
+    let bad_var = try {
+        let _ = validate_uuid_v4("550e8400-e29b-41d4-0716-446655440000")?
+        false
+    } catch {
+        UidError.InvalidVariant => true,
+        e => fail e,
+    }
+    assert bad_var
+
+    // Malformed format must fail with InvalidFormat.
+    let bad_fmt = try {
+        let _ = normalize_uuid("not-a-uuid")?
+        false
+    } catch {
+        UidError.InvalidFormat => true,
+        e => fail e,
+    }
+    assert bad_fmt
+
+    // Deterministic builders produce valid v4 and v7 strings.
+    let raw_bytes: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let built_v4 = format_uuid_v4_from_bytes(raw_bytes)
+    assert validate_uuid_v4(built_v4)? == built_v4
+
+    let built_v7 = format_uuid_v7_from_parts(1_700_000_000_000, 0x0123, 0x0000_0000_0000_0042)
+    assert validate_uuid_v7(built_v7)? == built_v7
+}
+
+test "hlc handles forward ticks, clock rollback, remote merge, and overflow guard" {
     let t0 = HlcTimestamp { ms: 1_700_000_000_000, counter: 3 }
-    let t1 = hlc_advance_local(t0, 1_700_000_000_010)
+    let t1 = hlc_advance_local(t0, 1_700_000_000_010)?
     assert t1 == HlcTimestamp { ms: 1_700_000_000_010, counter: 0 }
 
-    let t2 = hlc_advance_local(t1, 1_700_000_000_010)
+    let t2 = hlc_advance_local(t1, 1_700_000_000_010)?
     assert t2 == HlcTimestamp { ms: 1_700_000_000_010, counter: 1 }
 
     // Clock rollback must keep last.ms and increment counter.
-    let t3 = hlc_advance_local(t2, 1_699_999_999_000)
+    let t3 = hlc_advance_local(t2, 1_699_999_999_000)?
     assert t3 == HlcTimestamp { ms: 1_700_000_000_010, counter: 2 }
+
+    // Remote merge: remote ahead of both local and now_ms.
+    let r_ahead = HlcTimestamp { ms: 1_700_000_005_000, counter: 7 }
+    assert hlc_merge_remote(t3, r_ahead, 1_700_000_001_000)? == HlcTimestamp {
+        ms: 1_700_000_005_000,
+        counter: 8,
+    }
+
+    // Remote merge: same physical ms takes max(counter) + 1.
+    let r_same = HlcTimestamp { ms: 1_700_000_000_010, counter: 9 }
+    assert hlc_merge_remote(t3, r_same, 1_700_000_000_000)? == HlcTimestamp {
+        ms: 1_700_000_000_010,
+        counter: 10,
+    }
+
+    // Remote merge: local wall clock strictly ahead of both resets counter to 0.
+    assert hlc_merge_remote(t3, r_ahead, 1_700_000_010_000)? == HlcTimestamp {
+        ms: 1_700_000_010_000,
+        counter: 0,
+    }
+
+    // Overflow guard: counter at i64.MAX must return HlcError.CounterOverflow instead of crashing.
+    let maxed = HlcTimestamp { ms: 1_700_000_000_010, counter: HLC_MAX_COUNTER }
+    let local_ovf = try {
+        let _ = hlc_advance_local(maxed, 1_700_000_000_010)?
+        false
+    } catch {
+        HlcError.CounterOverflow => true,
+        e => fail e,
+    }
+    assert local_ovf
+
+    let remote_ovf = try {
+        let _ = hlc_merge_remote(t3, maxed, 1_700_000_000_000)?
+        false
+    } catch {
+        HlcError.CounterOverflow => true,
+        e => fail e,
+    }
+    assert remote_ovf
+
+    let neg_rejected = try {
+        let _ = hlc_merge_remote(t3, HlcTimestamp { ms: 1_700_000_005_000, counter: -1 }, 1_700_000_000_000)?
+        false
+    } catch {
+        HlcError.NegativeCounter => true,
+        e => fail e,
+    }
+    assert neg_rejected
 }
 
 test "event order key breaks ties deterministically" {
@@ -39,6 +142,25 @@ test "event order key breaks ties deterministically" {
     assert compare_order_key(a, a) is .Equal
 }
 
+test "study day rollover respects 4am default boundary and timezone offset" {
+    // 2024-01-01T00:00:00Z = 1704067200000 ms (day 19723 from Unix epoch)
+    let day_base: i64 = 1_704_067_200_000
+    // At 03:59:59.999 UTC with 4am rollover -> still previous study day (19722).
+    let before_rollover = day_base + 4 * MS_PER_HOUR - 1
+    assert study_day_index(before_rollover, 0, DEFAULT_DAY_ROLLOVER_HOUR) == 19722
+
+    // At 04:00:00.000 UTC -> rolls over to study day 19723.
+    let at_rollover = day_base + 4 * MS_PER_HOUR
+    assert study_day_index(at_rollover, 0, DEFAULT_DAY_ROLLOVER_HOUR) == 19723
+
+    // In UTC+8 (28800s), 2024-01-01T00:00:00Z is 08:00 local -> already day 19723.
+    assert study_day_index(day_base, 28_800, DEFAULT_DAY_ROLLOVER_HOUR) == 19723
+    assert day_offset_since_epoch(at_rollover, 19720, 0, DEFAULT_DAY_ROLLOVER_HOUR) == 3
+
+    // Pre-epoch negative timestamp uses floor division rather than truncation toward zero.
+    assert study_day_index(-1, 0, 0) == -1
+}
+
 test "rating and card state roundtrip" {
     assert Rating.from_i64(Rating.Again.to_i64()) == .Some(Rating.Again)
     assert Rating.from_i64(Rating.Easy.to_i64()) == .Some(Rating.Easy)
@@ -50,8 +172,147 @@ test "rating and card state roundtrip" {
     assert CardState.from_i64(4) is .None
 }
 
-test "render_safe_html renders gfm and escapes raw html" {
+test "normalize_nfc composes latin, kana, and hangul sequences identically" {
+    // Latin NFD "cafe\u{0301}" -> NFC "café"
+    let nfd_cafe = "cafe\u{0301}"
+    let nfc_cafe = "caf\u{00E9}"
+    assert normalize_nfc(nfd_cafe) == nfc_cafe
+
+    // Japanese Kana NFD "か\u{3099}" -> NFC "が"
+    let nfd_ga = "\u{304B}\u{3099}"
+    let nfc_ga = "\u{304C}"
+    assert normalize_nfc(nfd_ga) == nfc_ga
+
+    // Korean Hangul Jamo NFD "\u{1112}\u{1161}\u{11AB}" -> NFC "한"
+    let nfd_han = "\u{1112}\u{1161}\u{11AB}"
+    let nfc_han = "\u{D55C}"
+    assert normalize_nfc(nfd_han) == nfc_han
+}
+
+test "normalize_search preserves cjk, code identifiers, latex, and cloze content" {
+    assert normalize_search("纯中文词组") == "纯中文词组"
+    assert normalize_search("  **RWKV**   遗忘曲线  ") == "rwkv 遗忘曲线"
+    assert normalize_search("The {{c1::Tokyo::Japan}} capital") == "the tokyo japan capital"
+    assert normalize_search("Call `cblas_sgemv` in ## BLAS") == "call cblas_sgemv in blas"
+    assert normalize_search("Half is $\\frac{1}{2}$ and {{c2::\\frac{1}{\\sqrt{2}}::根号}}") == "half is $\\frac{1}{2}$ and \\frac{1}{\\sqrt{2}} 根号"
+
+    let norm = normalize_search("RWKV 遗忘曲线 `cblas_sgemv` $\\frac{1}{2}$ {{c1::双迹模型::FSRS7}}")
+    assert matches_search_norm(norm, "rwkv 遗忘曲线")
+    assert matches_search_norm(norm, "cblas_sgemv")
+    assert matches_search_norm(norm, "\\frac{1}{2}")
+    assert matches_search_norm(norm, "双迹模型 fsrs7")
+    assert !matches_search_norm(norm, "rwkv nonexistent")
+}
+
+test "render_card_html escapes raw html while preserving cloze and latex losslessly" {
     let html = render_safe_html("**Recolo** <script>alert(1)</script>")
     assert html.contains("<strong>Recolo</strong>")
     assert !html.contains("<script>")
+
+    // Cloze extraction ignores code spans and deduplicates ordinals.
+    let src = "Formula {{c2::$\\frac{1}{\\sqrt{2}}$::根号}} and {{c1::Tokyo::Japan}} and `{{c9::code}}`"
+    let ords = extract_cloze_ordinals(src)
+    assert ords.len() == 2
+    assert ords[0] == 1
+    assert ords[1] == 2
+
+    // Question mode masks active cloze (c2) with hint and keeps c1 plain text.
+    let q_html = render_card_html(src, .Question { active_ordinal: 2 })
+    assert q_html.contains("recolo-cloze-active")
+    assert q_html.contains("[根号]")
+    assert q_html.contains("Tokyo")
+    assert q_html.contains("<code>{{c9::code}}</code>")
+
+    // Answer mode reveals c2 including the lossless nested LaTeX span.
+    let a_html = render_card_html(src, .Answer { active_ordinal: 2 })
+    assert a_html.contains("recolo-cloze-reveal")
+    assert a_html.contains("recolo-math-inline")
+    assert a_html.contains("\\frac{1}{\\sqrt{2}}")
+
+    // Display math and XSS inside math/cloze are strictly escaped.
+    let xss = r#"$$x < y & <script>evil()</script>$$ {{c1::<img src=x onerror=alert(1)>::<b>h</b>}}"#
+    let xss_html = render_card_html(xss, .Answer { active_ordinal: 1 })
+    assert xss_html.contains("recolo-math-display")
+    assert !xss_html.contains("<script>")
+    assert !xss_html.contains("<img ")
+    assert xss_html.contains("&lt;script&gt;")
+    assert xss_html.contains("&lt;img src=x onerror=alert(1)&gt;")
+}
+
+test "render_card_html prevents javascript URL XSS and attribute breakout across all modes" {
+    // P0-1: Cloze inside link destination must never emit javascript:/data:/vbscript: href in any mode.
+    let js_link = "[click]({{c1::javascript:alert(1)}})"
+    let modes: [ClozeRenderMode; 4] = [
+        .Question { active_ordinal: 1 },
+        .Question { active_ordinal: 2 },
+        .Answer { active_ordinal: 1 },
+        .PreviewAll,
+    ]
+    for m in modes {
+        let out = render_card_html(js_link, m)
+        assert !out.contains("javascript:")
+        assert !out.contains("<span")
+    }
+
+    // Split scheme, data:, vbscript:, and HTML-entity obfuscation inside Cloze URL targets.
+    assert !render_safe_html("[x]({{c1::java}}script:alert(1))").contains("javascript:")
+    assert !render_safe_html("[x]({{c1::data:text/html,<script>alert(1)</script>}})").contains("data:")
+    assert !render_safe_html("[x]({{c1::vbscript:msgbox(1)}})").contains("vbscript:")
+    assert !render_safe_html("[x]({{c1::javascript&#58;alert(1)}})").contains("javascript")
+    assert !render_safe_html("![img]({{c1::javascript:alert(1)}})").contains("javascript:")
+
+    // Safe URLs inside Cloze remain intact and properly escaped.
+    let ok_https = render_safe_html("[docs]({{c1::https://example.com/a?x=1&y=2}})")
+    assert ok_https.contains("href=\"https://example.com/a?x=1&amp;y=2\"")
+    assert !ok_https.contains("<span")
+    let ok_mailto = render_safe_html("[mail]({{c1::mailto:user@example.com}})")
+    assert ok_mailto.contains("href=\"mailto:user@example.com\"")
+    let ok_rel = render_safe_html("[a]({{c1::b}})")
+    assert ok_rel.contains("href=\"b\"")
+    assert !ok_rel.contains("<span")
+
+    // P0-2: PreviewAll data-hint containing math must restore plain LaTeX text, never nested <span>.
+    let hint_math = render_safe_html(r#"{{c1::ans::$x$}}"#)
+    assert hint_math == std.text.concat(r#"<p><span class="recolo-cloze" data-cloze="1" data-hint="$x$">ans</span></p>"#, "\n")
+    let hint_quotes = render_safe_html(r#"{{c1::ans::$x < "y"$}}"#)
+    assert hint_quotes.contains(r#"data-hint="$x &lt; &quot;y&quot;$""#)
+    assert !hint_quotes.contains("recolo-math-inline")
+
+    // Display math inside PreviewAll data-hint preserves both `$$` delimiters without nesting HTML.
+    let hint_disp = render_safe_html(r#"{{c1::ans::$$a+b$$}}"#)
+    assert hint_disp.contains(r#"data-hint="$$a+b$$""#)
+    assert !hint_disp.contains("recolo-math-display")
+
+    // Math and Cloze inside image alt or link title attributes must stay escaped plain text.
+    let img_alt = render_safe_html(r#"![$x$](img.png)"#)
+    assert img_alt == std.text.concat(r#"<p><img src="img.png" alt="$x$" /></p>"#, "\n")
+    let img_cloze = render_safe_html(r#"![{{c1::"quote" <b>}}](img.png)"#)
+    assert img_cloze == std.text.concat(r#"<p><img src="img.png" alt="&quot;quote&quot; &lt;b&gt;" /></p>"#, "\n")
+}
+
+test "render_card_html handles indented fenced code blocks and consecutive backslash escapes" {
+    // 1-3 leading spaces before fenced code block (CommonMark §4.5) must protect both math and cloze.
+    let indented = r#"   ```python
+   x = $a + b$
+   y = "{{c1::secret}}"
+   ```
+
+Outside $z$ and {{c2::ok}}"#
+    let ords = extract_cloze_ordinals(indented)
+    assert ords.len() == 1
+    assert ords[0] == 2
+    let html = render_safe_html(indented)
+    assert html.contains(r#"$a + b$"#)
+    assert html.contains("{{c1::secret}}")
+    assert html.contains(r#"<span class="recolo-math-inline" data-latex="z">z</span>"#)
+    assert html.contains(r#"data-cloze="2""#)
+
+    // Even number of backslashes (`\\$x$`) leaves `$` unescaped so `$x$` renders as math;
+    // odd number (`\$x$` or `\\\$x$`) escapes `$` so no math span is produced.
+    let even_bs = render_safe_html(r#"\\$x$"#)
+    assert even_bs.contains(r#"<span class="recolo-math-inline" data-latex="x">x</span>"#)
+    let odd_bs = render_safe_html(r#"\$x$"#)
+    assert !odd_bs.contains("recolo-math-inline")
+    let triple_bs = render_safe_html(r#"\\\$x$"#)
+    assert !triple_bs.contains("recolo-math-inline")
 }

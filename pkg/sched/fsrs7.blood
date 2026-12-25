@@ -1,0 +1,531 @@
+namespace recolo.sched
+
+// Clean-room Blood implementation of FSRS-7 matching `open-spaced-repetition/fsrs-rs` (BSD-3-Clause)
+// `src/model_v7.rs`, `src/inference_v7.rs`, `src/parameter_clipper_v7.rs`, and `src/simulation.rs`.
+
+pub const FSRS7_PARAM_LEN: u64 = 34
+pub const FSRS7_S_MIN: f32 = 0.0001
+pub const FSRS7_S_MAX: f32 = 36500.0
+pub const FSRS7_INIT_S_MAX: f32 = 100.0
+pub const FSRS7_D_MIN: f32 = 1.0
+pub const FSRS7_D_MAX: f32 = 10.0
+pub const FSRS7_DR_MIN: f32 = 0.0001
+pub const FSRS7_DR_MAX: f32 = 0.9999
+pub const FSRS7_MIN_T: f32 = 1.0 / 86400.0
+pub const FSRS7_INTERVAL_NEWTON_ITERS: u64 = 7
+pub const FSRS7_BISECTION_ITERS: u64 = 50
+
+/// Upstream FSRS-7 default 34 parameters (`fsrs-rs/src/inference_v7.rs`).
+pub const FSRS7_DEFAULT_PARAMETERS: [f32; 34] = [
+    0.1104, 2.2395, 3.9221, 11.7841, 6.1686, 0.6457, 3.6807, 1.9795, 0.0, 1.3826, 0.7024, 0.5999,
+    0.8146, 0.6398, 1.0, 1.3207, 0.6707, 3.8668, 0.4416, 0.0934, 1.8631, 0.6162, 1.0869, 0.1567,
+    0.0801, 0.2421, 0.9464, 0.1433, 0.7145, 0.0, 0.5667, 0.3734, 0.5333, 0.3048,
+]
+
+/// Dual-trace FSRS-7 memory state (`Option<Fsrs7State>` is `.None` before first review).
+@derive(Copy, Eq, Show)
+pub struct Fsrs7State {
+    pub stability: f32,
+    pub stability_fast: f32,
+    pub difficulty: f32,
+}
+
+/// Validated and clipped 34-parameter FSRS-7 model.
+@derive(Eq)
+pub struct Fsrs7Model {
+    pub params: [f32; 34],
+}
+
+/// Detailed result of FSRS-7 interval inversion (7-step log-Newton + 50-step bisection fallback).
+@derive(Copy, Eq, Show)
+pub struct Fsrs7IntervalSolution {
+    pub interval_days: f32,
+    pub used_bisection: bool,
+}
+
+/// Output of evaluating a strongly-typed `ReviewInput` with FSRS-7.
+@derive(Copy, Eq, Show)
+pub struct Fsrs7EvalOutput {
+    pub next_state: Option<Fsrs7State>,
+    pub retrievability_before: f32,
+    pub interval_days: f32,
+    pub used_bisection: bool,
+    pub mutates_state: bool,
+}
+
+/// Counterfactual preview for one rating button.
+@derive(Copy, Eq, Show)
+pub struct Fsrs7PreviewRow {
+    pub rating: recolo.domain.Rating,
+    pub next_state: Fsrs7State,
+    pub interval_days: f32,
+    pub used_bisection: bool,
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn clamp_safe(value: f32, low: f32, high: f32) -> f32 {
+    let lo = if std.f32.is_finite(low) { low } else { 0.0 }
+    let hi = if std.f32.is_finite(high) { high } else { lo }
+    let a = if lo <= hi { lo } else { hi }
+    let b = if lo <= hi { hi } else { lo }
+    let v = if std.f32.is_finite(value) { value } else { a }
+    clamp_f32(v, a, b)
+}
+
+/// Clips 34 FSRS-7 parameters matching `fsrs-rs/src/parameter_clipper_v7.rs`.
+pub fn clip_fsrs7_parameters(raw: [f32; 34]) -> [f32; 34] {
+    let p: [f32; 34] = raw
+    p[0] = clamp_safe(p[0], FSRS7_S_MIN, FSRS7_INIT_S_MAX / 2.0)
+    p[1] = clamp_safe(p[1], p[0], FSRS7_INIT_S_MAX)
+    p[2] = clamp_safe(p[2], p[1], FSRS7_INIT_S_MAX)
+    p[3] = clamp_safe(p[3], p[2], FSRS7_INIT_S_MAX)
+
+    p[4] = clamp_safe(p[4], 1.0, 10.0)
+    p[5] = clamp_safe(p[5], 0.001, 4.0)
+    p[6] = clamp_safe(p[6], 0.1, 4.0)
+
+    p[7] = clamp_safe(p[7], 0.0, 4.0)
+    p[8] = clamp_safe(p[8], 0.0, 1.2)
+    p[9] = clamp_safe(p[9], 0.3, 3.0)
+    p[10] = clamp_safe(p[10], 0.01, 1.5)
+    p[11] = clamp_safe(p[11], 0.1, 1.0)
+    p[12] = clamp_safe(p[12], 0.0, 3.5)
+    p[13] = clamp_safe(p[13], 0.0, 1.0)
+    p[14] = clamp_safe(p[14], 1.0, 7.0)
+
+    p[15] = clamp_safe(p[15], 0.0, 4.0)
+    p[16] = clamp_safe(p[16], 0.0, 2.0)
+    p[17] = clamp_safe(p[17], 0.5, 6.0)
+    p[18] = clamp_safe(p[18], 0.001, 1.5)
+    p[19] = clamp_safe(p[19], 0.001, 1.0)
+    p[20] = clamp_safe(p[20], 0.0, 5.0)
+    p[21] = clamp_safe(p[21], 0.0, 1.0)
+    p[22] = clamp_safe(p[22], 1.0, 7.0)
+
+    p[23] = clamp_safe(p[23], 0.01, 0.25)
+    p[24] = clamp_safe(p[24], 0.01, 0.95)
+    p[25] = clamp_safe(p[25], 0.2, 0.85)
+    let w26_lo = std.f32.max(p[25], 0.5)
+    p[26] = clamp_safe(p[26], w26_lo, 0.99)
+    p[27] = clamp_safe(p[27], 0.01, 1.0)
+    p[28] = clamp_safe(p[28], 0.1, 1.0)
+    p[29] = clamp_safe(p[29], 0.0, 0.9)
+    p[30] = clamp_safe(p[30], 0.1, 1.1)
+    p[31] = clamp_safe(p[31], 0.0, 1.0)
+    p[32] = clamp_safe(p[32], 0.0, 0.6)
+    p[33] = clamp_safe(p[33], 0.0, 0.6)
+    p
+}
+
+/// Returns the default clipped 34-parameter FSRS-7 model.
+pub fn Fsrs7Model.default() -> Fsrs7Model {
+    Fsrs7Model { params: clip_fsrs7_parameters(FSRS7_DEFAULT_PARAMETERS) }
+}
+
+/// Constructs an FSRS-7 model from an empty slice (defaults) or exactly 34 finite parameters.
+pub fn Fsrs7Model.from_slice(raw: [f32]) -> Fsrs7Model fails { Error } {
+    if raw.len() == 0 {
+        return Fsrs7Model.default()
+    }
+    if raw.len() != FSRS7_PARAM_LEN {
+        fail Error.InvalidParameters
+    }
+    let arr: [f32; 34] = [0.0; 34]
+    let i: u64 = 0
+    while i < FSRS7_PARAM_LEN {
+        let v = raw[i]
+        if !std.f32.is_finite(v) {
+            fail Error.InvalidParameters
+        }
+        arr[i] = v
+        i = i + 1
+    }
+    Fsrs7Model { params: clip_fsrs7_parameters(arr) }
+}
+
+/// Validates that a dual-trace state has finite positive stabilities and finite difficulty.
+pub fn Fsrs7State.validate(st: Fsrs7State) fails { Error } {
+    if !std.f32.is_finite(st.stability)
+        || !std.f32.is_finite(st.stability_fast)
+        || !std.f32.is_finite(st.difficulty)
+        || st.stability <= 0.0
+        || st.stability_fast <= 0.0
+    {
+        fail Error.InvalidState
+    }
+}
+
+priv fn init_difficulty_scalar(w: [f32; 34], rating: i64) -> f32 {
+    let r_minus_1 = (rating - 1).to_f32()
+    w[4] - std.f32.exp(w[5] * r_minus_1) + 1.0
+}
+
+priv fn linear_damping_scalar(delta_d: f32, old_d: f32) -> f32 {
+    (10.0 - old_d) * delta_d / 9.0
+}
+
+priv fn mean_reversion_scalar(init_d: f32, current_d: f32) -> f32 {
+    init_d * 0.01 + current_d * 0.99
+}
+
+priv fn next_difficulty_for_retention(w: [f32; 34], d: f32, rating: i64, retention: f32) -> f32 {
+    let r = if rating < 1 { 1 } else if rating > 4 { 4 } else { rating }
+    let base_delta = -w[6] * (r.to_f32() - 3.0)
+    let delta_d = if r == 1 {
+        base_delta * (retention + 0.1)
+    } else {
+        base_delta
+    }
+    let new_d = d + linear_damping_scalar(delta_d, d)
+    clamp_f32(mean_reversion_scalar(init_difficulty_scalar(w, 4), new_d), FSRS7_D_MIN, FSRS7_D_MAX)
+}
+
+priv fn stability_for_set(
+    w: [f32; 34],
+    last_s: f32,
+    last_d: f32,
+    retrievability: f32,
+    rating: i64,
+    start: u64,
+) -> f32 {
+    let r = if rating < 1 { 1 } else if rating > 4 { 4 } else { rating }
+    let hard_penalty: f32 = if r == 2 { w[start + 6] } else { 1.0 }
+    let easy_bonus: f32 = if r == 4 { w[start + 7] } else { 1.0 }
+    let new_s_fail = w[start + 3]
+        * (std.f32.pow(last_s + 1.0, w[start + 4]) - 1.0)
+        * std.f32.exp((1.0 - retrievability) * w[start + 5])
+    let pls = std.f32.min(last_s, new_s_fail)
+    let sinc = std.f32.exp(w[start] - 1.5)
+        * (11.0 - last_d)
+        * std.f32.pow(last_s, -w[start + 1])
+        * (std.f32.exp((1.0 - retrievability) * w[start + 2]) - 1.0)
+        * hard_penalty
+        * easy_bonus
+        + 1.0
+    let new_s_success = std.f32.max(pls, last_s * sinc)
+    let chosen = if r > 1 { new_s_success } else { pls }
+    clamp_f32(chosen, FSRS7_S_MIN, FSRS7_S_MAX)
+}
+
+priv fn fast_component_recall(w: [f32; 34], t_days: f32, s_fast_in: f32) -> f32 {
+    let t = std.f32.max(t_days, 0.0)
+    let s_fast = clamp_f32(s_fast_in, FSRS7_S_MIN, FSRS7_S_MAX)
+    let decay1_mag = clamp_f32(w[23] * std.f32.pow(s_fast, w[33] - 0.3), 0.01, 0.95)
+    let decay1 = -decay1_mag
+    let factor1 = std.f32.exp(std.f32.min(std.f32.ln(w[25]) / decay1, 60.0)) - 1.0
+    std.f32.pow(1.0 + factor1 * (t / s_fast), decay1)
+}
+
+/// Evaluates the dual-trace FSRS-7 forgetting curve `R(t | state)` for elapsed time `t_days >= 0`.
+pub fn fsrs7_forgetting_curve(model: Fsrs7Model, t_days: f32, state: Fsrs7State) -> f32 {
+    let w = model.params
+    let t = std.f32.max(t_days, 0.0)
+    let s = std.f32.max(state.stability, FSRS7_S_MIN)
+    let s_fast = std.f32.max(state.stability_fast, FSRS7_S_MIN)
+    let d = clamp_f32(state.difficulty, FSRS7_D_MIN, FSRS7_D_MAX)
+
+    let decay1_mag = clamp_f32(w[23] * std.f32.pow(s_fast, w[33] - 0.3), 0.01, 0.95)
+    let decay1 = -decay1_mag
+    let factor1 = std.f32.exp(std.f32.min(std.f32.ln(w[25]) / decay1, 60.0)) - 1.0
+    let r1 = std.f32.pow(1.0 + factor1 * (t / s_fast), decay1)
+
+    let decay2 = -clamp_f32(w[24], 0.01, 0.95)
+    let factor2 = std.f32.pow(w[26], 1.0 / decay2) - 1.0
+    let d_timescale = std.f32.exp((d - 5.0) * (w[32] - 0.3))
+    let r2 = std.f32.pow(1.0 + factor2 * d_timescale * (t / s), decay2)
+
+    let weight1 = w[27] * std.f32.pow(s_fast, -w[29])
+    let weight2 = w[28] * std.f32.pow(s, w[30]) * std.f32.exp((d - 5.0) * (w[31] - 0.5))
+    let retention = (weight1 * r1 + weight2 * r2) / (weight1 + weight2)
+    std.f32.fma(retention, 1.0 - 2e-5, 1e-5)
+}
+
+/// Evaluates `(R(t), dR/dt)` for FSRS-7 log-space Newton interval inversion.
+pub fn fsrs7_forgetting_curve_and_derivative(
+    model: Fsrs7Model,
+    t_days: f32,
+    state: Fsrs7State,
+) -> (f32, f32) {
+    let w = model.params
+    let t = std.f32.max(t_days, 0.0)
+    let s = std.f32.max(state.stability, FSRS7_S_MIN)
+    let s_fast = std.f32.max(state.stability_fast, FSRS7_S_MIN)
+    let d = clamp_f32(state.difficulty, FSRS7_D_MIN, FSRS7_D_MAX)
+
+    let decay1_mag = clamp_f32(w[23] * std.f32.pow(s_fast, w[33] - 0.3), 0.01, 0.95)
+    let decay1 = -decay1_mag
+    let factor1 = std.f32.exp(std.f32.min(std.f32.ln(w[25]) / decay1, 60.0)) - 1.0
+    let b1 = 1.0 + factor1 * (t / s_fast)
+    let r1 = std.f32.pow(b1, decay1)
+    let dr1_dt = decay1 * std.f32.pow(b1, decay1 - 1.0) * factor1 / s_fast
+
+    let decay2 = -clamp_f32(w[24], 0.01, 0.95)
+    let factor2 = std.f32.pow(w[26], 1.0 / decay2) - 1.0
+    let d_timescale = std.f32.exp((d - 5.0) * (w[32] - 0.3))
+    let b2 = 1.0 + factor2 * d_timescale * (t / s)
+    let r2 = std.f32.pow(b2, decay2)
+    let dr2_dt = decay2 * std.f32.pow(b2, decay2 - 1.0) * factor2 * d_timescale / s
+
+    let weight1 = w[27] * std.f32.pow(s_fast, -w[29])
+    let weight2 = w[28] * std.f32.pow(s, w[30]) * std.f32.exp((d - 5.0) * (w[31] - 0.5))
+    let weight_sum = std.f32.max(weight1 + weight2, 1e-9)
+    let retention = (weight1 * r1 + weight2 * r2) / weight_sum
+    let derivative = (weight1 * dr1_dt + weight2 * dr2_dt) / weight_sum
+    (
+        std.f32.fma(retention, 1.0 - 2e-5, 1e-5),
+        derivative * (1.0 - 2e-5),
+    )
+}
+
+/// Initializes a new FSRS-7 dual-trace state on first review (`prev == .None`).
+pub fn fsrs7_init_state(model: Fsrs7Model, rating: recolo.domain.Rating) -> Fsrs7State {
+    let r = rating.to_i64()
+    let idx = (r - 1).to_u64()
+    let s = clamp_f32(model.params[idx], FSRS7_S_MIN, FSRS7_S_MAX)
+    let d = clamp_f32(init_difficulty_scalar(model.params, r), FSRS7_D_MIN, FSRS7_D_MAX)
+    let s_fast = clamp_f32(s * 0.8, FSRS7_S_MIN, FSRS7_S_MAX)
+    Fsrs7State {
+        stability: s,
+        stability_fast: s_fast,
+        difficulty: d,
+    }
+}
+
+/// Advances an existing FSRS-7 dual-trace state by non-negative `delta_t_days` (including fractional same-day intervals).
+pub fn fsrs7_next_state(
+    model: Fsrs7Model,
+    prev: Fsrs7State,
+    delta_t_days: f32,
+    rating: recolo.domain.Rating,
+) -> Fsrs7State {
+    let w = model.params
+    let dt = std.f32.max(delta_t_days, 0.0)
+    let r_int = rating.to_i64()
+    let st = Fsrs7State {
+        stability: clamp_f32(prev.stability, FSRS7_S_MIN, FSRS7_S_MAX),
+        stability_fast: clamp_f32(prev.stability_fast, FSRS7_S_MIN, FSRS7_S_MAX),
+        difficulty: clamp_f32(prev.difficulty, FSRS7_D_MIN, FSRS7_D_MAX),
+    }
+    let retrievability = fsrs7_forgetting_curve(model, dt, st)
+    let new_s_slow = stability_for_set(w, st.stability, st.difficulty, retrievability, r_int, 7)
+    let r_fast = fast_component_recall(w, dt, st.stability_fast)
+    let raw_s_fast = stability_for_set(w, st.stability_fast, st.difficulty, r_fast, r_int, 15)
+    let new_s_fast = if r_int == 1 {
+        std.f32.min(raw_s_fast, new_s_slow * 0.8)
+    } else {
+        raw_s_fast
+    }
+    let new_d = next_difficulty_for_retention(w, st.difficulty, r_int, retrievability)
+    Fsrs7State {
+        stability: new_s_slow,
+        stability_fast: clamp_f32(new_s_fast, FSRS7_S_MIN, FSRS7_S_MAX),
+        difficulty: new_d,
+    }
+}
+
+priv fn fsrs7_next_interval_bisection(
+    model: Fsrs7Model,
+    state: Fsrs7State,
+    desired_retention_in: f32,
+) -> f32 {
+    let desired_retention = clamp_f32(desired_retention_in, FSRS7_DR_MIN, FSRS7_DR_MAX)
+    if desired_retention >= FSRS7_DR_MAX {
+        return 0.0
+    }
+    let low: f32 = 0.0
+    let high = std.f32.max(std.f32.max(state.stability, state.stability_fast), 1.0)
+    while fsrs7_forgetting_curve(model, high, state) > desired_retention && high < FSRS7_S_MAX {
+        high = std.f32.min(high * 2.0, FSRS7_S_MAX)
+    }
+    let iter: u64 = 0
+    while iter < FSRS7_BISECTION_ITERS {
+        let mid = (low + high) * 0.5
+        if fsrs7_forgetting_curve(model, mid, state) > desired_retention {
+            low = mid
+        } else {
+            high = mid
+        }
+        iter = iter + 1
+    }
+    clamp_f32((low + high) * 0.5, 0.0, FSRS7_S_MAX)
+}
+
+/// Exact FSRS-7 interval inversion matching `fsrs-rs/src/model_v7.rs`:
+/// 7-step log-space Newton iteration (`|R - R*| <= 1e-3`) with 50-step bisection fallback.
+pub fn fsrs7_next_interval_detailed(
+    model: Fsrs7Model,
+    state_in: Fsrs7State,
+    desired_retention_in: f32,
+) -> Fsrs7IntervalSolution {
+    let desired_retention = clamp_f32(desired_retention_in, FSRS7_DR_MIN, FSRS7_DR_MAX)
+    if desired_retention >= FSRS7_DR_MAX {
+        return Fsrs7IntervalSolution { interval_days: 0.0, used_bisection: false }
+    }
+    let state = Fsrs7State {
+        stability: clamp_f32(state_in.stability, FSRS7_S_MIN, FSRS7_S_MAX),
+        stability_fast: clamp_f32(state_in.stability_fast, FSRS7_S_MIN, FSRS7_S_MAX),
+        difficulty: clamp_f32(state_in.difficulty, FSRS7_D_MIN, FSRS7_D_MAX),
+    }
+    let min_log_t = std.f32.ln(FSRS7_MIN_T)
+    let max_log_t = std.f32.ln(FSRS7_S_MAX)
+    let log_t = std.f32.ln(std.f32.max(std.f32.max(state.stability, state.stability_fast), FSRS7_MIN_T))
+    let iter: u64 = 0
+    while iter < FSRS7_INTERVAL_NEWTON_ITERS {
+        log_t = clamp_f32(log_t, min_log_t, max_log_t)
+        let t = clamp_f32(std.f32.exp(log_t), FSRS7_MIN_T, FSRS7_S_MAX)
+        let (retrievability, derivative) = fsrs7_forgetting_curve_and_derivative(model, t, state)
+        let df_du = std.f32.min(derivative * t, -1e-12)
+        let step = clamp_f32((retrievability - desired_retention) / df_du, -4.0, 4.0)
+        log_t = log_t - step
+        if !std.f32.is_finite(log_t) {
+            return Fsrs7IntervalSolution {
+                interval_days: fsrs7_next_interval_bisection(model, state, desired_retention),
+                used_bisection: true,
+            }
+        }
+        iter = iter + 1
+    }
+    let interval = clamp_f32(std.f32.exp(log_t), 0.0, FSRS7_S_MAX)
+    let retrievability = fsrs7_forgetting_curve(model, interval, state)
+    if std.f32.is_finite(retrievability) && std.f32.abs(retrievability - desired_retention) <= 1e-3 {
+        Fsrs7IntervalSolution { interval_days: interval, used_bisection: false }
+    } else {
+        Fsrs7IntervalSolution {
+            interval_days: fsrs7_next_interval_bisection(model, state, desired_retention),
+            used_bisection: true,
+        }
+    }
+}
+
+/// Computes the next FSRS-7 interval in days for `state` at `desired_retention`.
+pub fn fsrs7_next_interval(model: Fsrs7Model, state: Fsrs7State, desired_retention: f32) -> f32 {
+    fsrs7_next_interval_detailed(model, state, desired_retention).interval_days
+}
+
+/// Evaluates a unified `ReviewInput` under FSRS-7 without ever passing negative `delta_t` sentinels.
+pub fn fsrs7_evaluate(
+    model: Fsrs7Model,
+    prev: Option<Fsrs7State>,
+    input: ReviewInput,
+    desired_retention: f32,
+) -> Fsrs7EvalOutput fails { Error } {
+    ReviewInput.validate(input)?
+    if !std.f32.is_finite(desired_retention) || desired_retention <= 0.0 || desired_retention >= 1.0 {
+        fail Error.InvalidRetention
+    }
+    match prev {
+        .Some(st) => Fsrs7State.validate(st)?,
+        .None => (),
+    }
+    // Enforce strict FirstReview <-> None and Subsequent <-> Some invariant.
+    match (prev, input.elapsed) {
+        (.None, ElapsedKind.FirstReview) => (),
+        (.Some(_), ElapsedKind.Subsequent { .. }) => (),
+        _ => fail Error.InvalidInput,
+    }
+
+    match input.mode {
+        EvalMode.InstantQuery => {
+            let r_before = match (prev, input.elapsed) {
+                (.None, _) => 1.0,
+                (.Some(st), ElapsedKind.Subsequent { seconds, .. }) => {
+                    fsrs7_forgetting_curve(model, seconds / SECONDS_PER_DAY_F32, st)
+                }
+                (.Some(_), ElapsedKind.FirstReview) => 1.0,
+            }
+            Fsrs7EvalOutput {
+                next_state: prev,
+                retrievability_before: r_before,
+                interval_days: 0.0,
+                used_bisection: false,
+                mutates_state: false,
+            }
+        }
+        EvalMode.CommittedReview { rating, .. } => {
+            eval_fsrs7_rating(model, prev, input.elapsed, rating, desired_retention, true)
+        }
+        EvalMode.CounterfactualPreview { rating, .. } => {
+            eval_fsrs7_rating(model, prev, input.elapsed, rating, desired_retention, false)
+        }
+    }
+}
+
+priv fn eval_fsrs7_rating(
+    model: Fsrs7Model,
+    prev: Option<Fsrs7State>,
+    elapsed: ElapsedKind,
+    rating: recolo.domain.Rating,
+    desired_retention: f32,
+    mutates: bool,
+) -> Fsrs7EvalOutput {
+    let (r_before, next_st): (f32, Fsrs7State) = match (prev, elapsed) {
+        (.None, _) => (1.0, fsrs7_init_state(model, rating)),
+        (.Some(st), ElapsedKind.Subsequent { seconds, .. }) => {
+            let delta_t = seconds / SECONDS_PER_DAY_F32
+            let r = fsrs7_forgetting_curve(model, delta_t, st)
+            (r, fsrs7_next_state(model, st, delta_t, rating))
+        }
+        (.Some(st), ElapsedKind.FirstReview) => {
+            let r = fsrs7_forgetting_curve(model, 0.0, st)
+            (r, fsrs7_next_state(model, st, 0.0, rating))
+        }
+    }
+    let sol = fsrs7_next_interval_detailed(model, next_st, desired_retention)
+    Fsrs7EvalOutput {
+        next_state: .Some(next_st),
+        retrievability_before: r_before,
+        interval_days: sol.interval_days,
+        used_bisection: sol.used_bisection,
+        mutates_state: mutates,
+    }
+}
+
+/// Computes counterfactual 4-button previews (`Again`, `Hard`, `Good`, `Easy`) using `EstimatedMs`.
+pub fn fsrs7_preview_all(
+    model: Fsrs7Model,
+    prev: Option<Fsrs7State>,
+    target: ReviewTarget,
+    state_before: recolo.domain.CardState,
+    elapsed: ElapsedKind,
+    estimated_ms: u32,
+    desired_retention: f32,
+) -> Vec<Fsrs7PreviewRow> fails { Error } {
+    let ratings: [recolo.domain.Rating; 4] = [.Again, .Hard, .Good, .Easy]
+    let out: Vec<Fsrs7PreviewRow> = Vec.with_capacity(4)
+    for rating in ratings {
+        let input = ReviewInput {
+            card_uid: target.card_uid.clone(),
+            note_uid: target.note_uid.clone(),
+            deck_uid: target.deck_uid.clone(),
+            preset_uid: target.preset_uid.clone(),
+            state_before,
+            elapsed,
+            mode: EvalMode.CounterfactualPreview {
+                rating,
+                duration: DurationPolicy.EstimatedMs { ms: estimated_ms },
+            },
+        }
+        let res = fsrs7_evaluate(model, prev, input, desired_retention)?
+        match res.next_state {
+            .Some(st) => {
+                out.push(Fsrs7PreviewRow {
+                    rating,
+                    next_state: st,
+                    interval_days: res.interval_days,
+                    used_bisection: res.used_bisection,
+                })
+            }
+            .None => fail Error.InvalidState,
+        }
+    }
+    out
+}

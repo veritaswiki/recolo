@@ -132,3 +132,1214 @@ test "wal pragmas, strict schema, immutable review_events with 4 entity uids, an
         assert bad_fk
     }
 }
+
+test "entity CRUD: presets, materialized decks without WITH RECURSIVE, notes with search_norm, cards, soft deletes, and RETURNING finish" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/vault-crud/recolo.sqlite3")?
+        defer close_vault_db(move db)
+
+        // Preset CRUD
+        let p = create_preset(mut db, NewPreset {
+            uid: .Some("0194b000-0001-7000-8000-000000000001"),
+            name: "Default FSRS-7",
+            desired_retention: 0.90,
+            updated_at_ms: 1_700_000_000_000,
+        })?
+        assert get_preset(mut db, p.uid)? == .Some(p.clone())
+
+        let p_upd = update_preset(mut db, p.uid, UpdatePreset {
+            name: "Tuned FSRS-7",
+            desired_retention: 0.92,
+            fsrs7_params_json: default_fsrs7_params_json(),
+            rwkv_instant_on: true,
+            instant_pool_size: 48,
+            max_interval_days: 36500,
+            updated_at_ms: 1_700_000_001_000,
+        })?
+        assert p_upd.name == "Tuned FSRS-7"
+        assert p_upd.desired_retention == 0.92
+
+        // Deck hierarchy with materialized full_path and subtree cascade
+        let d_root = create_deck(mut db, NewDeck {
+            uid: .Some("0194b000-0010-7000-8000-000000000001"),
+            name: "Languages",
+            preset_uid: p.uid.clone(),
+            updated_at_ms: 1_700_000_002_000,
+        })?
+        let d_child = create_deck(mut db, NewDeck {
+            uid: .Some("0194b000-0011-7000-8000-000000000001"),
+            parent_uid: .Some(d_root.uid.clone()),
+            name: "Japanese",
+            preset_uid: p.uid.clone(),
+            updated_at_ms: 1_700_000_002_100,
+        })?
+        let d_leaf = create_deck(mut db, NewDeck {
+            uid: .Some("0194b000-0012-7000-8000-000000000001"),
+            parent_uid: .Some(d_child.uid.clone()),
+            name: "Core2k",
+            preset_uid: p.uid.clone(),
+            updated_at_ms: 1_700_000_002_200,
+        })?
+        assert d_root.full_path == "Languages" && d_root.depth == 0
+        assert d_child.full_path == "Languages::Japanese" && d_child.depth == 1
+        assert d_leaf.full_path == "Languages::Japanese::Core2k" && d_leaf.depth == 2
+
+        // Rename root deck and verify descendants cascade atomically without WITH RECURSIVE
+        let d_root_renamed = update_deck(mut db, d_root.uid, UpdateDeck {
+            parent_uid: .None,
+            name: "WorldLang",
+            preset_uid: p.uid.clone(),
+            daily_new_limit: 25,
+            daily_review_limit: 250,
+            updated_at_ms: 1_700_000_003_000,
+        })?
+        assert d_root_renamed.full_path == "WorldLang"
+        let leaf_after = get_deck(mut db, d_leaf.uid)?
+        assert leaf_after is .Some(_)
+        match leaf_after {
+            .Some(d) => {
+                assert d.full_path == "WorldLang::Japanese::Core2k"
+                assert d.depth == 2
+            }
+            .None => assert false,
+        }
+        assert list_decks_under_prefix(mut db, "WorldLang::Japanese")?.len() == 2
+
+        // Note CRUD with same-transaction search_norm maintenance
+        let n = create_note(mut db, NewNote {
+            uid: .Some("0194b000-0020-7000-8000-000000000001"),
+            deck_uid: d_leaf.uid.clone(),
+            note_kind: "cloze",
+            front_md: "**RWKV** {{c1::遗忘曲线::memory}} `cblas_sgemv`",
+            back_md: "Linear time recurrence",
+            extra_md: "$\\frac{1}{2}$",
+            tags: ["ML", "Core"],
+            media_refs: ["audio/sample.mp3"],
+            created_at_ms: 1_700_000_004_000,
+        })?
+        assert n.search_norm.contains("rwkv")
+        assert n.search_norm.contains("遗忘曲线")
+        assert n.search_norm.contains("cblas_sgemv")
+        assert n.search_norm.contains("\\frac{1}{2}")
+
+        let n_upd = update_note(mut db, n.uid, UpdateNote {
+            deck_uid: d_leaf.uid.clone(),
+            note_kind: "cloze",
+            front_md: "Updated **FSRS-7** {{c1::双迹稳定度}}",
+            back_md: "Dual trace",
+            extra_md: "",
+            tags: ["fsrs"],
+            media_refs: Vec.new(),
+            updated_at_ms: 1_700_000_005_000,
+        })?
+        assert n_upd.search_norm.contains("双迹稳定度")
+        assert !n_upd.search_norm.contains("cblas_sgemv")
+
+        // Card CRUD + flags + RETURNING completion error checking on duplicate (note_uid, ordinal)
+        let c = create_card(mut db, NewCard {
+            uid: .Some("0194b000-0030-7000-8000-000000000001"),
+            note_uid: n.uid.clone(),
+            deck_uid: d_leaf.uid.clone(),
+            ordinal: 1,
+            updated_at_ms: 1_700_000_006_000,
+        })?
+        let c_flagged = update_card_flags(mut db, c.uid, d_leaf.uid, true, 12, 1_700_000_006_500)?
+        assert c_flagged.suspended
+        assert c_flagged.buried_until_day == 12
+
+        // Duplicate (note_uid, ordinal) triggers UNIQUE constraint inside `exec_returning_i64`
+        // and must properly finish the prepared statement without poisoning or leaking Busy state.
+        let dup_rejected = try {
+            let _ = create_card(mut db, NewCard {
+                uid: .Some("0194b000-0030-7000-8000-000000000002"),
+                note_uid: n.uid.clone(),
+                deck_uid: d_leaf.uid.clone(),
+                ordinal: 1,
+                updated_at_ms: 1_700_000_006_600,
+            })?
+            false
+        } catch {
+            bsqlite.Error.Constraint { .. } => true,
+            e => fail e,
+        }
+        assert dup_rejected
+        assert !db.is_poisoned()
+
+        // Soft deletes exclude rows from default listings while preserving rows with include_deleted=true
+        soft_delete_card(mut db, c.uid, 1_700_000_007_000)?
+        soft_delete_note(mut db, n.uid, 1_700_000_007_100)?
+        soft_delete_deck(mut db, d_leaf.uid, 1_700_000_007_200)?
+        soft_delete_preset(mut db, p.uid, 1_700_000_007_300)?
+        assert list_cards(mut db, false)?.is_empty()
+        assert list_cards(mut db, true)?.len() == 1
+        assert list_notes(mut db, false)?.is_empty()
+        assert list_notes(mut db, true)?.len() == 1
+        assert list_decks(mut db, false)?.len() == 2
+        assert list_decks(mut db, true)?.len() == 3
+        assert list_presets(mut db, false)?.is_empty()
+        assert list_presets(mut db, true)?.len() == 1
+    }
+}
+
+test "single-tx FSRS-7 projection commit, raw duration_ms, HLC rollback resilience, and WAL PASSIVE/TRUNCATE checkpoints" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/vault-commit/recolo.sqlite3")?
+        defer close_vault_db(move db)
+
+        // Configure deterministic vault meta
+        let m0 = read_vault_meta(mut db)?
+        assert m0.schema_version == SCHEMA_VERSION
+        assert !m0.vault_uid.is_empty()
+        assert !m0.device_uid.is_empty()
+        let base_ms: i64 = 1_700_000_000_000
+        let epoch_day = recolo.domain.study_day_index(base_ms, 0, recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR)
+        write_vault_meta(mut db, VaultMeta {
+            schema_version: SCHEMA_VERSION,
+            vault_uid: m0.vault_uid,
+            device_uid: "device-alpha",
+            epoch_day_utc: epoch_day,
+            day_rollover_hour: recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR,
+            active_scheduler_json: "{\"kind\":\"fsrs7\"}",
+            hlc_last_ms: 0,
+            hlc_last_counter: 0,
+        })?
+
+        let p = create_preset(mut db, NewPreset {
+            uid: .Some("preset-main"),
+            name: "Main",
+            updated_at_ms: base_ms,
+        })?
+        let d = create_deck(mut db, NewDeck {
+            uid: .Some("deck-main"),
+            name: "MainDeck",
+            preset_uid: p.uid.clone(),
+            updated_at_ms: base_ms,
+        })?
+        let n = create_note(mut db, NewNote {
+            uid: .Some("note-main"),
+            deck_uid: d.uid.clone(),
+            front_md: "Q",
+            back_md: "A",
+            created_at_ms: base_ms,
+        })?
+        let c = create_card(mut db, NewCard {
+            uid: .Some("card-main"),
+            note_uid: n.uid.clone(),
+            deck_uid: d.uid.clone(),
+            ordinal: 0,
+            updated_at_ms: base_ms,
+        })?
+
+        // First review with raw duration_ms > 60_000 (stored unclamped in review_events per RFC v2 P2-4)
+        let r1 = commit_review(mut db, CommitReviewRequest {
+            card_uid: c.uid.clone(),
+            rating: .Good,
+            duration_ms: 95_432,
+            reviewed_at_ms: base_ms + 10_000,
+            tz_offset_s: 0,
+            event_uid: .Some("ev-001"),
+        })?
+        assert r1.event_seq > 0
+        assert r1.event.duration_ms == 95_432
+        assert r1.event.is_first_review
+        assert r1.event.elapsed_seconds is .None
+        assert r1.event.elapsed_days is .None
+        assert r1.card.state == recolo.domain.CardState.Review.to_i64()
+        assert r1.card.review_count == 1
+        assert r1.card.lapses == 0
+        assert r1.card.first_review_day == .Some(0)
+        assert r1.card.last_review_ms == .Some(base_ms + 10_000)
+        assert r1.card.fsrs_s is .Some(_)
+        assert r1.card.fsrs_s_fast is .Some(_)
+        assert r1.card.fsrs_d is .Some(_)
+        assert r1.card.due_at_ms == r1.card.fsrs_due_at_ms
+        assert r1.card.due_at_ms > base_ms + 10_000
+        assert r1.daily_counter.new_cards_today == 1
+        assert r1.daily_counter.reviews_today == 1
+        assert r1.daily_counter.cum_new_cards_global == 1
+        assert r1.daily_counter.cum_reviews_global == 1
+
+        // Second review with a simulated wall-clock rollback: HLC must stay monotonic via hlc_counter
+        let r2 = commit_review(mut db, CommitReviewRequest {
+            card_uid: c.uid.clone(),
+            rating: .Again,
+            duration_ms: 4_200,
+            reviewed_at_ms: base_ms + 5_000,
+            tz_offset_s: 0,
+            event_uid: .Some("ev-002"),
+        })?
+        assert r2.event.hlc_ms == r1.event.hlc_ms
+        assert r2.event.hlc_counter == r1.event.hlc_counter + 1
+        assert r2.card.state == recolo.domain.CardState.Relearning.to_i64()
+        assert r2.card.review_count == 2
+        assert r2.card.lapses == 1
+        assert r2.card.first_review_day == .Some(0)
+        assert r2.daily_counter.new_cards_today == 1
+        assert r2.daily_counter.reviews_today == 2
+
+        // WAL checkpoint helpers: below interval returns None, at interval runs PASSIVE, explicit TRUNCATE succeeds
+        let skip_cp = maybe_checkpoint_wal_passive(mut db, WAL_PASSIVE_CHECKPOINT_INTERVAL - 1)?
+        assert skip_cp is .None
+        let pass_cp = maybe_checkpoint_wal_passive(mut db, WAL_PASSIVE_CHECKPOINT_INTERVAL)?
+        assert pass_cp is .Some(_)
+        let trunc_cp = checkpoint_wal_truncate(mut db)?
+        assert trunc_cp.busy == 0
+
+        // Checked close runs TRUNCATE checkpoint and closes cleanly
+        let db_chk = open_vault_db("/vault-commit/checked-close.sqlite3")?
+        let close_cp = close_vault_db_checked(move db_chk)?
+        assert close_cp.busy == 0
+    }
+}
+
+priv fn seed_replay_fixture(mut db: bsqlite.Database, base_ms: i64, device_uid: str)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error, std.json.Bad, recolo.sched.Error }
+{
+    let epoch_day = recolo.domain.study_day_index(base_ms, 0, recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR)
+    write_vault_meta(mut db, VaultMeta {
+        schema_version: SCHEMA_VERSION,
+        vault_uid: "00000000-0000-4000-8000-000000000001",
+        device_uid: device_uid.clone(),
+        epoch_day_utc: epoch_day,
+        day_rollover_hour: recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR,
+        active_scheduler_json: "{\"kind\":\"fsrs7\"}",
+        hlc_last_ms: 0,
+        hlc_last_counter: 0,
+    })?
+    let _ = create_preset(mut db, NewPreset {
+        uid: .Some("preset-replay"),
+        name: "ReplayPreset",
+        desired_retention: 0.90,
+        updated_at_ms: base_ms,
+    })?
+    let _ = create_deck(mut db, NewDeck {
+        uid: .Some("deck-replay"),
+        name: "ReplayDeck",
+        preset_uid: "preset-replay",
+        updated_at_ms: base_ms,
+    })?
+    let _ = create_note(mut db, NewNote {
+        uid: .Some("note-r1"),
+        deck_uid: "deck-replay",
+        front_md: "Card 1",
+        back_md: "Ans 1",
+        created_at_ms: base_ms,
+    })?
+    let _ = create_note(mut db, NewNote {
+        uid: .Some("note-r2"),
+        deck_uid: "deck-replay",
+        front_md: "Card 2",
+        back_md: "Ans 2",
+        created_at_ms: base_ms,
+    })?
+    let _ = create_card(mut db, NewCard {
+        uid: .Some("card-r1"),
+        note_uid: "note-r1",
+        deck_uid: "deck-replay",
+        ordinal: 0,
+        updated_at_ms: base_ms,
+    })?
+    let _ = create_card(mut db, NewCard {
+        uid: .Some("card-r2"),
+        note_uid: "note-r2",
+        deck_uid: "deck-replay",
+        ordinal: 0,
+        updated_at_ms: base_ms,
+    })?
+}
+
+test "deterministic E_eff rebuild: normal order, latest+middle retraction, and out-of-order multi-device merge match bit-for-bit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+        let day_ms: i64 = recolo.domain.MS_PER_DAY
+
+        // DB 1 (Reference): Commit only the surviving effective events E1, E3, E4, E6 in normal chronological order.
+        let db_norm = open_vault_db("/vault-replay/norm.sqlite3")?
+        defer close_vault_db(move db_norm)
+        seed_replay_fixture(mut db_norm, base_ms, "dev-a")?
+
+        let _ = commit_review(mut db_norm, CommitReviewRequest {
+            card_uid: "card-r1",
+            rating: .Good,
+            duration_ms: 2_500,
+            reviewed_at_ms: base_ms + 1_000,
+            event_uid: .Some("ev-01"),
+        })?
+        let _ = commit_review(mut db_norm, CommitReviewRequest {
+            card_uid: "card-r2",
+            rating: .Hard,
+            duration_ms: 3_100,
+            reviewed_at_ms: base_ms + day_ms + 2_000,
+            event_uid: .Some("ev-03"),
+        })?
+        let _ = commit_review(mut db_norm, CommitReviewRequest {
+            card_uid: "card-r1",
+            rating: .Again,
+            duration_ms: 1_900,
+            reviewed_at_ms: base_ms + 2 * day_ms + 3_000,
+            event_uid: .Some("ev-04"),
+        })?
+        let _ = commit_review(mut db_norm, CommitReviewRequest {
+            card_uid: "card-r1",
+            rating: .Easy,
+            duration_ms: 1_400,
+            reviewed_at_ms: base_ms + 2 * day_ms + 3_000,
+            event_uid: .Some("ev-06"),
+        })?
+
+        // DB 2 (Retractions): Commit E1, E2(middle on card-r2), E3, E4, E5(middle on card-r1), E6, E7(latest on card-r2),
+        // then retract latest (E7) and historical middle events (E2 and E5).
+        let db_ret = open_vault_db("/vault-replay/ret.sqlite3")?
+        defer close_vault_db(move db_ret)
+        seed_replay_fixture(mut db_ret, base_ms, "dev-a")?
+
+        let o1 = commit_review(mut db_ret, CommitReviewRequest {
+            card_uid: "card-r1",
+            rating: .Good,
+            duration_ms: 2_500,
+            reviewed_at_ms: base_ms + 1_000,
+            event_uid: .Some("ev-01"),
+        })?
+        let o2 = commit_review(mut db_ret, CommitReviewRequest {
+            card_uid: "card-r2",
+            rating: .Easy,
+            duration_ms: 900,
+            reviewed_at_ms: base_ms + 5_000,
+            event_uid: .Some("ev-02"),
+        })?
+        let o3 = commit_review(mut db_ret, CommitReviewRequest {
+            card_uid: "card-r2",
+            rating: .Hard,
+            duration_ms: 3_100,
+            reviewed_at_ms: base_ms + day_ms + 2_000,
+            event_uid: .Some("ev-03"),
+        })?
+        let o4 = commit_review(mut db_ret, CommitReviewRequest {
+            card_uid: "card-r1",
+            rating: .Again,
+            duration_ms: 1_900,
+            reviewed_at_ms: base_ms + 2 * day_ms + 3_000,
+            event_uid: .Some("ev-04"),
+        })?
+        let o5 = commit_review(mut db_ret, CommitReviewRequest {
+            card_uid: "card-r1",
+            rating: .Hard,
+            duration_ms: 4_000,
+            reviewed_at_ms: base_ms + 2 * day_ms + 3_000,
+            event_uid: .Some("ev-05"),
+        })?
+        let o6 = commit_review(mut db_ret, CommitReviewRequest {
+            card_uid: "card-r1",
+            rating: .Easy,
+            duration_ms: 1_400,
+            reviewed_at_ms: base_ms + 2 * day_ms + 3_000,
+            event_uid: .Some("ev-06"),
+        })?
+        let o7 = commit_review(mut db_ret, CommitReviewRequest {
+            card_uid: "card-r2",
+            rating: .Good,
+            duration_ms: 2_200,
+            reviewed_at_ms: base_ms + 3 * day_ms + 4_000,
+            event_uid: .Some("ev-07"),
+        })?
+
+        // Retract latest (ev-07) and middle events (ev-02, ev-05) without ever mutating review_events.
+        let r_latest = retract_review_event(mut db_ret, o7.event.event_uid, "undo", base_ms + 3 * day_ms + 5_000, 0, .Some("ret-07"))?
+        let r_mid1 = retract_review_event(mut db_ret, o2.event.event_uid, "user_delete", base_ms + 3 * day_ms + 6_000, 0, .Some("ret-02"))?
+        let r_mid2 = retract_review_event(mut db_ret, o5.event.event_uid, "user_delete", base_ms + 3 * day_ms + 7_000, 0, .Some("ret-05"))?
+
+        assert count_effective_events(mut db_ret)? == 4
+        assert list_all_review_events(mut db_ret)?.len() == 7
+
+        // DB 3 (Multi-device out-of-order merge): insert events from different devices in scrambled order
+        // plus duplicate deliveries and out-of-order retractions, then rebuild from E_eff.
+        let db_ooo = open_vault_db("/vault-replay/ooo.sqlite3")?
+        defer close_vault_db(move db_ooo)
+        seed_replay_fixture(mut db_ooo, base_ms, "dev-b")?
+
+        // Assign distinct devices to simulate multi-device concurrent events (including tie-break on hlc_ms/counter/device_uid).
+        let e1 = o1.event
+        let e2 = o2.event
+        let e3 = ReviewEventRecord {
+            event_uid: o3.event.event_uid,
+            device_uid: "dev-b",
+            hlc_ms: o3.event.hlc_ms,
+            hlc_counter: o3.event.hlc_counter,
+            card_uid: o3.event.card_uid,
+            note_uid: o3.event.note_uid,
+            deck_uid: o3.event.deck_uid,
+            preset_uid: o3.event.preset_uid,
+            reviewed_at_ms: o3.event.reviewed_at_ms,
+            day_offset: o3.event.day_offset,
+            duration_ms: o3.event.duration_ms,
+            rating: o3.event.rating,
+            state_before: o3.event.state_before,
+            is_first_review: o3.event.is_first_review,
+            elapsed_seconds: o3.event.elapsed_seconds,
+            elapsed_days: o3.event.elapsed_days,
+            scheduler_kind: o3.event.scheduler_kind,
+            model_sha256: o3.event.model_sha256,
+            feature_schema_ver: o3.event.feature_schema_ver,
+        }
+        let e4 = o4.event
+        let e5 = o5.event
+        let e6 = o6.event
+        let e7 = o7.event
+
+        // Scrambled delivery order + idempotent duplicate insert
+        assert merge_remote_review_event(mut db_ooo, e6, base_ms + 4 * day_ms)?
+        assert merge_remote_review_event(mut db_ooo, e2, base_ms + 4 * day_ms)?
+        assert merge_remote_review_event(mut db_ooo, e7, base_ms + 4 * day_ms)?
+        assert merge_remote_review_event(mut db_ooo, e4, base_ms + 4 * day_ms)?
+        assert merge_remote_review_event(mut db_ooo, e1, base_ms + 4 * day_ms)?
+        assert merge_remote_review_event(mut db_ooo, e5, base_ms + 4 * day_ms)?
+        assert merge_remote_review_event(mut db_ooo, e3, base_ms + 4 * day_ms)?
+        assert !merge_remote_review_event(mut db_ooo, e3, base_ms + 4 * day_ms)?
+
+        // Out-of-order retractions + duplicate retraction idempotency
+        assert merge_remote_retraction(mut db_ooo, r_mid2, base_ms + 4 * day_ms)?
+        assert merge_remote_retraction(mut db_ooo, r_latest, base_ms + 4 * day_ms)?
+        assert merge_remote_retraction(mut db_ooo, r_mid1, base_ms + 4 * day_ms)?
+        assert !merge_remote_retraction(mut db_ooo, r_mid1, base_ms + 4 * day_ms)?
+
+        let replayed_count = rebuild_projections(mut db_ooo, 0)?
+        assert replayed_count == 4
+
+        let cards_norm = list_cards(mut db_norm, true)?
+        let cards_ret = list_cards(mut db_ret, true)?
+        let cards_ooo = list_cards(mut db_ooo, true)?
+        assert cards_norm == cards_ret
+        assert cards_norm == cards_ooo
+
+        let dc_norm = list_daily_counters(mut db_norm)?
+        let dc_ret = list_daily_counters(mut db_ret)?
+        let dc_ooo = list_daily_counters(mut db_ooo)?
+        assert dc_norm == dc_ret
+        assert dc_norm == dc_ooo
+    }
+}
+
+test "normalized search covers all 6 fixed regression classes (RFC v2 §3.5)" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/vault-search/recolo.sqlite3")?
+        defer close_vault_db(move db)
+
+        let t0: i64 = 1_700_000_000_000
+        let p = create_preset(mut db, NewPreset {
+            uid: .Some("preset-s"),
+            name: "SearchPreset",
+            updated_at_ms: t0,
+        })?
+        let d_sci = create_deck(mut db, NewDeck {
+            uid: .Some("deck-sci"),
+            name: "Science",
+            preset_uid: p.uid.clone(),
+            updated_at_ms: t0,
+        })?
+        let d_ml = create_deck(mut db, NewDeck {
+            uid: .Some("deck-ml"),
+            parent_uid: .Some(d_sci.uid.clone()),
+            name: "ML",
+            preset_uid: p.uid.clone(),
+            updated_at_ms: t0,
+        })?
+        let d_ml_deep = create_deck(mut db, NewDeck {
+            uid: .Some("deck-ml-deep"),
+            parent_uid: .Some(d_ml.uid.clone()),
+            name: "Deep",
+            preset_uid: p.uid.clone(),
+            updated_at_ms: t0,
+        })?
+        // Sibling with overlapping string prefix ("Science::MLOps") to ensure "::" boundary is respected.
+        let d_mlops = create_deck(mut db, NewDeck {
+            uid: .Some("deck-mlops"),
+            parent_uid: .Some(d_sci.uid.clone()),
+            name: "MLOps",
+            preset_uid: p.uid.clone(),
+            updated_at_ms: t0,
+        })?
+
+        // 1. Pure Chinese phrase
+        let n_zh = create_note(mut db, NewNote {
+            uid: .Some("note-zh"),
+            deck_uid: d_ml.uid.clone(),
+            front_md: "什么是间隔重复的长期记忆规律？",
+            back_md: "在遗忘临界点前复习可最大化记忆保持率。",
+            tags: ["chinese", "core"],
+            created_at_ms: t0 + 1,
+        })?
+        // 2. Mixed Chinese + English ("RWKV 遗忘曲线")
+        let n_mix = create_note(mut db, NewNote {
+            uid: .Some("note-mix"),
+            deck_uid: d_ml_deep.uid.clone(),
+            front_md: "### **RWKV** 遗忘曲线如何建模？",
+            back_md: "通过 128 锚点分段线性残差与单调下包络求逆。",
+            tags: ["rwkv", "core"],
+            created_at_ms: t0 + 2,
+        })?
+        // 3. Cloze inner text + hint
+        let n_cloze = create_note(mut db, NewNote {
+            uid: .Some("note-cloze"),
+            deck_uid: d_ml.uid.clone(),
+            note_kind: "cloze",
+            front_md: "FSRS-7 采用 {{c1::双迹稳定度模型::slow+fast}} 预测留存率。",
+            back_md: "34 parameters",
+            tags: ["fsrs", "core"],
+            created_at_ms: t0 + 3,
+        })?
+        // 4. Inline code (`cblas_sgemv`)
+        let n_code = create_note(mut db, NewNote {
+            uid: .Some("note-code"),
+            deck_uid: d_ml_deep.uid.clone(),
+            front_md: "macOS Accelerate 矩阵向量乘函数名为 `cblas_sgemv`。",
+            back_md: "LP64 CBLAS FFI",
+            tags: ["blas", "core"],
+            created_at_ms: t0 + 4,
+        })?
+        // 5. LaTeX formula fragment (`\frac{1}{2}`)
+        let n_math = create_note(mut db, NewNote {
+            uid: .Some("note-math"),
+            deck_uid: d_ml.uid.clone(),
+            front_md: "高斯积分系数包含 $\\frac{1}{2} \\sigma^2$。",
+            back_md: "Quadratic exponent",
+            tags: ["math", "core"],
+            created_at_ms: t0 + 5,
+        })?
+        // Decoy note in Science::MLOps with matching tags and keyword (must NOT match prefix "Science::ML")
+        let _ = create_note(mut db, NewNote {
+            uid: .Some("note-decoy"),
+            deck_uid: d_mlops.uid.clone(),
+            front_md: "RWKV 遗忘曲线 deployment note",
+            back_md: "ops",
+            tags: ["rwkv", "core"],
+            created_at_ms: t0 + 6,
+        })?
+
+        // Class 1: Pure Chinese multi-term AND
+        let h1 = search_notes(mut db, SearchQuery { text: "间隔重复 记忆保持率" })?
+        assert h1.len() == 1 && h1[0].note.uid == n_zh.uid
+
+        // Class 2: Mixed Chinese + English ("RWKV 遗忘曲线")
+        let h2 = search_notes(mut db, SearchQuery { text: "RWKV 遗忘曲线" })?
+        assert h2.len() == 2
+
+        // Class 3: Cloze inner answer & hint text
+        let h3a = search_notes(mut db, SearchQuery { text: "双迹稳定度模型" })?
+        assert h3a.len() == 1 && h3a[0].note.uid == n_cloze.uid
+        let h3b = search_notes(mut db, SearchQuery { text: "slow+fast 留存率" })?
+        assert h3b.len() == 1 && h3b[0].note.uid == n_cloze.uid
+
+        // Class 4: Inline code (`cblas_sgemv`)
+        let h4 = search_notes(mut db, SearchQuery { text: "cblas_sgemv" })?
+        assert h4.len() == 1 && h4[0].note.uid == n_code.uid
+
+        // Class 5: LaTeX formula fragment (`\frac{1}{2}`)
+        let h5 = search_notes(mut db, SearchQuery { text: "\\frac{1}{2}" })?
+        assert h5.len() == 1 && h5[0].note.uid == n_math.uid
+
+        // Class 6: Deck full_path prefix + tags combination filter (excludes Science::MLOps decoy)
+        let h6 = search_notes(mut db, SearchQuery {
+            text: "RWKV 遗忘曲线",
+            deck_prefix: .Some("Science::ML"),
+            tags: ["RWKV", "core"],
+        })?
+        assert h6.len() == 1
+        assert h6[0].note.uid == n_mix.uid
+        assert h6[0].deck_full_path == "Science::ML::Deep"
+
+        let h6_all_core = search_notes(mut db, SearchQuery {
+            deck_prefix: .Some("Science::ML"),
+            tags: ["core"],
+        })?
+        assert h6_all_core.len() == 5
+    }
+}
+
+test "lossless RFC v2 §3.5 export and fresh empty DB import roundtrip with full FSRS-7 projection equivalence" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        // Verify safe deck export path mapping & media path validation
+        assert safe_deck_export_rel_path("Languages::Japanese::Core2k")? == "decks/Languages/Japanese/Core2k.md"
+        assert safe_deck_export_rel_path("A/B::..")? == "decks/A_B/_.._.md"
+        let bad_media = try {
+            let _ = validate_media_rel_path("../secret.mp3")?
+            false
+        } catch {
+            Error.InvalidPath { .. } => true,
+            e => fail e,
+        }
+        assert bad_media
+
+        // Build rich source vault with hierarchy, media refs, reviews, and a retraction
+        let base_ms: i64 = 1_700_000_000_000
+        let day_ms: i64 = recolo.domain.MS_PER_DAY
+        let src = open_vault_db("/vault-exp/src.sqlite3")?
+        defer close_vault_db(move src)
+
+        let epoch_day = recolo.domain.study_day_index(base_ms, 0, recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR)
+        write_vault_meta(mut src, VaultMeta {
+            schema_version: SCHEMA_VERSION,
+            vault_uid: "11111111-1111-4111-8111-111111111111",
+            device_uid: "22222222-2222-4222-8222-222222222222",
+            epoch_day_utc: epoch_day,
+            day_rollover_hour: recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR,
+            active_scheduler_json: "{\"kind\":\"fsrs7\"}",
+            hlc_last_ms: 0,
+            hlc_last_counter: 0,
+        })?
+
+        let p = create_preset(mut src, NewPreset {
+            uid: .Some("preset-exp"),
+            name: "ExportPreset",
+            desired_retention: 0.91,
+            updated_at_ms: base_ms,
+        })?
+        let d_top = create_deck(mut src, NewDeck {
+            uid: .Some("deck-top"),
+            name: "Languages",
+            preset_uid: p.uid.clone(),
+            updated_at_ms: base_ms,
+        })?
+        let d_sub = create_deck(mut src, NewDeck {
+            uid: .Some("deck-sub"),
+            parent_uid: .Some(d_top.uid.clone()),
+            name: "Japanese",
+            preset_uid: p.uid.clone(),
+            updated_at_ms: base_ms,
+        })?
+        let n1 = create_note(mut src, NewNote {
+            uid: .Some("note-e1"),
+            deck_uid: d_sub.uid.clone(),
+            note_kind: "cloze",
+            front_md: "{{c1::猫}} (`neko`) $\\frac{1}{2}$",
+            back_md: "cat",
+            extra_md: "RWKV 遗忘曲线",
+            tags: ["jlpt", "core"],
+            media_refs: ["audio/neko.mp3", "img/neko.png"],
+            created_at_ms: base_ms,
+        })?
+        let n2 = create_note(mut src, NewNote {
+            uid: .Some("note-e2"),
+            deck_uid: d_top.uid.clone(),
+            front_md: "犬",
+            back_md: "dog",
+            tags: ["core"],
+            media_refs: ["audio/neko.mp3"],
+            created_at_ms: base_ms + 10,
+        })?
+        let c1 = create_card(mut src, NewCard {
+            uid: .Some("card-e1"),
+            note_uid: n1.uid.clone(),
+            deck_uid: d_sub.uid.clone(),
+            ordinal: 1,
+            updated_at_ms: base_ms,
+        })?
+        let c2 = create_card(mut src, NewCard {
+            uid: .Some("card-e2"),
+            note_uid: n2.uid.clone(),
+            deck_uid: d_top.uid.clone(),
+            ordinal: 0,
+            updated_at_ms: base_ms + 10,
+        })?
+
+        let _ = commit_review(mut src, CommitReviewRequest {
+            card_uid: c1.uid.clone(),
+            rating: .Good,
+            duration_ms: 4_100,
+            reviewed_at_ms: base_ms + 1_000,
+            event_uid: .Some("ev-exp-1"),
+        })?
+        let o_drop = commit_review(mut src, CommitReviewRequest {
+            card_uid: c2.uid.clone(),
+            rating: .Again,
+            duration_ms: 2_300,
+            reviewed_at_ms: base_ms + 2_000,
+            event_uid: .Some("ev-exp-2"),
+        })?
+        let _ = commit_review(mut src, CommitReviewRequest {
+            card_uid: c1.uid.clone(),
+            rating: .Hard,
+            duration_ms: 5_200,
+            reviewed_at_ms: base_ms + 2 * day_ms + 3_000,
+            event_uid: .Some("ev-exp-3"),
+        })?
+        let _ = retract_review_event(mut src, o_drop.event.event_uid, "undo", base_ms + 2 * day_ms + 4_000, 0, .Some("ret-exp-2"))?
+
+        // Export vault bundle
+        let exp_dir = "/vault-exp/recolo-export-1"
+        let exp_report = export_vault(mut src, exp_dir, .None)?
+        assert exp_report.preset_count == 1
+        assert exp_report.deck_count == 2
+        assert exp_report.note_count == 2
+        assert exp_report.card_count == 2
+        assert exp_report.review_event_count == 3
+        assert exp_report.retraction_count == 1
+        assert exp_report.media_ref_count == 2
+        assert exp_report.deck_files.len() == 2
+
+        // Verify required RFC v2 §3.5 export files exist on MemFs
+        assert std.sys.Fs.exists("${exp_dir}/decks/Languages.md")?
+        assert std.sys.Fs.exists("${exp_dir}/decks/Languages/Japanese.md")?
+        assert std.sys.Fs.exists("${exp_dir}/snapshot.json")?
+        assert std.sys.Fs.exists("${exp_dir}/review_events.jsonl")?
+        assert std.sys.Fs.exists("${exp_dir}/event_retractions.jsonl")?
+        assert std.sys.Fs.exists("${exp_dir}/rwkv_manifest_ref.json")?
+        assert std.sys.Fs.exists("${exp_dir}/media/manifest.json")?
+
+        let jp_md = std.sys.Fs.read_text("${exp_dir}/decks/Languages/Japanese.md")?
+        assert jp_md.contains("# Languages::Japanese")
+        assert jp_md.contains("{{c1::猫}}")
+
+        // Import into a brand-new empty DB
+        let dst = open_vault_db("/vault-exp/dst.sqlite3")?
+        defer close_vault_db(move dst)
+
+        let imp_report = import_vault_into_db(mut dst, exp_dir, 0)?
+        assert imp_report.preset_count == 1
+        assert imp_report.deck_count == 2
+        assert imp_report.note_count == 2
+        assert imp_report.card_count == 2
+        assert imp_report.review_event_count == 3
+        assert imp_report.retraction_count == 1
+        assert imp_report.replayed_effective_events == 2
+        assert imp_report.media_ref_count == 2
+
+        // Re-importing into a non-empty DB must fail with Conflict
+        let non_empty_rejected = try {
+            let _ = import_vault_into_db(mut dst, exp_dir, 0)?
+            false
+        } catch {
+            Error.Conflict { .. } => true,
+            e => fail e,
+        }
+        assert non_empty_rejected
+
+        // Verify complete equivalence between source and imported DBs
+        assert read_vault_meta(mut dst)? == read_vault_meta(mut src)?
+        assert list_presets(mut dst, true)? == list_presets(mut src, true)?
+        assert list_decks(mut dst, true)? == list_decks(mut src, true)?
+        assert list_notes(mut dst, true)? == list_notes(mut src, true)?
+        assert list_cards(mut dst, true)? == list_cards(mut src, true)?
+        assert list_daily_counters(mut dst)? == list_daily_counters(mut src)?
+        assert list_all_review_events(mut dst)? == list_all_review_events(mut src)?
+        assert list_all_retractions(mut dst)? == list_all_retractions(mut src)?
+        assert list_effective_events(mut dst)? == list_effective_events(mut src)?
+
+        // Verify normalized search works identically on the imported DB
+        let hits = search_notes(mut dst, SearchQuery {
+            text: "RWKV 遗忘曲线 \\frac{1}{2}",
+            deck_prefix: .Some("Languages::Japanese"),
+            tags: ["jlpt"],
+        })?
+        assert hits.len() == 1 && hits[0].note.uid == n1.uid
+    }
+}
+
+test "merge_remote enforces CHECK/FK errors, preserves HLC idempotency on duplicates, and guards overflow" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+        let db = open_vault_db("/vault-merge-sec/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_replay_fixture(mut db, base_ms, "dev-local")?
+
+        let valid_ev = ReviewEventRecord {
+            event_uid: "ev-remote-ok",
+            device_uid: "dev-remote",
+            hlc_ms: base_ms + 1_000,
+            hlc_counter: 2,
+            card_uid: "card-r1",
+            note_uid: "note-r1",
+            deck_uid: "deck-r",
+            preset_uid: "preset-r",
+            reviewed_at_ms: base_ms + 1_000,
+            day_offset: 0,
+            duration_ms: 1_500,
+            rating: 3,
+            state_before: 0,
+            is_first_review: true,
+            elapsed_seconds: .None,
+            elapsed_days: .None,
+            scheduler_kind: "fsrs7",
+            model_sha256: .None,
+            feature_schema_ver: 1,
+        }
+
+        // 1. Invalid CHECK fields (rating, duration_ms, elapsed_seconds, scheduler_kind) must fail, not be ignored.
+        let bad_rating = ReviewEventRecord {
+            event_uid: "ev-bad-rating",
+            device_uid: valid_ev.device_uid.clone(),
+            hlc_ms: base_ms + 1_100,
+            hlc_counter: 0,
+            card_uid: valid_ev.card_uid.clone(),
+            note_uid: valid_ev.note_uid.clone(),
+            deck_uid: valid_ev.deck_uid.clone(),
+            preset_uid: valid_ev.preset_uid.clone(),
+            reviewed_at_ms: base_ms + 1_100,
+            day_offset: 0,
+            duration_ms: 1_500,
+            rating: 9,
+            state_before: 0,
+            is_first_review: true,
+            elapsed_seconds: .None,
+            elapsed_days: .None,
+            scheduler_kind: "fsrs7",
+            model_sha256: .None,
+            feature_schema_ver: 1,
+        }
+        let bad_rating_err = try {
+            let _ = merge_remote_review_event(mut db, bad_rating, base_ms + 1_100)?
+            false
+        } catch {
+            bsqlite.Error.Constraint => true,
+            e => fail e,
+        }
+        assert bad_rating_err
+
+        let bad_dur = ReviewEventRecord {
+            event_uid: "ev-bad-dur",
+            device_uid: valid_ev.device_uid.clone(),
+            hlc_ms: base_ms + 1_200,
+            hlc_counter: 0,
+            card_uid: valid_ev.card_uid.clone(),
+            note_uid: valid_ev.note_uid.clone(),
+            deck_uid: valid_ev.deck_uid.clone(),
+            preset_uid: valid_ev.preset_uid.clone(),
+            reviewed_at_ms: base_ms + 1_200,
+            day_offset: 0,
+            duration_ms: -5,
+            rating: 3,
+            state_before: 0,
+            is_first_review: true,
+            elapsed_seconds: .None,
+            elapsed_days: .None,
+            scheduler_kind: "fsrs7",
+            model_sha256: .None,
+            feature_schema_ver: 1,
+        }
+        let bad_dur_err = try {
+            let _ = merge_remote_review_event(mut db, bad_dur, base_ms + 1_200)?
+            false
+        } catch {
+            bsqlite.Error.Constraint => true,
+            e => fail e,
+        }
+        assert bad_dur_err
+
+        let bad_elapsed = ReviewEventRecord {
+            event_uid: "ev-bad-elapsed",
+            device_uid: valid_ev.device_uid.clone(),
+            hlc_ms: base_ms + 1_300,
+            hlc_counter: 0,
+            card_uid: valid_ev.card_uid.clone(),
+            note_uid: valid_ev.note_uid.clone(),
+            deck_uid: valid_ev.deck_uid.clone(),
+            preset_uid: valid_ev.preset_uid.clone(),
+            reviewed_at_ms: base_ms + 1_300,
+            day_offset: 0,
+            duration_ms: 100,
+            rating: 3,
+            state_before: 1,
+            is_first_review: false,
+            elapsed_seconds: .Some(-1.0),
+            elapsed_days: .None,
+            scheduler_kind: "fsrs7",
+            model_sha256: .None,
+            feature_schema_ver: 1,
+        }
+        let bad_elapsed_err = try {
+            let _ = merge_remote_review_event(mut db, bad_elapsed, base_ms + 1_300)?
+            false
+        } catch {
+            bsqlite.Error.Constraint => true,
+            e => fail e,
+        }
+        assert bad_elapsed_err
+
+        let bad_sched = ReviewEventRecord {
+            event_uid: "ev-bad-sched",
+            device_uid: valid_ev.device_uid.clone(),
+            hlc_ms: base_ms + 1_400,
+            hlc_counter: 0,
+            card_uid: valid_ev.card_uid.clone(),
+            note_uid: valid_ev.note_uid.clone(),
+            deck_uid: valid_ev.deck_uid.clone(),
+            preset_uid: valid_ev.preset_uid.clone(),
+            reviewed_at_ms: base_ms + 1_400,
+            day_offset: 0,
+            duration_ms: 100,
+            rating: 3,
+            state_before: 0,
+            is_first_review: true,
+            elapsed_seconds: .None,
+            elapsed_days: .None,
+            scheduler_kind: "unknown_sched",
+            model_sha256: .None,
+            feature_schema_ver: 1,
+        }
+        let bad_sched_err = try {
+            let _ = merge_remote_review_event(mut db, bad_sched, base_ms + 1_400)?
+            false
+        } catch {
+            bsqlite.Error.Constraint => true,
+            e => fail e,
+        }
+        assert bad_sched_err
+
+        // 2. Retraction arriving before target review event must fail with FK Constraint error.
+        let early_ret = EventRetractionRecord {
+            retraction_uid: "ret-early-1",
+            target_event_uid: "ev-remote-ok",
+            device_uid: "dev-remote",
+            hlc_ms: base_ms + 2_000,
+            hlc_counter: 0,
+            reason: "undo",
+            created_at_ms: base_ms + 2_000,
+        }
+        let early_ret_err = try {
+            let _ = merge_remote_retraction(mut db, early_ret, base_ms + 2_000)?
+            false
+        } catch {
+            bsqlite.Error.Constraint => true,
+            e => fail e,
+        }
+        assert early_ret_err
+
+        // 3. First valid delivery advances HLC; duplicate delivery must be strictly idempotent on HLC.
+        assert merge_remote_review_event(mut db, valid_ev, base_ms + 1_000)?
+        let meta_after_ev = read_vault_meta(mut db)?
+        assert meta_after_ev.hlc_last_ms == base_ms + 1_000
+        assert meta_after_ev.hlc_last_counter == 3
+
+        assert !merge_remote_review_event(mut db, valid_ev, base_ms + 99_000)?
+        let meta_after_dup_ev = read_vault_meta(mut db)?
+        assert meta_after_dup_ev.hlc_last_ms == meta_after_ev.hlc_last_ms
+        assert meta_after_dup_ev.hlc_last_counter == meta_after_ev.hlc_last_counter
+
+        // Now retraction succeeds and advances HLC; duplicate retraction does not advance HLC.
+        assert merge_remote_retraction(mut db, early_ret, base_ms + 2_000)?
+        let meta_after_ret = read_vault_meta(mut db)?
+        assert meta_after_ret.hlc_last_ms == base_ms + 2_000
+        assert meta_after_ret.hlc_last_counter == 1
+
+        assert !merge_remote_retraction(mut db, early_ret, base_ms + 199_000)?
+        let meta_after_dup_ret = read_vault_meta(mut db)?
+        assert meta_after_dup_ret.hlc_last_ms == meta_after_ret.hlc_last_ms
+        assert meta_after_dup_ret.hlc_last_counter == meta_after_ret.hlc_last_counter
+
+        // 4. Malicious HLC counter at i64.MAX is rejected atomically without persisting the event.
+        let ovf_ev = ReviewEventRecord {
+            event_uid: "ev-hlc-ovf",
+            device_uid: "dev-remote",
+            hlc_ms: base_ms + 500_000,
+            hlc_counter: recolo.domain.HLC_MAX_COUNTER,
+            card_uid: "card-r1",
+            note_uid: "note-r1",
+            deck_uid: "deck-r",
+            preset_uid: "preset-r",
+            reviewed_at_ms: base_ms + 500_000,
+            day_offset: 0,
+            duration_ms: 100,
+            rating: 3,
+            state_before: 0,
+            is_first_review: false,
+            elapsed_seconds: .None,
+            elapsed_days: .None,
+            scheduler_kind: "fsrs7",
+            model_sha256: .None,
+            feature_schema_ver: 1,
+        }
+        let ovf_hit = try {
+            let _ = merge_remote_review_event(mut db, ovf_ev, base_ms + 2_000)?
+            false
+        } catch {
+            recolo.domain.HlcError.CounterOverflow => true,
+            e => fail e,
+        }
+        assert ovf_hit
+        assert list_all_review_events(mut db)?.len() == 1
+    }
+}
+
+test "import rejects path traversal in snapshot notes media_refs_json even with empty media manifest" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+        let src = open_vault_db("/vault-med-trav/src.sqlite3")?
+        defer close_vault_db(move src)
+        let _ = ensure_vault_meta(mut src, base_ms, 0)?
+
+        let p = create_preset(mut src, NewPreset {
+            uid: .Some("preset-mt"),
+            name: "MT",
+            updated_at_ms: base_ms,
+        })?
+        let d = create_deck(mut src, NewDeck {
+            uid: .Some("deck-mt"),
+            name: "DeckMT",
+            preset_uid: p.uid.clone(),
+            updated_at_ms: base_ms,
+        })?
+        let _ = create_note(mut src, NewNote {
+            uid: .Some("note-mt"),
+            deck_uid: d.uid.clone(),
+            note_kind: "basic",
+            front_md: "Q",
+            back_md: "A",
+            media_refs: ["audio/safe.mp3"],
+            created_at_ms: base_ms,
+        })?
+
+        let exp_dir = "/vault-med-trav/export"
+        let _ = export_vault(mut src, exp_dir, .None)?
+
+        // Tamper export: empty media/manifest.json while injecting ../../secret.mp3 into snapshot.json.
+        std.sys.write_text("${exp_dir}/media/manifest.json", "{\"entries\":[]}")?
+        let snap_raw = std.sys.Fs.read_text("${exp_dir}/snapshot.json")?
+        let poisoned = std.text.replace(snap_raw, "audio/safe.mp3", "../../secret.mp3")
+        assert poisoned != snap_raw
+        std.sys.write_text("${exp_dir}/snapshot.json", poisoned)?
+
+        let dst = open_vault_db("/vault-med-trav/dst.sqlite3")?
+        defer close_vault_db(move dst)
+        let rejected = try {
+            let _ = import_vault_into_db(mut dst, exp_dir, 0)?
+            false
+        } catch {
+            Error.InvalidPath { .. } => true,
+            e => fail e,
+        }
+        assert rejected
+        assert list_notes(mut dst, true)?.is_empty()
+    }
+}
+
+test "export disambiguates colliding deck names and rebuild/import preserve unreviewed card updated_at_ms" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+        let src = open_vault_db("/vault-coll/src.sqlite3")?
+        defer close_vault_db(move src)
+        let _ = ensure_vault_meta(mut src, base_ms, 0)?
+
+        let p = create_preset(mut src, NewPreset {
+            uid: .Some("preset-coll"),
+            name: "Default",
+            updated_at_ms: base_ms,
+        })?
+        // Both "A/B" and "A_B" sanitize to `decks/A_B.md`; export must not overwrite either.
+        let d_slash = create_deck(mut src, NewDeck {
+            uid: .Some("deck-slash-1111"),
+            name: "A/B",
+            preset_uid: p.uid.clone(),
+            updated_at_ms: base_ms,
+        })?
+        let d_under = create_deck(mut src, NewDeck {
+            uid: .Some("deck-under-2222"),
+            name: "A_B",
+            preset_uid: p.uid.clone(),
+            updated_at_ms: base_ms,
+        })?
+        let n_slash = create_note(mut src, NewNote {
+            uid: .Some("note-slash"),
+            deck_uid: d_slash.uid.clone(),
+            note_kind: "basic",
+            front_md: "From slash deck",
+            back_md: "S",
+            created_at_ms: base_ms,
+        })?
+        let n_under = create_note(mut src, NewNote {
+            uid: .Some("note-under"),
+            deck_uid: d_under.uid.clone(),
+            note_kind: "basic",
+            front_md: "From underscore deck",
+            back_md: "U",
+            created_at_ms: base_ms,
+        })?
+        let c_unrev = create_card(mut src, NewCard {
+            uid: .Some("card-unrev"),
+            note_uid: n_slash.uid.clone(),
+            deck_uid: d_slash.uid.clone(),
+            ordinal: 0,
+            updated_at_ms: base_ms,
+        })?
+        let c_rev = create_card(mut src, NewCard {
+            uid: .Some("card-rev"),
+            note_uid: n_under.uid.clone(),
+            deck_uid: d_under.uid.clone(),
+            ordinal: 0,
+            updated_at_ms: base_ms,
+        })?
+
+        // Modify flags on the unreviewed card at a later timestamp.
+        let flag_ts = base_ms + 50_000
+        let updated_unrev = update_card_flags(mut src, c_unrev.uid, d_slash.uid, true, 42, flag_ts)?
+        assert updated_unrev.updated_at_ms == flag_ts
+
+        // Review the second card, then also edit its flags at an even later timestamp.
+        let _ = commit_review(mut src, CommitReviewRequest {
+            card_uid: c_rev.uid.clone(),
+            rating: .Good,
+            duration_ms: 2_000,
+            reviewed_at_ms: base_ms + 10_000,
+            event_uid: .Some("ev-coll-1"),
+        })?
+        let rev_flag_ts = base_ms + 80_000
+        let updated_rev = update_card_flags(mut src, c_rev.uid, d_under.uid, false, 7, rev_flag_ts)?
+        assert updated_rev.updated_at_ms == rev_flag_ts
+
+        // Rebuild projections must preserve updated_at_ms on both cards.
+        let _ = rebuild_projections(mut src, 0)?
+        let unrev_after_rebuild = match get_card(mut src, c_unrev.uid)? {
+            .Some(c) => c,
+            .None => fail Error.NotFound { entity: "card", uid: c_unrev.uid.clone() },
+        }
+        assert unrev_after_rebuild.updated_at_ms == flag_ts
+        let rev_after_rebuild = match get_card(mut src, c_rev.uid)? {
+            .Some(c) => c,
+            .None => fail Error.NotFound { entity: "card", uid: c_rev.uid.clone() },
+        }
+        assert rev_after_rebuild.updated_at_ms == rev_flag_ts
+
+        // Export must produce two distinct deck markdown files without overwriting either.
+        let exp_dir = "/vault-coll/export"
+        let rep = export_vault(mut src, exp_dir, .None)?
+        assert rep.deck_files.len() == 2
+        assert rep.deck_files[0] != rep.deck_files[1]
+        let md0 = std.sys.Fs.read_text("${exp_dir}/${rep.deck_files[0]}")?
+        let md1 = std.sys.Fs.read_text("${exp_dir}/${rep.deck_files[1]}")?
+        let combined = "${md0}\n${md1}"
+        assert combined.contains("# A/B")
+        assert combined.contains("From slash deck")
+        assert combined.contains("# A_B")
+        assert combined.contains("From underscore deck")
+
+        // Export -> Import must preserve exact card records including updated_at_ms.
+        let dst = open_vault_db("/vault-coll/dst.sqlite3")?
+        defer close_vault_db(move dst)
+        let _ = import_vault_into_db(mut dst, exp_dir, 0)?
+        assert list_cards(mut dst, true)? == list_cards(mut src, true)?
+
+        // Verify import rejects target DB with leftover rows in daily_counters or card_rwkv_curve.
+        let dirty_dc = open_vault_db("/vault-coll/dirty-dc.sqlite3")?
+        defer close_vault_db(move dirty_dc)
+        let _ = dirty_dc.exec("INSERT INTO daily_counters(day_offset, new_cards_today, reviews_today, cum_new_cards_global, cum_reviews_global) VALUES (0, 1, 1, 1, 1)")?
+        let dc_rejected = try {
+            let _ = import_vault_into_db(mut dirty_dc, exp_dir, 0)?
+            false
+        } catch {
+            Error.Conflict { .. } => true,
+            e => fail e,
+        }
+        assert dc_rejected
+
+        let dirty_curve = open_vault_db("/vault-coll/dirty-curve.sqlite3")?
+        defer close_vault_db(move dirty_curve)
+        let _ = dirty_curve.exec("PRAGMA foreign_keys=OFF; INSERT INTO card_rwkv_curve(card_uid, model_sha256, feature_schema_hash, state_revision, curve_blob, updated_at_ms) VALUES ('orphan-card', 'm', 'f', 1, zeroblob(1024), 1); PRAGMA foreign_keys=ON;")?
+        let curve_rejected = try {
+            let _ = import_vault_into_db(mut dirty_curve, exp_dir, 0)?
+            false
+        } catch {
+            Error.Conflict { .. } => true,
+            e => fail e,
+        }
+        assert curve_rejected
+    }
+}

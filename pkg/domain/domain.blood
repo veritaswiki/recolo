@@ -1,5 +1,13 @@
 namespace recolo.domain
 
+/// Errors returned when validating or parsing entity UIDs.
+@derive(Copy, Eq, Show)
+pub enum UidError {
+    InvalidFormat,
+    InvalidVariant,
+    WrongVersion { expected: u8, actual: u8 },
+}
+
 /// Stable entity UIDs used as cross-device sync and deterministic replay keys.
 @derive(Eq, Show)
 pub struct VaultUid { pub raw: str }
@@ -24,6 +32,161 @@ pub struct EventUid { pub raw: str }
 
 @derive(Eq, Show)
 pub struct RetractionUid { pub raw: str }
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        return .Some(b - 48)
+    }
+    if b >= 65 && b <= 70 {
+        return .Some(b - 55)
+    }
+    if b >= 97 && b <= 102 {
+        return .Some(b - 87)
+    }
+    .None
+}
+
+priv fn hex_digit_lower(nibble: u8) -> u8 {
+    let n = nibble & 0x0Fu8
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+priv fn push_hex_nibble(mut out: str, nibble: u8) {
+    let d = hex_digit_lower(nibble) & 0x7Fu8
+    std.text.push_byte(mut out, d)
+}
+
+/// Validates a canonical hyphenated RFC 4122 UUID string (`8-4-4-4-12`) and returns
+/// its canonical lowercase text representation.
+pub fn normalize_uuid(raw: str) -> str fails { UidError } {
+    if raw.len() != 36 {
+        fail UidError.InvalidFormat
+    }
+    let out = std.text.with_capacity(36)
+    let i: u64 = 0
+    while i < 36 {
+        let b = std.text.byte(raw, i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 {
+                fail UidError.InvalidFormat
+            }
+            std.text.push_byte(mut out, 45)
+        } else {
+            match hex_val(b) {
+                .Some(nibble) => push_hex_nibble(mut out, nibble),
+                .None => fail UidError.InvalidFormat,
+            }
+        }
+        i = i + 1
+    }
+    // RFC 4122 variant nibble at index 19 must have high bits `10xx` (8, 9, a, b).
+    let variant_nibble = match hex_val(std.text.byte(out, 19)) {
+        .Some(v) => v,
+        .None => fail UidError.InvalidFormat,
+    }
+    if (variant_nibble & 0x0Cu8) != 0x08u8 {
+        fail UidError.InvalidVariant
+    }
+    out
+}
+
+/// Returns the UUID version nibble (0..15) if `raw` is a valid RFC 4122 UUID.
+pub fn uuid_version(raw: str) -> Option<u8> {
+    let norm = try { normalize_uuid(raw)? } catch {
+        UidError.InvalidFormat | UidError.InvalidVariant | UidError.WrongVersion { .. } => return .None
+    }
+    hex_val(std.text.byte(norm, 14))
+}
+
+/// Validates an RFC 4122 UUIDv4 string and returns canonical lowercase text.
+pub fn validate_uuid_v4(raw: str) -> str fails { UidError } {
+    let norm = normalize_uuid(raw)?
+    let ver = match hex_val(std.text.byte(norm, 14)) {
+        .Some(v) => v,
+        .None => fail UidError.InvalidFormat,
+    }
+    if ver != 4 {
+        fail UidError.WrongVersion { expected: 4, actual: ver }
+    }
+    norm
+}
+
+/// Validates an RFC 9562 / RFC 4122 UUIDv7 string and returns canonical lowercase text.
+pub fn validate_uuid_v7(raw: str) -> str fails { UidError } {
+    let norm = normalize_uuid(raw)?
+    let ver = match hex_val(std.text.byte(norm, 14)) {
+        .Some(v) => v,
+        .None => fail UidError.InvalidFormat,
+    }
+    if ver != 7 {
+        fail UidError.WrongVersion { expected: 7, actual: ver }
+    }
+    norm
+}
+
+/// Formats 16 raw bytes as canonical lowercase UUIDv4, setting RFC 4122 version and variant bits.
+pub fn format_uuid_v4_from_bytes(raw_bytes: [u8; 16]) -> str {
+    let b: [u8; 16] = raw_bytes
+    b[6] = (b[6] & 0x0Fu8) | 0x40u8
+    b[8] = (b[8] & 0x3Fu8) | 0x80u8
+    format_uuid_bytes(b)
+}
+
+/// Formats a canonical lowercase UUIDv7 from a 48-bit Unix millisecond timestamp and random bits.
+pub fn format_uuid_v7_from_parts(unix_ms: u64, rand_a: u16, rand_b: u64) -> str {
+    let ms = unix_ms & 0xFFFF_FFFF_FFFFu64
+    let ra = rand_a & 0x0FFFu16
+    let rb = rand_b & 0x3FFF_FFFF_FFFF_FFFFu64
+    let u = std.Uuid.v7_from(ms, ra.to_u64(), rb)
+    u.text()
+}
+
+priv fn format_uuid_bytes(b: [u8; 16]) -> str {
+    let out = std.text.with_capacity(36)
+    let i: u64 = 0
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            std.text.push_byte(mut out, 45)
+        }
+        let v = b[i]
+        push_hex_nibble(mut out, v >> 4)
+        push_hex_nibble(mut out, v & 0x0Fu8)
+        i = i + 1
+    }
+    out
+}
+
+pub fn VaultUid.parse_v4(raw: str) -> VaultUid fails { UidError } {
+    VaultUid { raw: validate_uuid_v4(raw)? }
+}
+
+pub fn DeviceUid.parse_v4(raw: str) -> DeviceUid fails { UidError } {
+    DeviceUid { raw: validate_uuid_v4(raw)? }
+}
+
+pub fn PresetUid.parse_v7(raw: str) -> PresetUid fails { UidError } {
+    PresetUid { raw: validate_uuid_v7(raw)? }
+}
+
+pub fn DeckUid.parse_v7(raw: str) -> DeckUid fails { UidError } {
+    DeckUid { raw: validate_uuid_v7(raw)? }
+}
+
+pub fn NoteUid.parse_v7(raw: str) -> NoteUid fails { UidError } {
+    NoteUid { raw: validate_uuid_v7(raw)? }
+}
+
+pub fn CardUid.parse_v7(raw: str) -> CardUid fails { UidError } {
+    CardUid { raw: validate_uuid_v7(raw)? }
+}
+
+pub fn EventUid.parse_v7(raw: str) -> EventUid fails { UidError } {
+    EventUid { raw: validate_uuid_v7(raw)? }
+}
+
+pub fn RetractionUid.parse_v7(raw: str) -> RetractionUid fails { UidError } {
+    RetractionUid { raw: validate_uuid_v7(raw)? }
+}
 
 /// Hybrid Logical Clock timestamp (physical milliseconds + monotonic logical counter).
 @derive(Copy, Eq, Show)
@@ -97,13 +260,56 @@ pub fn CardState.from_i64(v: i64) -> Option<CardState> {
     }
 }
 
+/// Maximum valid HLC logical counter (`i64.MAX`); incrementing past this fails with `HlcError.CounterOverflow`.
+pub const HLC_MAX_COUNTER: i64 = 9_223_372_036_854_775_807
+
+/// Errors returned when advancing or merging a Hybrid Logical Clock timestamp.
+@derive(Copy, Eq, Show)
+pub enum HlcError {
+    NegativeCounter,
+    CounterOverflow,
+}
+
+priv fn hlc_inc_counter(c: i64) -> i64 fails { HlcError } {
+    if c < 0 {
+        fail HlcError.NegativeCounter
+    }
+    if c >= HLC_MAX_COUNTER {
+        fail HlcError.CounterOverflow
+    }
+    c + 1
+}
+
 /// Advances the local HLC while tolerating system clock rollback or same-millisecond bursts.
-pub fn hlc_advance_local(last: HlcTimestamp, now_ms: i64) -> HlcTimestamp {
+pub fn hlc_advance_local(last: HlcTimestamp, now_ms: i64) -> HlcTimestamp fails { HlcError } {
+    if last.counter < 0 {
+        fail HlcError.NegativeCounter
+    }
     if now_ms > last.ms {
         HlcTimestamp { ms: now_ms, counter: 0 }
     } else {
-        HlcTimestamp { ms: last.ms, counter: last.counter + 1 }
+        HlcTimestamp { ms: last.ms, counter: hlc_inc_counter(last.counter)? }
     }
+}
+
+/// Merges a remote HLC timestamp into the local HLC per RFC v2 §3.3 standard HLC receive rules.
+pub fn hlc_merge_remote(last: HlcTimestamp, remote: HlcTimestamp, now_ms: i64) -> HlcTimestamp fails { HlcError } {
+    if last.counter < 0 || remote.counter < 0 {
+        fail HlcError.NegativeCounter
+    }
+    let phys = if last.ms >= remote.ms { last.ms } else { remote.ms }
+    let next_ms = if now_ms > phys { now_ms } else { phys }
+    if next_ms > last.ms && next_ms > remote.ms {
+        return HlcTimestamp { ms: next_ms, counter: 0 }
+    }
+    if next_ms == last.ms && next_ms == remote.ms {
+        let max_c = if last.counter >= remote.counter { last.counter } else { remote.counter }
+        return HlcTimestamp { ms: next_ms, counter: hlc_inc_counter(max_c)? }
+    }
+    if next_ms == last.ms {
+        return HlcTimestamp { ms: next_ms, counter: hlc_inc_counter(last.counter)? }
+    }
+    HlcTimestamp { ms: next_ms, counter: hlc_inc_counter(remote.counter)? }
 }
 
 /// Compares two event order keys using the RFC v2 §3.3 deterministic total order.
@@ -117,7 +323,38 @@ pub fn compare_order_key(a: EventOrderKey, b: EventOrderKey) -> std.Ordering {
     a.event_uid.cmp(b.event_uid)
 }
 
-/// Renders Markdown using GFM defaults (raw HTML escaped by pkg/md).
-pub fn render_safe_html(markdown: str) -> str {
-    md.to_html_with(markdown, md.Options.gfm())
+/// Default study-day rollover hour (4:00 AM local time per RFC v2 §3.2).
+pub const DEFAULT_DAY_ROLLOVER_HOUR: i64 = 4
+pub const MS_PER_HOUR: i64 = 3_600_000
+pub const MS_PER_DAY: i64 = 86_400_000
+
+/// Mathematical floor division for signed `i64` with strictly positive divisor.
+pub fn floor_div_i64(a: i64, b: i64) -> i64 requires b > 0 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+/// Computes the monotonic study-day index for `timestamp_ms`, shifting by `tz_offset_s`
+/// and rolling over each day at `rollover_hour` (clamped to `0..=23`, default 4).
+pub fn study_day_index(timestamp_ms: i64, tz_offset_s: i64, rollover_hour: i64) -> i64 {
+    let hour = if rollover_hour < 0 {
+        0
+    } else if rollover_hour > 23 {
+        23
+    } else {
+        rollover_hour
+    }
+    let shifted_ms = timestamp_ms + tz_offset_s * 1000 - hour * MS_PER_HOUR
+    floor_div_i64(shifted_ms, MS_PER_DAY)
+}
+
+/// Computes `day_offset` relative to the vault's `epoch_day_utc`.
+pub fn day_offset_since_epoch(
+    timestamp_ms: i64,
+    epoch_day_utc: i64,
+    tz_offset_s: i64,
+    rollover_hour: i64,
+) -> i64 {
+    study_day_index(timestamp_ms, tz_offset_s, rollover_hour) - epoch_day_utc
 }

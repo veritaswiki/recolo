@@ -1,9 +1,44 @@
 namespace recolo.storage
 
 pub const SCHEMA_VERSION: i64 = 1
+pub const WAL_PASSIVE_CHECKPOINT_INTERVAL: u64 = 256
+pub const WAL_PASSIVE_FRAME_THRESHOLD: i64 = 4096
+
+/// Typed errors produced by `recolo.storage` operations.
+@derive(Eq, Show)
+pub enum Error {
+    NotFound { entity: str, uid: str },
+    InvalidArgument { msg: str },
+    Conflict { msg: str },
+    StatementWrongOwner,
+    PoisonedDatabase,
+    InvalidPath { path: str },
+    CorruptExport { msg: str },
+}
+
+/// Result row returned by `PRAGMA wal_checkpoint(PASSIVE|TRUNCATE)`.
+@derive(Copy, Eq, Show)
+pub struct WalCheckpointResult {
+    pub busy: i64,
+    pub log_frames: i64,
+    pub checkpointed_frames: i64,
+}
+
+/// Vault-level identity, study-day, active scheduler, and HLC state stored in `meta`.
+@derive(Eq, Show, std.Json)
+pub struct VaultMeta {
+    pub schema_version: i64,
+    pub vault_uid: str,
+    pub device_uid: str,
+    pub epoch_day_utc: i64,
+    pub day_rollover_hour: i64,
+    pub active_scheduler_json: str,
+    pub hlc_last_ms: i64,
+    pub hlc_last_counter: i64,
+}
 
 /// Immutable review event row persisted in `review_events` (RFC v2 §3.2).
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct ReviewEventRecord {
     pub event_uid: str,
     pub device_uid: str,
@@ -27,7 +62,7 @@ pub struct ReviewEventRecord {
 }
 
 /// Immutable append-only retraction row persisted in `event_retractions` (RFC v2 §3.2).
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct EventRetractionRecord {
     pub retraction_uid: str,
     pub target_event_uid: str,
@@ -50,12 +85,174 @@ pub fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { st
     std.crypto.SipKey.from_bytes(raw)
 }
 
+/// Generates a canonical lowercase RFC 4122 UUIDv4 using `std.sys.Random`.
+pub fn generate_uuid_v4() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(16)?
+    let raw: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 && i < bytes.len() {
+        raw[i] = bytes[i]
+        i = i + 1
+    }
+    recolo.domain.format_uuid_v4_from_bytes(raw)
+}
+
+/// Generates a canonical lowercase UUIDv7 anchored at `unix_ms` using `std.sys.Random`.
+pub fn generate_uuid_v7(unix_ms: i64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(10)?
+    let ms = if unix_ms < 0 { 0u64 } else { unix_ms.to_u64() }
+    let b0: u16 = if bytes.len() > 0 { bytes[0].to_u16() } else { 0u16 }
+    let b1: u16 = if bytes.len() > 1 { bytes[1].to_u16() } else { 0u16 }
+    let rand_a: u16 = ((b0 << 8) | b1) & 0x0FFFu16
+    let rand_b: u64 = 0
+    let i: u64 = 2
+    while i < 10 && i < bytes.len() {
+        rand_b = (rand_b << 8) | bytes[i].to_u64()
+        i = i + 1
+    }
+    recolo.domain.format_uuid_v7_from_parts(ms, rand_a, rand_b)
+}
+
+/// Synchronizes the `bsqlite` connection wall clock and timezone offset from `std.sys.Clock`.
+pub fn sync_db_clock(mut db: bsqlite.Database, tz_offset_s: i64) needs { std.sys.Clock } {
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.set_zone_offset_s(tz_offset_s)
+}
+
 /// Applies the RFC v2 §3.1 connection startup PRAGMAs outside any transaction.
 pub fn apply_startup_pragmas(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("PRAGMA journal_mode=WAL;")?
     let _ = db.exec("PRAGMA foreign_keys=ON;")?
     let _ = db.exec("PRAGMA synchronous=FULL;")?
     let _ = db.exec("PRAGMA busy_timeout=5000;")?
+}
+
+/// Runs a `PRAGMA wal_checkpoint(PASSIVE)` outside a transaction to bound WAL growth.
+pub fn checkpoint_wal_passive(mut db: bsqlite.Database) -> WalCheckpointResult
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = db.query("PRAGMA wal_checkpoint(PASSIVE);")?
+    if rows.is_empty() {
+        return WalCheckpointResult { busy: 0, log_frames: 0, checkpointed_frames: 0 }
+    }
+    WalCheckpointResult {
+        busy: cell_i64(rows, 0, 0),
+        log_frames: cell_i64(rows, 0, 1),
+        checkpointed_frames: cell_i64(rows, 0, 2),
+    }
+}
+
+/// Runs a `PRAGMA wal_checkpoint(TRUNCATE)` outside a transaction (required on clean exit and post-import).
+pub fn checkpoint_wal_truncate(mut db: bsqlite.Database) -> WalCheckpointResult
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = db.query("PRAGMA wal_checkpoint(TRUNCATE);")?
+    if rows.is_empty() {
+        return WalCheckpointResult { busy: 0, log_frames: 0, checkpointed_frames: 0 }
+    }
+    WalCheckpointResult {
+        busy: cell_i64(rows, 0, 0),
+        log_frames: cell_i64(rows, 0, 1),
+        checkpointed_frames: cell_i64(rows, 0, 2),
+    }
+}
+
+/// Runs a periodic `PASSIVE` WAL checkpoint when `commits_since_checkpoint` reaches the threshold.
+pub fn maybe_checkpoint_wal_passive(
+    mut db: bsqlite.Database,
+    commits_since_checkpoint: u64,
+) -> Option<WalCheckpointResult>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    if commits_since_checkpoint < WAL_PASSIVE_CHECKPOINT_INTERVAL {
+        return .None
+    }
+    .Some(checkpoint_wal_passive(mut db)?)
+}
+
+@derive(Copy)
+priv enum FinishOutcome {
+    Ok,
+    SqlError(bsqlite.Error),
+    WrongOwner,
+}
+
+priv fn finish_owned_statement(move st: bsqlite.Statement, mut db: bsqlite.Database) -> FinishOutcome
+    needs { std.sys.Fs }
+{
+    match move bsqlite.Statement.finish(move st, mut db) {
+        .Closed => .Ok,
+        .Failed(fin_err) => .SqlError(fin_err),
+        .WrongOwner(orphan) => {
+            match move bsqlite.Statement.release_closed(move orphan) {
+                .None => .WrongOwner,
+                .Some(still_live) => {
+                    bsqlite.internal.release_statement(move still_live)
+                    .WrongOwner
+                }
+            }
+        }
+    }
+}
+
+/// Executes a DML statement with a single integer `RETURNING` column via `Database.prepare`,
+/// drains until `StepResult.Done`, and enforces `Statement.finish` completion error checking (RFC v2 §3.1).
+pub fn exec_returning_i64(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> i64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    if db.is_poisoned() {
+        fail Error.PoisonedDatabase
+    }
+    let st = db.prepare(sql)?
+    let out_val: Option<i64> = .None
+    let step_res: Result<(), bsqlite.Error> = try {
+        let i: u64 = 0
+        while i < params.len() {
+            st.bind((i + 1).to_u32(), params[i].clone())?
+            i = i + 1
+        }
+        while true {
+            match st.step(mut db)? {
+                .Row => {
+                    let col = st.column(0)?
+                    out_val = col.as_i64()
+                }
+                .Done => break,
+            }
+        }
+    }
+    // Always consume linear `Statement` via `finish` and inspect its completion error.
+    match finish_owned_statement(move st, mut db) {
+        .Ok => ()
+        .SqlError(fin_err) => {
+            match step_res {
+                .Err(e) => fail e,
+                .Ok(_) => fail fin_err,
+            }
+        }
+        .WrongOwner => {
+            match step_res {
+                .Err(e) => fail e,
+                .Ok(_) => fail Error.StatementWrongOwner,
+            }
+        }
+    }
+    match step_res {
+        .Err(e) => fail e,
+        .Ok(_) => ()
+    }
+    match out_val {
+        .Some(v) => v,
+        .None => fail Error.InvalidArgument { msg: "RETURNING query yielded no integer row" },
+    }
 }
 
 /// Initializes the full RFC v2 §3.2 STRICT UTF-8 SQLite schema (idempotent via IF NOT EXISTS).
@@ -218,18 +415,133 @@ CREATE TABLE IF NOT EXISTS daily_counters (
     )?
 }
 
-/// Opens a Recolo vault database with per-connection SipKey, explicit wall clock, WAL PRAGMAs, and schema.
+/// Ensures all required RFC v2 §3.2 `meta` keys exist (idempotent).
+pub fn ensure_vault_meta(
+    mut db: bsqlite.Database,
+    now_ms: i64,
+    tz_offset_s: i64,
+) -> VaultMeta
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno }
+{
+    let vault_uid = generate_uuid_v4()?
+    let device_uid = generate_uuid_v4()?
+    let epoch_day = recolo.domain.study_day_index(
+        now_ms,
+        tz_offset_s,
+        recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR,
+    )
+    set_meta_if_absent(mut db, "schema_version", "1")?
+    set_meta_if_absent(mut db, "vault_uid", vault_uid)?
+    set_meta_if_absent(mut db, "device_uid", device_uid)?
+    set_meta_if_absent(mut db, "epoch_day_utc", "$epoch_day")?
+    set_meta_if_absent(mut db, "day_rollover_hour", "${recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR}")?
+    set_meta_if_absent(mut db, "active_scheduler_json", "{\"kind\":\"fsrs7\"}")?
+    set_meta_if_absent(mut db, "hlc_last_ms", "0")?
+    set_meta_if_absent(mut db, "hlc_last_counter", "0")?
+    read_vault_meta(mut db)?
+}
+
+priv fn set_meta_if_absent(mut db: bsqlite.Database, key: str, value: str)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.text(value),
+    ]
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
+        params.view_of(),
+    )?
+}
+
+/// Upserts a single `meta` key/value pair.
+pub fn set_meta(mut db: bsqlite.Database, key: str, value: str)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.text(value),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params.view_of(),
+    )?
+}
+
+/// Reads a single `meta` value by key.
+pub fn get_meta(mut db: bsqlite.Database, key: str) -> Option<str>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let rows = db.query_params("SELECT value FROM meta WHERE key = ?", params.view_of())?
+    if rows.is_empty() {
+        return .None
+    }
+    cell_opt_str(rows, 0, 0)
+}
+
+priv fn parse_meta_i64(opt: Option<str>, fallback: i64) -> i64 {
+    match opt {
+        .Some(s) => try { std.num.parse_i64(s)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+/// Reads the structured `VaultMeta` from `meta`.
+pub fn read_vault_meta(mut db: bsqlite.Database) -> VaultMeta
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    VaultMeta {
+        schema_version: parse_meta_i64(get_meta(mut db, "schema_version")?, SCHEMA_VERSION),
+        vault_uid: get_meta(mut db, "vault_uid")? ?? "",
+        device_uid: get_meta(mut db, "device_uid")? ?? "",
+        epoch_day_utc: parse_meta_i64(get_meta(mut db, "epoch_day_utc")?, 0),
+        day_rollover_hour: parse_meta_i64(
+            get_meta(mut db, "day_rollover_hour")?,
+            recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR,
+        ),
+        active_scheduler_json: get_meta(mut db, "active_scheduler_json")? ?? "{\"kind\":\"fsrs7\"}",
+        hlc_last_ms: parse_meta_i64(get_meta(mut db, "hlc_last_ms")?, 0),
+        hlc_last_counter: parse_meta_i64(get_meta(mut db, "hlc_last_counter")?, 0),
+    }
+}
+
+/// Persists all fields of `VaultMeta` into `meta`.
+pub fn write_vault_meta(mut db: bsqlite.Database, m: VaultMeta)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    set_meta(mut db, "schema_version", "${m.schema_version}")?
+    set_meta(mut db, "vault_uid", m.vault_uid)?
+    set_meta(mut db, "device_uid", m.device_uid)?
+    set_meta(mut db, "epoch_day_utc", "${m.epoch_day_utc}")?
+    set_meta(mut db, "day_rollover_hour", "${m.day_rollover_hour}")?
+    set_meta(mut db, "active_scheduler_json", m.active_scheduler_json)?
+    set_meta(mut db, "hlc_last_ms", "${m.hlc_last_ms}")?
+    set_meta(mut db, "hlc_last_counter", "${m.hlc_last_counter}")?
+}
+
+/// Opens a Recolo vault database with per-connection SipKey, explicit wall clock, WAL PRAGMAs, schema, and meta.
 pub fn open_vault_db(path: str) -> bsqlite.Database
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { bsqlite.Error, std.os.Errno }
 {
     let key = random_sip_key()?
     let db = bsqlite.Database.open_rw_with_key(path, key)?
-    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let wall_ns = std.sys.Clock.wall().ns
+    db.set_clock_wall_ns(wall_ns)
     db.set_zone_offset_s(0)
     try {
         apply_startup_pragmas(mut db)?
         init_schema(mut db)?
+        let _ = ensure_vault_meta(mut db, wall_ns / 1_000_000, 0)?
     } catch {
         e => {
             bsqlite.Database.close(move db)
@@ -239,9 +551,36 @@ pub fn open_vault_db(path: str) -> bsqlite.Database
     db
 }
 
-/// Closes a Recolo vault database cleanly.
+/// Closes a Recolo vault database cleanly after running a `TRUNCATE` WAL checkpoint when healthy.
 pub fn close_vault_db(move db: bsqlite.Database) needs { std.sys.Fs } {
+    if !db.is_poisoned() && !db.is_in_transaction() {
+        let cp = try db.exec("PRAGMA wal_checkpoint(TRUNCATE);")
+        match cp {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    }
     bsqlite.Database.close(move db)
+}
+
+/// Runs `PRAGMA wal_checkpoint(TRUNCATE)` and closes the database, propagating any checkpoint error.
+pub fn close_vault_db_checked(move db: bsqlite.Database) -> WalCheckpointResult
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let res = try checkpoint_wal_truncate(mut db)
+    bsqlite.Database.close(move db)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn opt_i64_param(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(x) => bsqlite.OwnedVal.Int(x),
+        .None => bsqlite.OwnedVal.Null,
+    }
 }
 
 priv fn opt_f64_param(v: Option<f64>) -> bsqlite.OwnedVal {
@@ -337,6 +676,20 @@ priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
     match rows.cell(row, col) {
         .Some(v) => v.as_i64() ?? 0,
         .None => 0,
+    }
+}
+
+priv fn cell_opt_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+priv fn cell_f64(rows: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_f64() ?? 0.0,
+        .None => 0.0,
     }
 }
 

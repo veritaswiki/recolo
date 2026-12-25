@@ -1,0 +1,869 @@
+namespace recolo.storage
+
+/// Input for committing a real review inside a single SQLite transaction.
+pub struct CommitReviewRequest {
+    pub card_uid: str,
+    pub rating: recolo.domain.Rating,
+    pub duration_ms: u32,
+    pub reviewed_at_ms: i64,
+    pub tz_offset_s: i64 = 0,
+    pub event_uid: Option<str> = .None,
+}
+
+/// Output of a committed review transaction (event row + updated FSRS-7 card projection + daily counter).
+@derive(Eq, Show)
+pub struct CommitReviewOutcome {
+    pub event: ReviewEventRecord,
+    pub event_seq: i64,
+    pub card: CardRecord,
+    pub daily_counter: DailyCounterRecord,
+    pub interval_days: f32,
+    pub retrievability_before: f32,
+}
+
+priv struct ProjectedStep {
+    pub card: CardRecord,
+    pub interval_days: f32,
+    pub retrievability_before: f32,
+    pub is_first_review: bool,
+}
+
+priv fn round_nonneg_f64_to_i64(x: f64) -> i64 {
+    if !std.f64.is_finite(x) || x <= 0.0 {
+        return 0
+    }
+    let clamped = if x > 4_000_000_000_000_000.0 { 4_000_000_000_000_000.0 } else { x }
+    (clamped + 0.5).to_i64()
+}
+
+priv fn next_card_state(
+    prev: recolo.domain.CardState,
+    rating: recolo.domain.Rating,
+) -> recolo.domain.CardState {
+    match prev {
+        .New => if rating == .Again { .Learning } else { .Review },
+        .Learning => if rating == .Again { .Learning } else { .Review },
+        .Review => if rating == .Again { .Relearning } else { .Review },
+        .Relearning => if rating == .Again { .Relearning } else { .Review },
+    }
+}
+
+priv fn clamp_interval_days(days: f32, max_interval_days: i64) -> f32 {
+    let hi = if max_interval_days < 1 { 1.0f32 } else { max_interval_days.to_f32() }
+    if !std.f32.is_finite(days) || days < recolo.sched.FSRS7_MIN_T {
+        return recolo.sched.FSRS7_MIN_T
+    }
+    if days > hi { hi } else { days }
+}
+
+priv fn card_prev_fsrs7_state(card: CardRecord) -> Option<recolo.sched.Fsrs7State> {
+    if card.review_count == 0 {
+        return .None
+    }
+    match (card.fsrs_s, card.fsrs_s_fast, card.fsrs_d) {
+        (.Some(s), .Some(sf), .Some(d)) => {
+            .Some(recolo.sched.Fsrs7State {
+                stability: s.to_f32(),
+                stability_fast: sf.to_f32(),
+                difficulty: d.to_f32(),
+            })
+        }
+        _ => .None,
+    }
+}
+
+/// Deterministic FSRS-7 single-event projection shared identically between incremental `commit_review`
+/// and full `E_eff` replay (`rebuild_projections`).
+priv fn project_card_with_fsrs7(
+    card: CardRecord,
+    preset: PresetRecord,
+    model: recolo.sched.Fsrs7Model,
+    ev: ReviewEventRecord,
+    epoch_day_utc: i64,
+    tz_offset_s: i64,
+    rollover_hour: i64,
+    global_new_before: i64,
+    global_rev_before: i64,
+) -> ProjectedStep
+    fails { Error, recolo.sched.Error }
+{
+    let rating = match recolo.domain.Rating.from_i64(ev.rating) {
+        .Some(r) => r,
+        .None => fail Error.InvalidArgument { msg: "invalid rating in review_event" },
+    }
+    let prev_state_enum = recolo.domain.CardState.from_i64(card.state) ?? .New
+    let prev_fsrs = card_prev_fsrs7_state(card)
+    let is_first = prev_fsrs is .None
+    let elapsed_s_f64: f64 = 0.0
+    let elapsed_d_f64: f64 = 0.0
+    let elapsed = if is_first {
+        recolo.sched.ElapsedKind.FirstReview
+    } else {
+        let prev_ms = card.last_review_ms ?? ev.reviewed_at_ms
+        let dt_ms = if ev.reviewed_at_ms > prev_ms { ev.reviewed_at_ms - prev_ms } else { 0 }
+        elapsed_s_f64 = dt_ms.to_f64() / 1000.0
+        elapsed_d_f64 = elapsed_s_f64 / 86_400.0
+        recolo.sched.ElapsedKind.subsequent_seconds(elapsed_s_f64.to_f32())?
+    }
+    let dur_u32 = if ev.duration_ms < 0 {
+        0u32
+    } else if ev.duration_ms > 4_294_967_295 {
+        4_294_967_295u32
+    } else {
+        ev.duration_ms.to_u32()
+    }
+    let input = recolo.sched.ReviewInput {
+        card_uid: ev.card_uid.clone(),
+        note_uid: ev.note_uid.clone(),
+        deck_uid: ev.deck_uid.clone(),
+        preset_uid: ev.preset_uid.clone(),
+        state_before: prev_state_enum,
+        elapsed,
+        mode: recolo.sched.EvalMode.CommittedReview {
+            rating,
+            duration: recolo.sched.DurationPolicy.ActualMs { ms: dur_u32 },
+        },
+    }
+    let eval_out = recolo.sched.fsrs7_evaluate(
+        model,
+        prev_fsrs,
+        input,
+        preset.desired_retention.to_f32(),
+    )?
+    let next_fsrs = match eval_out.next_state {
+        .Some(st) => st,
+        .None => fail Error.InvalidArgument { msg: "committed FSRS-7 evaluation returned empty state" },
+    }
+    let clamped_days = clamp_interval_days(eval_out.interval_days, preset.max_interval_days)
+    let interval_ms = round_nonneg_f64_to_i64(clamped_days.to_f64() * 86_400_000.0)
+    let fsrs_due_at_ms = ev.reviewed_at_ms + interval_ms
+    let due_at_ms = fsrs_due_at_ms
+    let due_day = recolo.domain.day_offset_since_epoch(
+        due_at_ms,
+        epoch_day_utc,
+        tz_offset_s,
+        rollover_hour,
+    )
+    let next_st_enum = next_card_state(prev_state_enum, rating)
+    let lapse_inc: i64 = if prev_state_enum == .Review && rating == .Again { 1 } else { 0 }
+    let next_first_day: Option<i64> = if is_first { .Some(ev.day_offset) } else { card.first_review_day }
+
+    let updated = CardRecord {
+        uid: card.uid.clone(),
+        note_uid: card.note_uid.clone(),
+        deck_uid: card.deck_uid.clone(),
+        ordinal: card.ordinal,
+        state: next_st_enum.to_i64(),
+        due_at_ms,
+        due_day,
+        first_review_day: next_first_day,
+        last_review_ms: .Some(ev.reviewed_at_ms),
+        last_review_day: .Some(ev.day_offset),
+        cum_elapsed_days: card.cum_elapsed_days + elapsed_d_f64,
+        cum_elapsed_seconds: card.cum_elapsed_seconds + elapsed_s_f64,
+        last_global_new_seen: global_new_before,
+        last_global_rev_seen: global_rev_before,
+        review_count: card.review_count + 1,
+        lapses: card.lapses + lapse_inc,
+        suspended: card.suspended,
+        buried_until_day: card.buried_until_day,
+        fsrs_s: .Some(next_fsrs.stability.to_f64()),
+        fsrs_s_fast: .Some(next_fsrs.stability_fast.to_f64()),
+        fsrs_d: .Some(next_fsrs.difficulty.to_f64()),
+        fsrs_due_at_ms,
+        rwkv_due_at_ms: card.rwkv_due_at_ms,
+        updated_at_ms: if card.updated_at_ms > ev.reviewed_at_ms { card.updated_at_ms } else { ev.reviewed_at_ms },
+        deleted_at_ms: card.deleted_at_ms,
+    }
+    ProjectedStep {
+        card: updated,
+        interval_days: clamped_days,
+        retrievability_before: eval_out.retrievability_before,
+        is_first_review: is_first,
+    }
+}
+
+priv fn persist_card_projection(mut db: bsqlite.Database, c: CardRecord)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(c.state),
+        bsqlite.OwnedVal.Int(c.due_at_ms),
+        bsqlite.OwnedVal.Int(c.due_day),
+        opt_i64_param(c.first_review_day),
+        opt_i64_param(c.last_review_ms),
+        opt_i64_param(c.last_review_day),
+        bsqlite.OwnedVal.Real(c.cum_elapsed_days),
+        bsqlite.OwnedVal.Real(c.cum_elapsed_seconds),
+        bsqlite.OwnedVal.Int(c.last_global_new_seen),
+        bsqlite.OwnedVal.Int(c.last_global_rev_seen),
+        bsqlite.OwnedVal.Int(c.review_count),
+        bsqlite.OwnedVal.Int(c.lapses),
+        opt_f64_param(c.fsrs_s),
+        opt_f64_param(c.fsrs_s_fast),
+        opt_f64_param(c.fsrs_d),
+        bsqlite.OwnedVal.Int(c.fsrs_due_at_ms),
+        opt_i64_param(c.rwkv_due_at_ms),
+        bsqlite.OwnedVal.Int(c.updated_at_ms),
+        bsqlite.OwnedVal.text(c.uid),
+    ]
+    let _ = db.exec_params(
+        r#"UPDATE cards SET
+            state = ?, due_at_ms = ?, due_day = ?,
+            first_review_day = ?, last_review_ms = ?, last_review_day = ?,
+            cum_elapsed_days = ?, cum_elapsed_seconds = ?,
+            last_global_new_seen = ?, last_global_rev_seen = ?,
+            review_count = ?, lapses = ?,
+            fsrs_s = ?, fsrs_s_fast = ?, fsrs_d = ?,
+            fsrs_due_at_ms = ?, rwkv_due_at_ms = ?, updated_at_ms = ?
+           WHERE uid = ?"#,
+        params.view_of(),
+    )?
+}
+
+priv fn refresh_daily_counter_cumulatives(mut db: bsqlite.Database)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = list_daily_counters(mut db)?
+    let cum_new: i64 = 0
+    let cum_rev: i64 = 0
+    for r in rows {
+        cum_new = cum_new + r.new_cards_today
+        cum_rev = cum_rev + r.reviews_today
+        let p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(cum_new),
+            bsqlite.OwnedVal.Int(cum_rev),
+            bsqlite.OwnedVal.Int(r.day_offset),
+        ]
+        let _ = db.exec_params(
+            "UPDATE daily_counters SET cum_new_cards_global = ?, cum_reviews_global = ? WHERE day_offset = ?",
+            p.view_of(),
+        )?
+    }
+}
+
+priv fn insert_review_event_returning_seq(mut db: bsqlite.Database, ev: ReviewEventRecord) -> i64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(ev.event_uid),
+        bsqlite.OwnedVal.text(ev.device_uid),
+        bsqlite.OwnedVal.Int(ev.hlc_ms),
+        bsqlite.OwnedVal.Int(ev.hlc_counter),
+        bsqlite.OwnedVal.text(ev.card_uid),
+        bsqlite.OwnedVal.text(ev.note_uid),
+        bsqlite.OwnedVal.text(ev.deck_uid),
+        bsqlite.OwnedVal.text(ev.preset_uid),
+        bsqlite.OwnedVal.Int(ev.reviewed_at_ms),
+        bsqlite.OwnedVal.Int(ev.day_offset),
+        bsqlite.OwnedVal.Int(ev.duration_ms),
+        bsqlite.OwnedVal.Int(ev.rating),
+        bsqlite.OwnedVal.Int(ev.state_before),
+        bsqlite.OwnedVal.bool(ev.is_first_review),
+        opt_f64_param(ev.elapsed_seconds),
+        opt_f64_param(ev.elapsed_days),
+        bsqlite.OwnedVal.text(ev.scheduler_kind),
+        opt_str_param(ev.model_sha256),
+        bsqlite.OwnedVal.Int(ev.feature_schema_ver),
+    ]
+    exec_returning_i64(
+        mut db,
+        r#"INSERT INTO review_events (
+            event_uid, device_uid, hlc_ms, hlc_counter,
+            card_uid, note_uid, deck_uid, preset_uid,
+            reviewed_at_ms, day_offset, duration_ms, rating, state_before,
+            is_first_review, elapsed_seconds, elapsed_days,
+            scheduler_kind, model_sha256, feature_schema_ver
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq"#,
+        params.view_of(),
+    )?
+}
+
+priv fn insert_retraction_returning_seq(mut db: bsqlite.Database, ret: EventRetractionRecord) -> i64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(ret.retraction_uid),
+        bsqlite.OwnedVal.text(ret.target_event_uid),
+        bsqlite.OwnedVal.text(ret.device_uid),
+        bsqlite.OwnedVal.Int(ret.hlc_ms),
+        bsqlite.OwnedVal.Int(ret.hlc_counter),
+        bsqlite.OwnedVal.text(ret.reason),
+        bsqlite.OwnedVal.Int(ret.created_at_ms),
+    ]
+    exec_returning_i64(
+        mut db,
+        r#"INSERT INTO event_retractions (
+            retraction_uid, target_event_uid, device_uid,
+            hlc_ms, hlc_counter, reason, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING seq"#,
+        params.view_of(),
+    )?
+}
+
+priv fn row_to_review_event(rows: bsqlite.RowSet, row: u64) -> ReviewEventRecord {
+    ReviewEventRecord {
+        event_uid: cell_str(rows, row, 0),
+        device_uid: cell_str(rows, row, 1),
+        hlc_ms: cell_i64(rows, row, 2),
+        hlc_counter: cell_i64(rows, row, 3),
+        card_uid: cell_str(rows, row, 4),
+        note_uid: cell_str(rows, row, 5),
+        deck_uid: cell_str(rows, row, 6),
+        preset_uid: cell_str(rows, row, 7),
+        reviewed_at_ms: cell_i64(rows, row, 8),
+        day_offset: cell_i64(rows, row, 9),
+        duration_ms: cell_i64(rows, row, 10),
+        rating: cell_i64(rows, row, 11),
+        state_before: cell_i64(rows, row, 12),
+        is_first_review: cell_i64(rows, row, 13) != 0,
+        elapsed_seconds: cell_opt_f64(rows, row, 14),
+        elapsed_days: cell_opt_f64(rows, row, 15),
+        scheduler_kind: cell_str(rows, row, 16),
+        model_sha256: cell_opt_str(rows, row, 17),
+        feature_schema_ver: cell_i64(rows, row, 18),
+    }
+}
+
+priv fn row_to_retraction(rows: bsqlite.RowSet, row: u64) -> EventRetractionRecord {
+    EventRetractionRecord {
+        retraction_uid: cell_str(rows, row, 0),
+        target_event_uid: cell_str(rows, row, 1),
+        device_uid: cell_str(rows, row, 2),
+        hlc_ms: cell_i64(rows, row, 3),
+        hlc_counter: cell_i64(rows, row, 4),
+        reason: cell_str(rows, row, 5),
+        created_at_ms: cell_i64(rows, row, 6),
+    }
+}
+
+/// Lists all raw review events ordered by the deterministic global total order `(hlc_ms, hlc_counter, device_uid, event_uid)`.
+pub fn list_all_review_events(mut db: bsqlite.Database) -> Vec<ReviewEventRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = db.query(
+        r#"SELECT
+            event_uid, device_uid, hlc_ms, hlc_counter,
+            card_uid, note_uid, deck_uid, preset_uid,
+            reviewed_at_ms, day_offset, duration_ms, rating, state_before,
+            is_first_review, elapsed_seconds, elapsed_days,
+            scheduler_kind, model_sha256, feature_schema_ver
+           FROM review_events
+           ORDER BY hlc_ms ASC, hlc_counter ASC, device_uid ASC, event_uid ASC"#,
+    )?
+    let out: Vec<ReviewEventRecord> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(row_to_review_event(rows, i))
+        i = i + 1
+    }
+    out
+}
+
+/// Lists all raw retraction events ordered by total order `(hlc_ms, hlc_counter, device_uid, retraction_uid)`.
+pub fn list_all_retractions(mut db: bsqlite.Database) -> Vec<EventRetractionRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = db.query(
+        r#"SELECT
+            retraction_uid, target_event_uid, device_uid,
+            hlc_ms, hlc_counter, reason, created_at_ms
+           FROM event_retractions
+           ORDER BY hlc_ms ASC, hlc_counter ASC, device_uid ASC, retraction_uid ASC"#,
+    )?
+    let out: Vec<EventRetractionRecord> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(row_to_retraction(rows, i))
+        i = i + 1
+    }
+    out
+}
+
+/// Lists the effective (non-retracted) total-order event stream `E_eff` (RFC v2 §3.3).
+pub fn list_effective_events(mut db: bsqlite.Database) -> Vec<ReviewEventRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = db.query(
+        r#"SELECT
+            e.event_uid, e.device_uid, e.hlc_ms, e.hlc_counter,
+            e.card_uid, e.note_uid, e.deck_uid, e.preset_uid,
+            e.reviewed_at_ms, e.day_offset, e.duration_ms, e.rating, e.state_before,
+            e.is_first_review, e.elapsed_seconds, e.elapsed_days,
+            e.scheduler_kind, e.model_sha256, e.feature_schema_ver
+           FROM review_events e
+           WHERE NOT EXISTS (
+               SELECT 1 FROM event_retractions r
+               WHERE r.target_event_uid = e.event_uid
+           )
+           ORDER BY e.hlc_ms ASC, e.hlc_counter ASC, e.device_uid ASC, e.event_uid ASC"#,
+    )?
+    let out: Vec<ReviewEventRecord> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(row_to_review_event(rows, i))
+        i = i + 1
+    }
+    out
+}
+
+/// Atomically appends an immutable `review_events` row and updates `cards` FSRS-7 projection and `daily_counters`.
+pub fn commit_review(mut db: bsqlite.Database, req: CommitReviewRequest) -> CommitReviewOutcome
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error, std.json.Bad, recolo.sched.Error, recolo.domain.HlcError }
+{
+    db.set_clock_wall_ns(req.reviewed_at_ms * 1_000_000)
+    db.set_zone_offset_s(req.tz_offset_s)
+    let event_uid = match req.event_uid {
+        .Some(u) => u.clone(),
+        .None => generate_uuid_v7(req.reviewed_at_ms)?,
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> CommitReviewOutcome {
+        let meta = read_vault_meta(mut tx)?
+        let card = match get_card(mut tx, req.card_uid.clone())? {
+            .Some(c) => {
+                if c.deleted_at_ms is .Some(_) {
+                    fail Error.NotFound { entity: "card", uid: req.card_uid.clone() }
+                }
+                c
+            }
+            .None => fail Error.NotFound { entity: "card", uid: req.card_uid.clone() },
+        }
+        let deck = match get_deck(mut tx, card.deck_uid)? {
+            .Some(d) => d,
+            .None => fail Error.NotFound { entity: "deck", uid: card.deck_uid.clone() },
+        }
+        let preset = match get_preset(mut tx, deck.preset_uid)? {
+            .Some(p) => p,
+            .None => fail Error.NotFound { entity: "preset", uid: deck.preset_uid.clone() },
+        }
+        let model = parse_fsrs7_params_json(preset.fsrs7_params_json)?
+
+        // Advance local HLC deterministically (tolerating clock rollback or same-ms bursts).
+        let next_hlc = recolo.domain.hlc_advance_local(
+            recolo.domain.HlcTimestamp { ms: meta.hlc_last_ms, counter: meta.hlc_last_counter },
+            req.reviewed_at_ms,
+        )?
+        set_meta(mut tx, "hlc_last_ms", "${next_hlc.ms}")?
+        set_meta(mut tx, "hlc_last_counter", "${next_hlc.counter}")?
+
+        let day_offset = recolo.domain.day_offset_since_epoch(
+            req.reviewed_at_ms,
+            meta.epoch_day_utc,
+            req.tz_offset_s,
+            meta.day_rollover_hour,
+        )
+        let is_first = card.review_count == 0
+        let elapsed_s_opt: Option<f64> = if is_first {
+            .None
+        } else {
+            let prev_ms = card.last_review_ms ?? req.reviewed_at_ms
+            let dt_ms = if req.reviewed_at_ms > prev_ms { req.reviewed_at_ms - prev_ms } else { 0 }
+            .Some(dt_ms.to_f64() / 1000.0)
+        }
+        let elapsed_d_opt: Option<f64> = match elapsed_s_opt {
+            .Some(sec) => .Some(sec / 86_400.0),
+            .None => .None,
+        }
+
+        let ev = ReviewEventRecord {
+            event_uid: event_uid.clone(),
+            device_uid: meta.device_uid.clone(),
+            hlc_ms: next_hlc.ms,
+            hlc_counter: next_hlc.counter,
+            card_uid: card.uid.clone(),
+            note_uid: card.note_uid.clone(),
+            deck_uid: card.deck_uid.clone(),
+            preset_uid: preset.uid.clone(),
+            reviewed_at_ms: req.reviewed_at_ms,
+            day_offset,
+            duration_ms: req.duration_ms.to_i64(),
+            rating: req.rating.to_i64(),
+            state_before: card.state,
+            is_first_review: is_first,
+            elapsed_seconds: elapsed_s_opt,
+            elapsed_days: elapsed_d_opt,
+            scheduler_kind: "fsrs7",
+            model_sha256: .None,
+            feature_schema_ver: 1,
+        }
+        let event_seq = insert_review_event_returning_seq(mut tx, ev)?
+
+        // Sum existing daily counters for global totals prior to this review.
+        let sum_rows = tx.query(
+            "SELECT COALESCE(SUM(new_cards_today), 0), COALESCE(SUM(reviews_today), 0) FROM daily_counters",
+        )?
+        let global_new_before = if sum_rows.is_empty() { 0 } else { cell_i64(sum_rows, 0, 0) }
+        let global_rev_before = if sum_rows.is_empty() { 0 } else { cell_i64(sum_rows, 0, 1) }
+
+        let step = project_card_with_fsrs7(
+            card,
+            preset,
+            model,
+            ev,
+            meta.epoch_day_utc,
+            req.tz_offset_s,
+            meta.day_rollover_hour,
+            global_new_before,
+            global_rev_before,
+        )?
+        persist_card_projection(mut tx, step.card)?
+
+        let new_inc: i64 = if step.is_first_review { 1 } else { 0 }
+        let dc_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(day_offset),
+            bsqlite.OwnedVal.Int(new_inc),
+            bsqlite.OwnedVal.Int(1),
+            bsqlite.OwnedVal.Int(global_new_before + new_inc),
+            bsqlite.OwnedVal.Int(global_rev_before + 1),
+        ]
+        let _ = tx.exec_params(
+            r#"INSERT INTO daily_counters (
+                day_offset, new_cards_today, reviews_today,
+                cum_new_cards_global, cum_reviews_global
+               ) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(day_offset) DO UPDATE SET
+                   new_cards_today = new_cards_today + excluded.new_cards_today,
+                   reviews_today = reviews_today + excluded.reviews_today"#,
+            dc_params.view_of(),
+        )?
+        refresh_daily_counter_cumulatives(mut tx)?
+
+        let dc_q: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(day_offset)]
+        let dc_rows = tx.query_params(
+            r#"SELECT day_offset, new_cards_today, reviews_today,
+                      cum_new_cards_global, cum_reviews_global
+               FROM daily_counters WHERE day_offset = ?"#,
+            dc_q.view_of(),
+        )?
+        let daily_counter = if dc_rows.is_empty() {
+            DailyCounterRecord {
+                day_offset,
+                new_cards_today: new_inc,
+                reviews_today: 1,
+                cum_new_cards_global: global_new_before + new_inc,
+                cum_reviews_global: global_rev_before + 1,
+            }
+        } else {
+            row_to_daily_counter(dc_rows, 0)
+        }
+
+        CommitReviewOutcome {
+            event: ev,
+            event_seq,
+            card: step.card,
+            daily_counter,
+            interval_days: step.interval_days,
+            retrievability_before: step.retrievability_before,
+        }
+    })?
+}
+
+/// Rebuilds all card FSRS-7 projections and `daily_counters` from scratch inside an active transaction
+/// by replaying the effective total-order event stream `E_eff`.
+pub fn rebuild_projections_in_tx(mut tx: bsqlite.Database, tz_offset_s: i64) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error, std.json.Bad, recolo.sched.Error }
+{
+    let meta = read_vault_meta(mut tx)?
+
+    // Reset all cards to pre-review state while preserving base identity/flags.
+    // Only rewind `updated_at_ms` when it came from a review event (so unreviewed cards or
+    // post-review flag edits retain their `updated_at_ms` across rebuild and export/import).
+    let _ = tx.exec(
+        r#"UPDATE cards SET
+            state = 0,
+            due_at_ms = 0,
+            due_day = 0,
+            first_review_day = NULL,
+            last_review_ms = NULL,
+            last_review_day = NULL,
+            cum_elapsed_days = 0.0,
+            cum_elapsed_seconds = 0.0,
+            last_global_new_seen = 0,
+            last_global_rev_seen = 0,
+            review_count = 0,
+            lapses = 0,
+            fsrs_s = NULL,
+            fsrs_s_fast = NULL,
+            fsrs_d = NULL,
+            fsrs_due_at_ms = 0,
+            rwkv_due_at_ms = NULL,
+            updated_at_ms = CASE
+                WHEN EXISTS (
+                    SELECT 1 FROM review_events re
+                    WHERE re.card_uid = cards.uid AND re.reviewed_at_ms = cards.updated_at_ms
+                ) THEN COALESCE(
+                    (SELECT n.created_at_ms FROM notes n WHERE n.uid = cards.note_uid),
+                    updated_at_ms
+                )
+                ELSE updated_at_ms
+            END"#,
+    )?
+    let _ = tx.exec("DELETE FROM daily_counters")?
+
+    // Preload presets and compiled FSRS-7 models.
+    let all_presets = list_presets(mut tx, true)?
+    let preset_map: Map<str, PresetRecord> = Map.new()
+    let model_map: Map<str, recolo.sched.Fsrs7Model> = Map.new()
+    for p in all_presets {
+        let m = parse_fsrs7_params_json(p.fsrs7_params_json)?
+        preset_map.insert(p.uid.clone(), p.clone())
+        model_map.insert(p.uid.clone(), m)
+    }
+
+    // Preload all cards into an in-memory map for deterministic replay.
+    let all_cards = list_cards(mut tx, true)?
+    let card_map: Map<str, CardRecord> = Map.new()
+    for c in all_cards {
+        card_map.insert(c.uid.clone(), c.clone())
+    }
+
+    // Replay `E_eff` strictly ordered by (hlc_ms, hlc_counter, device_uid, event_uid).
+    let events = list_effective_events(mut tx)?
+    let global_new: i64 = 0
+    let global_rev: i64 = 0
+    let day_new: Map<i64, i64> = Map.new()
+    let day_rev: Map<i64, i64> = Map.new()
+    let day_offsets: Vec<i64> = Vec.new()
+
+    for ev in events {
+        let cur_card = match card_map.lookup(ev.card_uid) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let preset = match preset_map.lookup(ev.preset_uid) {
+            .Some(p) => p,
+            .None => fail Error.NotFound { entity: "preset", uid: ev.preset_uid.clone() },
+        }
+        let model = match model_map.lookup(ev.preset_uid) {
+            .Some(m) => m,
+            .None => fail Error.NotFound { entity: "preset", uid: ev.preset_uid.clone() },
+        }
+        let step = project_card_with_fsrs7(
+            cur_card,
+            preset,
+            model,
+            ev,
+            meta.epoch_day_utc,
+            tz_offset_s,
+            meta.day_rollover_hour,
+            global_new,
+            global_rev,
+        )?
+        card_map.insert(step.card.uid.clone(), step.card)
+
+        let new_inc: i64 = if step.is_first_review { 1 } else { 0 }
+        global_new = global_new + new_inc
+        global_rev = global_rev + 1
+
+        if !day_rev.contains(ev.day_offset) {
+            day_offsets.push(ev.day_offset)
+        }
+        let prev_dn = day_new.lookup(ev.day_offset) ?? 0
+        let prev_dr = day_rev.lookup(ev.day_offset) ?? 0
+        day_new.insert(ev.day_offset, prev_dn + new_inc)
+        day_rev.insert(ev.day_offset, prev_dr + 1)
+    }
+
+    // Persist rebuilt card projections back to SQLite.
+    let card_keys = card_map.keys_view()
+    for key in card_keys {
+        match card_map.lookup(key) {
+            .Some(c) => persist_card_projection(mut tx, c)?,
+            .None => ()
+        }
+    }
+
+    // Sort day offsets ascending and persist deterministic `daily_counters`.
+    day_offsets.sort()
+    let cum_new: i64 = 0
+    let cum_rev: i64 = 0
+    for day in day_offsets {
+        let dn = day_new.lookup(day) ?? 0
+        let dr = day_rev.lookup(day) ?? 0
+        cum_new = cum_new + dn
+        cum_rev = cum_rev + dr
+        let p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(day),
+            bsqlite.OwnedVal.Int(dn),
+            bsqlite.OwnedVal.Int(dr),
+            bsqlite.OwnedVal.Int(cum_new),
+            bsqlite.OwnedVal.Int(cum_rev),
+        ]
+        let _ = tx.exec_params(
+            r#"INSERT INTO daily_counters (
+                day_offset, new_cards_today, reviews_today,
+                cum_new_cards_global, cum_reviews_global
+               ) VALUES (?, ?, ?, ?, ?)"#,
+            p.view_of(),
+        )?
+    }
+
+    events.len()
+}
+
+/// Deterministically rebuilds all card FSRS-7 projections and `daily_counters` from `E_eff` in one transaction.
+pub fn rebuild_projections(mut db: bsqlite.Database, tz_offset_s: i64) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error, std.json.Bad, recolo.sched.Error }
+{
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        rebuild_projections_in_tx(mut tx, tz_offset_s)?
+    })?
+}
+
+/// Appends an immutable `event_retractions` row and deterministically rebuilds projections from `E_eff` in one transaction.
+pub fn retract_review_event(
+    mut db: bsqlite.Database,
+    target_event_uid: str,
+    reason: str,
+    created_at_ms: i64,
+    tz_offset_s: i64,
+    retraction_uid: Option<str>,
+) -> EventRetractionRecord
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error, std.json.Bad, recolo.sched.Error, recolo.domain.HlcError }
+{
+    if reason != "undo" && reason != "user_delete" {
+        fail Error.InvalidArgument { msg: "retraction reason must be 'undo' or 'user_delete'" }
+    }
+    let ret_uid = match retraction_uid {
+        .Some(u) => u.clone(),
+        .None => generate_uuid_v7(created_at_ms)?,
+    }
+    db.set_clock_wall_ns(created_at_ms * 1_000_000)
+    db.set_zone_offset_s(tz_offset_s)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> EventRetractionRecord {
+        let meta = read_vault_meta(mut tx)?
+        let next_hlc = recolo.domain.hlc_advance_local(
+            recolo.domain.HlcTimestamp { ms: meta.hlc_last_ms, counter: meta.hlc_last_counter },
+            created_at_ms,
+        )?
+        set_meta(mut tx, "hlc_last_ms", "${next_hlc.ms}")?
+        set_meta(mut tx, "hlc_last_counter", "${next_hlc.counter}")?
+
+        let ret = EventRetractionRecord {
+            retraction_uid: ret_uid.clone(),
+            target_event_uid: target_event_uid.clone(),
+            device_uid: meta.device_uid.clone(),
+            hlc_ms: next_hlc.ms,
+            hlc_counter: next_hlc.counter,
+            reason: reason.clone(),
+            created_at_ms,
+        }
+        let _ = insert_retraction_returning_seq(mut tx, ret)?
+        let _ = rebuild_projections_in_tx(mut tx, tz_offset_s)?
+        ret
+    })?
+}
+
+/// Idempotently merges a remote `ReviewEventRecord` (out-of-order multi-device sync) and updates local HLC.
+/// Uses `ON CONFLICT(event_uid) DO NOTHING` so `CHECK` and other constraint violations surface as errors,
+/// and only advances local HLC when a new row is actually inserted (`changed > 0`).
+/// Returns `true` if inserted, `false` if duplicate `event_uid` was ignored.
+pub fn merge_remote_review_event(
+    mut db: bsqlite.Database,
+    ev: ReviewEventRecord,
+    now_ms: i64,
+) -> bool
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, recolo.domain.HlcError }
+{
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(ev.event_uid.clone()),
+            bsqlite.OwnedVal.text(ev.device_uid.clone()),
+            bsqlite.OwnedVal.Int(ev.hlc_ms),
+            bsqlite.OwnedVal.Int(ev.hlc_counter),
+            bsqlite.OwnedVal.text(ev.card_uid.clone()),
+            bsqlite.OwnedVal.text(ev.note_uid.clone()),
+            bsqlite.OwnedVal.text(ev.deck_uid.clone()),
+            bsqlite.OwnedVal.text(ev.preset_uid.clone()),
+            bsqlite.OwnedVal.Int(ev.reviewed_at_ms),
+            bsqlite.OwnedVal.Int(ev.day_offset),
+            bsqlite.OwnedVal.Int(ev.duration_ms),
+            bsqlite.OwnedVal.Int(ev.rating),
+            bsqlite.OwnedVal.Int(ev.state_before),
+            bsqlite.OwnedVal.bool(ev.is_first_review),
+            opt_f64_param(ev.elapsed_seconds),
+            opt_f64_param(ev.elapsed_days),
+            bsqlite.OwnedVal.text(ev.scheduler_kind.clone()),
+            opt_str_param(ev.model_sha256.clone()),
+            bsqlite.OwnedVal.Int(ev.feature_schema_ver),
+        ]
+        let changed = tx.exec_params(
+            r#"INSERT INTO review_events (
+                event_uid, device_uid, hlc_ms, hlc_counter,
+                card_uid, note_uid, deck_uid, preset_uid,
+                reviewed_at_ms, day_offset, duration_ms, rating, state_before,
+                is_first_review, elapsed_seconds, elapsed_days,
+                scheduler_kind, model_sha256, feature_schema_ver
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(event_uid) DO NOTHING"#,
+            params.view_of(),
+        )?
+        if changed > 0 {
+            let meta = read_vault_meta(mut tx)?
+            let merged_hlc = recolo.domain.hlc_merge_remote(
+                recolo.domain.HlcTimestamp { ms: meta.hlc_last_ms, counter: meta.hlc_last_counter },
+                recolo.domain.HlcTimestamp { ms: ev.hlc_ms, counter: ev.hlc_counter },
+                now_ms,
+            )?
+            set_meta(mut tx, "hlc_last_ms", "${merged_hlc.ms}")?
+            set_meta(mut tx, "hlc_last_counter", "${merged_hlc.counter}")?
+        }
+        changed > 0
+    })?
+}
+
+/// Idempotently merges a remote `EventRetractionRecord` and updates local HLC.
+/// Uses `ON CONFLICT(retraction_uid) DO NOTHING` so `FOREIGN KEY` and `CHECK` violations surface as errors,
+/// and only advances local HLC when a new row is actually inserted (`changed > 0`).
+/// Returns `true` if inserted, `false` if duplicate was ignored.
+pub fn merge_remote_retraction(
+    mut db: bsqlite.Database,
+    ret: EventRetractionRecord,
+    now_ms: i64,
+) -> bool
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, recolo.domain.HlcError }
+{
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(ret.retraction_uid.clone()),
+            bsqlite.OwnedVal.text(ret.target_event_uid.clone()),
+            bsqlite.OwnedVal.text(ret.device_uid.clone()),
+            bsqlite.OwnedVal.Int(ret.hlc_ms),
+            bsqlite.OwnedVal.Int(ret.hlc_counter),
+            bsqlite.OwnedVal.text(ret.reason.clone()),
+            bsqlite.OwnedVal.Int(ret.created_at_ms),
+        ]
+        let changed = tx.exec_params(
+            r#"INSERT INTO event_retractions (
+                retraction_uid, target_event_uid, device_uid,
+                hlc_ms, hlc_counter, reason, created_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(retraction_uid) DO NOTHING"#,
+            params.view_of(),
+        )?
+        if changed > 0 {
+            let meta = read_vault_meta(mut tx)?
+            let merged_hlc = recolo.domain.hlc_merge_remote(
+                recolo.domain.HlcTimestamp { ms: meta.hlc_last_ms, counter: meta.hlc_last_counter },
+                recolo.domain.HlcTimestamp { ms: ret.hlc_ms, counter: ret.hlc_counter },
+                now_ms,
+            )?
+            set_meta(mut tx, "hlc_last_ms", "${merged_hlc.ms}")?
+            set_meta(mut tx, "hlc_last_counter", "${merged_hlc.counter}")?
+        }
+        changed > 0
+    })?
+}

@@ -1,0 +1,1054 @@
+namespace recolo.storage
+
+/// Scheduling preset record (`presets` table, RFC v2 §3.2).
+@derive(Eq, Show, std.Json)
+pub struct PresetRecord {
+    pub uid: str,
+    pub name: str,
+    pub desired_retention: f64,
+    pub fsrs7_params_json: str,
+    pub rwkv_instant_on: bool,
+    pub instant_pool_size: i64,
+    pub max_interval_days: i64,
+    pub updated_at_ms: i64,
+    pub deleted_at_ms: Option<i64>,
+}
+
+/// Deck record with materialized `full_path` (`decks` table, RFC v2 §3.2, zero `WITH RECURSIVE`).
+@derive(Eq, Show, std.Json)
+pub struct DeckRecord {
+    pub uid: str,
+    pub parent_uid: Option<str>,
+    pub full_path: str,
+    pub name: str,
+    pub depth: i64,
+    pub preset_uid: str,
+    pub daily_new_limit: i64,
+    pub daily_review_limit: i64,
+    pub updated_at_ms: i64,
+    pub deleted_at_ms: Option<i64>,
+}
+
+/// Note record with same-transaction `search_norm` (`notes` table, RFC v2 §3.2).
+@derive(Eq, Show, std.Json)
+pub struct NoteRecord {
+    pub uid: str,
+    pub deck_uid: str,
+    pub note_kind: str,
+    pub front_md: str,
+    pub back_md: str,
+    pub extra_md: str,
+    pub tags_json: str,
+    pub media_refs_json: str,
+    pub search_norm: str,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub deleted_at_ms: Option<i64>,
+}
+
+/// Card projection record (`cards` table, RFC v2 §3.2).
+@derive(Eq, Show, std.Json)
+pub struct CardRecord {
+    pub uid: str,
+    pub note_uid: str,
+    pub deck_uid: str,
+    pub ordinal: i64,
+    pub state: i64,
+    pub due_at_ms: i64,
+    pub due_day: i64,
+    pub first_review_day: Option<i64>,
+    pub last_review_ms: Option<i64>,
+    pub last_review_day: Option<i64>,
+    pub cum_elapsed_days: f64,
+    pub cum_elapsed_seconds: f64,
+    pub last_global_new_seen: i64,
+    pub last_global_rev_seen: i64,
+    pub review_count: i64,
+    pub lapses: i64,
+    pub suspended: bool,
+    pub buried_until_day: i64,
+    pub fsrs_s: Option<f64>,
+    pub fsrs_s_fast: Option<f64>,
+    pub fsrs_d: Option<f64>,
+    pub fsrs_due_at_ms: i64,
+    pub rwkv_due_at_ms: Option<i64>,
+    pub updated_at_ms: i64,
+    pub deleted_at_ms: Option<i64>,
+}
+
+/// Daily counter projection row (`daily_counters` table, RFC v2 §3.2).
+@derive(Copy, Eq, Show, std.Json)
+pub struct DailyCounterRecord {
+    pub day_offset: i64,
+    pub new_cards_today: i64,
+    pub reviews_today: i64,
+    pub cum_new_cards_global: i64,
+    pub cum_reviews_global: i64,
+}
+
+/// Input parameters for creating a scheduling preset.
+pub struct NewPreset {
+    pub uid: Option<str> = .None,
+    pub name: str,
+    pub desired_retention: f64 = 0.90,
+    pub fsrs7_params_json: Option<str> = .None,
+    pub rwkv_instant_on: bool = true,
+    pub instant_pool_size: i64 = 48,
+    pub max_interval_days: i64 = 36500,
+    pub updated_at_ms: i64,
+}
+
+/// Input parameters for updating a scheduling preset.
+pub struct UpdatePreset {
+    pub name: str,
+    pub desired_retention: f64,
+    pub fsrs7_params_json: str,
+    pub rwkv_instant_on: bool,
+    pub instant_pool_size: i64,
+    pub max_interval_days: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Input parameters for creating a deck with materialized `full_path`.
+pub struct NewDeck {
+    pub uid: Option<str> = .None,
+    pub parent_uid: Option<str> = .None,
+    pub name: str,
+    pub preset_uid: str,
+    pub daily_new_limit: i64 = 20,
+    pub daily_review_limit: i64 = 200,
+    pub updated_at_ms: i64,
+}
+
+/// Input parameters for updating a deck (renaming/reparenting updates descendants via `full_path` prefix).
+pub struct UpdateDeck {
+    pub parent_uid: Option<str>,
+    pub name: str,
+    pub preset_uid: str,
+    pub daily_new_limit: i64,
+    pub daily_review_limit: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Input parameters for creating a note (`search_norm` is computed in the same transaction).
+pub struct NewNote {
+    pub uid: Option<str> = .None,
+    pub deck_uid: str,
+    pub note_kind: str = "basic",
+    pub front_md: str,
+    pub back_md: str,
+    pub extra_md: str = "",
+    pub tags: Vec<str> = Vec.new(),
+    pub media_refs: Vec<str> = Vec.new(),
+    pub created_at_ms: i64,
+}
+
+/// Input parameters for updating a note (`search_norm` is recomputed in the same transaction).
+pub struct UpdateNote {
+    pub deck_uid: str,
+    pub note_kind: str,
+    pub front_md: str,
+    pub back_md: str,
+    pub extra_md: str,
+    pub tags: Vec<str>,
+    pub media_refs: Vec<str>,
+    pub updated_at_ms: i64,
+}
+
+/// Input parameters for creating a card belonging to a note and deck.
+pub struct NewCard {
+    pub uid: Option<str> = .None,
+    pub note_uid: str,
+    pub deck_uid: str,
+    pub ordinal: i64 = 0,
+    pub updated_at_ms: i64,
+}
+
+/// Encodes the 34 default FSRS-7 parameters as a JSON array string.
+pub fn default_fsrs7_params_json() -> str {
+    let vals: Vec<f64> = Vec.with_capacity(recolo.sched.FSRS7_PARAM_LEN)
+    let i: u64 = 0
+    while i < recolo.sched.FSRS7_PARAM_LEN {
+        vals.push(recolo.sched.FSRS7_DEFAULT_PARAMETERS[i].to_f64())
+        i = i + 1
+    }
+    std.json.encode<Vec<f64>>(vals)
+}
+
+/// Parses a preset's `fsrs7_params_json` into a validated `Fsrs7Model` (empty `[]` falls back to defaults).
+pub fn parse_fsrs7_params_json(raw: str) -> recolo.sched.Fsrs7Model
+    fails { std.json.Bad, recolo.sched.Error }
+{
+    let vals = std.json.decode<Vec<f64>>(raw)?
+    if vals.is_empty() {
+        return recolo.sched.Fsrs7Model.default()
+    }
+    let f32s: Vec<f32> = Vec.with_capacity(vals.len())
+    for v in vals {
+        f32s.push(v.to_f32())
+    }
+    recolo.sched.Fsrs7Model.from_slice(f32s.view_of())?
+}
+
+/// Encodes a string slice as a JSON string array.
+pub fn encode_str_list_json(items: [str]) -> str {
+    let owned: Vec<str> = Vec.with_capacity(items.len())
+    for item in items {
+        owned.push(item.clone())
+    }
+    std.json.encode<Vec<str>>(owned)
+}
+
+/// Decodes a JSON string array back into `Vec<str>`.
+pub fn decode_str_list_json(raw: str) -> Vec<str> fails { std.json.Bad } {
+    if raw.is_empty() {
+        return Vec.new()
+    }
+    std.json.decode<Vec<str>>(raw)?
+}
+
+/// Builds the canonical `search_norm` column for a note using `recolo.domain.normalize_search`.
+pub fn compute_note_search_norm(
+    front_md: str,
+    back_md: str,
+    extra_md: str,
+    tags: [str],
+) -> str {
+    let combined = std.text.with_capacity(front_md.len() + back_md.len() + extra_md.len() + 32)
+    combined.push(front_md)
+    if !back_md.is_empty() {
+        combined.push(" ")
+        combined.push(back_md)
+    }
+    if !extra_md.is_empty() {
+        combined.push(" ")
+        combined.push(extra_md)
+    }
+    for tag in tags {
+        if !tag.is_empty() {
+            combined.push(" ")
+            combined.push(tag)
+        }
+    }
+    recolo.domain.normalize_search(combined)
+}
+
+/// Returns `true` when `deck_full_path` equals `prefix` or is a descendant under `prefix::`.
+pub fn deck_matches_prefix(deck_full_path: str, prefix: str) -> bool {
+    if prefix.is_empty() {
+        return true
+    }
+    if deck_full_path == prefix {
+        return true
+    }
+    let prefix_with_sep = "${prefix}::"
+    deck_full_path.starts_with(prefix_with_sep)
+}
+
+priv fn validate_deck_segment_name(name: str) fails { Error } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed.contains("::") {
+        fail Error.InvalidArgument { msg: "deck name must be non-empty and must not contain '::'" }
+    }
+}
+
+priv fn row_to_preset(rows: bsqlite.RowSet, row: u64) -> PresetRecord {
+    PresetRecord {
+        uid: cell_str(rows, row, 0),
+        name: cell_str(rows, row, 1),
+        desired_retention: cell_f64(rows, row, 2),
+        fsrs7_params_json: cell_str(rows, row, 3),
+        rwkv_instant_on: cell_i64(rows, row, 4) != 0,
+        instant_pool_size: cell_i64(rows, row, 5),
+        max_interval_days: cell_i64(rows, row, 6),
+        updated_at_ms: cell_i64(rows, row, 7),
+        deleted_at_ms: cell_opt_i64(rows, row, 8),
+    }
+}
+
+priv fn row_to_deck(rows: bsqlite.RowSet, row: u64) -> DeckRecord {
+    DeckRecord {
+        uid: cell_str(rows, row, 0),
+        parent_uid: cell_opt_str(rows, row, 1),
+        full_path: cell_str(rows, row, 2),
+        name: cell_str(rows, row, 3),
+        depth: cell_i64(rows, row, 4),
+        preset_uid: cell_str(rows, row, 5),
+        daily_new_limit: cell_i64(rows, row, 6),
+        daily_review_limit: cell_i64(rows, row, 7),
+        updated_at_ms: cell_i64(rows, row, 8),
+        deleted_at_ms: cell_opt_i64(rows, row, 9),
+    }
+}
+
+priv fn row_to_note(rows: bsqlite.RowSet, row: u64) -> NoteRecord {
+    NoteRecord {
+        uid: cell_str(rows, row, 0),
+        deck_uid: cell_str(rows, row, 1),
+        note_kind: cell_str(rows, row, 2),
+        front_md: cell_str(rows, row, 3),
+        back_md: cell_str(rows, row, 4),
+        extra_md: cell_str(rows, row, 5),
+        tags_json: cell_str(rows, row, 6),
+        media_refs_json: cell_str(rows, row, 7),
+        search_norm: cell_str(rows, row, 8),
+        created_at_ms: cell_i64(rows, row, 9),
+        updated_at_ms: cell_i64(rows, row, 10),
+        deleted_at_ms: cell_opt_i64(rows, row, 11),
+    }
+}
+
+priv fn row_to_card(rows: bsqlite.RowSet, row: u64) -> CardRecord {
+    CardRecord {
+        uid: cell_str(rows, row, 0),
+        note_uid: cell_str(rows, row, 1),
+        deck_uid: cell_str(rows, row, 2),
+        ordinal: cell_i64(rows, row, 3),
+        state: cell_i64(rows, row, 4),
+        due_at_ms: cell_i64(rows, row, 5),
+        due_day: cell_i64(rows, row, 6),
+        first_review_day: cell_opt_i64(rows, row, 7),
+        last_review_ms: cell_opt_i64(rows, row, 8),
+        last_review_day: cell_opt_i64(rows, row, 9),
+        cum_elapsed_days: cell_f64(rows, row, 10),
+        cum_elapsed_seconds: cell_f64(rows, row, 11),
+        last_global_new_seen: cell_i64(rows, row, 12),
+        last_global_rev_seen: cell_i64(rows, row, 13),
+        review_count: cell_i64(rows, row, 14),
+        lapses: cell_i64(rows, row, 15),
+        suspended: cell_i64(rows, row, 16) != 0,
+        buried_until_day: cell_i64(rows, row, 17),
+        fsrs_s: cell_opt_f64(rows, row, 18),
+        fsrs_s_fast: cell_opt_f64(rows, row, 19),
+        fsrs_d: cell_opt_f64(rows, row, 20),
+        fsrs_due_at_ms: cell_i64(rows, row, 21),
+        rwkv_due_at_ms: cell_opt_i64(rows, row, 22),
+        updated_at_ms: cell_i64(rows, row, 23),
+        deleted_at_ms: cell_opt_i64(rows, row, 24),
+    }
+}
+
+priv fn row_to_daily_counter(rows: bsqlite.RowSet, row: u64) -> DailyCounterRecord {
+    DailyCounterRecord {
+        day_offset: cell_i64(rows, row, 0),
+        new_cards_today: cell_i64(rows, row, 1),
+        reviews_today: cell_i64(rows, row, 2),
+        cum_new_cards_global: cell_i64(rows, row, 3),
+        cum_reviews_global: cell_i64(rows, row, 4),
+    }
+}
+
+// ============================================================================
+// Presets CRUD
+// ============================================================================
+
+/// Creates a scheduling preset row and returns it.
+pub fn create_preset(mut db: bsqlite.Database, input: NewPreset) -> PresetRecord
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error, std.json.Bad, recolo.sched.Error }
+{
+    let uid = match input.uid {
+        .Some(u) => u.clone(),
+        .None => generate_uuid_v7(input.updated_at_ms)?,
+    }
+    let params_json = match input.fsrs7_params_json {
+        .Some(j) => j.clone(),
+        .None => default_fsrs7_params_json(),
+    }
+    let _ = parse_fsrs7_params_json(params_json)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(uid),
+        bsqlite.OwnedVal.text(input.name),
+        bsqlite.OwnedVal.Real(input.desired_retention),
+        bsqlite.OwnedVal.text(params_json),
+        bsqlite.OwnedVal.bool(input.rwkv_instant_on),
+        bsqlite.OwnedVal.Int(input.instant_pool_size),
+        bsqlite.OwnedVal.Int(input.max_interval_days),
+        bsqlite.OwnedVal.Int(input.updated_at_ms),
+    ]
+    let _ = exec_returning_i64(
+        mut db,
+        r#"INSERT INTO presets (
+            uid, name, desired_retention, fsrs7_params_json,
+            rwkv_instant_on, instant_pool_size, max_interval_days, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"#,
+        params.view_of(),
+    )?
+    PresetRecord {
+        uid,
+        name: input.name.clone(),
+        desired_retention: input.desired_retention,
+        fsrs7_params_json: params_json,
+        rwkv_instant_on: input.rwkv_instant_on,
+        instant_pool_size: input.instant_pool_size,
+        max_interval_days: input.max_interval_days,
+        updated_at_ms: input.updated_at_ms,
+        deleted_at_ms: .None,
+    }
+}
+
+/// Fetches a preset by `uid`.
+pub fn get_preset(mut db: bsqlite.Database, uid: str) -> Option<PresetRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(uid)]
+    let rows = db.query_params(
+        r#"SELECT uid, name, desired_retention, fsrs7_params_json,
+                  rwkv_instant_on, instant_pool_size, max_interval_days,
+                  updated_at_ms, deleted_at_ms
+           FROM presets WHERE uid = ?"#,
+        params.view_of(),
+    )?
+    if rows.is_empty() { return .None }
+    .Some(row_to_preset(rows, 0))
+}
+
+/// Lists all presets ordered by `uid` (optionally including soft-deleted rows).
+pub fn list_presets(mut db: bsqlite.Database, include_deleted: bool) -> Vec<PresetRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let sql = if include_deleted {
+        r#"SELECT uid, name, desired_retention, fsrs7_params_json,
+                  rwkv_instant_on, instant_pool_size, max_interval_days,
+                  updated_at_ms, deleted_at_ms
+           FROM presets ORDER BY uid ASC"#
+    } else {
+        r#"SELECT uid, name, desired_retention, fsrs7_params_json,
+                  rwkv_instant_on, instant_pool_size, max_interval_days,
+                  updated_at_ms, deleted_at_ms
+           FROM presets WHERE deleted_at_ms IS NULL ORDER BY uid ASC"#
+    }
+    let rows = db.query(sql)?
+    let out: Vec<PresetRecord> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(row_to_preset(rows, i))
+        i = i + 1
+    }
+    out
+}
+
+/// Updates an existing non-deleted preset.
+pub fn update_preset(mut db: bsqlite.Database, uid: str, upd: UpdatePreset) -> PresetRecord
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error, std.json.Bad, recolo.sched.Error }
+{
+    let _ = parse_fsrs7_params_json(upd.fsrs7_params_json)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(upd.name),
+        bsqlite.OwnedVal.Real(upd.desired_retention),
+        bsqlite.OwnedVal.text(upd.fsrs7_params_json),
+        bsqlite.OwnedVal.bool(upd.rwkv_instant_on),
+        bsqlite.OwnedVal.Int(upd.instant_pool_size),
+        bsqlite.OwnedVal.Int(upd.max_interval_days),
+        bsqlite.OwnedVal.Int(upd.updated_at_ms),
+        bsqlite.OwnedVal.text(uid),
+    ]
+    let changed = db.exec_params(
+        r#"UPDATE presets
+           SET name = ?, desired_retention = ?, fsrs7_params_json = ?,
+               rwkv_instant_on = ?, instant_pool_size = ?, max_interval_days = ?,
+               updated_at_ms = ?
+           WHERE uid = ? AND deleted_at_ms IS NULL"#,
+        params.view_of(),
+    )?
+    if changed == 0 {
+        fail Error.NotFound { entity: "preset", uid: uid.clone() }
+    }
+    match get_preset(mut db, uid)? {
+        .Some(p) => p,
+        .None => fail Error.NotFound { entity: "preset", uid: uid.clone() },
+    }
+}
+
+/// Soft-deletes a preset by setting `deleted_at_ms`.
+pub fn soft_delete_preset(mut db: bsqlite.Database, uid: str, deleted_at_ms: i64)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(deleted_at_ms),
+        bsqlite.OwnedVal.Int(deleted_at_ms),
+        bsqlite.OwnedVal.text(uid),
+    ]
+    let changed = db.exec_params(
+        "UPDATE presets SET deleted_at_ms = ?, updated_at_ms = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+        params.view_of(),
+    )?
+    if changed == 0 {
+        fail Error.NotFound { entity: "preset", uid: uid.clone() }
+    }
+}
+
+// ============================================================================
+// Decks CRUD (materialized `full_path`, zero `WITH RECURSIVE`)
+// ============================================================================
+
+/// Creates a deck whose materialized `full_path` and `depth` are derived from `parent_uid`.
+pub fn create_deck(mut db: bsqlite.Database, input: NewDeck) -> DeckRecord
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error }
+{
+    validate_deck_segment_name(input.name)?
+    let uid = match input.uid {
+        .Some(u) => u.clone(),
+        .None => generate_uuid_v7(input.updated_at_ms)?,
+    }
+    let clean_name = input.name.trim()
+    let full_path = clean_name.clone()
+    let depth: i64 = 0
+    match input.parent_uid {
+        .Some(p_uid) => {
+            match get_deck(mut db, p_uid)? {
+                .Some(parent) => {
+                    if parent.deleted_at_ms is .Some(_) {
+                        fail Error.NotFound { entity: "deck", uid: p_uid.clone() }
+                    }
+                    full_path = "${parent.full_path}::${clean_name}"
+                    depth = parent.depth + 1
+                }
+                .None => fail Error.NotFound { entity: "deck", uid: p_uid.clone() },
+            }
+        }
+        .None => ()
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(uid),
+        opt_str_param(input.parent_uid),
+        bsqlite.OwnedVal.text(full_path),
+        bsqlite.OwnedVal.text(clean_name),
+        bsqlite.OwnedVal.Int(depth),
+        bsqlite.OwnedVal.text(input.preset_uid),
+        bsqlite.OwnedVal.Int(input.daily_new_limit),
+        bsqlite.OwnedVal.Int(input.daily_review_limit),
+        bsqlite.OwnedVal.Int(input.updated_at_ms),
+    ]
+    let _ = exec_returning_i64(
+        mut db,
+        r#"INSERT INTO decks (
+            uid, parent_uid, full_path, name, depth, preset_uid,
+            daily_new_limit, daily_review_limit, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"#,
+        params.view_of(),
+    )?
+    DeckRecord {
+        uid,
+        parent_uid: input.parent_uid.clone(),
+        full_path,
+        name: clean_name,
+        depth,
+        preset_uid: input.preset_uid.clone(),
+        daily_new_limit: input.daily_new_limit,
+        daily_review_limit: input.daily_review_limit,
+        updated_at_ms: input.updated_at_ms,
+        deleted_at_ms: .None,
+    }
+}
+
+/// Fetches a deck by `uid`.
+pub fn get_deck(mut db: bsqlite.Database, uid: str) -> Option<DeckRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(uid)]
+    let rows = db.query_params(
+        r#"SELECT uid, parent_uid, full_path, name, depth, preset_uid,
+                  daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms
+           FROM decks WHERE uid = ?"#,
+        params.view_of(),
+    )?
+    if rows.is_empty() { return .None }
+    .Some(row_to_deck(rows, 0))
+}
+
+/// Fetches a deck by its unique materialized `full_path`.
+pub fn get_deck_by_path(mut db: bsqlite.Database, full_path: str) -> Option<DeckRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(full_path)]
+    let rows = db.query_params(
+        r#"SELECT uid, parent_uid, full_path, name, depth, preset_uid,
+                  daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms
+           FROM decks WHERE full_path = ?"#,
+        params.view_of(),
+    )?
+    if rows.is_empty() { return .None }
+    .Some(row_to_deck(rows, 0))
+}
+
+/// Lists all decks ordered by `full_path ASC`.
+pub fn list_decks(mut db: bsqlite.Database, include_deleted: bool) -> Vec<DeckRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let sql = if include_deleted {
+        r#"SELECT uid, parent_uid, full_path, name, depth, preset_uid,
+                  daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms
+           FROM decks ORDER BY full_path ASC"#
+    } else {
+        r#"SELECT uid, parent_uid, full_path, name, depth, preset_uid,
+                  daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms
+           FROM decks WHERE deleted_at_ms IS NULL ORDER BY full_path ASC"#
+    }
+    let rows = db.query(sql)?
+    let out: Vec<DeckRecord> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(row_to_deck(rows, i))
+        i = i + 1
+    }
+    out
+}
+
+/// Lists all non-deleted decks matching `prefix` or descendants under `prefix::` (zero `WITH RECURSIVE`).
+pub fn list_decks_under_prefix(mut db: bsqlite.Database, prefix: str) -> Vec<DeckRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let all = list_decks(mut db, false)?
+    let out: Vec<DeckRecord> = Vec.new()
+    for d in all {
+        if deck_matches_prefix(d.full_path, prefix) {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Updates a deck and cascades materialized `full_path` and `depth` updates to all descendants in one transaction.
+pub fn update_deck(mut db: bsqlite.Database, uid: str, upd: UpdateDeck) -> DeckRecord
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    validate_deck_segment_name(upd.name)?
+    let clean_name = upd.name.trim()
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> DeckRecord {
+        let cur = match get_deck(mut tx, uid.clone())? {
+            .Some(d) => {
+                if d.deleted_at_ms is .Some(_) {
+                    fail Error.NotFound { entity: "deck", uid: uid.clone() }
+                }
+                d
+            }
+            .None => fail Error.NotFound { entity: "deck", uid: uid.clone() },
+        }
+        let new_full_path = clean_name.clone()
+        let new_depth: i64 = 0
+        match upd.parent_uid {
+            .Some(p_uid) => {
+                if p_uid == uid {
+                    fail Error.InvalidArgument { msg: "deck cannot be its own parent" }
+                }
+                match get_deck(mut tx, p_uid.clone())? {
+                    .Some(parent) => {
+                        if parent.deleted_at_ms is .Some(_) {
+                            fail Error.NotFound { entity: "deck", uid: p_uid.clone() }
+                        }
+                        if deck_matches_prefix(parent.full_path, cur.full_path) {
+                            fail Error.InvalidArgument { msg: "cannot reparent deck into its own subtree" }
+                        }
+                        new_full_path = "${parent.full_path}::${clean_name}"
+                        new_depth = parent.depth + 1
+                    }
+                    .None => fail Error.NotFound { entity: "deck", uid: p_uid.clone() },
+                }
+            }
+            .None => ()
+        }
+        let depth_delta = new_depth - cur.depth
+        let p_upd: Vec<bsqlite.OwnedVal> = [
+            opt_str_param(upd.parent_uid.clone()),
+            bsqlite.OwnedVal.text(new_full_path),
+            bsqlite.OwnedVal.text(clean_name),
+            bsqlite.OwnedVal.Int(new_depth),
+            bsqlite.OwnedVal.text(upd.preset_uid.clone()),
+            bsqlite.OwnedVal.Int(upd.daily_new_limit),
+            bsqlite.OwnedVal.Int(upd.daily_review_limit),
+            bsqlite.OwnedVal.Int(upd.updated_at_ms),
+            bsqlite.OwnedVal.text(uid.clone()),
+        ]
+        let _ = tx.exec_params(
+            r#"UPDATE decks
+               SET parent_uid = ?, full_path = ?, name = ?, depth = ?, preset_uid = ?,
+                   daily_new_limit = ?, daily_review_limit = ?, updated_at_ms = ?
+               WHERE uid = ?"#,
+            p_upd.view_of(),
+        )?
+
+        if cur.full_path != new_full_path || depth_delta != 0 {
+            let old_prefix = "${cur.full_path}::"
+            let all = list_decks(mut tx, true)?
+            for desc in all {
+                if desc.uid != uid && desc.full_path.starts_with(old_prefix) {
+                    let tail: view str = desc.full_path[old_prefix.len()..desc.full_path.len()]
+                    let updated_path = "${new_full_path}::${tail}"
+                    let p_desc: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.text(updated_path),
+                        bsqlite.OwnedVal.Int(desc.depth + depth_delta),
+                        bsqlite.OwnedVal.Int(upd.updated_at_ms),
+                        bsqlite.OwnedVal.text(desc.uid),
+                    ]
+                    let _ = tx.exec_params(
+                        "UPDATE decks SET full_path = ?, depth = ?, updated_at_ms = ? WHERE uid = ?",
+                        p_desc.view_of(),
+                    )?
+                }
+            }
+        }
+        match get_deck(mut tx, uid.clone())? {
+            .Some(d) => d,
+            .None => fail Error.NotFound { entity: "deck", uid: uid.clone() },
+        }
+    })?
+}
+
+/// Soft-deletes a deck by setting `deleted_at_ms`.
+pub fn soft_delete_deck(mut db: bsqlite.Database, uid: str, deleted_at_ms: i64)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(deleted_at_ms),
+        bsqlite.OwnedVal.Int(deleted_at_ms),
+        bsqlite.OwnedVal.text(uid),
+    ]
+    let changed = db.exec_params(
+        "UPDATE decks SET deleted_at_ms = ?, updated_at_ms = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+        params.view_of(),
+    )?
+    if changed == 0 {
+        fail Error.NotFound { entity: "deck", uid: uid.clone() }
+    }
+}
+
+// ============================================================================
+// Notes CRUD (same-transaction `search_norm` maintenance)
+// ============================================================================
+
+/// Creates a note and maintains `search_norm` via `recolo.domain.normalize_search` in the same transaction.
+pub fn create_note(mut db: bsqlite.Database, input: NewNote) -> NoteRecord
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error }
+{
+    if input.note_kind != "basic" && input.note_kind != "cloze" {
+        fail Error.InvalidArgument { msg: "note_kind must be 'basic' or 'cloze'" }
+    }
+    let uid = match input.uid {
+        .Some(u) => u.clone(),
+        .None => generate_uuid_v7(input.created_at_ms)?,
+    }
+    let tags_json = encode_str_list_json(input.tags.view_of())
+    let media_refs_json = encode_str_list_json(input.media_refs.view_of())
+    let search_norm = compute_note_search_norm(
+        input.front_md,
+        input.back_md,
+        input.extra_md,
+        input.tags.view_of(),
+    )
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(uid),
+        bsqlite.OwnedVal.text(input.deck_uid),
+        bsqlite.OwnedVal.text(input.note_kind),
+        bsqlite.OwnedVal.text(input.front_md),
+        bsqlite.OwnedVal.text(input.back_md),
+        bsqlite.OwnedVal.text(input.extra_md),
+        bsqlite.OwnedVal.text(tags_json),
+        bsqlite.OwnedVal.text(media_refs_json),
+        bsqlite.OwnedVal.text(search_norm),
+        bsqlite.OwnedVal.Int(input.created_at_ms),
+        bsqlite.OwnedVal.Int(input.created_at_ms),
+    ]
+    let _ = exec_returning_i64(
+        mut db,
+        r#"INSERT INTO notes (
+            uid, deck_uid, note_kind, front_md, back_md, extra_md,
+            tags_json, media_refs_json, search_norm, created_at_ms, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"#,
+        params.view_of(),
+    )?
+    NoteRecord {
+        uid,
+        deck_uid: input.deck_uid.clone(),
+        note_kind: input.note_kind.clone(),
+        front_md: input.front_md.clone(),
+        back_md: input.back_md.clone(),
+        extra_md: input.extra_md.clone(),
+        tags_json,
+        media_refs_json,
+        search_norm,
+        created_at_ms: input.created_at_ms,
+        updated_at_ms: input.created_at_ms,
+        deleted_at_ms: .None,
+    }
+}
+
+/// Fetches a note by `uid`.
+pub fn get_note(mut db: bsqlite.Database, uid: str) -> Option<NoteRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(uid)]
+    let rows = db.query_params(
+        r#"SELECT uid, deck_uid, note_kind, front_md, back_md, extra_md,
+                  tags_json, media_refs_json, search_norm,
+                  created_at_ms, updated_at_ms, deleted_at_ms
+           FROM notes WHERE uid = ?"#,
+        params.view_of(),
+    )?
+    if rows.is_empty() { return .None }
+    .Some(row_to_note(rows, 0))
+}
+
+/// Lists all notes ordered by `created_at_ms ASC, uid ASC`.
+pub fn list_notes(mut db: bsqlite.Database, include_deleted: bool) -> Vec<NoteRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let sql = if include_deleted {
+        r#"SELECT uid, deck_uid, note_kind, front_md, back_md, extra_md,
+                  tags_json, media_refs_json, search_norm,
+                  created_at_ms, updated_at_ms, deleted_at_ms
+           FROM notes ORDER BY created_at_ms ASC, uid ASC"#
+    } else {
+        r#"SELECT uid, deck_uid, note_kind, front_md, back_md, extra_md,
+                  tags_json, media_refs_json, search_norm,
+                  created_at_ms, updated_at_ms, deleted_at_ms
+           FROM notes WHERE deleted_at_ms IS NULL ORDER BY created_at_ms ASC, uid ASC"#
+    }
+    let rows = db.query(sql)?
+    let out: Vec<NoteRecord> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(row_to_note(rows, i))
+        i = i + 1
+    }
+    out
+}
+
+/// Updates a note and recomputes `search_norm` atomically within a single transaction.
+pub fn update_note(mut db: bsqlite.Database, uid: str, upd: UpdateNote) -> NoteRecord
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    if upd.note_kind != "basic" && upd.note_kind != "cloze" {
+        fail Error.InvalidArgument { msg: "note_kind must be 'basic' or 'cloze'" }
+    }
+    let tags_json = encode_str_list_json(upd.tags.view_of())
+    let media_refs_json = encode_str_list_json(upd.media_refs.view_of())
+    let search_norm = compute_note_search_norm(
+        upd.front_md,
+        upd.back_md,
+        upd.extra_md,
+        upd.tags.view_of(),
+    )
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> NoteRecord {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(upd.deck_uid.clone()),
+            bsqlite.OwnedVal.text(upd.note_kind.clone()),
+            bsqlite.OwnedVal.text(upd.front_md.clone()),
+            bsqlite.OwnedVal.text(upd.back_md.clone()),
+            bsqlite.OwnedVal.text(upd.extra_md.clone()),
+            bsqlite.OwnedVal.text(tags_json.clone()),
+            bsqlite.OwnedVal.text(media_refs_json.clone()),
+            bsqlite.OwnedVal.text(search_norm.clone()),
+            bsqlite.OwnedVal.Int(upd.updated_at_ms),
+            bsqlite.OwnedVal.text(uid.clone()),
+        ]
+        let changed = tx.exec_params(
+            r#"UPDATE notes
+               SET deck_uid = ?, note_kind = ?, front_md = ?, back_md = ?, extra_md = ?,
+                   tags_json = ?, media_refs_json = ?, search_norm = ?, updated_at_ms = ?
+               WHERE uid = ? AND deleted_at_ms IS NULL"#,
+            params.view_of(),
+        )?
+        if changed == 0 {
+            fail Error.NotFound { entity: "note", uid: uid.clone() }
+        }
+        match get_note(mut tx, uid.clone())? {
+            .Some(n) => n,
+            .None => fail Error.NotFound { entity: "note", uid: uid.clone() },
+        }
+    })?
+}
+
+/// Soft-deletes a note by setting `deleted_at_ms`.
+pub fn soft_delete_note(mut db: bsqlite.Database, uid: str, deleted_at_ms: i64)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(deleted_at_ms),
+        bsqlite.OwnedVal.Int(deleted_at_ms),
+        bsqlite.OwnedVal.text(uid),
+    ]
+    let changed = db.exec_params(
+        "UPDATE notes SET deleted_at_ms = ?, updated_at_ms = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+        params.view_of(),
+    )?
+    if changed == 0 {
+        fail Error.NotFound { entity: "note", uid: uid.clone() }
+    }
+}
+
+// ============================================================================
+// Cards CRUD
+// ============================================================================
+
+/// Creates a card row for an existing note and deck.
+pub fn create_card(mut db: bsqlite.Database, input: NewCard) -> CardRecord
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error }
+{
+    let uid = match input.uid {
+        .Some(u) => u.clone(),
+        .None => generate_uuid_v7(input.updated_at_ms)?,
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(uid),
+        bsqlite.OwnedVal.text(input.note_uid),
+        bsqlite.OwnedVal.text(input.deck_uid),
+        bsqlite.OwnedVal.Int(input.ordinal),
+        bsqlite.OwnedVal.Int(input.updated_at_ms),
+    ]
+    let _ = exec_returning_i64(
+        mut db,
+        r#"INSERT INTO cards (
+            uid, note_uid, deck_uid, ordinal, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?) RETURNING id"#,
+        params.view_of(),
+    )?
+    match get_card(mut db, uid)? {
+        .Some(c) => c,
+        .None => fail Error.NotFound { entity: "card", uid },
+    }
+}
+
+/// Fetches a card by `uid`.
+pub fn get_card(mut db: bsqlite.Database, uid: str) -> Option<CardRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(uid)]
+    let rows = db.query_params(
+        r#"SELECT uid, note_uid, deck_uid, ordinal, state, due_at_ms, due_day,
+                  first_review_day, last_review_ms, last_review_day,
+                  cum_elapsed_days, cum_elapsed_seconds,
+                  last_global_new_seen, last_global_rev_seen,
+                  review_count, lapses, suspended, buried_until_day,
+                  fsrs_s, fsrs_s_fast, fsrs_d, fsrs_due_at_ms, rwkv_due_at_ms,
+                  updated_at_ms, deleted_at_ms
+           FROM cards WHERE uid = ?"#,
+        params.view_of(),
+    )?
+    if rows.is_empty() { return .None }
+    .Some(row_to_card(rows, 0))
+}
+
+/// Lists all cards ordered by `uid ASC`.
+pub fn list_cards(mut db: bsqlite.Database, include_deleted: bool) -> Vec<CardRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let sql = if include_deleted {
+        r#"SELECT uid, note_uid, deck_uid, ordinal, state, due_at_ms, due_day,
+                  first_review_day, last_review_ms, last_review_day,
+                  cum_elapsed_days, cum_elapsed_seconds,
+                  last_global_new_seen, last_global_rev_seen,
+                  review_count, lapses, suspended, buried_until_day,
+                  fsrs_s, fsrs_s_fast, fsrs_d, fsrs_due_at_ms, rwkv_due_at_ms,
+                  updated_at_ms, deleted_at_ms
+           FROM cards ORDER BY uid ASC"#
+    } else {
+        r#"SELECT uid, note_uid, deck_uid, ordinal, state, due_at_ms, due_day,
+                  first_review_day, last_review_ms, last_review_day,
+                  cum_elapsed_days, cum_elapsed_seconds,
+                  last_global_new_seen, last_global_rev_seen,
+                  review_count, lapses, suspended, buried_until_day,
+                  fsrs_s, fsrs_s_fast, fsrs_d, fsrs_due_at_ms, rwkv_due_at_ms,
+                  updated_at_ms, deleted_at_ms
+           FROM cards WHERE deleted_at_ms IS NULL ORDER BY uid ASC"#
+    }
+    let rows = db.query(sql)?
+    let out: Vec<CardRecord> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(row_to_card(rows, i))
+        i = i + 1
+    }
+    out
+}
+
+/// Updates mutable scheduling flags (`deck_uid`, `suspended`, `buried_until_day`) on a card.
+pub fn update_card_flags(
+    mut db: bsqlite.Database,
+    uid: str,
+    deck_uid: str,
+    suspended: bool,
+    buried_until_day: i64,
+    updated_at_ms: i64,
+) -> CardRecord
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(deck_uid),
+        bsqlite.OwnedVal.bool(suspended),
+        bsqlite.OwnedVal.Int(buried_until_day),
+        bsqlite.OwnedVal.Int(updated_at_ms),
+        bsqlite.OwnedVal.text(uid),
+    ]
+    let changed = db.exec_params(
+        r#"UPDATE cards
+           SET deck_uid = ?, suspended = ?, buried_until_day = ?, updated_at_ms = ?
+           WHERE uid = ? AND deleted_at_ms IS NULL"#,
+        params.view_of(),
+    )?
+    if changed == 0 {
+        fail Error.NotFound { entity: "card", uid: uid.clone() }
+    }
+    match get_card(mut db, uid)? {
+        .Some(c) => c,
+        .None => fail Error.NotFound { entity: "card", uid: uid.clone() },
+    }
+}
+
+/// Soft-deletes a card by setting `deleted_at_ms`.
+pub fn soft_delete_card(mut db: bsqlite.Database, uid: str, deleted_at_ms: i64)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(deleted_at_ms),
+        bsqlite.OwnedVal.Int(deleted_at_ms),
+        bsqlite.OwnedVal.text(uid),
+    ]
+    let changed = db.exec_params(
+        "UPDATE cards SET deleted_at_ms = ?, updated_at_ms = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+        params.view_of(),
+    )?
+    if changed == 0 {
+        fail Error.NotFound { entity: "card", uid: uid.clone() }
+    }
+}
+
+/// Lists all daily counter projection rows ordered by `day_offset ASC`.
+pub fn list_daily_counters(mut db: bsqlite.Database) -> Vec<DailyCounterRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = db.query(
+        r#"SELECT day_offset, new_cards_today, reviews_today,
+                  cum_new_cards_global, cum_reviews_global
+           FROM daily_counters ORDER BY day_offset ASC"#,
+    )?
+    let out: Vec<DailyCounterRecord> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(row_to_daily_counter(rows, i))
+        i = i + 1
+    }
+    out
+}

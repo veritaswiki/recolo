@@ -1,10 +1,65 @@
 namespace recolo.sched
 
+/// Typed errors returned by scheduler input validation and FSRS-7 evaluation.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidElapsed,
+    InvalidParameters,
+    InvalidRetention,
+    InvalidState,
+    InvalidInput,
+}
+
+/// Entity UID bundle identifying the card, note, deck, and preset of a review.
+@derive(Eq, Show)
+pub struct ReviewTarget {
+    pub card_uid: str,
+    pub note_uid: str,
+    pub deck_uid: str,
+    pub preset_uid: str,
+}
+
 /// Elapsed time since last review. FirstReview avoids leaking negative sentinels into FSRS-7.
 @derive(Copy, Eq, Show)
 pub enum ElapsedKind {
     FirstReview,
     Subsequent { seconds: f32, days: f32 },
+}
+
+pub const SECONDS_PER_DAY_F32: f32 = 86_400.0
+
+/// Constructs a validated non-negative, finite `ElapsedKind.Subsequent` from elapsed seconds.
+pub fn ElapsedKind.subsequent_seconds(seconds: f32) -> ElapsedKind fails { Error } {
+    if !std.f32.is_finite(seconds) || seconds < 0.0 {
+        fail Error.InvalidElapsed
+    }
+    ElapsedKind.Subsequent {
+        seconds,
+        days: seconds / SECONDS_PER_DAY_F32,
+    }
+}
+
+/// Constructs a validated non-negative, finite `ElapsedKind.Subsequent` from elapsed days.
+pub fn ElapsedKind.subsequent_days(days: f32) -> ElapsedKind fails { Error } {
+    if !std.f32.is_finite(days) || days < 0.0 {
+        fail Error.InvalidElapsed
+    }
+    ElapsedKind.Subsequent {
+        seconds: days * SECONDS_PER_DAY_F32,
+        days,
+    }
+}
+
+/// Validates that an `ElapsedKind` never carries negative, NaN, or infinite durations.
+pub fn ElapsedKind.validate(e: ElapsedKind) fails { Error } {
+    match e {
+        ElapsedKind.FirstReview => (),
+        ElapsedKind.Subsequent { seconds, days } => {
+            if !std.f32.is_finite(seconds) || !std.f32.is_finite(days) || seconds < 0.0 || days < 0.0 {
+                fail Error.InvalidElapsed
+            }
+        }
+    }
 }
 
 /// Duration source separation between committed reviews, counterfactual previews, and Instant queries.
@@ -13,6 +68,18 @@ pub enum DurationPolicy {
     ActualMs { ms: u32 },
     EstimatedMs { ms: u32 },
     QueryZero,
+}
+
+pub const MAX_FEATURE_DURATION_MS: u32 = 60_000
+
+/// Returns the feature-layer duration in milliseconds (clamped at 60,000 ms per RFC v2 P2-4).
+/// Raw event logs always keep the unclamped `ActualMs.ms`.
+pub fn DurationPolicy.feature_ms(policy: DurationPolicy) -> u32 {
+    match policy {
+        DurationPolicy.ActualMs { ms } => if ms > MAX_FEATURE_DURATION_MS { MAX_FEATURE_DURATION_MS } else { ms },
+        DurationPolicy.EstimatedMs { ms } => if ms > MAX_FEATURE_DURATION_MS { MAX_FEATURE_DURATION_MS } else { ms },
+        DurationPolicy.QueryZero => 0,
+    }
 }
 
 /// Strongly-typed evaluation mode separating CommittedReview, CounterfactualPreview, and InstantQuery.
@@ -32,6 +99,24 @@ pub struct ReviewInput {
     pub state_before: recolo.domain.CardState,
     pub elapsed: ElapsedKind,
     pub mode: EvalMode,
+}
+
+/// Validates `ReviewInput` structural invariants across `ElapsedKind` and `EvalMode` (RFC v2 §4.1).
+pub fn ReviewInput.validate(input: ReviewInput) fails { Error } {
+    ElapsedKind.validate(input.elapsed)?
+    match input.mode {
+        EvalMode.CommittedReview { duration, .. } => {
+            if !(duration is .ActualMs { .. }) {
+                fail Error.InvalidInput
+            }
+        }
+        EvalMode.CounterfactualPreview { duration, .. } => {
+            if !(duration is .EstimatedMs { .. }) {
+                fail Error.InvalidInput
+            }
+        }
+        EvalMode.InstantQuery => (),
+    }
 }
 
 /// Content-addressed RWKV model identity isolating hidden state across weights, schemas, and formats.

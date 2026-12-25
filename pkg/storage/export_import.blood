@@ -1,0 +1,668 @@
+namespace recolo.storage
+
+/// Complete structural snapshot persisted in `snapshot.json` (RFC v2 §3.5).
+@derive(Eq, Show, std.Json)
+pub struct VaultSnapshot {
+    pub schema_version: i64,
+    pub meta: VaultMeta,
+    pub presets: Vec<PresetRecord>,
+    pub decks: Vec<DeckRecord>,
+    pub notes: Vec<NoteRecord>,
+    pub cards: Vec<CardRecord>,
+    pub daily_counters: Vec<DailyCounterRecord>,
+}
+
+/// Optional BYO RWKV reference manifest persisted in `rwkv_manifest_ref.json` (RFC v2 §3.5).
+@derive(Eq, Show, std.Json)
+pub struct RwkvManifestRef {
+    pub active_scheduler_kind: str,
+    pub model_sha256: Option<str>,
+    pub manifest_sha256: Option<str>,
+    pub feature_schema_sha256: Option<str>,
+    pub converter_version: Option<str>,
+    pub state_format_version: i64,
+}
+
+/// One media reference entry tracked in `media/manifest.json`.
+@derive(Eq, Show, std.Json)
+pub struct MediaManifestEntry {
+    pub rel_path: str,
+    pub note_uids: Vec<str>,
+}
+
+/// Deduplicated media reference manifest persisted in `media/manifest.json`.
+@derive(Eq, Show, std.Json)
+pub struct MediaManifest {
+    pub entries: Vec<MediaManifestEntry>,
+}
+
+/// Summary report returned after a lossless export.
+@derive(Eq, Show)
+pub struct ExportReport {
+    pub deck_files: Vec<str>,
+    pub preset_count: u64,
+    pub deck_count: u64,
+    pub note_count: u64,
+    pub card_count: u64,
+    pub review_event_count: u64,
+    pub retraction_count: u64,
+    pub media_ref_count: u64,
+}
+
+/// Summary report returned after importing an export bundle into a fresh database.
+@derive(Copy, Eq, Show)
+pub struct ImportReport {
+    pub preset_count: u64,
+    pub deck_count: u64,
+    pub note_count: u64,
+    pub card_count: u64,
+    pub review_event_count: u64,
+    pub retraction_count: u64,
+    pub replayed_effective_events: u64,
+    pub media_ref_count: u64,
+}
+
+/// Returns the default `RwkvManifestRef` when the vault runs on built-in FSRS-7.
+pub fn default_rwkv_manifest_ref() -> RwkvManifestRef {
+    RwkvManifestRef {
+        active_scheduler_kind: "fsrs7",
+        model_sha256: .None,
+        manifest_sha256: .None,
+        feature_schema_sha256: .None,
+        converter_version: .None,
+        state_format_version: 1,
+    }
+}
+
+priv fn is_unsafe_path_byte(b: u8) -> bool {
+    b < 32 || b == 47 || b == 92 || b == 58 || b == 42 || b == 63 || b == 34 || b == 60 || b == 62 || b == 124
+}
+
+priv fn sanitize_deck_segment(seg: str) -> str fails { Error } {
+    let trimmed = seg.trim()
+    if trimmed.is_empty() {
+        fail Error.InvalidPath { path: seg.clone() }
+    }
+    let out = std.text.with_capacity(trimmed.len())
+    let n = trimmed.len()
+    let i: u64 = 0
+    while i < n {
+        let dec = std.text.decode_char(trimmed, i)
+        if dec.len == 1 {
+            let b = std.text.byte(trimmed, i)
+            if b < 128 && !is_unsafe_path_byte(b) {
+                std.text.push_byte(mut out, b)
+            } else {
+                std.text.push_byte(mut out, 95)
+            }
+        } else {
+            let ch: view str = trimmed[i..i + dec.len]
+            out.push(ch)
+        }
+        i = i + dec.len
+    }
+    if out == "." || out == ".." {
+        return "_${out}_"
+    }
+    out
+}
+
+/// Maps a deck materialized `full_path` (e.g. `"Languages::Japanese::Core2k"`) to a safe
+/// relative Markdown export path under `decks/` (e.g. `"decks/Languages/Japanese/Core2k.md"`).
+pub fn safe_deck_export_rel_path(full_path: str) -> str fails { Error } {
+    if full_path.trim().is_empty() {
+        fail Error.InvalidPath { path: full_path.clone() }
+    }
+    let parts = full_path.split("::")
+    let safe_parts: Vec<str> = Vec.with_capacity(parts.len())
+    for p in parts {
+        safe_parts.push(sanitize_deck_segment(p)?)
+    }
+    let joined = std.text.join(safe_parts, "/")
+    "decks/${joined}.md"
+}
+
+/// Validates a vault-relative media path (rejects absolute paths, `..`, backslashes, and NUL bytes).
+pub fn validate_media_rel_path(rel_path: str) -> str fails { Error } {
+    let trimmed = rel_path.trim()
+    if trimmed.is_empty() || trimmed.starts_with("/") || trimmed.contains("\\") {
+        fail Error.InvalidPath { path: rel_path.clone() }
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if std.text.byte(trimmed, i) == 0 {
+            fail Error.InvalidPath { path: rel_path.clone() }
+        }
+        i = i + 1
+    }
+    let segs = trimmed.split("/")
+    for s in segs {
+        if s.is_empty() || s == "." || s == ".." {
+            fail Error.InvalidPath { path: rel_path.clone() }
+        }
+    }
+    trimmed
+}
+
+priv fn parent_dir_str(path: str) -> Option<str> {
+    try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn render_deck_markdown(deck: DeckRecord, notes: [NoteRecord]) -> str {
+    let out = std.text.with_capacity(256)
+    out.push("# ${deck.full_path}\n\n")
+    out.push("- deck_uid: `${deck.uid}`\n")
+    out.push("- preset_uid: `${deck.preset_uid}`\n\n")
+    for n in notes {
+        if n.deleted_at_ms is .Some(_) {
+            continue
+        }
+        out.push("## Note `${n.uid}` (${n.note_kind})\n\n")
+        out.push("### Front\n\n")
+        out.push(n.front_md)
+        out.push("\n\n### Back\n\n")
+        out.push(n.back_md)
+        out.push("\n\n")
+        if !n.extra_md.is_empty() {
+            out.push("### Extra\n\n")
+            out.push(n.extra_md)
+            out.push("\n\n")
+        }
+        out.push("- tags: `${n.tags_json}`\n")
+        out.push("- media: `${n.media_refs_json}`\n\n---\n\n")
+    }
+    out
+}
+
+priv fn encode_review_events_jsonl(events: [ReviewEventRecord]) -> str {
+    let out = std.text.with_capacity(events.len() * 128)
+    for ev in events {
+        out.push(std.json.encode<ReviewEventRecord>(ev))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn encode_retractions_jsonl(rets: [EventRetractionRecord]) -> str {
+    let out = std.text.with_capacity(rets.len() * 96)
+    for r in rets {
+        out.push(std.json.encode<EventRetractionRecord>(r))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn decode_review_events_jsonl(raw: str) -> Vec<ReviewEventRecord> fails { std.json.Bad } {
+    let out: Vec<ReviewEventRecord> = Vec.new()
+    let lines = raw.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        out.push(std.json.decode<ReviewEventRecord>(trimmed)?)
+    }
+    out
+}
+
+priv fn decode_retractions_jsonl(raw: str) -> Vec<EventRetractionRecord> fails { std.json.Bad } {
+    let out: Vec<EventRetractionRecord> = Vec.new()
+    let lines = raw.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        out.push(std.json.decode<EventRetractionRecord>(trimmed)?)
+    }
+    out
+}
+
+priv fn build_media_manifest(notes: [NoteRecord]) -> MediaManifest
+    fails { Error, std.json.Bad }
+{
+    let by_path: Map<str, Vec<str>> = Map.new()
+    let paths: Vec<str> = Vec.new()
+    for n in notes {
+        let refs = decode_str_list_json(n.media_refs_json)?
+        for r in refs {
+            let clean = validate_media_rel_path(r)?
+            match by_path.lookup(clean) {
+                .Some(existing) => {
+                    let updated = existing
+                    if !updated.contains(n.uid) {
+                        updated.push(n.uid.clone())
+                    }
+                    by_path.insert(clean.clone(), updated)
+                }
+                .None => {
+                    let uids: Vec<str> = [n.uid.clone()]
+                    by_path.insert(clean.clone(), uids)
+                    paths.push(clean)
+                }
+            }
+        }
+    }
+    paths.sort()
+    let entries: Vec<MediaManifestEntry> = Vec.with_capacity(paths.len())
+    for p in paths {
+        let uids = by_path.lookup(p) ?? Vec.new()
+        entries.push(MediaManifestEntry { rel_path: p.clone(), note_uids: uids })
+    }
+    MediaManifest { entries }
+}
+
+priv struct ExportReadData {
+    meta: VaultMeta,
+    presets: Vec<PresetRecord>,
+    decks: Vec<DeckRecord>,
+    notes: Vec<NoteRecord>,
+    cards: Vec<CardRecord>,
+    daily_counters: Vec<DailyCounterRecord>,
+    review_events: Vec<ReviewEventRecord>,
+    retractions: Vec<EventRetractionRecord>,
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        let b = std.text.byte(s, i)
+        if dec.len == 1 && b < 128 {
+            let lb = std.text.ascii_lower(b) & 127u8
+            std.text.push_byte(mut out, lb)
+        } else {
+            let ch: view str = s[i..i + dec.len]
+            out.push(ch)
+        }
+        i = i + dec.len
+    }
+    out
+}
+
+priv fn sanitize_uid_tag(uid: str) -> str {
+    let trimmed = uid.trim()
+    if trimmed.is_empty() {
+        return "uid"
+    }
+    let out = std.text.with_capacity(trimmed.len())
+    let n = trimmed.len()
+    let i: u64 = 0
+    while i < n {
+        let dec = std.text.decode_char(trimmed, i)
+        let b = std.text.byte(trimmed, i)
+        if dec.len == 1 && b < 128 {
+            if !is_unsafe_path_byte(b) {
+                std.text.push_byte(mut out, b)
+            } else {
+                std.text.push_byte(mut out, 95)
+            }
+        } else {
+            std.text.push_byte(mut out, 95)
+        }
+        i = i + dec.len
+    }
+    if out == "." || out == ".." {
+        return "_${out}_"
+    }
+    out
+}
+
+priv fn short_uid_tag(uid: str) -> str {
+    let safe = sanitize_uid_tag(uid)
+    if safe.len() <= 8 {
+        return safe
+    }
+    let slice: view str = safe[0..8]
+    slice.to_owned()
+}
+
+/// Allocates a collision-free deck export relative path under `decks/` by appending a deterministic
+/// `deck_uid` suffix whenever two distinct decks sanitize to the same path.
+priv fn allocate_unique_deck_rel_path(
+    full_path: str,
+    deck_uid: str,
+    mut used_lower: Map<str, bool>,
+) -> str fails { Error } {
+    let base_rel = safe_deck_export_rel_path(full_path)?
+    let base_key = ascii_lower_str(base_rel)
+    if !used_lower.contains(base_key) {
+        used_lower.insert(base_key, true)
+        return base_rel
+    }
+    // Strip trailing `.md` (3 bytes) to form stem.
+    let stem_view: view str = base_rel[0..base_rel.len() - 3]
+    let stem = stem_view.to_owned()
+    let short_tag = short_uid_tag(deck_uid)
+    let cand1 = "${stem}__${short_tag}.md"
+    let key1 = ascii_lower_str(cand1)
+    if !used_lower.contains(key1) {
+        used_lower.insert(key1, true)
+        return cand1
+    }
+    let full_tag = sanitize_uid_tag(deck_uid)
+    let cand2 = "${stem}__${full_tag}.md"
+    let key2 = ascii_lower_str(cand2)
+    if !used_lower.contains(key2) {
+        used_lower.insert(key2, true)
+        return cand2
+    }
+    let seq: u64 = 2
+    while true {
+        let cand_n = "${stem}__${full_tag}_${seq}.md"
+        let key_n = ascii_lower_str(cand_n)
+        if !used_lower.contains(key_n) {
+            used_lower.insert(key_n, true)
+            return cand_n
+        }
+        seq = seq + 1
+    }
+    cand2
+}
+
+/// Performs a lossless RFC v2 §3.5 export to `export_dir`:
+/// - `decks/<safe_path>.md`
+/// - `snapshot.json`
+/// - `review_events.jsonl`
+/// - `event_retractions.jsonl`
+/// - `rwkv_manifest_ref.json`
+/// - `media/manifest.json`
+pub fn export_vault(
+    mut db: bsqlite.Database,
+    export_dir: str,
+    rwkv_ref: Option<RwkvManifestRef>,
+) -> ExportReport
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, std.sys.IoError, Error, std.json.Bad }
+{
+    // Capture the entire vault state inside a single read transaction for snapshot consistency.
+    let data = db.transaction(|mut tx: bsqlite.Database| -> ExportReadData {
+        let meta = read_vault_meta(mut tx)?
+        let presets = list_presets(mut tx, true)?
+        let decks = list_decks(mut tx, true)?
+        let notes = list_notes(mut tx, true)?
+        let cards = list_cards(mut tx, true)?
+        let daily_counters = list_daily_counters(mut tx)?
+        let review_events = list_all_review_events(mut tx)?
+        let retractions = list_all_retractions(mut tx)?
+        ExportReadData {
+            meta,
+            presets,
+            decks,
+            notes,
+            cards,
+            daily_counters,
+            review_events,
+            retractions,
+        }
+    })?
+    let meta = data.meta
+    let presets = data.presets
+    let decks = data.decks
+    let notes = data.notes
+    let cards = data.cards
+    let daily_counters = data.daily_counters
+    let review_events = data.review_events
+    let retractions = data.retractions
+
+    let decks_dir = std.path.join(export_dir, "decks")
+    let media_dir = std.path.join(export_dir, "media")
+    std.sys.Fs.make_dir_all(decks_dir)?
+    std.sys.Fs.make_dir_all(media_dir)?
+
+    // Write `decks/<safe_path>.md` for every non-deleted deck, disambiguating collisions deterministically.
+    let deck_files: Vec<str> = Vec.new()
+    let used_deck_paths: Map<str, bool> = Map.new()
+    for d in decks {
+        if d.deleted_at_ms is .Some(_) {
+            continue
+        }
+        let rel = allocate_unique_deck_rel_path(d.full_path, d.uid, mut used_deck_paths)?
+        let full = std.path.join(export_dir, rel)
+        match parent_dir_str(full) {
+            .Some(parent) => std.sys.Fs.make_dir_all(parent)?,
+            .None => ()
+        }
+        let deck_notes: Vec<NoteRecord> = Vec.new()
+        for n in notes {
+            if n.deck_uid == d.uid {
+                deck_notes.push(n.clone())
+            }
+        }
+        let md = render_deck_markdown(d, deck_notes.view_of())
+        std.sys.write_text(full, md)?
+        deck_files.push(rel)
+    }
+
+    let media_manifest = build_media_manifest(notes.view_of())?
+    let media_ref_count = media_manifest.entries.len()
+    let media_manifest_path = std.path.join(media_dir, "manifest.json")
+    std.sys.write_text(media_manifest_path, std.json.encode<MediaManifest>(media_manifest))?
+
+    let snapshot = VaultSnapshot {
+        schema_version: SCHEMA_VERSION,
+        meta,
+        presets: presets.clone(),
+        decks: decks.clone(),
+        notes: notes.clone(),
+        cards: cards.clone(),
+        daily_counters,
+    }
+    let snapshot_path = std.path.join(export_dir, "snapshot.json")
+    std.sys.write_text(snapshot_path, std.json.encode<VaultSnapshot>(snapshot))?
+
+    let events_path = std.path.join(export_dir, "review_events.jsonl")
+    std.sys.write_text(events_path, encode_review_events_jsonl(review_events.view_of()))?
+
+    let retractions_path = std.path.join(export_dir, "event_retractions.jsonl")
+    std.sys.write_text(retractions_path, encode_retractions_jsonl(retractions.view_of()))?
+
+    let ref_obj = match rwkv_ref {
+        .Some(r) => r.clone(),
+        .None => default_rwkv_manifest_ref(),
+    }
+    let rwkv_ref_path = std.path.join(export_dir, "rwkv_manifest_ref.json")
+    std.sys.write_text(rwkv_ref_path, std.json.encode<RwkvManifestRef>(ref_obj))?
+
+    ExportReport {
+        deck_files,
+        preset_count: presets.len(),
+        deck_count: decks.len(),
+        note_count: notes.len(),
+        card_count: cards.len(),
+        review_event_count: review_events.len(),
+        retraction_count: retractions.len(),
+        media_ref_count,
+    }
+}
+
+priv fn ensure_empty_table_for_import(mut tx: bsqlite.Database, table_name: str, sql: str)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    let rows = tx.query(sql)?
+    let cnt = if rows.is_empty() { 0 } else { cell_i64(rows, 0, 0) }
+    if cnt != 0 {
+        fail Error.Conflict { msg: "import target database must be empty (${table_name} has rows)" }
+    }
+}
+
+/// Imports a lossless RFC v2 §3.5 export directory into an empty database, replays `E_eff`
+/// to reconstruct all FSRS-7 projections and `daily_counters`, and executes `PRAGMA wal_checkpoint(TRUNCATE)`.
+pub fn import_vault_into_db(
+    mut db: bsqlite.Database,
+    export_dir: str,
+    tz_offset_s: i64,
+) -> ImportReport
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, std.sys.IoError, std.Malformed, Error, std.json.Bad, recolo.sched.Error }
+{
+    let snapshot_raw = std.sys.Fs.read_text(std.path.join(export_dir, "snapshot.json"))?
+    let snapshot = std.json.decode<VaultSnapshot>(snapshot_raw)?
+    if snapshot.schema_version != SCHEMA_VERSION {
+        fail Error.CorruptExport { msg: "unsupported snapshot schema_version" }
+    }
+
+    let events_raw = std.sys.Fs.read_text(std.path.join(export_dir, "review_events.jsonl"))?
+    let review_events = decode_review_events_jsonl(events_raw)?
+
+    let rets_raw = std.sys.Fs.read_text(std.path.join(export_dir, "event_retractions.jsonl"))?
+    let retractions = decode_retractions_jsonl(rets_raw)?
+
+    let rwkv_raw = std.sys.Fs.read_text(std.path.join(export_dir, "rwkv_manifest_ref.json"))?
+    let _ = std.json.decode<RwkvManifestRef>(rwkv_raw)?
+
+    let media_raw = std.sys.Fs.read_text(std.path.join(export_dir, "media/manifest.json"))?
+    let media_manifest = std.json.decode<MediaManifest>(media_raw)?
+    for entry in media_manifest.entries {
+        let _ = validate_media_rel_path(entry.rel_path)?
+    }
+
+    // Sort decks by depth ascending so parent rows always precede children.
+    let sorted_decks = snapshot.decks.clone()
+    sorted_decks.sort_by(|a: DeckRecord, b: DeckRecord| -> std.Ordering {
+        if a.depth < b.depth { return .Less }
+        if a.depth > b.depth { return .Greater }
+        a.full_path.cmp(b.full_path)
+    })
+
+    let replayed = db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        ensure_empty_table_for_import(mut tx, "presets", "SELECT COUNT(*) FROM presets")?
+        ensure_empty_table_for_import(mut tx, "decks", "SELECT COUNT(*) FROM decks")?
+        ensure_empty_table_for_import(mut tx, "notes", "SELECT COUNT(*) FROM notes")?
+        ensure_empty_table_for_import(mut tx, "cards", "SELECT COUNT(*) FROM cards")?
+        ensure_empty_table_for_import(mut tx, "review_events", "SELECT COUNT(*) FROM review_events")?
+        ensure_empty_table_for_import(mut tx, "event_retractions", "SELECT COUNT(*) FROM event_retractions")?
+        ensure_empty_table_for_import(mut tx, "daily_counters", "SELECT COUNT(*) FROM daily_counters")?
+        ensure_empty_table_for_import(mut tx, "card_rwkv_curve", "SELECT COUNT(*) FROM card_rwkv_curve")?
+
+        write_vault_meta(mut tx, snapshot.meta)?
+
+        for p in snapshot.presets {
+            let _ = parse_fsrs7_params_json(p.fsrs7_params_json)?
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(p.uid.clone()),
+                bsqlite.OwnedVal.text(p.name.clone()),
+                bsqlite.OwnedVal.Real(p.desired_retention),
+                bsqlite.OwnedVal.text(p.fsrs7_params_json.clone()),
+                bsqlite.OwnedVal.bool(p.rwkv_instant_on),
+                bsqlite.OwnedVal.Int(p.instant_pool_size),
+                bsqlite.OwnedVal.Int(p.max_interval_days),
+                bsqlite.OwnedVal.Int(p.updated_at_ms),
+                opt_i64_param(p.deleted_at_ms),
+            ]
+            let _ = tx.exec_params(
+                r#"INSERT INTO presets (
+                    uid, name, desired_retention, fsrs7_params_json,
+                    rwkv_instant_on, instant_pool_size, max_interval_days,
+                    updated_at_ms, deleted_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                params.view_of(),
+            )?
+        }
+
+        for d in sorted_decks {
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(d.uid.clone()),
+                opt_str_param(d.parent_uid.clone()),
+                bsqlite.OwnedVal.text(d.full_path.clone()),
+                bsqlite.OwnedVal.text(d.name.clone()),
+                bsqlite.OwnedVal.Int(d.depth),
+                bsqlite.OwnedVal.text(d.preset_uid.clone()),
+                bsqlite.OwnedVal.Int(d.daily_new_limit),
+                bsqlite.OwnedVal.Int(d.daily_review_limit),
+                bsqlite.OwnedVal.Int(d.updated_at_ms),
+                opt_i64_param(d.deleted_at_ms),
+            ]
+            let _ = tx.exec_params(
+                r#"INSERT INTO decks (
+                    uid, parent_uid, full_path, name, depth, preset_uid,
+                    daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                params.view_of(),
+            )?
+        }
+
+        for n in snapshot.notes {
+            let tags = decode_str_list_json(n.tags_json)?
+            let media_refs = decode_str_list_json(n.media_refs_json)?
+            for r in media_refs {
+                let _ = validate_media_rel_path(r)?
+            }
+            let recomputed_norm = compute_note_search_norm(
+                n.front_md,
+                n.back_md,
+                n.extra_md,
+                tags.view_of(),
+            )
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(n.uid.clone()),
+                bsqlite.OwnedVal.text(n.deck_uid.clone()),
+                bsqlite.OwnedVal.text(n.note_kind.clone()),
+                bsqlite.OwnedVal.text(n.front_md.clone()),
+                bsqlite.OwnedVal.text(n.back_md.clone()),
+                bsqlite.OwnedVal.text(n.extra_md.clone()),
+                bsqlite.OwnedVal.text(n.tags_json.clone()),
+                bsqlite.OwnedVal.text(n.media_refs_json.clone()),
+                bsqlite.OwnedVal.text(recomputed_norm),
+                bsqlite.OwnedVal.Int(n.created_at_ms),
+                bsqlite.OwnedVal.Int(n.updated_at_ms),
+                opt_i64_param(n.deleted_at_ms),
+            ]
+            let _ = tx.exec_params(
+                r#"INSERT INTO notes (
+                    uid, deck_uid, note_kind, front_md, back_md, extra_md,
+                    tags_json, media_refs_json, search_norm,
+                    created_at_ms, updated_at_ms, deleted_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                params.view_of(),
+            )?
+        }
+
+        for c in snapshot.cards {
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(c.uid.clone()),
+                bsqlite.OwnedVal.text(c.note_uid.clone()),
+                bsqlite.OwnedVal.text(c.deck_uid.clone()),
+                bsqlite.OwnedVal.Int(c.ordinal),
+                bsqlite.OwnedVal.bool(c.suspended),
+                bsqlite.OwnedVal.Int(c.buried_until_day),
+                bsqlite.OwnedVal.Int(c.updated_at_ms),
+                opt_i64_param(c.deleted_at_ms),
+            ]
+            let _ = tx.exec_params(
+                r#"INSERT INTO cards (
+                    uid, note_uid, deck_uid, ordinal,
+                    suspended, buried_until_day, updated_at_ms, deleted_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
+                params.view_of(),
+            )?
+        }
+
+        for ev in review_events {
+            let _ = insert_review_event_returning_seq(mut tx, ev)?
+        }
+
+        for r in retractions {
+            let _ = insert_retraction_returning_seq(mut tx, r)?
+        }
+
+        rebuild_projections_in_tx(mut tx, tz_offset_s)?
+    })?
+
+    // Mandatory post-import WAL TRUNCATE checkpoint outside transaction (RFC v2 §3.1).
+    let _ = checkpoint_wal_truncate(mut db)?
+
+    ImportReport {
+        preset_count: snapshot.presets.len(),
+        deck_count: snapshot.decks.len(),
+        note_count: snapshot.notes.len(),
+        card_count: snapshot.cards.len(),
+        review_event_count: review_events.len(),
+        retraction_count: retractions.len(),
+        replayed_effective_events: replayed,
+        media_ref_count: media_manifest.entries.len(),
+    }
+}

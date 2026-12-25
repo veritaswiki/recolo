@@ -1,0 +1,89 @@
+namespace recolo.storage
+
+/// Phase 1 normalized search query combining multi-term AND text, deck `full_path` prefix, and tag filters.
+pub struct SearchQuery {
+    pub text: str = "",
+    pub deck_prefix: Option<str> = .None,
+    pub tags: Vec<str> = Vec.new(),
+    pub include_deleted: bool = false,
+}
+
+/// Matching note plus its deck's materialized `full_path`.
+@derive(Eq, Show)
+pub struct SearchHit {
+    pub note: NoteRecord,
+    pub deck_full_path: str,
+}
+
+priv fn note_has_all_tags(tags_json: str, required: [str]) -> bool {
+    if required.is_empty() {
+        return true
+    }
+    let note_tags = try { decode_str_list_json(tags_json)? } catch {
+        std.json.Bad { .. } => return false,
+    }
+    for req in required {
+        let req_norm = recolo.domain.normalize_search(req)
+        if req_norm.is_empty() {
+            continue
+        }
+        let found = for t in note_tags {
+            if recolo.domain.normalize_search(t) == req_norm {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Evaluates Phase 1 search using the same-transaction `notes.search_norm` column,
+/// materialized `decks.full_path` prefix filtering (no `WITH RECURSIVE`), and tag intersection.
+pub fn search_notes(mut db: bsqlite.Database, query: SearchQuery) -> Vec<SearchHit>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let sql = if query.include_deleted {
+        r#"SELECT
+            n.uid, n.deck_uid, n.note_kind, n.front_md, n.back_md, n.extra_md,
+            n.tags_json, n.media_refs_json, n.search_norm,
+            n.created_at_ms, n.updated_at_ms, n.deleted_at_ms,
+            d.full_path
+           FROM notes n
+           JOIN decks d ON n.deck_uid = d.uid
+           ORDER BY n.created_at_ms ASC, n.uid ASC"#
+    } else {
+        r#"SELECT
+            n.uid, n.deck_uid, n.note_kind, n.front_md, n.back_md, n.extra_md,
+            n.tags_json, n.media_refs_json, n.search_norm,
+            n.created_at_ms, n.updated_at_ms, n.deleted_at_ms,
+            d.full_path
+           FROM notes n
+           JOIN decks d ON n.deck_uid = d.uid
+           WHERE n.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL
+           ORDER BY n.created_at_ms ASC, n.uid ASC"#
+    }
+    let rows = db.query(sql)?
+    let out: Vec<SearchHit> = Vec.new()
+    let i: u64 = 0
+    while i < rows.len() {
+        let deck_full_path = cell_str(rows, i, 12)
+        let prefix_ok = match query.deck_prefix {
+            .Some(pref) => deck_matches_prefix(deck_full_path, pref),
+            .None => true,
+        }
+        if prefix_ok {
+            let note = row_to_note(rows, i)
+            let tags_ok = note_has_all_tags(note.tags_json, query.tags.view_of())
+            if tags_ok && recolo.domain.matches_search_norm(note.search_norm, query.text) {
+                out.push(SearchHit { note, deck_full_path })
+            }
+        }
+        i = i + 1
+    }
+    out
+}

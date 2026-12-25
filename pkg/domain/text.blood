@@ -1,0 +1,198 @@
+namespace recolo.domain
+
+priv fn is_search_space(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 12u32 || cp == 0x3000u32
+}
+
+priv fn parse_cloze_open(s: str, at: u64) -> Option<(u32, u64)> {
+    let n = s.len()
+    if at + 6 > n {
+        return .None
+    }
+    if std.text.byte(s, at) != 123 || std.text.byte(s, at + 1) != 123 {
+        return .None
+    }
+    let c = std.text.byte(s, at + 2)
+    if c != 99 && c != 67 {
+        return .None
+    }
+    let i = at + 3
+    let ord: u64 = 0
+    let digits: u64 = 0
+    while i < n && std.text.is_ascii_digit(std.text.byte(s, i)) {
+        if digits < 9 {
+            ord = ord * 10 + (std.text.byte(s, i) - 48).to_u64()
+        }
+        digits = digits + 1
+        i = i + 1
+    }
+    if digits == 0 || ord == 0 || ord > 9999 {
+        return .None
+    }
+    if i + 2 > n || std.text.byte(s, i) != 58 || std.text.byte(s, i + 1) != 58 {
+        return .None
+    }
+    .Some((ord.to_u32(), i + 2))
+}
+
+/// Finds the matching `}}` closing a Cloze starting at `body_start`, respecting nested `{...}`
+/// (such as LaTeX `\frac{1}{\sqrt{2}}`) and splitting optional `::hint` at depth 0.
+/// Returns `(answer_end, hint_start_opt, close_after)`.
+priv fn scan_cloze_body(s: str, body_start: u64) -> Option<(u64, Option<u64>, u64)> {
+    let n = s.len()
+    let i = body_start
+    let brace_depth: u64 = 0
+    let hint_sep: Option<u64> = .None
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == 92 && i + 1 < n {
+            // Skip escaped character (e.g. `\{` or `\}`)
+            i = i + 2
+            continue
+        }
+        if b == 123 {
+            brace_depth = brace_depth + 1
+            i = i + 1
+            continue
+        }
+        if b == 125 {
+            if brace_depth > 0 {
+                brace_depth = brace_depth - 1
+                i = i + 1
+                continue
+            }
+            if i + 1 < n && std.text.byte(s, i + 1) == 125 {
+                match hint_sep {
+                    .Some(sep) => return .Some((sep, .Some(sep + 2), i + 2)),
+                    .None => return .Some((i, .None, i + 2)),
+                }
+            }
+            i = i + 1
+            continue
+        }
+        if brace_depth == 0 && (hint_sep is .None) && b == 58 && i + 1 < n && std.text.byte(s, i + 1) == 58 {
+            hint_sep = .Some(i)
+            i = i + 2
+            continue
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// Strips Cloze `{{cN::answer::hint}}` wrappers while keeping both answer and hint text.
+priv fn strip_cloze_for_search(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        match parse_cloze_open(s, i) {
+            .Some((_, body_start)) => {
+                match scan_cloze_body(s, body_start) {
+                    .Some((ans_end, hint_opt, after_close)) => {
+                        let ans: view str = s[body_start..ans_end]
+                        out.push(ans)
+                        match hint_opt {
+                            .Some(h_start) => {
+                                let hint_end = after_close - 2
+                                if h_start < hint_end {
+                                    out.push(" ")
+                                    let hint: view str = s[h_start..hint_end]
+                                    out.push(hint)
+                                }
+                            }
+                            .None => ()
+                        }
+                        i = after_close
+                        continue
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        let dec = std.text.decode_char(s, i)
+        let ch: view str = s[i..i + dec.len]
+        out.push(ch)
+        i = i + dec.len
+    }
+    out
+}
+
+/// Normalizes text for Recolo Phase 1 search (RFC v2 §3.5):
+/// - UTF-8 NFC normalization
+/// - Strip Cloze delimiters `{{cN::` / `::` / `}}` keeping body and hint text
+/// - Strip Markdown structural markers (`#`, `*`, `` ` ``, `~~`)
+/// - ASCII lowercase folding
+/// - Collapse consecutive whitespace and trim
+/// - Preserve all CJK characters, code identifiers (`_`, etc.), and LaTeX symbols (`\`, `{`, `}`, `$`, etc.)
+pub fn normalize_search(text: str) -> str {
+    let nfc = normalize_nfc(text)
+    let unclozed = strip_cloze_for_search(nfc)
+    let out = std.text.with_capacity(unclozed.len())
+    let n = unclozed.len()
+    let i: u64 = 0
+    let prev_space = true
+    while i < n {
+        let b = std.text.byte(unclozed, i)
+        // Strip Markdown structural delimiters (`#`, `*`, `` ` ``, and `~~`).
+        if b == 35 || b == 42 || b == 96 {
+            if !prev_space {
+                std.text.push_byte(mut out, 32)
+                prev_space = true
+            }
+            i = i + 1
+            continue
+        }
+        if b == 126 && i + 1 < n && std.text.byte(unclozed, i + 1) == 126 {
+            if !prev_space {
+                std.text.push_byte(mut out, 32)
+                prev_space = true
+            }
+            i = i + 2
+            continue
+        }
+        let dec = std.text.decode_char(unclozed, i)
+        let cp = std.text.scalar_at(unclozed, i)
+        if is_search_space(cp) {
+            if !prev_space {
+                std.text.push_byte(mut out, 32)
+                prev_space = true
+            }
+        } else if dec.len == 1 && b < 128 {
+            std.text.push_byte(mut out, std.text.ascii_lower(b))
+            prev_space = false
+        } else {
+            let slice: view str = unclozed[i..i + dec.len]
+            out.push(slice)
+            prev_space = false
+        }
+        i = i + dec.len
+    }
+    // Trim single trailing space if present.
+    if out.len() > 0 && std.text.byte(out, out.len() - 1) == 32 {
+        let trimmed: view str = out[0..out.len() - 1]
+        return trimmed.to_owned()
+    }
+    out
+}
+
+/// Splits a user search query into normalized non-empty AND terms.
+pub fn search_terms(query: str) -> Vec<str> {
+    let norm = normalize_search(query)
+    if norm.is_empty() {
+        return Vec.new()
+    }
+    std.text.split_whitespace(norm)
+}
+
+/// Evaluates multi-term AND substring search against a pre-normalized `search_norm` field.
+pub fn matches_search_norm(search_norm: str, query: str) -> bool {
+    let terms = search_terms(query)
+    for term in terms {
+        if !search_norm.contains(term) {
+            return false
+        }
+    }
+    true
+}

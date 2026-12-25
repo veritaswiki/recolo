@@ -25,18 +25,185 @@ test "gguf strict inspector rejects truncated input" {
     assert !info.is_ok()
 }
 
-test "review input distinguishes first review and query modes" {
-    let input = ReviewInput {
+test "review input rejects negative or non-finite elapsed and mismatched duration policies" {
+    // Reject negative sentinel (-1.0) and NaN/Inf in ElapsedKind constructors.
+    let neg_rejected = try {
+        let _ = ElapsedKind.subsequent_seconds(-1.0)?
+        false
+    } catch {
+        Error.InvalidElapsed => true,
+        e => fail e,
+    }
+    assert neg_rejected
+
+    let nan_rejected = try {
+        let _ = ElapsedKind.subsequent_days(std.f32.NAN)?
+        false
+    } catch {
+        Error.InvalidElapsed => true,
+        e => fail e,
+    }
+    assert nan_rejected
+
+    let inf_rejected = try {
+        let _ = ElapsedKind.subsequent_days(std.f32.INFINITY)?
+        false
+    } catch {
+        Error.InvalidElapsed => true,
+        e => fail e,
+    }
+    assert inf_rejected
+
+    // Raw struct with negative sentinel is also rejected by fsrs7_evaluate.
+    let model = Fsrs7Model.default()
+    let prev = fsrs7_init_state(model, .Good)
+    let bad_sentinel = ReviewInput {
+        card_uid: "c1",
+        note_uid: "n1",
+        deck_uid: "d1",
+        preset_uid: "p1",
+        state_before: .Review,
+        elapsed: ElapsedKind.Subsequent { seconds: -86400.0, days: -1.0 },
+        mode: EvalMode.CommittedReview {
+            rating: .Good,
+            duration: DurationPolicy.ActualMs { ms: 1500 },
+        },
+    }
+    let sentinel_rejected = try {
+        let _ = fsrs7_evaluate(model, .Some(prev), bad_sentinel, 0.9)?
+        false
+    } catch {
+        Error.InvalidElapsed => true,
+        e => fail e,
+    }
+    assert sentinel_rejected
+
+    // CommittedReview must reject EstimatedMs; CounterfactualPreview must reject ActualMs.
+    let wrong_dur = ReviewInput {
+        card_uid: "c1",
+        note_uid: "n1",
+        deck_uid: "d1",
+        preset_uid: "p1",
+        state_before: .New,
+        elapsed: .FirstReview,
+        mode: EvalMode.CommittedReview {
+            rating: .Good,
+            duration: DurationPolicy.EstimatedMs { ms: 1500 },
+        },
+    }
+    let dur_rejected = try {
+        let _ = ReviewInput.validate(wrong_dur)?
+        false
+    } catch {
+        Error.InvalidInput => true,
+        e => fail e,
+    }
+    assert dur_rejected
+
+    // FirstReview with existing state must fail; Subsequent with None state must fail.
+    let first_with_prev = ReviewInput {
+        card_uid: "c1",
+        note_uid: "n1",
+        deck_uid: "d1",
+        preset_uid: "p1",
+        state_before: .Review,
+        elapsed: .FirstReview,
+        mode: EvalMode.CommittedReview {
+            rating: .Good,
+            duration: DurationPolicy.ActualMs { ms: 1500 },
+        },
+    }
+    let mismatch_rejected = try {
+        let _ = fsrs7_evaluate(model, .Some(prev), first_with_prev, 0.9)?
+        false
+    } catch {
+        Error.InvalidInput => true,
+        e => fail e,
+    }
+    assert mismatch_rejected
+
+    // Feature duration caps at 60,000 ms; QueryZero is 0.
+    assert DurationPolicy.feature_ms(.ActualMs { ms: 95_000 }) == 60_000
+    assert DurationPolicy.feature_ms(.ActualMs { ms: 4_200 }) == 4_200
+    assert DurationPolicy.feature_ms(.EstimatedMs { ms: 120_000 }) == 60_000
+    assert DurationPolicy.feature_ms(.QueryZero) == 0
+}
+
+test "fsrs7 matches upstream fsrs-rs doctest first-review values, previews, and instant query" {
+    let model = Fsrs7Model.default()
+    let target = ReviewTarget {
         card_uid: "card-1",
         note_uid: "note-1",
         deck_uid: "deck-1",
         preset_uid: "preset-1",
-        state_before: .New,
-        elapsed: .FirstReview,
+    }
+    let previews = fsrs7_preview_all(
+        model,
+        .None,
+        target,
+        .New,
+        .FirstReview,
+        3000,
+        0.9,
+    )?
+    assert previews.len() == 4
+    // Upstream fsrs-rs/src/inference.rs doctest values at desired_retention = 0.9:
+    // Again: s=0.1104, d=6.1686, sf=0.08832, interval=3.8275626e-5
+    // Hard:  s=2.2395, d=5.261278, sf=1.7916001, interval=0.5974598
+    // Good:  s=3.9221, d=3.5307243, sf=3.13768, interval=4.7777247
+    // Easy:  s=11.7841, d=1.0, sf=9.427279, interval=53.869392
+    assert std.f32.abs(previews[0].next_state.stability - 0.1104) < 1e-6
+    assert std.f32.abs(previews[0].next_state.difficulty - 6.1686) < 1e-5
+    assert std.f32.abs(previews[0].next_state.stability_fast - 0.08832) < 1e-6
+    assert std.f32.abs(previews[0].interval_days - 3.8275626e-5) / 3.8275626e-5 < 1e-4
+
+    assert std.f32.abs(previews[1].next_state.stability - 2.2395) < 1e-5
+    assert std.f32.abs(previews[1].next_state.difficulty - 5.261278) < 1e-5
+    assert std.f32.abs(previews[1].interval_days - 0.5974598) / 0.5974598 < 1e-4
+
+    assert std.f32.abs(previews[2].next_state.stability - 3.9221) < 1e-5
+    assert std.f32.abs(previews[2].next_state.difficulty - 3.5307243) < 1e-5
+    assert std.f32.abs(previews[2].interval_days - 4.7777247) / 4.7777247 < 1e-4
+
+    assert std.f32.abs(previews[3].next_state.stability - 11.7841) < 1e-4
+    assert std.f32.abs(previews[3].next_state.difficulty - 1.0) < 1e-6
+    assert std.f32.abs(previews[3].interval_days - 53.869392) / 53.869392 < 1e-4
+
+    // InstantQuery does not mutate state and returns current retrievability.
+    let good_st = previews[2].next_state
+    let q_input = ReviewInput {
+        card_uid: "card-1",
+        note_uid: "note-1",
+        deck_uid: "deck-1",
+        preset_uid: "preset-1",
+        state_before: .Review,
+        elapsed: ElapsedKind.subsequent_days(4.7777247)?,
         mode: .InstantQuery,
     }
-    assert input.elapsed is .FirstReview
-    assert input.mode is .InstantQuery
-    let sched: ActiveScheduler = .Fsrs7
-    assert sched is .Fsrs7
+    let q_out = fsrs7_evaluate(model, .Some(good_st), q_input, 0.9)?
+    assert !q_out.mutates_state
+    assert q_out.next_state == .Some(good_st)
+    assert std.f32.abs(q_out.retrievability_before - 0.9) < 1e-3
+
+    // Parameter validation rejects invalid lengths and non-finite entries.
+    let short: [f32; 3] = [1.0, 2.0, 3.0]
+    let bad_len = try {
+        let _ = Fsrs7Model.from_slice(short)?
+        false
+    } catch {
+        Error.InvalidParameters => true,
+        e => fail e,
+    }
+    assert bad_len
+
+    let bad_params = FSRS7_DEFAULT_PARAMETERS
+    bad_params[0] = std.f32.NAN
+    let bad_nan = try {
+        let _ = Fsrs7Model.from_slice(bad_params)?
+        false
+    } catch {
+        Error.InvalidParameters => true,
+        e => fail e,
+    }
+    assert bad_nan
 }
