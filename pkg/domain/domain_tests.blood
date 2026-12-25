@@ -1,0 +1,57 @@
+namespace recolo.domain
+
+test "hlc handles forward ticks and clock rollback" {
+    let t0 = HlcTimestamp { ms: 1_700_000_000_000, counter: 3 }
+    let t1 = hlc_advance_local(t0, 1_700_000_000_010)
+    assert t1 == HlcTimestamp { ms: 1_700_000_000_010, counter: 0 }
+
+    let t2 = hlc_advance_local(t1, 1_700_000_000_010)
+    assert t2 == HlcTimestamp { ms: 1_700_000_000_010, counter: 1 }
+
+    // Clock rollback must keep last.ms and increment counter.
+    let t3 = hlc_advance_local(t2, 1_699_999_999_000)
+    assert t3 == HlcTimestamp { ms: 1_700_000_000_010, counter: 2 }
+}
+
+test "event order key breaks ties deterministically" {
+    let a = EventOrderKey {
+        hlc_ms: 100,
+        hlc_counter: 1,
+        device_uid: "dev-a",
+        event_uid: "ev-2",
+    }
+    let b = EventOrderKey {
+        hlc_ms: 100,
+        hlc_counter: 1,
+        device_uid: "dev-b",
+        event_uid: "ev-1",
+    }
+    assert compare_order_key(a, b) is .Less
+    assert compare_order_key(b, a) is .Greater
+
+    let c = EventOrderKey {
+        hlc_ms: 100,
+        hlc_counter: 1,
+        device_uid: "dev-a",
+        event_uid: "ev-1",
+    }
+    assert compare_order_key(c, a) is .Less
+    assert compare_order_key(a, a) is .Equal
+}
+
+test "rating and card state roundtrip" {
+    assert Rating.from_i64(Rating.Again.to_i64()) == .Some(Rating.Again)
+    assert Rating.from_i64(Rating.Easy.to_i64()) == .Some(Rating.Easy)
+    assert Rating.from_i64(0) is .None
+    assert Rating.from_i64(5) is .None
+
+    assert CardState.from_i64(CardState.New.to_i64()) == .Some(CardState.New)
+    assert CardState.from_i64(CardState.Relearning.to_i64()) == .Some(CardState.Relearning)
+    assert CardState.from_i64(4) is .None
+}
+
+test "render_safe_html renders gfm and escapes raw html" {
+    let html = render_safe_html("**Recolo** <script>alert(1)</script>")
+    assert html.contains("<strong>Recolo</strong>")
+    assert !html.contains("<script>")
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "recolo.domain"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "md", source: .Blood }
+    ]
+}

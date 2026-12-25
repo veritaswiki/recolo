@@ -1,0 +1,435 @@
+namespace recolo.storage
+
+pub const SCHEMA_VERSION: i64 = 1
+
+/// Immutable review event row persisted in `review_events` (RFC v2 §3.2).
+@derive(Eq, Show)
+pub struct ReviewEventRecord {
+    pub event_uid: str,
+    pub device_uid: str,
+    pub hlc_ms: i64,
+    pub hlc_counter: i64,
+    pub card_uid: str,
+    pub note_uid: str,
+    pub deck_uid: str,
+    pub preset_uid: str,
+    pub reviewed_at_ms: i64,
+    pub day_offset: i64,
+    pub duration_ms: i64,
+    pub rating: i64,
+    pub state_before: i64,
+    pub is_first_review: bool,
+    pub elapsed_seconds: Option<f64>,
+    pub elapsed_days: Option<f64>,
+    pub scheduler_kind: str,
+    pub model_sha256: Option<str>,
+    pub feature_schema_ver: i64 = 1,
+}
+
+/// Immutable append-only retraction row persisted in `event_retractions` (RFC v2 §3.2).
+@derive(Eq, Show)
+pub struct EventRetractionRecord {
+    pub retraction_uid: str,
+    pub target_event_uid: str,
+    pub device_uid: str,
+    pub hlc_ms: i64,
+    pub hlc_counter: i64,
+    pub reason: str,
+    pub created_at_ms: i64,
+}
+
+/// Generates a per-connection `SipKey` from `std.sys.Random` for HashDoS-hardened `bsqlite` opens.
+pub fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(16)?
+    let raw: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 && i < bytes.len() {
+        raw[i] = bytes[i]
+        i = i + 1
+    }
+    std.crypto.SipKey.from_bytes(raw)
+}
+
+/// Applies the RFC v2 §3.1 connection startup PRAGMAs outside any transaction.
+pub fn apply_startup_pragmas(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA journal_mode=WAL;")?
+    let _ = db.exec("PRAGMA foreign_keys=ON;")?
+    let _ = db.exec("PRAGMA synchronous=FULL;")?
+    let _ = db.exec("PRAGMA busy_timeout=5000;")?
+}
+
+/// Initializes the full RFC v2 §3.2 STRICT UTF-8 SQLite schema (idempotent via IF NOT EXISTS).
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(r#"
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS presets (
+    id                 INTEGER PRIMARY KEY,
+    uid                TEXT NOT NULL UNIQUE,
+    name               TEXT NOT NULL,
+    desired_retention  REAL NOT NULL DEFAULT 0.90 CHECK (desired_retention > 0.5 AND desired_retention < 0.99),
+    fsrs7_params_json  TEXT NOT NULL,
+    rwkv_instant_on    INTEGER NOT NULL DEFAULT 1 CHECK (rwkv_instant_on IN (0, 1)),
+    instant_pool_size  INTEGER NOT NULL DEFAULT 48 CHECK (instant_pool_size BETWEEN 8 AND 128),
+    max_interval_days  INTEGER NOT NULL DEFAULT 36500,
+    updated_at_ms      INTEGER NOT NULL,
+    deleted_at_ms      INTEGER
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS decks (
+    id                 INTEGER PRIMARY KEY,
+    uid                TEXT NOT NULL UNIQUE,
+    parent_uid         TEXT,
+    full_path          TEXT NOT NULL UNIQUE,
+    name               TEXT NOT NULL,
+    depth              INTEGER NOT NULL DEFAULT 0,
+    preset_uid         TEXT NOT NULL REFERENCES presets(uid),
+    daily_new_limit    INTEGER NOT NULL DEFAULT 20,
+    daily_review_limit INTEGER NOT NULL DEFAULT 200,
+    updated_at_ms      INTEGER NOT NULL,
+    deleted_at_ms      INTEGER
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS notes (
+    id              INTEGER PRIMARY KEY,
+    uid             TEXT NOT NULL UNIQUE,
+    deck_uid        TEXT NOT NULL REFERENCES decks(uid),
+    note_kind       TEXT NOT NULL CHECK (note_kind IN ('basic', 'cloze')),
+    front_md        TEXT NOT NULL,
+    back_md         TEXT NOT NULL,
+    extra_md        TEXT NOT NULL DEFAULT '',
+    tags_json       TEXT NOT NULL DEFAULT '[]',
+    media_refs_json TEXT NOT NULL DEFAULT '[]',
+    search_norm     TEXT NOT NULL DEFAULT '',
+    created_at_ms   INTEGER NOT NULL,
+    updated_at_ms   INTEGER NOT NULL,
+    deleted_at_ms   INTEGER
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_notes_deck
+    ON notes(deck_uid) WHERE deleted_at_ms IS NULL;
+
+CREATE TABLE IF NOT EXISTS review_events (
+    seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_uid           TEXT NOT NULL UNIQUE,
+    device_uid          TEXT NOT NULL,
+    hlc_ms              INTEGER NOT NULL,
+    hlc_counter         INTEGER NOT NULL,
+    card_uid            TEXT NOT NULL,
+    note_uid            TEXT NOT NULL,
+    deck_uid            TEXT NOT NULL,
+    preset_uid          TEXT NOT NULL,
+    reviewed_at_ms      INTEGER NOT NULL,
+    day_offset          INTEGER NOT NULL,
+    duration_ms         INTEGER NOT NULL CHECK (duration_ms >= 0),
+    rating              INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 4),
+    state_before        INTEGER NOT NULL CHECK (state_before BETWEEN 0 AND 3),
+    is_first_review     INTEGER NOT NULL CHECK (is_first_review IN (0, 1)),
+    elapsed_seconds     REAL CHECK (elapsed_seconds IS NULL OR elapsed_seconds >= 0.0),
+    elapsed_days        REAL CHECK (elapsed_days IS NULL OR elapsed_days >= 0.0),
+    scheduler_kind      TEXT NOT NULL CHECK (scheduler_kind IN ('fsrs7', 'rwkv_curve', 'rwkv_hybrid')),
+    model_sha256        TEXT,
+    feature_schema_ver  INTEGER NOT NULL DEFAULT 1
+) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_review_events_total_order
+    ON review_events(hlc_ms, hlc_counter, device_uid, event_uid);
+CREATE INDEX IF NOT EXISTS idx_review_events_card
+    ON review_events(card_uid, hlc_ms, hlc_counter);
+
+CREATE TABLE IF NOT EXISTS event_retractions (
+    seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    retraction_uid      TEXT NOT NULL UNIQUE,
+    target_event_uid    TEXT NOT NULL REFERENCES review_events(event_uid),
+    device_uid          TEXT NOT NULL,
+    hlc_ms              INTEGER NOT NULL,
+    hlc_counter         INTEGER NOT NULL,
+    reason              TEXT NOT NULL CHECK (reason IN ('undo', 'user_delete')),
+    created_at_ms       INTEGER NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_retractions_target
+    ON event_retractions(target_event_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_retractions_total_order
+    ON event_retractions(hlc_ms, hlc_counter, device_uid, retraction_uid);
+
+CREATE TABLE IF NOT EXISTS cards (
+    id                    INTEGER PRIMARY KEY,
+    uid                   TEXT NOT NULL UNIQUE,
+    note_uid              TEXT NOT NULL REFERENCES notes(uid),
+    deck_uid              TEXT NOT NULL REFERENCES decks(uid),
+    ordinal               INTEGER NOT NULL DEFAULT 0,
+    state                 INTEGER NOT NULL DEFAULT 0 CHECK (state BETWEEN 0 AND 3),
+    due_at_ms             INTEGER NOT NULL DEFAULT 0,
+    due_day               INTEGER NOT NULL DEFAULT 0,
+    first_review_day      INTEGER,
+    last_review_ms        INTEGER,
+    last_review_day       INTEGER,
+    cum_elapsed_days      REAL NOT NULL DEFAULT 0.0,
+    cum_elapsed_seconds   REAL NOT NULL DEFAULT 0.0,
+    last_global_new_seen  INTEGER NOT NULL DEFAULT 0,
+    last_global_rev_seen  INTEGER NOT NULL DEFAULT 0,
+    review_count          INTEGER NOT NULL DEFAULT 0,
+    lapses                INTEGER NOT NULL DEFAULT 0,
+    suspended             INTEGER NOT NULL DEFAULT 0 CHECK (suspended IN (0, 1)),
+    buried_until_day      INTEGER NOT NULL DEFAULT -1,
+    fsrs_s                REAL,
+    fsrs_s_fast           REAL,
+    fsrs_d                REAL,
+    fsrs_due_at_ms        INTEGER NOT NULL DEFAULT 0,
+    rwkv_due_at_ms        INTEGER,
+    updated_at_ms         INTEGER NOT NULL,
+    deleted_at_ms         INTEGER,
+    UNIQUE(note_uid, ordinal)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_cards_queue
+    ON cards(deck_uid, suspended, state, due_at_ms) WHERE deleted_at_ms IS NULL;
+CREATE INDEX IF NOT EXISTS idx_cards_note
+    ON cards(note_uid) WHERE deleted_at_ms IS NULL;
+
+CREATE TABLE IF NOT EXISTS card_rwkv_curve (
+    card_uid            TEXT PRIMARY KEY REFERENCES cards(uid),
+    model_sha256        TEXT NOT NULL,
+    feature_schema_hash TEXT NOT NULL,
+    state_revision      INTEGER NOT NULL,
+    curve_blob          BLOB NOT NULL CHECK (length(curve_blob) = 1024),
+    updated_at_ms       INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS daily_counters (
+    day_offset            INTEGER PRIMARY KEY,
+    new_cards_today       INTEGER NOT NULL DEFAULT 0,
+    reviews_today         INTEGER NOT NULL DEFAULT 0,
+    cum_new_cards_global  INTEGER NOT NULL DEFAULT 0,
+    cum_reviews_global    INTEGER NOT NULL DEFAULT 0
+) STRICT;
+"#)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text("schema_version"),
+        bsqlite.OwnedVal.text("1"),
+    ]
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
+        params.view_of(),
+    )?
+}
+
+/// Opens a Recolo vault database with per-connection SipKey, explicit wall clock, WAL PRAGMAs, and schema.
+pub fn open_vault_db(path: str) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno }
+{
+    let key = random_sip_key()?
+    let db = bsqlite.Database.open_rw_with_key(path, key)?
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.set_zone_offset_s(0)
+    try {
+        apply_startup_pragmas(mut db)?
+        init_schema(mut db)?
+    } catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+    db
+}
+
+/// Closes a Recolo vault database cleanly.
+pub fn close_vault_db(move db: bsqlite.Database) needs { std.sys.Fs } {
+    bsqlite.Database.close(move db)
+}
+
+priv fn opt_f64_param(v: Option<f64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(x) => bsqlite.OwnedVal.Real(x),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn opt_str_param(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(s) => bsqlite.OwnedVal.text(s),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+/// Appends an immutable review event row carrying all 4 stable entity UIDs and HLC fields.
+pub fn append_review_event(mut db: bsqlite.Database, ev: ReviewEventRecord)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(ev.event_uid),
+        bsqlite.OwnedVal.text(ev.device_uid),
+        bsqlite.OwnedVal.Int(ev.hlc_ms),
+        bsqlite.OwnedVal.Int(ev.hlc_counter),
+        bsqlite.OwnedVal.text(ev.card_uid),
+        bsqlite.OwnedVal.text(ev.note_uid),
+        bsqlite.OwnedVal.text(ev.deck_uid),
+        bsqlite.OwnedVal.text(ev.preset_uid),
+        bsqlite.OwnedVal.Int(ev.reviewed_at_ms),
+        bsqlite.OwnedVal.Int(ev.day_offset),
+        bsqlite.OwnedVal.Int(ev.duration_ms),
+        bsqlite.OwnedVal.Int(ev.rating),
+        bsqlite.OwnedVal.Int(ev.state_before),
+        bsqlite.OwnedVal.bool(ev.is_first_review),
+        opt_f64_param(ev.elapsed_seconds),
+        opt_f64_param(ev.elapsed_days),
+        bsqlite.OwnedVal.text(ev.scheduler_kind),
+        opt_str_param(ev.model_sha256),
+        bsqlite.OwnedVal.Int(ev.feature_schema_ver),
+    ]
+    let _ = db.exec_params(
+        r#"INSERT INTO review_events (
+            event_uid, device_uid, hlc_ms, hlc_counter,
+            card_uid, note_uid, deck_uid, preset_uid,
+            reviewed_at_ms, day_offset, duration_ms, rating, state_before,
+            is_first_review, elapsed_seconds, elapsed_days,
+            scheduler_kind, model_sha256, feature_schema_ver
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+        params.view_of(),
+    )?
+}
+
+/// Appends an immutable retraction row targeting an existing `review_events.event_uid`.
+pub fn append_retraction(mut db: bsqlite.Database, ret: EventRetractionRecord)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(ret.retraction_uid),
+        bsqlite.OwnedVal.text(ret.target_event_uid),
+        bsqlite.OwnedVal.text(ret.device_uid),
+        bsqlite.OwnedVal.Int(ret.hlc_ms),
+        bsqlite.OwnedVal.Int(ret.hlc_counter),
+        bsqlite.OwnedVal.text(ret.reason),
+        bsqlite.OwnedVal.Int(ret.created_at_ms),
+    ]
+    let _ = db.exec_params(
+        r#"INSERT INTO event_retractions (
+            retraction_uid, target_event_uid, device_uid,
+            hlc_ms, hlc_counter, reason, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+        params.view_of(),
+    )?
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn cell_opt_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn cell_opt_f64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<f64> {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+}
+
+/// Reads back a single review event by its immutable `event_uid`.
+pub fn read_review_event_by_uid(mut db: bsqlite.Database, event_uid: str) -> Option<ReviewEventRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(event_uid)]
+    let rows = db.query_params(
+        r#"SELECT
+            event_uid, device_uid, hlc_ms, hlc_counter,
+            card_uid, note_uid, deck_uid, preset_uid,
+            reviewed_at_ms, day_offset, duration_ms, rating, state_before,
+            is_first_review, elapsed_seconds, elapsed_days,
+            scheduler_kind, model_sha256, feature_schema_ver
+        FROM review_events WHERE event_uid = ?"#,
+        params.view_of(),
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(ReviewEventRecord {
+        event_uid: cell_str(rows, 0, 0),
+        device_uid: cell_str(rows, 0, 1),
+        hlc_ms: cell_i64(rows, 0, 2),
+        hlc_counter: cell_i64(rows, 0, 3),
+        card_uid: cell_str(rows, 0, 4),
+        note_uid: cell_str(rows, 0, 5),
+        deck_uid: cell_str(rows, 0, 6),
+        preset_uid: cell_str(rows, 0, 7),
+        reviewed_at_ms: cell_i64(rows, 0, 8),
+        day_offset: cell_i64(rows, 0, 9),
+        duration_ms: cell_i64(rows, 0, 10),
+        rating: cell_i64(rows, 0, 11),
+        state_before: cell_i64(rows, 0, 12),
+        is_first_review: cell_i64(rows, 0, 13) != 0,
+        elapsed_seconds: cell_opt_f64(rows, 0, 14),
+        elapsed_days: cell_opt_f64(rows, 0, 15),
+        scheduler_kind: cell_str(rows, 0, 16),
+        model_sha256: cell_opt_str(rows, 0, 17),
+        feature_schema_ver: cell_i64(rows, 0, 18),
+    })
+}
+
+/// Reads back a retraction targeting `target_event_uid`.
+pub fn read_retraction_by_target(
+    mut db: bsqlite.Database,
+    target_event_uid: str,
+) -> Option<EventRetractionRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(target_event_uid)]
+    let rows = db.query_params(
+        r#"SELECT
+            retraction_uid, target_event_uid, device_uid,
+            hlc_ms, hlc_counter, reason, created_at_ms
+        FROM event_retractions WHERE target_event_uid = ?"#,
+        params.view_of(),
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(EventRetractionRecord {
+        retraction_uid: cell_str(rows, 0, 0),
+        target_event_uid: cell_str(rows, 0, 1),
+        device_uid: cell_str(rows, 0, 2),
+        hlc_ms: cell_i64(rows, 0, 3),
+        hlc_counter: cell_i64(rows, 0, 4),
+        reason: cell_str(rows, 0, 5),
+        created_at_ms: cell_i64(rows, 0, 6),
+    })
+}
+
+/// Counts effective (non-retracted) review events in the append-only log.
+pub fn count_effective_events(mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = db.query(
+        r#"SELECT COUNT(*) FROM review_events e
+        WHERE NOT EXISTS (
+            SELECT 1 FROM event_retractions r
+            WHERE r.target_event_uid = e.event_uid
+        )"#,
+    )?
+    if rows.is_empty() { 0 } else { cell_i64(rows, 0, 0) }
+}

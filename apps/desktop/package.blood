@@ -1,0 +1,21 @@
+Package {
+    name: "recolo.app"
+    src: "."
+    entry: "recolo.app.main"
+    caps: [.Clock, .Fs, .Stdio, .Random, .Env, .Scheduler]
+    test_caps: [.Clock, .Fs, .Stdio, .Random]
+    deps: [
+        Dep { name: "recolo.domain" }
+        Dep { name: "recolo.sched" }
+        Dep { name: "recolo.storage", caps: [.Clock, .Fs, .Stdio, .Random] }
+        Dep { name: "recolo.ui" }
+        Dep { name: "recolo.platform.mac", caps: [.Fs, .Clock], allow_ffi: true }
+        Dep {
+            name: "ui"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

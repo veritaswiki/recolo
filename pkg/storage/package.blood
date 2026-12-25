@@ -1,0 +1,14 @@
+Package {
+    name: "recolo.storage"
+    src: "."
+    caps: [.Clock, .Fs, .Stdio, .Random]
+    test_caps: [.Clock, .Fs, .Stdio, .Random]
+    deps: [
+        Dep { name: "recolo.domain" }
+        Dep { name: "recolo.sched" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

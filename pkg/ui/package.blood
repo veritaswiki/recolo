@@ -1,0 +1,16 @@
+Package {
+    name: "recolo.ui"
+    src: "."
+    caps: []
+    test_caps: [.Clock]
+    deps: [
+        Dep { name: "recolo.domain" }
+        Dep { name: "recolo.sched" }
+        Dep {
+            name: "ui"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        }
+    ]
+}

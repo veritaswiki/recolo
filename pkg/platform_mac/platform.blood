@@ -1,0 +1,160 @@
+namespace recolo.platform.mac
+
+/// Raw POD C ABI bindings for the macOS SurfaceHost (Linux links `stub/platform_stub.c`).
+pub extern service SurfaceSys {
+    fn attach(win_handle: u64, slot_id: u32) -> i32 = "recolo_mac_surface_attach"
+    fn sync_placement(
+        slot_id: u32,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        corner_radius: f32,
+        visible: u8,
+        interactive: u8,
+    ) -> i32 = "recolo_mac_surface_sync_placement"
+    fn render_document(doc_rev: u64, html: [u8], dark_mode: u8) -> i32 = "recolo_mac_surface_render_document"
+    fn set_modal_blocked(blocked: u8) -> i32 = "recolo_mac_surface_set_modal_blocked"
+    fn dispose() = "recolo_mac_surface_dispose"
+}
+
+/// Raw POD C ABI bindings for the macOS offline AudioPlayer (Linux links `stub/platform_stub.c`).
+pub extern service AudioSys {
+    fn play(path: [u8], rate: f32) -> i32 = "recolo_mac_audio_play"
+    fn stop() = "recolo_mac_audio_stop"
+    fn poll_state() -> i32 = "recolo_mac_audio_poll_state"
+}
+
+priv fn map_status(code: i32) fails { recolo.ui.PlatformError } {
+    match code {
+        0 => (),
+        -1 => fail recolo.ui.PlatformError.Unsupported,
+        -2 => fail recolo.ui.PlatformError.InvalidArgument,
+        -3 => fail recolo.ui.PlatformError.IoFailed,
+        _ => fail recolo.ui.PlatformError.Internal { code },
+    }
+}
+
+priv fn map_desktop_error(err: ui.desktop.Error) -> recolo.ui.PlatformError {
+    match err {
+        ui.desktop.Error.Unsupported { .. } => recolo.ui.PlatformError.Unsupported,
+        ui.desktop.Error.InvalidInput { .. } => recolo.ui.PlatformError.InvalidArgument,
+        ui.desktop.Error.InvalidUrl { .. } => recolo.ui.PlatformError.InvalidArgument,
+        _ => recolo.ui.PlatformError.Internal { code: -4 },
+    }
+}
+
+/// Live `recolo.ui.SurfaceHost` provider backed by `SurfaceSys`.
+pub layer SurfaceHostLive: recolo.ui.SurfaceHost needs { SurfaceSys } {
+    fn attach(win_handle: u64, slot_id: u32) fails { recolo.ui.PlatformError } {
+        map_status(SurfaceSys.attach(win_handle, slot_id))?
+    }
+
+    fn sync_placement(
+        slot_id: u32,
+        rect: recolo.ui.SurfaceRect,
+        corner_radius: f32,
+        visible: bool,
+        interactive: bool,
+    ) fails { recolo.ui.PlatformError } {
+        let vis: u8 = if visible { 1 } else { 0 }
+        let inter: u8 = if interactive { 1 } else { 0 }
+        map_status(SurfaceSys.sync_placement(
+            slot_id,
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            corner_radius,
+            vis,
+            inter,
+        ))?
+    }
+
+    fn render_document(
+        doc_rev: u64,
+        html: str,
+        theme_mode: recolo.ui.ThemeMode,
+    ) fails { recolo.ui.PlatformError } {
+        let dark: u8 = if theme_mode is .Dark { 1 } else { 0 }
+        map_status(SurfaceSys.render_document(doc_rev, std.bytes.of_str(html), dark))?
+    }
+
+    fn set_modal_blocked(blocked: bool) fails { recolo.ui.PlatformError } {
+        let flag: u8 = if blocked { 1 } else { 0 }
+        map_status(SurfaceSys.set_modal_blocked(flag))?
+    }
+
+    fn dispose() {
+        SurfaceSys.dispose()
+    }
+}
+
+/// Live `recolo.ui.AudioPlayer` provider backed by `AudioSys`.
+pub layer AudioPlayerLive: recolo.ui.AudioPlayer needs { AudioSys } {
+    fn play_vault_media(rel_path: str, rate: f32) fails { recolo.ui.PlatformError } {
+        if rel_path.is_empty() || rel_path.starts_with("/") || rel_path.contains("..") {
+            fail recolo.ui.PlatformError.InvalidArgument
+        }
+        map_status(AudioSys.play(std.bytes.of_str(rel_path), rate))?
+    }
+
+    fn stop() {
+        AudioSys.stop()
+    }
+
+    fn poll_state() -> recolo.ui.AudioState {
+        match AudioSys.poll_state() {
+            1 => recolo.ui.AudioState.Playing,
+            2 => recolo.ui.AudioState.Paused,
+            3 => recolo.ui.AudioState.Failed,
+            _ => recolo.ui.AudioState.Idle,
+        }
+    }
+}
+
+/// Live `recolo.ui.FileDialog` provider wrapping `ui.desktop.Host`.
+pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host } {
+    fn pick_gguf_file(start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
+        let opts = ui.desktop.OpenFileOptions {
+            title: .Some("Import SrsRWKV GGUF Model"),
+            prompt: .Some("Import"),
+            directory: start_dir.clone(),
+            can_choose_files: true,
+            can_choose_directories: false,
+            allows_multiple: false,
+            allowed_extensions: ["gguf"],
+        }
+        let picked = try { ui.desktop.open_files(opts)? } catch {
+            e => fail map_desktop_error(e)
+        }
+        match picked {
+            .Some(paths) => paths.get_cloned(0),
+            .None => .None,
+        }
+    }
+
+    fn pick_export_dir(start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
+        let opts = ui.desktop.OpenFileOptions {
+            title: .Some("Choose Recolo Export Directory"),
+            prompt: .Some("Export"),
+            directory: start_dir.clone(),
+            can_choose_files: false,
+            can_choose_directories: true,
+            allows_multiple: false,
+            allowed_extensions: [],
+        }
+        let picked = try { ui.desktop.open_files(opts)? } catch {
+            e => fail map_desktop_error(e)
+        }
+        match picked {
+            .Some(paths) => paths.get_cloned(0),
+            .None => .None,
+        }
+    }
+}
+
+/// Confirms native CBLAS provider binding stays wired for Wave 3A macOS Accelerate benchmarks.
+pub fn cblas_dot_f32(x: [f32], y: [f32]) -> f32 needs { blas.Blas } fails { blas.Error } {
+    recolo.sched.dot_f32(x, y)?
+}

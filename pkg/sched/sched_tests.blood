@@ -1,0 +1,42 @@
+namespace recolo.sched
+
+test "blas.Blas contract executes via pure blas.Ref" {
+    provide { blas.Ref } {
+        let x: [f32; 3] = [1.0, 2.0, 3.0]
+        let y: [f32; 3] = [4.0, 5.0, 6.0]
+        let d = dot_f32(x, y)?
+        assert d == 32.0
+
+        // 2x3 matrix * 3-vector = 2-vector:
+        // [1 2 3] * [2, -1, 4] = 2 - 2 + 12 = 12
+        // [0 5 1] * [2, -1, 4] = 0 - 5 + 4  = -1
+        let a: [f32; 6] = [1.0, 2.0, 3.0, 0.0, 5.0, 1.0]
+        let v: [f32; 3] = [2.0, -1.0, 4.0]
+        let out: [f32; 2] = [0.0, 0.0]
+        matvec_f32(2, 3, a, v, mut out)?
+        assert out[0] == 12.0
+        assert out[1] == -1.0
+    }
+}
+
+test "gguf strict inspector rejects truncated input" {
+    let bad: [u8; 4] = [0, 1, 2, 3]
+    let info = inspect_gguf_header(bad, 4)
+    assert !info.is_ok()
+}
+
+test "review input distinguishes first review and query modes" {
+    let input = ReviewInput {
+        card_uid: "card-1",
+        note_uid: "note-1",
+        deck_uid: "deck-1",
+        preset_uid: "preset-1",
+        state_before: .New,
+        elapsed: .FirstReview,
+        mode: .InstantQuery,
+    }
+    assert input.elapsed is .FirstReview
+    assert input.mode is .InstantQuery
+    let sched: ActiveScheduler = .Fsrs7
+    assert sched is .Fsrs7
+}

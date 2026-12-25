@@ -1,0 +1,134 @@
+namespace recolo.storage
+
+test "wal pragmas, strict schema, immutable review_events with 4 entity uids, and event_retractions smoke" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/vault/recolo.sqlite3")?
+        defer bsqlite.Database.close(move db)
+
+        // Verify startup PRAGMAs took effect outside transactions.
+        let jm = db.query("PRAGMA journal_mode;")?
+        assert cell_str(jm, 0, 0) == "wal"
+
+        let fk = db.query("PRAGMA foreign_keys;")?
+        assert cell_i64(fk, 0, 0) == 1
+
+        let sync = db.query("PRAGMA synchronous;")?
+        assert cell_i64(sync, 0, 0) == 2
+
+        // Verify core RFC v2 §3.2 tables exist.
+        let tables = db.query(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('meta','presets','decks','notes','cards','review_events','event_retractions','card_rwkv_curve','daily_counters')",
+        )?
+        assert cell_i64(tables, 0, 0) == 9
+
+        // Seed preset -> deck -> note -> card entities.
+        let _ = db.exec(r#"
+            INSERT INTO presets(uid, name, fsrs7_params_json, updated_at_ms)
+            VALUES ('preset-01', 'Default', '[]', 1700000000000);
+            INSERT INTO decks(uid, full_path, name, depth, preset_uid, updated_at_ms)
+            VALUES ('deck-01', 'Languages::Japanese', 'Japanese', 1, 'preset-01', 1700000000000);
+            INSERT INTO notes(uid, deck_uid, note_kind, front_md, back_md, search_norm, created_at_ms, updated_at_ms)
+            VALUES ('note-01', 'deck-01', 'basic', '猫', 'cat', '猫 cat', 1700000000000, 1700000000000);
+            INSERT INTO cards(uid, note_uid, deck_uid, ordinal, updated_at_ms)
+            VALUES ('card-01', 'note-01', 'deck-01', 0, 1700000000000);
+        "#)?
+
+        // Append first immutable review event (first review => NULL elapsed fields).
+        let ev1 = ReviewEventRecord {
+            event_uid: "0194a000-0001-7000-8000-000000000001",
+            device_uid: "device-mac-01",
+            hlc_ms: 1_700_000_010_000,
+            hlc_counter: 0,
+            card_uid: "card-01",
+            note_uid: "note-01",
+            deck_uid: "deck-01",
+            preset_uid: "preset-01",
+            reviewed_at_ms: 1_700_000_010_000,
+            day_offset: 1,
+            duration_ms: 3250,
+            rating: recolo.domain.Rating.Good.to_i64(),
+            state_before: recolo.domain.CardState.New.to_i64(),
+            is_first_review: true,
+            elapsed_seconds: .None,
+            elapsed_days: .None,
+            scheduler_kind: "fsrs7",
+            model_sha256: .None,
+            feature_schema_ver: 1,
+        }
+        append_review_event(mut db, ev1)?
+
+        // Append second immutable review event (subsequent review with HLC counter advance).
+        let ev2 = ReviewEventRecord {
+            event_uid: "0194a000-0002-7000-8000-000000000002",
+            device_uid: "device-mac-01",
+            hlc_ms: 1_700_086_410_000,
+            hlc_counter: 1,
+            card_uid: "card-01",
+            note_uid: "note-01",
+            deck_uid: "deck-01",
+            preset_uid: "preset-01",
+            reviewed_at_ms: 1_700_086_410_000,
+            day_offset: 2,
+            duration_ms: 2100,
+            rating: recolo.domain.Rating.Hard.to_i64(),
+            state_before: recolo.domain.CardState.Review.to_i64(),
+            is_first_review: false,
+            elapsed_seconds: .Some(86400.0),
+            elapsed_days: .Some(1.0),
+            scheduler_kind: "fsrs7",
+            model_sha256: .None,
+            feature_schema_ver: 1,
+        }
+        append_review_event(mut db, ev2)?
+
+        // Read back and verify all 4 entity UIDs + HLC + nullable elapsed fields.
+        let ev1_uid = ev1.event_uid.clone()
+        let ev2_uid = ev2.event_uid.clone()
+        let got1 = read_review_event_by_uid(mut db, ev1_uid)?
+        assert got1 == .Some(ev1)
+        let got2 = read_review_event_by_uid(mut db, ev2_uid)?
+        assert got2 == .Some(ev2)
+        assert count_effective_events(mut db)? == 2
+
+        // Append an immutable retraction for ev2 (never UPDATE review_events).
+        let ret = EventRetractionRecord {
+            retraction_uid: "0194a000-0003-7000-8000-000000000003",
+            target_event_uid: ev2_uid.clone(),
+            device_uid: "device-mac-01",
+            hlc_ms: 1_700_086_415_000,
+            hlc_counter: 0,
+            reason: "undo",
+            created_at_ms: 1_700_086_415_000,
+        }
+        append_retraction(mut db, ret)?
+
+        let got_ret = read_retraction_by_target(mut db, ev2_uid)?
+        assert got_ret == .Some(ret)
+        assert count_effective_events(mut db)? == 1
+
+        // Original review_events rows remain immutable (still 2 raw rows).
+        let raw_count = db.query("SELECT COUNT(*) FROM review_events;")?
+        assert cell_i64(raw_count, 0, 0) == 2
+
+        // Foreign keys must reject a retraction referencing an unknown event_uid.
+        let bad_fk = try {
+            append_retraction(
+                mut db,
+                EventRetractionRecord {
+                    retraction_uid: "0194a000-0004-7000-8000-000000000004",
+                    target_event_uid: "nonexistent-event-uid",
+                    device_uid: "device-mac-01",
+                    hlc_ms: 1_700_086_420_000,
+                    hlc_counter: 0,
+                    reason: "undo",
+                    created_at_ms: 1_700_086_420_000,
+                },
+            )?
+            false
+        } catch {
+            bsqlite.Error.Constraint { .. } => true,
+            e => fail e,
+        }
+        assert bad_fk
+    }
+}

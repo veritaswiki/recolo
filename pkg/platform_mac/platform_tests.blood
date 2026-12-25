@@ -1,0 +1,42 @@
+namespace recolo.platform.mac
+
+test "surface and audio C ABI layers roundtrip cleanly" {
+    provide { SurfaceSys, SurfaceHostLive, AudioSys, AudioPlayerLive } {
+        recolo.ui.SurfaceHost.attach(1, 0)?
+        recolo.ui.SurfaceHost.sync_placement(
+            0,
+            recolo.ui.SurfaceRect { x: 16.0, y: 24.0, width: 640.0, height: 420.0 },
+            12.0,
+            true,
+            true,
+        )?
+        recolo.ui.SurfaceHost.render_document(1, "<p>Recolo</p>", .Dark)?
+        recolo.ui.SurfaceHost.set_modal_blocked(true)?
+        recolo.ui.SurfaceHost.set_modal_blocked(false)?
+        recolo.ui.SurfaceHost.dispose()
+
+        assert recolo.ui.AudioPlayer.poll_state() == .Idle
+        recolo.ui.AudioPlayer.play_vault_media("media/sample.mp3", 1.0)?
+        assert recolo.ui.AudioPlayer.poll_state() == .Playing
+        recolo.ui.AudioPlayer.stop()
+        assert recolo.ui.AudioPlayer.poll_state() == .Idle
+
+        let bad_traversal = try {
+            recolo.ui.AudioPlayer.play_vault_media("../escape.mp3", 1.0)?
+            false
+        } catch {
+            recolo.ui.PlatformError.InvalidArgument => true,
+            e => fail e,
+        }
+        assert bad_traversal
+    }
+}
+
+test "file dialog layer delegates through ui.desktop.Host.Memory" {
+    provide { ui.desktop.Host.Memory, FileDialogLive } {
+        let picked = recolo.ui.FileDialog.pick_gguf_file(.None)?
+        assert picked is .None
+        let dir = recolo.ui.FileDialog.pick_export_dir(.None)?
+        assert dir is .None
+    }
+}

@@ -1,0 +1,123 @@
+namespace recolo.domain
+
+/// Stable entity UIDs used as cross-device sync and deterministic replay keys.
+@derive(Eq, Show)
+pub struct VaultUid { pub raw: str }
+
+@derive(Eq, Show)
+pub struct DeviceUid { pub raw: str }
+
+@derive(Eq, Show)
+pub struct PresetUid { pub raw: str }
+
+@derive(Eq, Show)
+pub struct DeckUid { pub raw: str }
+
+@derive(Eq, Show)
+pub struct NoteUid { pub raw: str }
+
+@derive(Eq, Show)
+pub struct CardUid { pub raw: str }
+
+@derive(Eq, Show)
+pub struct EventUid { pub raw: str }
+
+@derive(Eq, Show)
+pub struct RetractionUid { pub raw: str }
+
+/// Hybrid Logical Clock timestamp (physical milliseconds + monotonic logical counter).
+@derive(Copy, Eq, Show)
+pub struct HlcTimestamp {
+    pub ms: i64,
+    pub counter: i64,
+}
+
+/// Deterministic 4-tuple global total-order key: (hlc_ms, hlc_counter, device_uid, event_uid).
+@derive(Eq, Show)
+pub struct EventOrderKey {
+    pub hlc_ms: i64,
+    pub hlc_counter: i64,
+    pub device_uid: str,
+    pub event_uid: str,
+}
+
+/// Review rating aligned with SQLite CHECK (rating BETWEEN 1 AND 4).
+@derive(Copy, Eq, Show)
+pub enum Rating {
+    Again,
+    Hard,
+    Good,
+    Easy,
+}
+
+/// Card lifecycle state aligned with SQLite CHECK (state BETWEEN 0 AND 3).
+@derive(Copy, Eq, Show)
+pub enum CardState {
+    New,
+    Learning,
+    Review,
+    Relearning,
+}
+
+pub fn Rating.to_i64(r: Rating) -> i64 {
+    match r {
+        Rating.Again => 1,
+        Rating.Hard => 2,
+        Rating.Good => 3,
+        Rating.Easy => 4,
+    }
+}
+
+pub fn Rating.from_i64(v: i64) -> Option<Rating> {
+    match v {
+        1 => .Some(Rating.Again),
+        2 => .Some(Rating.Hard),
+        3 => .Some(Rating.Good),
+        4 => .Some(Rating.Easy),
+        _ => .None,
+    }
+}
+
+pub fn CardState.to_i64(s: CardState) -> i64 {
+    match s {
+        CardState.New => 0,
+        CardState.Learning => 1,
+        CardState.Review => 2,
+        CardState.Relearning => 3,
+    }
+}
+
+pub fn CardState.from_i64(v: i64) -> Option<CardState> {
+    match v {
+        0 => .Some(CardState.New),
+        1 => .Some(CardState.Learning),
+        2 => .Some(CardState.Review),
+        3 => .Some(CardState.Relearning),
+        _ => .None,
+    }
+}
+
+/// Advances the local HLC while tolerating system clock rollback or same-millisecond bursts.
+pub fn hlc_advance_local(last: HlcTimestamp, now_ms: i64) -> HlcTimestamp {
+    if now_ms > last.ms {
+        HlcTimestamp { ms: now_ms, counter: 0 }
+    } else {
+        HlcTimestamp { ms: last.ms, counter: last.counter + 1 }
+    }
+}
+
+/// Compares two event order keys using the RFC v2 §3.3 deterministic total order.
+pub fn compare_order_key(a: EventOrderKey, b: EventOrderKey) -> std.Ordering {
+    if a.hlc_ms < b.hlc_ms { return .Less }
+    if a.hlc_ms > b.hlc_ms { return .Greater }
+    if a.hlc_counter < b.hlc_counter { return .Less }
+    if a.hlc_counter > b.hlc_counter { return .Greater }
+    let dev_ord = a.device_uid.cmp(b.device_uid)
+    if !(dev_ord is .Equal) { return dev_ord }
+    a.event_uid.cmp(b.event_uid)
+}
+
+/// Renders Markdown using GFM defaults (raw HTML escaped by pkg/md).
+pub fn render_safe_html(markdown: str) -> str {
+    md.to_html_with(markdown, md.Options.gfm())
+}

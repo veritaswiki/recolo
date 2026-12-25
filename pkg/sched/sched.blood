@@ -1,0 +1,79 @@
+namespace recolo.sched
+
+/// Elapsed time since last review. FirstReview avoids leaking negative sentinels into FSRS-7.
+@derive(Copy, Eq, Show)
+pub enum ElapsedKind {
+    FirstReview,
+    Subsequent { seconds: f32, days: f32 },
+}
+
+/// Duration source separation between committed reviews, counterfactual previews, and Instant queries.
+@derive(Copy, Eq, Show)
+pub enum DurationPolicy {
+    ActualMs { ms: u32 },
+    EstimatedMs { ms: u32 },
+    QueryZero,
+}
+
+/// Strongly-typed evaluation mode separating CommittedReview, CounterfactualPreview, and InstantQuery.
+@derive(Copy, Eq, Show)
+pub enum EvalMode {
+    CommittedReview { rating: recolo.domain.Rating, duration: DurationPolicy },
+    CounterfactualPreview { rating: recolo.domain.Rating, duration: DurationPolicy },
+    InstantQuery,
+}
+
+/// Unified scheduler evaluation input carrying all 4 stable entity UIDs.
+pub struct ReviewInput {
+    pub card_uid: str,
+    pub note_uid: str,
+    pub deck_uid: str,
+    pub preset_uid: str,
+    pub state_before: recolo.domain.CardState,
+    pub elapsed: ElapsedKind,
+    pub mode: EvalMode,
+}
+
+/// Content-addressed RWKV model identity isolating hidden state across weights, schemas, and formats.
+@derive(Eq)
+pub struct ModelIdentity {
+    pub model_sha256: [u8; 32],
+    pub feature_schema_sha256: [u8; 32],
+    pub state_format_version: u16,
+}
+
+/// Structured active scheduler selection state machine.
+@derive(Eq)
+pub enum ActiveScheduler {
+    Fsrs7,
+    RwkvCurve { id: ModelIdentity },
+    RwkvHybrid { id: ModelIdentity, pool_size: u16 },
+    RwkvRebuildingFallbackFsrs7 { target: ModelIdentity, want_instant: bool, done: u64, total: u64 },
+}
+
+/// Explicit RWKV-Curve interval inversion outcome.
+@derive(Copy, Eq, Show)
+pub enum CurveSolveResult {
+    ExactCrossing { interval_seconds: f32, had_rebound: bool },
+    ClampedMin { interval_seconds: f32 },
+    ClampedMax { interval_seconds: f32 },
+    InvalidNumerical,
+}
+
+/// Dot product routed through the `blas.Blas` service contract (pure `blas.Ref` or native Accelerate).
+pub fn dot_f32(x: [f32], y: [f32]) -> f32 needs { blas.Blas } fails { blas.Error } {
+    if x.len() != y.len() {
+        fail blas.Error.BufferTooSmall { expected: x.len(), actual: y.len() }
+    }
+    blas.Blas.sdot(x.len(), x, 1, y, 1)?
+}
+
+/// Row-major matrix-vector multiply (`y = A * x`) routed through `blas.Blas`.
+pub fn matvec_f32(m: u64, n: u64, a: [f32], x: [f32], mut y: [f32]) needs { blas.Blas } fails { blas.Error } {
+    blas.Blas.sgemv(.NoTrans, m, n, 1.0, a, n, x, 1, 0.0, mut y, 1)?
+}
+
+/// Gate 1 GGUF strict container inspection entrypoint.
+pub fn inspect_gguf_header(buf: [u8], file_size: u64) -> gguf.Info {
+    gguf.inspect_strict(buf, file_size)
+}

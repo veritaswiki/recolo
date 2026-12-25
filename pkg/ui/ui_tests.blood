@@ -1,0 +1,18 @@
+namespace recolo.ui
+
+test "ui state transitions navigate, toggle theme, and gate modal" {
+    let state = AppState {}
+    let cmds = ui.Cmds.new<Msg>()
+    assert state.route == .DeckOverview
+    assert state.theme == .Dark
+    assert !state.modal_open
+
+    on(mut state, .Navigate { route: .ReviewSession }, mut cmds)
+    assert state.route == .ReviewSession
+
+    on(mut state, .ToggleTheme, mut cmds)
+    assert state.theme == .Light
+
+    on(mut state, .SetModalOpen { open: true }, mut cmds)
+    assert state.modal_open
+}

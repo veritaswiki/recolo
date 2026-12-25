@@ -1,0 +1,74 @@
+namespace recolo.app
+
+priv fn headless_bootstrap_check() -> u8
+    needs {
+        std.sys.Stdio,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+    }
+{
+    // Verify pure domain, sched (BLAS), UI state, and platform C ABI linkage at startup.
+    let html = recolo.domain.render_safe_html("Recolo Wave 0")
+    let a: [f32; 2] = [2.0, 3.0]
+    let b: [f32; 2] = [4.0, 5.0]
+    let dot_ok = try {
+        let d = recolo.sched.dot_f32(a, b)?
+        d == 23.0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("recolo.app: BLAS error: $e")
+            false
+        }
+    }
+    if !dot_ok {
+        std.sys.Stdio.eprintln("recolo.app: BLAS bootstrap check failed")
+        return 1
+    }
+
+    let plat_ok = try {
+        recolo.ui.SurfaceHost.attach(1, 0)?
+        recolo.ui.SurfaceHost.render_document(1, html, .Dark)?
+        recolo.ui.SurfaceHost.dispose()
+        recolo.ui.AudioPlayer.stop()
+        recolo.ui.AudioPlayer.poll_state() == .Idle
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("recolo.app: platform error: $e")
+            false
+        }
+    }
+    if !plat_ok {
+        std.sys.Stdio.eprintln("recolo.app: platform C ABI bootstrap check failed")
+        return 1
+    }
+    0
+}
+
+/// Root desktop entry point (RFC v2 §2.1–2.2).
+/// Note: `recolo.app` intentionally omits any empty `ffi: Ffi {}` block and wires all providers at root.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        blas.Ref,
+        recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive,
+        recolo.platform.mac.AudioSys,
+        recolo.platform.mac.AudioPlayerLive,
+    } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--gui" {
+            provide { ui.WindowHost } {
+                return ui.app.run(
+                    "Recolo",
+                    1080.0,
+                    720.0,
+                    recolo.ui.AppState {},
+                    recolo.ui.draw,
+                    recolo.ui.on,
+                )
+            }
+        }
+        headless_bootstrap_check()
+    }
+}

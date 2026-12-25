@@ -1,0 +1,113 @@
+namespace recolo.ui
+
+/// Platform surface placement rectangle in logical points.
+@derive(Copy, Eq, Show)
+pub struct SurfaceRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Active color theme shared between Blood UI and hosted card surface.
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    Light,
+    Dark,
+}
+
+/// Offline audio playback state returned by `AudioPlayer.poll_state`.
+@derive(Copy, Eq, Show)
+pub enum AudioState {
+    Idle,
+    Playing,
+    Paused,
+    Failed,
+}
+
+/// Narrow error surface for cross-platform host services (no native handles or OS types leak out).
+@derive(Copy, Eq, Show)
+pub enum PlatformError {
+    Unsupported,
+    InvalidArgument,
+    IoFailed,
+    Internal { code: i32 },
+}
+
+/// Narrow platform contract #2 (RFC v2 §2.3): native card HTML/KaTeX surface host.
+pub service SurfaceHost {
+    fn attach(win_handle: u64, slot_id: u32) fails { PlatformError }
+    fn sync_placement(
+        slot_id: u32,
+        rect: SurfaceRect,
+        corner_radius: f32,
+        visible: bool,
+        interactive: bool,
+    ) fails { PlatformError }
+    fn render_document(doc_rev: u64, html: str, theme_mode: ThemeMode) fails { PlatformError }
+    fn set_modal_blocked(blocked: bool) fails { PlatformError }
+    fn dispose()
+}
+
+/// Narrow platform contract #3 (RFC v2 §2.3): offline vault audio player.
+pub service AudioPlayer {
+    fn play_vault_media(rel_path: str, rate: f32) fails { PlatformError }
+    fn stop()
+    fn poll_state() -> AudioState
+}
+
+/// Narrow platform contract #4 (RFC v2 §2.3): native file/folder picker for BYO GGUF and exports.
+pub service FileDialog {
+    fn pick_gguf_file(start_dir: Option<str>) -> Option<str> fails { PlatformError }
+    fn pick_export_dir(start_dir: Option<str>) -> Option<str> fails { PlatformError }
+}
+
+/// Top-level Elm routes defined in RFC v2 §5.1.
+@derive(Copy, Eq, Show)
+pub enum AppRoute {
+    DeckOverview,
+    ReviewSession,
+    CardEditor,
+    SettingsAndStats,
+}
+
+/// Minimal pure UI state for Wave 0 workspace assembly.
+@derive(Copy, Eq, Show)
+pub struct AppState {
+    pub route: AppRoute = .DeckOverview,
+    pub theme: ThemeMode = .Dark,
+    pub modal_open: bool = false,
+}
+
+/// Minimal pure UI message enum for Wave 0.
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Navigate { route: AppRoute },
+    ToggleTheme,
+    SetModalOpen { open: bool },
+}
+
+pub fn draw(state: AppState, mut v: ui.View<Msg>) {
+    let label = match state.route {
+        AppRoute.DeckOverview => "Recolo — Decks",
+        AppRoute.ReviewSession => "Recolo — Review",
+        AppRoute.CardEditor => "Recolo — Editor",
+        AppRoute.SettingsAndStats => "Recolo — Settings",
+    }
+    v.col("recolo-root", ui.Box { gap: 8.0 }) { mut v =>
+        v.text("recolo-title", label, ui.StyleId.none())
+    }
+}
+
+pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        Msg.Navigate { route } => state.route = route,
+        Msg.ToggleTheme => {
+            state.theme = match state.theme {
+                ThemeMode.Light => ThemeMode.Dark,
+                ThemeMode.Dark => ThemeMode.Light,
+            }
+        }
+        Msg.SetModalOpen { open } => state.modal_open = open,
+    }
+}
