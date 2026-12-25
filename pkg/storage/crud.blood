@@ -201,9 +201,6 @@ pub fn encode_str_list_json(items: [str]) -> str {
 
 /// Decodes a JSON string array back into `Vec<str>`.
 pub fn decode_str_list_json(raw: str) -> Vec<str> fails { std.json.Bad } {
-    if raw.is_empty() {
-        return Vec.new()
-    }
     std.json.decode<Vec<str>>(raw)?
 }
 
@@ -740,8 +737,12 @@ pub fn create_note(mut db: bsqlite.Database, input: NewNote) -> NoteRecord
         .Some(u) => u.clone(),
         .None => generate_uuid_v7(input.created_at_ms)?,
     }
+    let clean_media_refs: Vec<str> = Vec.with_capacity(input.media_refs.len())
+    for r in input.media_refs {
+        clean_media_refs.push(validate_media_rel_path(r)?)
+    }
     let tags_json = encode_str_list_json(input.tags.view_of())
-    let media_refs_json = encode_str_list_json(input.media_refs.view_of())
+    let media_refs_json = encode_str_list_json(clean_media_refs.view_of())
     let search_norm = compute_note_search_norm(
         input.front_md,
         input.back_md,
@@ -836,8 +837,12 @@ pub fn update_note(mut db: bsqlite.Database, uid: str, upd: UpdateNote) -> NoteR
     if upd.note_kind != "basic" && upd.note_kind != "cloze" {
         fail Error.InvalidArgument { msg: "note_kind must be 'basic' or 'cloze'" }
     }
+    let clean_media_refs: Vec<str> = Vec.with_capacity(upd.media_refs.len())
+    for r in upd.media_refs {
+        clean_media_refs.push(validate_media_rel_path(r)?)
+    }
     let tags_json = encode_str_list_json(upd.tags.view_of())
-    let media_refs_json = encode_str_list_json(upd.media_refs.view_of())
+    let media_refs_json = encode_str_list_json(clean_media_refs.view_of())
     let search_norm = compute_note_search_norm(
         upd.front_md,
         upd.back_md,

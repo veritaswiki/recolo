@@ -1032,7 +1032,9 @@ priv fn restore_html_tag(
                 cloze_tokens,
                 math_tokens,
             )
+            std.text.push_byte(mut out, 34)
             out.push(restored)
+            std.text.push_byte(mut out, 34)
         }
     }
     i

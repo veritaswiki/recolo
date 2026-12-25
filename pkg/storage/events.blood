@@ -172,7 +172,7 @@ priv fn project_card_with_fsrs7(
         fsrs_d: .Some(next_fsrs.difficulty.to_f64()),
         fsrs_due_at_ms,
         rwkv_due_at_ms: card.rwkv_due_at_ms,
-        updated_at_ms: if card.updated_at_ms > ev.reviewed_at_ms { card.updated_at_ms } else { ev.reviewed_at_ms },
+        updated_at_ms: card.updated_at_ms,
         deleted_at_ms: card.deleted_at_ms,
     }
     ProjectedStep {
@@ -205,7 +205,6 @@ priv fn persist_card_projection(mut db: bsqlite.Database, c: CardRecord)
         opt_f64_param(c.fsrs_d),
         bsqlite.OwnedVal.Int(c.fsrs_due_at_ms),
         opt_i64_param(c.rwkv_due_at_ms),
-        bsqlite.OwnedVal.Int(c.updated_at_ms),
         bsqlite.OwnedVal.text(c.uid),
     ]
     let _ = db.exec_params(
@@ -216,7 +215,7 @@ priv fn persist_card_projection(mut db: bsqlite.Database, c: CardRecord)
             last_global_new_seen = ?, last_global_rev_seen = ?,
             review_count = ?, lapses = ?,
             fsrs_s = ?, fsrs_s_fast = ?, fsrs_d = ?,
-            fsrs_due_at_ms = ?, rwkv_due_at_ms = ?, updated_at_ms = ?
+            fsrs_due_at_ms = ?, rwkv_due_at_ms = ?
            WHERE uid = ?"#,
         params.view_of(),
     )?
@@ -574,9 +573,8 @@ pub fn rebuild_projections_in_tx(mut tx: bsqlite.Database, tz_offset_s: i64) -> 
 {
     let meta = read_vault_meta(mut tx)?
 
-    // Reset all cards to pre-review state while preserving base identity/flags.
-    // Only rewind `updated_at_ms` when it came from a review event (so unreviewed cards or
-    // post-review flag edits retain their `updated_at_ms` across rebuild and export/import).
+    // Reset all cards' derived scheduling projection columns while keeping card row metadata
+    // (`updated_at_ms`, flags, soft-delete state) strictly untouched.
     let _ = tx.exec(
         r#"UPDATE cards SET
             state = 0,
@@ -595,17 +593,7 @@ pub fn rebuild_projections_in_tx(mut tx: bsqlite.Database, tz_offset_s: i64) -> 
             fsrs_s_fast = NULL,
             fsrs_d = NULL,
             fsrs_due_at_ms = 0,
-            rwkv_due_at_ms = NULL,
-            updated_at_ms = CASE
-                WHEN EXISTS (
-                    SELECT 1 FROM review_events re
-                    WHERE re.card_uid = cards.uid AND re.reviewed_at_ms = cards.updated_at_ms
-                ) THEN COALESCE(
-                    (SELECT n.created_at_ms FROM notes n WHERE n.uid = cards.note_uid),
-                    updated_at_ms
-                )
-                ELSE updated_at_ms
-            END"#,
+            rwkv_due_at_ms = NULL"#,
     )?
     let _ = tx.exec("DELETE FROM daily_counters")?
 

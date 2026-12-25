@@ -1343,3 +1343,165 @@ test "export disambiguates colliding deck names and rebuild/import preserve unre
         assert curve_rejected
     }
 }
+
+test "cards.updated_at_ms stays decoupled from review projections across retract, remote replay, and export/import" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let t0: i64 = 1_700_000_000_000
+
+        // Counterexample 1: flag edit at t0+2000 -> review ev1 at t0+3000 -> retract ret1.
+        // Replica A (local sequential commit + retract) and Replica B (remote merge + rebuild)
+        // must match field-for-field with updated_at_ms == t0+2000.
+        let db_a = open_vault_db("/vault-uam/a.sqlite3")?
+        defer close_vault_db(move db_a)
+        seed_replay_fixture(mut db_a, t0, "dev-a")?
+        let _ = update_card_flags(mut db_a, "card-r1", "deck-replay", true, 5, t0 + 2_000)?
+        let o1 = commit_review(mut db_a, CommitReviewRequest {
+            card_uid: "card-r1",
+            rating: .Good,
+            duration_ms: 1_200,
+            reviewed_at_ms: t0 + 3_000,
+            event_uid: .Some("ev-uam-1"),
+        })?
+        assert o1.card.last_review_ms == .Some(t0 + 3_000)
+        assert o1.card.updated_at_ms == t0 + 2_000
+        let r1 = retract_review_event(mut db_a, o1.event.event_uid, "undo", t0 + 4_000, 0, .Some("ret-uam-1"))?
+
+        let db_b = open_vault_db("/vault-uam/b.sqlite3")?
+        defer close_vault_db(move db_b)
+        seed_replay_fixture(mut db_b, t0, "dev-b")?
+        let _ = update_card_flags(mut db_b, "card-r1", "deck-replay", true, 5, t0 + 2_000)?
+        assert merge_remote_review_event(mut db_b, o1.event, t0 + 4_500)?
+        assert merge_remote_retraction(mut db_b, r1, t0 + 4_500)?
+        let _ = rebuild_projections(mut db_b, 0)?
+
+        let card_a = match get_card(mut db_a, "card-r1")? {
+            .Some(c) => c,
+            .None => fail Error.NotFound { entity: "card", uid: "card-r1" },
+        }
+        let card_b = match get_card(mut db_b, "card-r1")? {
+            .Some(c) => c,
+            .None => fail Error.NotFound { entity: "card", uid: "card-r1" },
+        }
+        assert card_a == card_b
+        assert card_a.updated_at_ms == t0 + 2_000
+        assert card_a.last_review_ms is .None
+
+        // Counterexample 2: card created later (t0+5000) than its note (t0), reviewed at t0+6000
+        // and retracted -> updated_at_ms stays t0+5000 (must never regress to note.created_at_ms).
+        let c_late = create_card(mut db_a, NewCard {
+            uid: .Some("card-late"),
+            note_uid: "note-r1",
+            deck_uid: "deck-replay",
+            ordinal: 9,
+            updated_at_ms: t0 + 5_000,
+        })?
+        let o_late = commit_review(mut db_a, CommitReviewRequest {
+            card_uid: c_late.uid.clone(),
+            rating: .Hard,
+            duration_ms: 900,
+            reviewed_at_ms: t0 + 6_000,
+            event_uid: .Some("ev-uam-late"),
+        })?
+        assert o_late.card.last_review_ms == .Some(t0 + 6_000)
+        assert o_late.card.updated_at_ms == t0 + 5_000
+        let _ = retract_review_event(mut db_a, o_late.event.event_uid, "undo", t0 + 7_000, 0, .Some("ret-uam-late"))?
+        let late_after = match get_card(mut db_a, c_late.uid)? {
+            .Some(c) => c,
+            .None => fail Error.NotFound { entity: "card", uid: c_late.uid.clone() },
+        }
+        assert late_after.updated_at_ms == t0 + 5_000
+        assert late_after.last_review_ms is .None
+
+        // Counterexample 3: card has retracted event at t0+2000 AND flag update at exact same t0+2000;
+        // export -> import -> rebuild must preserve exact CardRecord equality.
+        let src = open_vault_db("/vault-uam/src.sqlite3")?
+        defer close_vault_db(move src)
+        seed_replay_fixture(mut src, t0, "dev-src")?
+        let o_same = commit_review(mut src, CommitReviewRequest {
+            card_uid: "card-r1",
+            rating: .Good,
+            duration_ms: 1_000,
+            reviewed_at_ms: t0 + 2_000,
+            event_uid: .Some("ev-same-ts"),
+        })?
+        let _ = update_card_flags(mut src, "card-r1", "deck-replay", true, 12, t0 + 2_000)?
+        let _ = retract_review_event(mut src, o_same.event.event_uid, "undo", t0 + 2_500, 0, .Some("ret-same-ts"))?
+
+        let exp_dir = "/vault-uam/export"
+        let _ = export_vault(mut src, exp_dir, .None)?
+        let dst = open_vault_db("/vault-uam/dst.sqlite3")?
+        defer close_vault_db(move dst)
+        let _ = import_vault_into_db(mut dst, exp_dir, 0)?
+        let _ = rebuild_projections(mut dst, 0)?
+        assert list_cards(mut dst, true)? == list_cards(mut src, true)?
+        let dst_card = match get_card(mut dst, "card-r1")? {
+            .Some(c) => c,
+            .None => fail Error.NotFound { entity: "card", uid: "card-r1" },
+        }
+        assert dst_card.updated_at_ms == t0 + 2_000
+    }
+}
+
+test "create_note and update_note validate media_refs and decode_str_list_json rejects empty input" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let empty_rejected = try {
+            let _ = decode_str_list_json("")?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+        }
+        assert empty_rejected
+
+        let t0: i64 = 1_700_000_000_000
+        let db = open_vault_db("/vault-crud-med/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        let _ = ensure_vault_meta(mut db, t0, 0)?
+        let p = create_preset(mut db, NewPreset { uid: .Some("p-cm"), name: "P", updated_at_ms: t0 })?
+        let d = create_deck(mut db, NewDeck { uid: .Some("d-cm"), name: "D", preset_uid: p.uid, updated_at_ms: t0 })?
+
+        let bad_create = try {
+            let _ = create_note(mut db, NewNote {
+                uid: .Some("n-bad"),
+                deck_uid: d.uid.clone(),
+                note_kind: "basic",
+                front_md: "Q",
+                back_md: "A",
+                media_refs: ["../escape.mp3"],
+                created_at_ms: t0,
+            })?
+            false
+        } catch {
+            Error.InvalidPath { .. } => true,
+            e => fail e,
+        }
+        assert bad_create
+
+        let ok_note = create_note(mut db, NewNote {
+            uid: .Some("n-ok"),
+            deck_uid: d.uid.clone(),
+            note_kind: "basic",
+            front_md: "Q",
+            back_md: "A",
+            media_refs: ["audio/ok.mp3"],
+            created_at_ms: t0,
+        })?
+
+        let bad_update = try {
+            let _ = update_note(mut db, ok_note.uid, UpdateNote {
+                deck_uid: d.uid.clone(),
+                note_kind: "basic",
+                front_md: "Q2",
+                back_md: "A2",
+                extra_md: "",
+                tags: Vec.new(),
+                media_refs: ["/abs/bad.png"],
+                updated_at_ms: t0 + 1_000,
+            })?
+            false
+        } catch {
+            Error.InvalidPath { .. } => true,
+            e => fail e,
+        }
+        assert bad_update
+    }
+}
