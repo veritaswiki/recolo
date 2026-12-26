@@ -1,0 +1,475 @@
+namespace recolo.sched
+
+@derive(Copy, Eq, Show)
+pub enum PreviewEngine {
+    RwkvCurve,
+    Fsrs7Fallback,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CurvePreviewRow {
+    pub rating: recolo.domain.Rating,
+    pub interval_seconds: f32,
+    pub is_estimated: bool,
+    pub engine: PreviewEngine,
+}
+
+pub struct CurvePreviewSet {
+    pub rows: Vec<CurvePreviewRow>,
+    pub engine: PreviewEngine,
+}
+
+/// The exact on-disk representation of a curve projection. Keeping this type
+/// in sched lets storage validate bytes before handing them to the evaluator.
+pub struct RwkvCurveBlob {
+    pub out_w: [f32; 128],
+    pub out_ahead_logits: [f32; 128],
+}
+
+/// Decodes the strict 1024-byte little-endian curve projection format.
+/// Rejects wrong lengths, any non-finite float, any negative weight, or a
+/// non-positive / non-finite weight sum so corrupted or all-zero blobs can
+/// never enter storage or scheduling.
+pub fn decode_rwkv_curve_blob(raw: [u8]) -> RwkvCurveBlob fails { RwkvError } {
+    if raw.len() != 1024u64 {
+        fail RwkvError.InvalidWeightBuffer
+    }
+    let out_w: [f32; 128] = [0.0; 128]
+    let out_ahead_logits: [f32; 128] = [0.0; 128]
+    let weight_sum: f32 = 0.0
+    for i in 0u64..128 {
+        let w = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4u64))
+        let a = std.f32.from_bits(std.bytes.load_u32_le(raw, 512u64 + i * 4u64))
+        if !std.f32.is_finite(w) || !std.f32.is_finite(a) || w < 0.0 {
+            fail RwkvError.NonFiniteOutput
+        }
+        weight_sum = weight_sum + w
+        out_w[i] = w
+        out_ahead_logits[i] = a
+    }
+    if !std.f32.is_finite(weight_sum) || weight_sum <= 0.0 {
+        fail RwkvError.NonFiniteOutput
+    }
+    RwkvCurveBlob { out_w, out_ahead_logits }
+}
+
+/// A 512-point conservative inversion of an RWKV retention curve.
+/// The sampled lower envelope is deliberately monotone even when the raw curve rebounds.
+pub struct CurveGrid {
+    pub times: [f32; 512],
+    pub retention: [f32; 512],
+    pub envelope: [f32; 512],
+    pub had_rebound: bool,
+}
+
+/// Builds a strictly monotone 512-point grid covering `[min_s, max_s]` from a caller-supplied
+/// `rwkv_anchor_grid()`. Native anchors strictly inside `(min_s, max_s)` are preserved as knots,
+/// and every interval (including any tail `(p_127, max_s]` such as the default 36,500-day horizon)
+/// is subdivided log-uniformly across the 511 steps.
+priv fn build_curve_grid_times_with_anchors(min_s: f32, max_s: f32, anchors: [f64; 128]) -> [f32; 512] {
+    let times: [f32; 512] = [0.0; 512]
+    if !std.f32.is_finite(min_s) || !std.f32.is_finite(max_s) || min_s <= 0.0 || max_s <= min_s {
+        for i in 0u64..512 {
+            times[i] = min_s
+        }
+        return times
+    }
+    let knots: Vec<f64> = Vec.with_capacity(130)
+    knots.push(min_s.to_f64())
+    for j in 0u64..128 {
+        let a_f32 = anchors[j].to_f32()
+        if a_f32 > min_s && a_f32 < max_s {
+            knots.push(anchors[j])
+        }
+    }
+    knots.push(max_s.to_f64())
+
+    let segments = knots.len() - 1u64
+    let base_steps = 511u64 / segments
+    let extra_steps = 511u64 % segments
+    let idx: u64 = 0
+    for seg in 0u64..segments {
+        let steps = base_steps + (if seg < extra_steps { 1u64 } else { 0u64 })
+        let a = knots[seg]
+        let b = knots[seg + 1u64]
+        let ln_a = std.f64.ln(a)
+        let ln_b = std.f64.ln(b)
+        for s in 0u64..steps {
+            if s == 0u64 {
+                times[idx] = a.to_f32()
+            } else {
+                let frac = s.to_f64() / steps.to_f64()
+                times[idx] = std.f64.exp(ln_a + (ln_b - ln_a) * frac).to_f32()
+            }
+            idx = idx + 1u64
+        }
+    }
+    times[511] = max_s
+    times
+}
+
+priv fn build_curve_grid_times(min_s: f32, max_s: f32) -> [f32; 512] {
+    build_curve_grid_times_with_anchors(min_s, max_s, rwkv_anchor_grid())
+}
+
+priv fn curve_grid_from_times(times: [f32; 512], samples: [f32; 512]) -> CurveGrid {
+    let envelope: [f32; 512] = [0.0; 512]
+    let rebound = false
+    for i in 0u64..512 {
+        if i == 0 {
+            envelope[i] = samples[i]
+        } else {
+            if samples[i] > envelope[i - 1] + 1e-4 {
+                rebound = true
+            }
+            envelope[i] = std.f32.min(envelope[i - 1], samples[i])
+        }
+    }
+    CurveGrid { times, retention: samples, envelope, had_rebound: rebound }
+}
+
+/// Builds the RFC v2 512-point log-uniform grid and conservative lower envelope.
+pub fn curve_grid_from_samples(
+    min_interval_s: f32,
+    max_interval_s: f32,
+    samples: [f32; 512],
+) -> CurveGrid {
+    let times = build_curve_grid_times(min_interval_s, max_interval_s)
+    curve_grid_from_times(times, samples)
+}
+
+priv fn curve_refine_first_crossing(
+    grid: CurveGrid,
+    index: u64,
+    target: f32,
+) -> f32 {
+    let left = grid.times[index - 1]
+    let right = grid.times[index]
+    if right <= left {
+        return left
+    }
+    // If the envelope crossed because of an earlier valley, do not invent a later
+    // raw crossing. Returning the left grid point is the conservative safe choice.
+    if grid.retention[index - 1] <= target {
+        return left
+    }
+    if grid.retention[index] > target {
+        return right
+    }
+    let lo: f32 = left
+    let hi: f32 = right
+    for _ in 0u64..24 {
+        let mid = (lo + hi) * 0.5
+        // Linear interpolation is the same local curve representation used by
+        // the RWKV head; unlike the envelope it never skips a raw down-crossing.
+        let alpha = (mid - left) / (right - left)
+        let r = grid.retention[index - 1] + (grid.retention[index] - grid.retention[index - 1]) * alpha
+        if r <= target {
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    hi
+}
+
+/// Solves a sampled retention curve using the RFC v2 lower-envelope algorithm.
+pub fn curve_solve_samples(
+    min_interval_s: f32,
+    max_interval_s: f32,
+    target_retention: f32,
+    samples: [f32; 512],
+) -> CurveSolveResult {
+    if !std.f32.is_finite(min_interval_s)
+        || !std.f32.is_finite(max_interval_s)
+        || !std.f32.is_finite(target_retention)
+        || min_interval_s <= 0.0
+        || max_interval_s <= min_interval_s
+        || target_retention < 0.0
+        || target_retention > 1.0
+    {
+        return .InvalidNumerical
+    }
+    for i in 0u64..512 {
+        if !std.f32.is_finite(samples[i]) || samples[i] < 0.0 || samples[i] > 1.0 {
+            return .InvalidNumerical
+        }
+    }
+    if target_retention == 0.0 {
+        return .ClampedMax { interval_seconds: max_interval_s }
+    }
+    let grid = curve_grid_from_samples(min_interval_s, max_interval_s, samples)
+    if grid.envelope[0] <= target_retention {
+        return .ClampedMin { interval_seconds: min_interval_s }
+    }
+    let crossing: Option<u64> = .None
+    for i in 1u64..512 {
+        if grid.envelope[i] <= target_retention {
+            crossing = .Some(i)
+            break
+        }
+    }
+    match crossing {
+        .None => .ClampedMax { interval_seconds: max_interval_s },
+        .Some(k) => .ExactCrossing {
+            interval_seconds: curve_refine_first_crossing(grid, k, target_retention),
+            had_rebound: grid.had_rebound,
+        },
+    }
+}
+
+priv fn curve_refine_rwkv_crossing(
+    out_w: [f32; 128],
+    out_ahead_logits: [f32; 128],
+    left: f32,
+    right: f32,
+    target: f32,
+    s_grid: [f64; 128],
+    p_grid: [f64; 128],
+) -> f32 fails { RwkvError } {
+    if right <= left { return left }
+    let left_r = rwkv_eval_curve_with_grids(out_w, out_ahead_logits, left, s_grid, p_grid)?
+    if left_r <= target { return left }
+    let right_r = rwkv_eval_curve_with_grids(out_w, out_ahead_logits, right, s_grid, p_grid)?
+    if right_r > target { return left }
+    let lo = left
+    let hi = right
+    for _ in 0u64..24 {
+        let mid = (lo + hi) * 0.5
+        // Re-evaluate the actual RWKV curve at every midpoint. Interpolating
+        // sampled values would lose narrow valleys between log-grid points.
+        let r = rwkv_eval_curve_with_grids(out_w, out_ahead_logits, mid, s_grid, p_grid)?
+        if r <= target { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+/// Evaluates and inverts the RWKV-Curve output heads. Any non-finite head or
+/// retention result immediately becomes `InvalidNumerical` for safe FSRS fallback.
+pub fn rwkv_solve_curve(
+    out_w: [f32; 128],
+    out_ahead_logits: [f32; 128],
+    target_retention: f32,
+    min_interval_s: f32,
+    max_interval_s: f32,
+) -> CurveSolveResult {
+    if !std.f32.is_finite(target_retention)
+        || !std.f32.is_finite(min_interval_s)
+        || !std.f32.is_finite(max_interval_s)
+        || min_interval_s <= 0.0
+        || max_interval_s <= min_interval_s
+        || target_retention < 0.0
+        || target_retention > 1.0
+    {
+        return .InvalidNumerical
+    }
+    let weight_sum: f32 = 0.0
+    for i in 0u64..128 {
+        if !std.f32.is_finite(out_w[i]) || !std.f32.is_finite(out_ahead_logits[i])
+            || out_w[i] < 0.0
+        {
+            return .InvalidNumerical
+        }
+        weight_sum = weight_sum + out_w[i]
+    }
+    if !std.f32.is_finite(weight_sum) || weight_sum <= 0.0 {
+        return .InvalidNumerical
+    }
+    let s_grid = rwkv_stability_grid()
+    let p_grid = rwkv_anchor_grid()
+    let times = build_curve_grid_times_with_anchors(min_interval_s, max_interval_s, p_grid)
+    let samples: [f32; 512] = [0.0; 512]
+    for i in 0u64..512 {
+        let r = try { rwkv_eval_curve_with_grids(out_w, out_ahead_logits, times[i], s_grid, p_grid)? } catch {
+            RwkvError.InvalidElapsed
+            | RwkvError.NonFiniteOutput
+            | RwkvError.InvalidModuleIndex
+            | RwkvError.InvalidStateLength
+            | RwkvError.NonFiniteState
+            | RwkvError.NonFiniteInput
+            | RwkvError.InvalidWeightBuffer
+            | RwkvError.BlasFailure { .. } => return .InvalidNumerical,
+        }
+        if !std.f32.is_finite(r) || r < 0.0 || r > 1.0 {
+            return .InvalidNumerical
+        }
+        samples[i] = r
+    }
+    if target_retention == 0.0 {
+        return .ClampedMax { interval_seconds: max_interval_s }
+    }
+    let grid = curve_grid_from_times(times, samples)
+    if grid.envelope[0] <= target_retention {
+        return .ClampedMin { interval_seconds: min_interval_s }
+    }
+    let crossing: Option<u64> = .None
+    for i in 1u64..512 {
+        if grid.envelope[i] <= target_retention {
+            crossing = .Some(i)
+            break
+        }
+    }
+    match crossing {
+        .None => .ClampedMax { interval_seconds: max_interval_s },
+        .Some(left_index) => {
+            let left = grid.times[left_index - 1]
+            let right = grid.times[left_index]
+            let refined = try { curve_refine_rwkv_crossing(out_w, out_ahead_logits, left, right, target_retention, s_grid, p_grid)? } catch {
+                RwkvError.InvalidElapsed
+                | RwkvError.NonFiniteOutput
+                | RwkvError.InvalidModuleIndex
+                | RwkvError.InvalidStateLength
+                | RwkvError.NonFiniteState
+                | RwkvError.NonFiniteInput
+                | RwkvError.InvalidWeightBuffer
+                | RwkvError.BlasFailure { .. } => return .InvalidNumerical,
+            }
+            // `refined` is the only returned crossing. Do not take a minimum
+            // with the sampled chord estimate: the chord can lie below a
+            // concave true curve and would make the answer spuriously early.
+            .ExactCrossing { interval_seconds: refined, had_rebound: grid.had_rebound }
+        }
+    }
+}
+
+priv fn fsrs_fallback_preview(
+    fsrs_model: Fsrs7Model,
+    prev_fsrs: Option<Fsrs7State>,
+    target: ReviewTarget,
+    state_before: recolo.domain.CardState,
+    elapsed: ElapsedKind,
+    estimated_ms: u32,
+    desired_retention: f32,
+) -> CurvePreviewSet fails { Error } {
+    let rows = fsrs7_preview_all(
+        fsrs_model,
+        prev_fsrs,
+        target,
+        state_before,
+        elapsed,
+        estimated_ms,
+        desired_retention,
+    )?
+    let out: Vec<CurvePreviewRow> = Vec.with_capacity(4)
+    for row in rows {
+        out.push(CurvePreviewRow {
+            rating: row.rating,
+            interval_seconds: row.interval_days * SECONDS_PER_DAY_F32,
+            is_estimated: true,
+            engine: .Fsrs7Fallback,
+        })
+    }
+    CurvePreviewSet { rows: out, engine: .Fsrs7Fallback }
+}
+
+/// Computes the four Curve previews with `skip=true` and `is_query=0`.
+/// It never mutates the supplied state because every step receives a deep snapshot.
+/// Any invalid RWKV number returns a complete FSRS-7 preview set instead of partial rows.
+pub fn rwkv_counterfactual_preview(
+    model: RwkvModel,
+    backend: RwkvBackend,
+    base_input: ReviewInput,
+    ctx: RwkvFeatureContext,
+    states: RwkvFiveState,
+    target_retention: f32,
+    min_interval_s: f32,
+    max_interval_s: f32,
+    estimated_ms: u32,
+    fsrs_model: Fsrs7Model,
+    prev_fsrs: Option<Fsrs7State>,
+) -> CurvePreviewSet needs { blas.Blas } fails { Error } {
+    let ratings: [recolo.domain.Rating; 4] = [.Again, .Hard, .Good, .Easy]
+    let rows: Vec<CurvePreviewRow> = Vec.with_capacity(4)
+    for rating in ratings {
+        let input = ReviewInput {
+            card_uid: base_input.card_uid.clone(),
+            note_uid: base_input.note_uid.clone(),
+            deck_uid: base_input.deck_uid.clone(),
+            preset_uid: base_input.preset_uid.clone(),
+            state_before: base_input.state_before,
+            elapsed: base_input.elapsed,
+            mode: EvalMode.CounterfactualPreview {
+                rating,
+                duration: DurationPolicy.EstimatedMs { ms: estimated_ms },
+            },
+        }
+        let features = try { build_rwkv_features(input, ctx)? } catch {
+            _ => return fsrs_fallback_preview(fsrs_model, prev_fsrs, ReviewTarget {
+                card_uid: base_input.card_uid.clone(), note_uid: base_input.note_uid.clone(),
+                deck_uid: base_input.deck_uid.clone(), preset_uid: base_input.preset_uid.clone(),
+            }, base_input.state_before, base_input.elapsed, estimated_ms, target_retention)?,
+        }
+        let before = RwkvFiveState.clone_state(states)
+        let out = try { rwkv_step(model, backend, features, mut before, true)? } catch {
+            _ => return fsrs_fallback_preview(fsrs_model, prev_fsrs, ReviewTarget {
+                card_uid: base_input.card_uid.clone(), note_uid: base_input.note_uid.clone(),
+                deck_uid: base_input.deck_uid.clone(), preset_uid: base_input.preset_uid.clone(),
+            }, base_input.state_before, base_input.elapsed, estimated_ms, target_retention)?,
+        }
+        let solved = rwkv_solve_curve(out.out_w, out.out_ahead_logits, target_retention, min_interval_s, max_interval_s)
+        let seconds = match solved {
+            .ExactCrossing { interval_seconds, .. } => interval_seconds,
+            .ClampedMin { interval_seconds } => interval_seconds,
+            .ClampedMax { interval_seconds } => interval_seconds,
+            .InvalidNumerical => return fsrs_fallback_preview(fsrs_model, prev_fsrs, ReviewTarget {
+                card_uid: base_input.card_uid.clone(), note_uid: base_input.note_uid.clone(),
+                deck_uid: base_input.deck_uid.clone(), preset_uid: base_input.preset_uid.clone(),
+            }, base_input.state_before, base_input.elapsed, estimated_ms, target_retention)?,
+        }
+        rows.push(CurvePreviewRow { rating, interval_seconds: seconds, is_estimated: true, engine: .RwkvCurve })
+    }
+    CurvePreviewSet { rows, engine: .RwkvCurve }
+}
+
+/// Scheduler-aware preview dispatch. FSRS and an in-progress rebuild never
+/// require RWKV weights; they expose an estimated FSRS-7 preview immediately.
+/// A ready RWKV scheduler uses the curve path and safely falls back on any
+/// numerical failure.
+pub fn counterfactual_preview(
+    active: ActiveScheduler,
+    model: Option<RwkvModel>,
+    backend: RwkvBackend,
+    base_input: ReviewInput,
+    ctx: RwkvFeatureContext,
+    states: RwkvFiveState,
+    target_retention: f32,
+    min_interval_s: f32,
+    max_interval_s: f32,
+    estimated_ms: u32,
+    fsrs_model: Fsrs7Model,
+    prev_fsrs: Option<Fsrs7State>,
+) -> CurvePreviewSet needs { blas.Blas } fails { Error } {
+    match active {
+        ActiveScheduler.Fsrs7
+        | ActiveScheduler.RwkvRebuildingFallbackFsrs7 { .. } => fsrs_fallback_preview(
+            fsrs_model,
+            prev_fsrs,
+            ReviewTarget {
+                card_uid: base_input.card_uid.clone(),
+                note_uid: base_input.note_uid.clone(),
+                deck_uid: base_input.deck_uid.clone(),
+                preset_uid: base_input.preset_uid.clone(),
+            },
+            base_input.state_before,
+            base_input.elapsed,
+            estimated_ms,
+            target_retention,
+        )?,
+        ActiveScheduler.RwkvCurve { .. } | ActiveScheduler.RwkvHybrid { .. } => match model {
+            .Some(m) => rwkv_counterfactual_preview(
+                m, backend, base_input, ctx, states, target_retention,
+                min_interval_s, max_interval_s, estimated_ms, fsrs_model, prev_fsrs,
+            )?,
+            .None => fsrs_fallback_preview(
+                fsrs_model, prev_fsrs,
+                ReviewTarget {
+                    card_uid: base_input.card_uid.clone(),
+                    note_uid: base_input.note_uid.clone(),
+                    deck_uid: base_input.deck_uid.clone(),
+                    preset_uid: base_input.preset_uid.clone(),
+                },
+                base_input.state_before, base_input.elapsed, estimated_ms, target_retention,
+            )?,
+        },
+    }
+}

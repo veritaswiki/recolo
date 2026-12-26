@@ -1,0 +1,48 @@
+namespace recolo.sched
+
+/// Portable benchmark result. Timing deliberately stays with the caller so the
+/// pure scheduler package keeps `caps: []` and remains deterministic in CI.
+@derive(Copy, Eq, Show)
+pub struct RwkvBenchmarkResult {
+    pub backend: RwkvBackend,
+    pub operations: u64,
+    pub checksum: f32,
+}
+
+/// Runs a synthetic 16-layer RWKV single-step kernel. On macOS, wrap this call
+/// with a monotonic clock and invoke it once for `SimdF32x4` and once for the
+/// `Blas` backend (`blas.cblas.Live`) to produce the Layer C comparison.
+pub fn benchmark_rwkv_single_step(
+    model: RwkvModel,
+    backend: RwkvBackend,
+    features: [f32; 92],
+    initial: RwkvFiveState,
+    iterations: u64,
+) -> RwkvBenchmarkResult needs { blas.Blas } fails { RwkvError } {
+    let state = RwkvFiveState.clone_state(initial)
+    let checksum: f32 = 0.0
+    let i: u64 = 0
+    while i < iterations {
+        let out = rwkv_step(model, backend, features, mut state, false)?
+        checksum = checksum + out.p_imm + out.out_w[0] + out.out_ahead_logits[0]
+        i = i + 1
+    }
+    RwkvBenchmarkResult { backend, operations: iterations, checksum }
+}
+
+/// Runs the 48-card query-pool kernel with `skip=true`. State setup happens
+/// before the pool loop; the loop measures only the query kernel.
+pub fn benchmark_rwkv_pool(
+    model: RwkvModel,
+    backend: RwkvBackend,
+    features: [[f32; 92]; 48],
+    initial: RwkvFiveState,
+) -> RwkvBenchmarkResult needs { blas.Blas } fails { RwkvError } {
+    let checksum: f32 = 0.0
+    let state = RwkvFiveState.clone_state(initial)
+    for i in 0u64..48 {
+        let out = rwkv_step(model, backend, features[i], mut state, true)?
+        checksum = checksum + out.p_imm + out.out_p[0]
+    }
+    RwkvBenchmarkResult { backend, operations: 48, checksum }
+}

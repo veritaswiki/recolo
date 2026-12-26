@@ -1,0 +1,751 @@
+namespace recolo.storage
+
+@derive(Eq, Show, std.Json)
+priv struct ActiveSchedulerFsrsWire {
+    pub kind: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ActiveSchedulerRwkvCurveWire {
+    pub kind: str,
+    pub model_sha256: str,
+    pub feature_schema_sha256: str,
+    pub state_format_version: u16,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ActiveSchedulerRwkvHybridWire {
+    pub kind: str,
+    pub model_sha256: str,
+    pub feature_schema_sha256: str,
+    pub state_format_version: u16,
+    pub pool_size: u16,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ActiveSchedulerRwkvRebuildWire {
+    pub kind: str,
+    pub model_sha256: str,
+    pub feature_schema_sha256: str,
+    pub state_format_version: u16,
+    pub want_instant: bool,
+    pub done: u64,
+    pub total: u64,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ActiveSchedulerEnvelopeWire {
+    pub kind: str,
+    pub model_sha256: Option<str> = .None,
+    pub feature_schema_sha256: Option<str> = .None,
+    pub state_format_version: Option<u16> = .None,
+    pub pool_size: Option<u16> = .None,
+    pub want_instant: Option<bool> = .None,
+    pub done: Option<u64> = .None,
+    pub total: Option<u64> = .None,
+}
+
+priv fn parse_identity_from_envelope(env: ActiveSchedulerEnvelopeWire) -> Option<recolo.sched.ModelIdentity> {
+    let model_hex = match env.model_sha256 {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let schema_hex = match env.feature_schema_sha256 {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let ver = match env.state_format_version {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if ver == 0u16 {
+        return .None
+    }
+    let model_sha256 = match recolo.domain.hex_to_sha256(model_hex) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let feature_schema_sha256 = match recolo.domain.hex_to_sha256(schema_hex) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    .Some(recolo.sched.ModelIdentity {
+        model_sha256,
+        feature_schema_sha256,
+        state_format_version: ver,
+    })
+}
+
+/// Stable `std.json` metadata codec for `ActiveScheduler`. Every RWKV variant
+/// persists its full `ModelIdentity` triplet and state fields so switching or
+/// reloading can never confuse one model's hidden-state directory with another.
+pub fn encode_active_scheduler_json(active: recolo.sched.ActiveScheduler) -> str {
+    match active {
+        recolo.sched.ActiveScheduler.Fsrs7 => std.json.encode<ActiveSchedulerFsrsWire>(
+            ActiveSchedulerFsrsWire { kind: "fsrs7" },
+        ),
+        recolo.sched.ActiveScheduler.RwkvCurve { id } => std.json.encode<ActiveSchedulerRwkvCurveWire>(
+            ActiveSchedulerRwkvCurveWire {
+                kind: "rwkv_curve",
+                model_sha256: recolo.domain.sha256_to_hex(id.model_sha256),
+                feature_schema_sha256: recolo.domain.sha256_to_hex(id.feature_schema_sha256),
+                state_format_version: id.state_format_version,
+            },
+        ),
+        recolo.sched.ActiveScheduler.RwkvHybrid { id, pool_size } => std.json.encode<ActiveSchedulerRwkvHybridWire>(
+            ActiveSchedulerRwkvHybridWire {
+                kind: "rwkv_hybrid",
+                model_sha256: recolo.domain.sha256_to_hex(id.model_sha256),
+                feature_schema_sha256: recolo.domain.sha256_to_hex(id.feature_schema_sha256),
+                state_format_version: id.state_format_version,
+                pool_size,
+            },
+        ),
+        recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { target, want_instant, done, total } => {
+            std.json.encode<ActiveSchedulerRwkvRebuildWire>(
+                ActiveSchedulerRwkvRebuildWire {
+                    kind: "rwkv_rebuilding_fallback_fsrs7",
+                    model_sha256: recolo.domain.sha256_to_hex(target.model_sha256),
+                    feature_schema_sha256: recolo.domain.sha256_to_hex(target.feature_schema_sha256),
+                    state_format_version: target.state_format_version,
+                    want_instant,
+                    done,
+                    total,
+                },
+            )
+        }
+    }
+}
+
+/// Strictly decodes `ActiveScheduler` and its persisted `ModelIdentity` triplet via
+/// `std.json`. Any malformed JSON, unknown variant, missing required field, invalid
+/// hex digest, zero version/pool size, or `done > total` fails closed to `.Fsrs7`.
+pub fn decode_active_scheduler_json(raw: str) -> recolo.sched.ActiveScheduler {
+    let env = try { std.json.decode<ActiveSchedulerEnvelopeWire>(raw)? } catch {
+        std.json.Bad { .. } => return .Fsrs7,
+    }
+    if env.kind == "fsrs7" {
+        return .Fsrs7
+    }
+    if env.kind == "rwkv_curve" {
+        return match parse_identity_from_envelope(env) {
+            .Some(id) => .RwkvCurve { id },
+            .None => .Fsrs7,
+        }
+    }
+    if env.kind == "rwkv_hybrid" {
+        let pool_size = match env.pool_size {
+            .Some(ps) => ps,
+            .None => return .Fsrs7,
+        }
+        if pool_size == 0u16 {
+            return .Fsrs7
+        }
+        return match parse_identity_from_envelope(env) {
+            .Some(id) => .RwkvHybrid { id, pool_size },
+            .None => .Fsrs7,
+        }
+    }
+    if env.kind == "rwkv_rebuilding_fallback_fsrs7" {
+        let want_instant = match env.want_instant {
+            .Some(w) => w,
+            .None => return .Fsrs7,
+        }
+        let done = match env.done {
+            .Some(d) => d,
+            .None => return .Fsrs7,
+        }
+        let total = match env.total {
+            .Some(t) => t,
+            .None => return .Fsrs7,
+        }
+        if done > total {
+            return .Fsrs7
+        }
+        return match parse_identity_from_envelope(env) {
+            .Some(target) => .RwkvRebuildingFallbackFsrs7 { target, want_instant, done, total },
+            .None => .Fsrs7,
+        }
+    }
+    .Fsrs7
+}
+
+priv fn persist_fsrs_due_projection_in_tx(mut tx: bsqlite.Database, tz_offset_s: i64)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let meta = read_vault_meta(mut tx)?
+    let cards = list_cards(mut tx, false)?
+    for card in cards {
+        let day = recolo.domain.day_offset_since_epoch(
+            card.fsrs_due_at_ms, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+        )
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(card.fsrs_due_at_ms),
+            bsqlite.OwnedVal.Int(day),
+            bsqlite.OwnedVal.text(card.uid),
+        ]
+        let _ = tx.exec_params(
+            "UPDATE cards SET due_at_ms = ?, due_day = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+            params.view_of(),
+        )?
+    }
+}
+
+/// Aligns `store` with the longest valid prefix of `events` (or recovers from the
+/// highest matching checkpoint / genesis if diverged or corrupt), returning the
+/// verified `applied_event_count <= events.len()`.
+priv fn align_store_to_effective_prefix(
+    mut store: StateStore,
+    prefixes: [[u8; 32]],
+    total_events: u64,
+) -> u64
+    needs { std.sys.Fs }
+    fails { StateStoreError }
+{
+    let verify_res = try verify_store_directory(store.store_dir, store.identity)
+    if verify_res is .Ok((mf, idx)) {
+        if mf.applied_event_count <= total_events
+            && mf.effective_prefix_sha256 == prefixes[mf.applied_event_count]
+        {
+            if store.manifest.state_revision != mf.state_revision
+                || store.manifest.effective_prefix_sha256 != mf.effective_prefix_sha256
+            {
+                StateLruCache.clear(mut store.lru)
+            }
+            store.manifest = mf
+            store.slot_index = idx
+            return store.manifest.applied_event_count
+        }
+    }
+
+    // Diverged or damaged store: try highest valid checkpoint matching `prefixes[k]`.
+    let valid_cps = StateStore.list_valid_checkpoints(store)?
+    let best_rev: Option<u64> = .None
+    for i in 0u64..valid_cps.len() {
+        let cp = valid_cps[i]
+        if cp.applied_event_count <= total_events
+            && cp.effective_prefix_sha256 == prefixes[cp.applied_event_count]
+        {
+            best_rev = .Some(cp.state_revision)
+        }
+    }
+    match best_rev {
+        .Some(rev) => {
+            let _ = StateStore.restore_checkpoint(mut store, rev)?
+            store.manifest.applied_event_count
+        }
+        .None => {
+            StateStore.reset_to_genesis(mut store)?
+            0u64
+        }
+    }
+}
+
+/// Returns the verified prefix progress `done <= events.len()` for a rebuilding `StateStore`.
+/// If `store` strictly trails `events` along the same prefix, preserves `applied_event_count`;
+/// if `E_eff` diverged or shrank via retraction, returns `0` so persisted `done <= total` always holds.
+priv fn compute_aligned_rebuild_done(
+    store: StateStore,
+    events: [ReviewEventRecord],
+) -> u64 {
+    let applied = store.manifest.applied_event_count
+    if applied < events.len() {
+        let prefixes = compute_effective_prefix_chain(events)
+        if prefixes[applied] == store.manifest.effective_prefix_sha256 {
+            return applied
+        }
+    }
+    0u64
+}
+
+/// Atomically promotes `model.identity` to active `.RwkvCurve` / `.RwkvHybrid` once
+/// `store` matches SQLite `E_eff` byte-for-byte inside a `BEGIN IMMEDIATE` write
+/// transaction, refreshing `card_rwkv_curve`, `cards.rwkv_due_at_ms`, `cards.due_at_ms`,
+/// `cards.due_day`, and `meta.active_scheduler_json` atomically. If `E_eff` advanced
+/// or diverged before the write lock was acquired, aborts promotion and persists
+/// `RwkvRebuildingFallbackFsrs7` with the live `total` instead.
+priv fn promote_ready_rwkv_atomically(
+    mut db: bsqlite.Database,
+    store: StateStore,
+    events: [ReviewEventRecord],
+    model: recolo.sched.RwkvModel,
+    backend: recolo.sched.RwkvBackend,
+    want_instant: bool,
+    tz_offset_s: i64,
+) -> recolo.sched.ActiveScheduler
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error, StateStoreError }
+{
+    let model_sha_hex = recolo.domain.sha256_to_hex(model.identity.model_sha256)
+    let schema_sha_hex = recolo.domain.sha256_to_hex(model.identity.feature_schema_sha256)
+    let max_rev = store.manifest.state_revision.to_i64()
+    let snapshot_prefix = compute_effective_prefix(events)
+
+    let active_cards: Map<str, bool> = Map.new()
+    let active_list: Vec<str> = Vec.new()
+    for i in 0u64..events.len() {
+        let cuid = events[i].card_uid
+        if !active_cards.contains(cuid) {
+            active_cards.insert(cuid.clone(), true)
+            active_list.push(cuid.clone())
+        }
+    }
+
+    // Check which active cards already have valid `card_rwkv_curve` rows for this model.
+    let existing = db.query(
+        "SELECT card_uid, model_sha256, feature_schema_hash, state_revision, curve_blob, updated_at_ms FROM card_rwkv_curve",
+    )?
+    let existing_valid: Map<str, (Vec<u8>, i64)> = Map.new()
+    let stale_uids: Vec<str> = Vec.new()
+    let r: u64 = 0
+    while r < existing.len() {
+        let cuid = cell_str(existing, r, 0)
+        let msha = cell_str(existing, r, 1)
+        let fsha = cell_str(existing, r, 2)
+        let srev = cell_i64(existing, r, 3)
+        let blob_opt = cell_opt_blob(existing, r, 4)
+        let updated_ms = cell_i64(existing, r, 5)
+        if msha == model_sha_hex && fsha == schema_sha_hex && srev <= max_rev && active_cards.contains(cuid) {
+            match blob_opt {
+                .Some(b) => {
+                    let decoded = try recolo.sched.decode_rwkv_curve_blob(b.view_of())
+                    if decoded is .Ok(_) {
+                        existing_valid.insert(cuid, (b, updated_ms))
+                    } else {
+                        stale_uids.push(cuid)
+                    }
+                }
+                .None => stale_uids.push(cuid),
+            }
+        } else {
+            stale_uids.push(cuid)
+        }
+        r = r + 1u64
+    }
+
+    let missing_any = for i in 0u64..active_list.len() {
+        if !existing_valid.contains(active_list[i]) {
+            break true
+        }
+    } else {
+        false
+    }
+    let oracle_opt: Option<InMemoryRwkvReplay> = if missing_any {
+        .Some(replay_rwkv_from_zero_in_memory(events, model, backend)?)
+    } else {
+        .None
+    }
+
+    let active = if want_instant {
+        recolo.sched.ActiveScheduler.RwkvHybrid { id: clone_model_identity(model.identity), pool_size: 48u16 }
+    } else {
+        recolo.sched.ActiveScheduler.RwkvCurve { id: clone_model_identity(model.identity) }
+    }
+    let encoded_active = encode_active_scheduler_json(active)
+
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> recolo.sched.ActiveScheduler {
+        // Re-read live SQLite `E_eff` under the `BEGIN IMMEDIATE` write lock so no concurrent
+        // review or retraction committed after the pre-tx snapshot can slip past promotion.
+        let tx_events = list_effective_events(mut tx)?
+        let tx_eff_count = tx_events.len()
+        let tx_eff_prefix_sha256 = compute_effective_prefix(tx_events.view_of())
+        if store.manifest.applied_event_count != tx_eff_count
+            || store.manifest.effective_prefix_sha256 != tx_eff_prefix_sha256
+            || events.len() != tx_eff_count
+            || snapshot_prefix != tx_eff_prefix_sha256
+        {
+            let safe_done = compute_aligned_rebuild_done(store, tx_events.view_of())
+            let rebuilding = recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 {
+                target: clone_model_identity(model.identity),
+                want_instant,
+                done: safe_done,
+                total: tx_eff_count,
+            }
+            persist_fsrs_due_projection_in_tx(mut tx, tz_offset_s)?
+            set_meta(mut tx, "active_scheduler_json", encode_active_scheduler_json(rebuilding))?
+            rebuilding
+        } else {
+            for i in 0u64..stale_uids.len() {
+                delete_card_rwkv_curve_in_tx(mut tx, stale_uids[i])?
+            }
+
+            let live_cards = list_cards(mut tx, false)?
+            for card in live_cards {
+                if !active_cards.contains(card.uid) {
+                    delete_card_rwkv_curve_in_tx(mut tx, card.uid)?
+                    update_card_rwkv_due_in_db(mut tx, card, .None, true, tz_offset_s)?
+                    continue
+                }
+                let curve_entry: Option<(Vec<u8>, i64)> = match existing_valid.lookup(card.uid) {
+                    .Some(pair) => .Some(pair),
+                    .None => match oracle_opt {
+                        .Some(oracle) => oracle.card_curves.lookup(card.uid),
+                        .None => .None,
+                    },
+                }
+                match curve_entry {
+                    .Some((blob, updated_at_ms)) => match try recolo.sched.decode_rwkv_curve_blob(blob.view_of()) {
+                        .Ok(curve) => {
+                            let anchor: Option<i64> = match card.last_review_ms {
+                                .Some(t) => .Some(t),
+                                .None => .Some(updated_at_ms),
+                            }
+                            match solve_rwkv_curve_due_at_ms(
+                                mut tx,
+                                card,
+                                curve.out_w,
+                                curve.out_ahead_logits,
+                                anchor,
+                            )? {
+                                .Some(rwkv_due) => {
+                                    upsert_card_rwkv_curve_raw(
+                                        mut tx,
+                                        card.uid,
+                                        model_sha_hex,
+                                        schema_sha_hex,
+                                        max_rev,
+                                        blob,
+                                        updated_at_ms,
+                                    )?
+                                    update_card_rwkv_due_in_db(mut tx, card, .Some(rwkv_due), true, tz_offset_s)?
+                                }
+                                .None => {
+                                    delete_card_rwkv_curve_in_tx(mut tx, card.uid)?
+                                    update_card_rwkv_due_in_db(mut tx, card, .None, true, tz_offset_s)?
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            delete_card_rwkv_curve_in_tx(mut tx, card.uid)?
+                            update_card_rwkv_due_in_db(mut tx, card, .None, true, tz_offset_s)?
+                        }
+                    },
+                    .None => {
+                        delete_card_rwkv_curve_in_tx(mut tx, card.uid)?
+                        update_card_rwkv_due_in_db(mut tx, card, .None, true, tz_offset_s)?
+                    }
+                }
+            }
+            set_meta(mut tx, "active_scheduler_json", encoded_active)?
+            active
+        }
+    })?
+}
+
+/// Switches to FSRS-7 immediately with zero replay while retaining `rwkv_state/<id>/`
+/// on disk. Synchronizes `cards.due_at_ms = fsrs_due_at_ms` and `due_day`, and persists
+/// `.Fsrs7` in a single transaction.
+pub fn switch_scheduler_to_fsrs7(mut db: bsqlite.Database, tz_offset_s: i64)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        persist_fsrs_due_projection_in_tx(mut tx, tz_offset_s)?
+        set_meta(mut tx, "active_scheduler_json", encode_active_scheduler_json(.Fsrs7))?
+    })?
+}
+
+/// Initiates or immediately completes a switch to `model.identity`:
+/// - Different `ModelIdentity` instances stay isolated in their own `rwkv_state/<hash_16>/`.
+/// - If `store` is already aligned with all of SQLite `E_eff`, promotes immediately and
+///   refreshes `cards.rwkv_due_at_ms`/`cards.due_at_ms`/`cards.due_day`.
+/// - If `store` lags behind `E_eff` (same model after FSRS reviews or fresh model),
+///   persists `RwkvRebuildingFallbackFsrs7 { target, want_instant, done, total }` while
+///   keeping `cards.due_at_ms = fsrs_due_at_ms` until batched rebuild completes.
+pub fn switch_scheduler_to_rwkv(
+    mut db: bsqlite.Database,
+    mut store: StateStore,
+    model: recolo.sched.RwkvModel,
+    backend: recolo.sched.RwkvBackend,
+    want_instant: bool,
+    tz_offset_s: i64,
+) -> recolo.sched.ActiveScheduler
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error, StateStoreError }
+{
+    if model.identity != store.identity {
+        fail StateStoreError.IdentityMismatch
+    }
+    let events = list_effective_events(mut db)?
+    let prefixes = compute_effective_prefix_chain(events.view_of())
+    let total = events.len()
+    let target_prefix = prefixes[total]
+
+    let done = align_store_to_effective_prefix(mut store, prefixes.view_of(), total)?
+    if done == total && store.manifest.effective_prefix_sha256 == target_prefix {
+        return promote_ready_rwkv_atomically(
+            mut db,
+            store,
+            events.view_of(),
+            model,
+            backend,
+            want_instant,
+            tz_offset_s,
+        )?
+    }
+
+    let active = recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 {
+        target: clone_model_identity(model.identity),
+        want_instant,
+        done,
+        total,
+    }
+    let encoded = encode_active_scheduler_json(active)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        persist_fsrs_due_projection_in_tx(mut tx, tz_offset_s)?
+        set_meta(mut tx, "active_scheduler_json", encoded)?
+    })?
+    active
+}
+
+/// Replays up to `max_events` real events from SQLite `E_eff` into `store` during an
+/// active `RwkvRebuildingFallbackFsrs7` rebuild. Real FSRS-7 reviews committed mid-rebuild
+/// dynamically grow `total`. Never writes stale `rwkv_due_at_ms`/`cards.due_at_ms` during
+/// intermediate batches; promotes atomically ONLY when `store.manifest.effective_prefix_sha256`
+/// matches the full `E_eff` digest and `applied_event_count == E_eff.len()`.
+pub fn step_rwkv_rebuild(
+    mut db: bsqlite.Database,
+    mut store: StateStore,
+    model: recolo.sched.RwkvModel,
+    backend: recolo.sched.RwkvBackend,
+    max_events: u64,
+    tz_offset_s: i64,
+) -> recolo.sched.ActiveScheduler
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error, StateStoreError }
+{
+    if model.identity != store.identity {
+        fail StateStoreError.IdentityMismatch
+    }
+    let meta = read_vault_meta(mut db)?
+    let current = decode_active_scheduler_json(meta.active_scheduler_json)
+    let want_instant = match current {
+        recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { target, want_instant, .. } => {
+            if target != model.identity {
+                fail StateStoreError.IdentityMismatch
+            }
+            want_instant
+        }
+        recolo.sched.ActiveScheduler.RwkvCurve { id } => {
+            if id != model.identity {
+                fail StateStoreError.IdentityMismatch
+            }
+            return current
+        }
+        recolo.sched.ActiveScheduler.RwkvHybrid { id, .. } => {
+            if id != model.identity {
+                fail StateStoreError.IdentityMismatch
+            }
+            return current
+        }
+        recolo.sched.ActiveScheduler.Fsrs7 => return .Fsrs7,
+    }
+
+    let events = list_effective_events(mut db)?
+    let prefixes = compute_effective_prefix_chain(events.view_of())
+    let total = events.len()
+
+    let start_idx = align_store_to_effective_prefix(mut store, prefixes.view_of(), total)?
+    let remaining = if total > start_idx { total - start_idx } else { 0u64 }
+    let step_count = if max_events < remaining { max_events } else { remaining }
+    let end_idx = start_idx + step_count
+    if step_count > 0u64 {
+        let _ = replay_batch_into_store_only(
+            mut store,
+            events.view_of(),
+            start_idx,
+            end_idx,
+            model,
+            backend,
+        )?
+    }
+
+    // Re-read `E_eff` before deciding promotion so mid-rebuild commits cannot be skipped.
+    let latest_events = list_effective_events(mut db)?
+    let latest_total = latest_events.len()
+    let latest_prefix = compute_effective_prefix(latest_events.view_of())
+    if store.manifest.applied_event_count == latest_total
+        && store.manifest.effective_prefix_sha256 == latest_prefix
+    {
+        return promote_ready_rwkv_atomically(
+            mut db,
+            store,
+            latest_events.view_of(),
+            model,
+            backend,
+            want_instant,
+            tz_offset_s,
+        )?
+    }
+
+    let safe_done = compute_aligned_rebuild_done(store, latest_events.view_of())
+    let next_active = recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 {
+        target: clone_model_identity(model.identity),
+        want_instant,
+        done: safe_done,
+        total: latest_total,
+    }
+    set_meta(mut db, "active_scheduler_json", encode_active_scheduler_json(next_active))?
+    next_active
+}
+
+/// Chooses the visible due projection without touching SQLite. The caller can
+/// therefore switch RWKV -> FSRS immediately while retaining RWKV state on disk.
+pub fn effective_due_at_ms(
+    active: recolo.sched.ActiveScheduler,
+    fsrs_due_at_ms: i64,
+    rwkv_due_at_ms: Option<i64>,
+) -> i64 {
+    match active {
+        recolo.sched.ActiveScheduler.Fsrs7
+        | recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { .. } => fsrs_due_at_ms,
+        recolo.sched.ActiveScheduler.RwkvCurve { .. }
+        | recolo.sched.ActiveScheduler.RwkvHybrid { .. } => {
+            match rwkv_due_at_ms { .Some(v) => v, .None => fsrs_due_at_ms }
+        }
+    }
+}
+
+priv fn compute_overdue_severity(
+    state: recolo.domain.CardState,
+    overdue_ms: i64,
+    retention_now: Option<f32>,
+    target_retention: f32,
+) -> f32 {
+    if state == .New {
+        return 0.0f32
+    }
+    let time_sev = if overdue_ms <= 0 {
+        0.0f32
+    } else {
+        overdue_ms.to_f32() / 86_400_000.0f32 / 3.0f32
+    }
+    let retention_sev = match retention_now {
+        .Some(r) => {
+            if std.f32.is_finite(r) && std.f32.is_finite(target_retention) && r < target_retention {
+                (target_retention - r) / 0.15f32
+            } else {
+                0.0f32
+            }
+        }
+        .None => 0.0f32,
+    }
+    time_sev + retention_sev
+}
+
+/// Converts card projections into the scheduler-owned immutable queue input.
+pub fn queue_snapshot_for_cards(
+    cards: [CardRecord],
+    policy: recolo.sched.QueuePolicy,
+) -> recolo.sched.QueueSnapshot {
+    let items: Vec<recolo.sched.QueueCard> = Vec.with_capacity(cards.len())
+    for card in cards {
+        if card.deleted_at_ms is .Some(_) { continue }
+        let state = recolo.domain.CardState.from_i64(card.state) ?? .New
+        let overdue_ms = policy.now_ms - card.due_at_ms
+        let overdue_severity = compute_overdue_severity(state, overdue_ms, .None, policy.target_retention)
+        items.push(recolo.sched.QueueCard {
+            card_uid: card.uid.clone(),
+            note_uid: card.note_uid.clone(),
+            state,
+            due_at_ms: card.due_at_ms,
+            suspended: card.suspended,
+            buried_until_day: card.buried_until_day,
+            overdue_severity,
+            retention_now: .None,
+            last_again_at_ms: .None,
+        })
+    }
+    recolo.sched.build_queue_snapshot(items.view_of(), policy)
+}
+
+priv fn row_blob(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<Vec<u8>> {
+    match rows.cell(row, col) {
+        .Some(bsqlite.OwnedVal.Blob(v)) => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
+/// Database-backed queue adapter. It deliberately queries only live cards and
+/// effective review events, so soft-deleted cards and retracted Again events
+/// cannot affect queue fairness. Corrupted or zero-weight curve blobs fail
+/// safely to `retention_now = .None`.
+pub fn queue_snapshot_from_db(
+    mut db: bsqlite.Database,
+    policy: recolo.sched.QueuePolicy,
+) -> recolo.sched.QueueSnapshot
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let cards = list_cards(mut db, false)?
+    let effective_events = list_effective_events(mut db)?
+    let last_again_map: Map<str, i64> = Map.new()
+    for ev in effective_events {
+        if ev.rating == 1 {
+            let prev = last_again_map.lookup(ev.card_uid)
+            let should_update = match prev {
+                .Some(t) => ev.reviewed_at_ms > t,
+                .None => true,
+            }
+            if should_update {
+                last_again_map.insert(ev.card_uid.clone(), ev.reviewed_at_ms)
+            }
+        }
+    }
+
+    let items: Vec<recolo.sched.QueueCard> = Vec.with_capacity(cards.len())
+    for card in cards {
+        let state = recolo.domain.CardState.from_i64(card.state) ?? .New
+        let overdue_ms = policy.now_ms - card.due_at_ms
+        let curve_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(card.uid)]
+        let curve_rows = db.query_params(
+            "SELECT curve_blob FROM card_rwkv_curve WHERE card_uid = ?",
+            curve_params.view_of(),
+        )?
+        let retention_now: Option<f32> = if curve_rows.is_empty() {
+            .None
+        } else {
+            match row_blob(curve_rows, 0, 0) {
+                .Some(blob) => match try recolo.sched.decode_rwkv_curve_blob(blob.view_of()) {
+                    .Ok(curve) => {
+                        let elapsed = match card.last_review_ms {
+                            .Some(t) => if policy.now_ms > t { (policy.now_ms - t).to_f32() / 1000.0f32 } else { 0.0f32 },
+                            .None => 0.0f32,
+                        }
+                        let evaluated: Option<f32> = try {
+                            let r = recolo.sched.rwkv_eval_curve(curve.out_w, curve.out_ahead_logits, elapsed)?
+                            if std.f32.is_finite(r) { .Some(r) } else { .None }
+                        } catch {
+                            recolo.sched.RwkvError.InvalidElapsed
+                            | recolo.sched.RwkvError.NonFiniteOutput
+                            | recolo.sched.RwkvError.InvalidModuleIndex
+                            | recolo.sched.RwkvError.InvalidStateLength
+                            | recolo.sched.RwkvError.NonFiniteState
+                            | recolo.sched.RwkvError.NonFiniteInput
+                            | recolo.sched.RwkvError.InvalidWeightBuffer
+                            | recolo.sched.RwkvError.BlasFailure { .. } => .None,
+                        }
+                        evaluated
+                    }
+                    .Err(_) => .None,
+                },
+                .None => .None,
+            }
+        }
+        let overdue_severity = compute_overdue_severity(state, overdue_ms, retention_now, policy.target_retention)
+        let last_again_at_ms = last_again_map.lookup(card.uid)
+        items.push(recolo.sched.QueueCard {
+            card_uid: card.uid.clone(),
+            note_uid: card.note_uid.clone(),
+            state,
+            due_at_ms: card.due_at_ms,
+            suspended: card.suspended,
+            buried_until_day: card.buried_until_day,
+            overdue_severity,
+            retention_now,
+            last_again_at_ms,
+        })
+    }
+    recolo.sched.build_queue_snapshot(items.view_of(), policy)
+}

@@ -1,0 +1,248 @@
+namespace recolo.sched
+
+/// Scheduler-independent immutable card data used by the deterministic base queue.
+pub struct QueueCard {
+    pub card_uid: str,
+    pub note_uid: str,
+    pub state: recolo.domain.CardState,
+    pub due_at_ms: i64,
+    pub suspended: bool,
+    pub buried_until_day: i64,
+    pub overdue_severity: f32,
+    pub retention_now: Option<f32>,
+    pub last_again_at_ms: Option<i64>,
+}
+
+priv fn clone_queue_card(item: QueueCard) -> QueueCard {
+    QueueCard {
+        card_uid: item.card_uid.clone(),
+        note_uid: item.note_uid.clone(),
+        state: item.state,
+        due_at_ms: item.due_at_ms,
+        suspended: item.suspended,
+        buried_until_day: item.buried_until_day,
+        overdue_severity: item.overdue_severity,
+        retention_now: item.retention_now,
+        last_again_at_ms: match item.last_again_at_ms { .Some(v) => .Some(v), .None => .None },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueuePolicy {
+    pub current_day: i64,
+    pub daily_new_limit: u64,
+    pub daily_review_limit: u64,
+    pub now_ms: i64,
+    pub target_retention: f32,
+    pub interleave_reviews: u64,
+}
+
+pub fn QueuePolicy.default(now_ms: i64, current_day: i64) -> QueuePolicy {
+    QueuePolicy {
+        current_day,
+        daily_new_limit: 20,
+        daily_review_limit: 200,
+        now_ms,
+        target_retention: 0.9,
+        interleave_reviews: 5,
+    }
+}
+
+pub struct QueueHistory {
+    pub last_card_uid: Option<str>,
+    pub same_card_streak: u8,
+    /// Per-card cooldown progress. Each value counts different cards shown
+    /// since that card received Again, so simultaneous cooldowns do not share
+    /// one global counter.
+    pub again_cards: Vec<QueueAgainState>,
+}
+
+pub struct QueueAgainState {
+    pub card_uid: str,
+    pub other_cards_shown: u64,
+}
+
+pub fn QueueHistory.empty() -> QueueHistory {
+    QueueHistory { last_card_uid: .None, same_card_streak: 0, again_cards: Vec.new() }
+}
+
+pub struct QueueSnapshot {
+    pub candidate_pool: Vec<QueueCard>,
+    pub new_cards: Vec<QueueCard>,
+    pub bucket0_count: u64,
+    pub bucket1_count: u64,
+    pub bucket3_count: u64,
+}
+
+priv fn uid_before(a: str, b: str) -> bool { a < b }
+
+priv fn more_urgent(a: QueueCard, b: QueueCard) -> bool {
+    let a_severity = if std.f32.is_finite(a.overdue_severity) { a.overdue_severity } else { 0.0 }
+    let b_severity = if std.f32.is_finite(b.overdue_severity) { b.overdue_severity } else { 0.0 }
+    if a_severity != b_severity {
+        return a_severity > b_severity
+    }
+    if a.due_at_ms != b.due_at_ms {
+        return a.due_at_ms < b.due_at_ms
+    }
+    uid_before(a.card_uid, b.card_uid)
+}
+
+priv fn sort_urgent(move cards: Vec<QueueCard>) -> Vec<QueueCard> {
+    for i in 1u64..cards.len() {
+        let value = clone_queue_card(cards[i])
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && more_urgent(value, cards[j.to_u64()]) {
+            cards[j.to_u64() + 1] = clone_queue_card(cards[j.to_u64()])
+            j = j - 1
+        }
+        cards[(j + 1).to_u64()] = value
+    }
+    cards
+}
+
+priv fn sibling_is_buried(item: QueueCard, day: i64) -> bool {
+    item.buried_until_day >= day
+}
+
+priv fn is_visible(item: QueueCard, policy: QueuePolicy) -> bool {
+    !item.suspended
+        && !sibling_is_buried(item, policy.current_day)
+}
+
+/// Builds the four deterministic fairness buckets. Bucket 2 is deliberately kept out
+/// of `candidate_pool`; callers release it through `next_fair_card`'s 1:5 quota.
+pub fn build_queue_snapshot(items: [QueueCard], policy: QueuePolicy) -> QueueSnapshot {
+    let b0: Vec<QueueCard> = Vec.new()
+    let b1: Vec<QueueCard> = Vec.new()
+    let b2: Vec<QueueCard> = Vec.new()
+    let b3: Vec<QueueCard> = Vec.new()
+    for item in items {
+        if !is_visible(item, policy) { continue }
+        let overdue = item.due_at_ms <= policy.now_ms
+        let retention_severe = match item.retention_now {
+            .Some(r) => std.f32.is_finite(r) && r < policy.target_retention - 0.15,
+            .None => false,
+        }
+        let overdue_severe = overdue && policy.now_ms - item.due_at_ms > 3 * 86_400_000
+        let severe = item.state != .New && overdue && (retention_severe || overdue_severe)
+        if (item.state == .Learning || item.state == .Relearning) && overdue || severe {
+            b0.push(clone_queue_card(item))
+        } else if item.state == .Review && overdue {
+            b1.push(clone_queue_card(item))
+        } else if item.state == .New {
+            b2.push(clone_queue_card(item))
+        } else if item.due_at_ms > policy.now_ms
+            && item.due_at_ms <= policy.now_ms + 86_400_000
+            && match item.retention_now { .Some(r) => std.f32.is_finite(r) && r <= policy.target_retention + 0.05, .None => false }
+        {
+            b3.push(clone_queue_card(item))
+        }
+    }
+    let sorted0 = sort_urgent(move b0)
+    let sorted1_all = sort_urgent(move b1)
+    let sorted2_all = sort_urgent(move b2)
+    let sorted2: Vec<QueueCard> = Vec.new()
+    for i in 0u64..sorted2_all.len() {
+        if i >= policy.daily_new_limit { break }
+        sorted2.push(clone_queue_card(sorted2_all[i]))
+    }
+    let sorted3_all = sort_urgent(move b3)
+    let sorted1: Vec<QueueCard> = Vec.new()
+    for i in 0u64..sorted1_all.len() {
+        if i >= policy.daily_review_limit || i >= 36 { break }
+        sorted1.push(clone_queue_card(sorted1_all[i]))
+    }
+    let pool: Vec<QueueCard> = Vec.with_capacity(48)
+    let pool_b0: u64 = 0
+    let pool_b1: u64 = 0
+    let pool_b3: u64 = 0
+    for item in sorted0 { if pool.len() < 48 { pool.push(clone_queue_card(item)); pool_b0 = pool_b0 + 1 } }
+    for item in sorted1 { if pool.len() < 48 { pool.push(clone_queue_card(item)); pool_b1 = pool_b1 + 1 } }
+    if pool.len() < 48 {
+        let count = 0u64
+        for item in sorted3_all {
+            if count >= 12 || pool.len() >= 48 { break }
+            pool.push(clone_queue_card(item))
+            count = count + 1
+            pool_b3 = pool_b3 + 1
+        }
+    }
+    QueueSnapshot {
+        candidate_pool: pool,
+        new_cards: sorted2,
+        bucket0_count: pool_b0,
+        bucket1_count: pool_b1,
+        bucket3_count: pool_b3,
+    }
+}
+
+priv fn is_again_blocked(item: QueueCard, policy: QueuePolicy, history: QueueHistory) -> bool {
+    let time_blocked = match item.last_again_at_ms {
+        .Some(t) => policy.now_ms - t < 60_000,
+        .None => false,
+    }
+    if !time_blocked {
+        return false
+    }
+    let other_cards_shown: u64 = 0
+    for entry in history.again_cards {
+        if entry.card_uid == item.card_uid {
+            other_cards_shown = entry.other_cards_shown
+            break
+        }
+    }
+    other_cards_shown < 2
+}
+
+priv fn is_streak_blocked(item: QueueCard, history: QueueHistory) -> bool {
+    history.last_card_uid == .Some(item.card_uid.clone())
+        && history.same_card_streak >= 2
+}
+
+/// Returns the next card in three deterministic tiers:
+/// 1. First candidate that is neither Again-cooling nor streak-blocked.
+/// 2. All-cooling anti-deadlock fallback: when multiple candidates exist, pick the first
+///    `!streak_blocked` candidate so `same_card_streak >= 2` is never exceeded while another
+///    card is present.
+/// 3. Physical single-card safety valve: return the first candidate only when no non-streak
+///    candidate exists (which for distinct UIDs occurs only when `candidate_pool.len() == 1`).
+pub fn next_base_card(snapshot: QueueSnapshot, policy: QueuePolicy, history: QueueHistory) -> Option<QueueCard> {
+    let non_streak_fallback: Option<QueueCard> = .None
+    let first: Option<QueueCard> = .None
+    for item in snapshot.candidate_pool {
+        let streak_blocked = is_streak_blocked(item, history)
+        let again_blocked = is_again_blocked(item, policy, history)
+        if !again_blocked && !streak_blocked {
+            return .Some(clone_queue_card(item))
+        }
+        if !streak_blocked && non_streak_fallback is .None {
+            non_streak_fallback = .Some(clone_queue_card(item))
+        }
+        if first is .None {
+            first = .Some(clone_queue_card(item))
+        }
+    }
+    if non_streak_fallback is .Some(_) {
+        return non_streak_fallback
+    }
+    first
+}
+
+/// Releases a new card only after the configured number of review cards, default 5:1.
+pub fn next_fair_card(
+    snapshot: QueueSnapshot,
+    policy: QueuePolicy,
+    history: QueueHistory,
+    reviews_since_new: u64,
+) -> Option<QueueCard> {
+    if snapshot.new_cards.len() > 0
+        && reviews_since_new >= policy.interleave_reviews
+    {
+        return .Some(clone_queue_card(snapshot.new_cards[0]))
+    }
+    match next_base_card(snapshot, policy, history) {
+        .Some(card) => .Some(card),
+        .None => if snapshot.new_cards.len() > 0 { .Some(clone_queue_card(snapshot.new_cards[0])) } else { .None },
+    }
+}
