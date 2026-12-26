@@ -25,6 +25,20 @@ pub enum AudioState {
     Failed,
 }
 
+/// Key events forwarded from the hosted card surface (`RecoloKeyBridge` ring queue).
+@derive(Copy, Eq, Show)
+pub enum SurfaceKeyEvent {
+    None,
+    Space,
+    Rating1,
+    Rating2,
+    Rating3,
+    Rating4,
+    ReplayAudio,
+    CmdZ,
+    CmdK,
+}
+
 /// Narrow error surface for cross-platform host services (no native handles or OS types leak out).
 @derive(Copy, Eq, Show)
 pub enum PlatformError {
@@ -36,6 +50,7 @@ pub enum PlatformError {
 
 /// Narrow platform contract #2 (RFC v2 §2.3): native card HTML/KaTeX surface host.
 pub service SurfaceHost {
+    fn set_vault_root(vault_root: str) fails { PlatformError }
     fn attach(win_handle: u64, slot_id: u32) fails { PlatformError }
     fn sync_placement(
         slot_id: u32,
@@ -46,11 +61,15 @@ pub service SurfaceHost {
     ) fails { PlatformError }
     fn render_document(doc_rev: u64, html: str, theme_mode: ThemeMode) fails { PlatformError }
     fn set_modal_blocked(blocked: bool) fails { PlatformError }
+    fn is_visible() -> bool
+    fn poll_key() -> SurfaceKeyEvent
+    fn capture_snapshot(external_slot: u32) fails { PlatformError }
     fn dispose()
 }
 
 /// Narrow platform contract #3 (RFC v2 §2.3): offline vault audio player.
 pub service AudioPlayer {
+    fn set_vault_root(vault_root: str) fails { PlatformError }
     fn play_vault_media(rel_path: str, rate: f32) fails { PlatformError }
     fn stop()
     fn poll_state() -> AudioState
@@ -71,43 +90,333 @@ pub enum AppRoute {
     SettingsAndStats,
 }
 
-/// Minimal pure UI state for Wave 0 workspace assembly.
+/// Active scheduler status displayed across top bar, review badge, and settings.
 @derive(Copy, Eq, Show)
+pub enum SchedulerBadge {
+    Fsrs7,
+    RwkvCurve,
+    RwkvHybrid,
+    RebuildingFallback,
+}
+
+/// Real deck row projected from `recolo.storage.DeckRecord` and live cards.
+@derive(Eq, Show)
+pub struct DeckListItem {
+    pub uid: str,
+    pub full_path: str,
+    pub name: str,
+    pub depth: i64,
+    pub due_count: u64,
+    pub new_count: u64,
+    pub total_count: u64,
+}
+
+/// Real search hit projected from `recolo.storage.search_notes`.
+@derive(Eq, Show)
+pub struct SearchHitView {
+    pub note_uid: str,
+    pub deck_uid: str,
+    pub deck_full_path: str,
+    pub front_preview: str,
+    pub back_preview: str,
+}
+
+/// One counterfactual button preview derived from `fsrs7_preview_all` or `counterfactual_preview`.
+@derive(Eq, Show)
+pub struct ReviewPreviewItem {
+    pub rating: recolo.domain.Rating,
+    pub interval_seconds: f32,
+    pub interval_label: str,
+    pub is_estimated: bool,
+    pub engine_label: str,
+}
+
+/// Active card currently presented on `ReviewSession`, projected from real storage & scheduler state.
+@derive(Eq, Show)
+pub struct ReviewCardView {
+    pub card_uid: str,
+    pub note_uid: str,
+    pub deck_uid: str,
+    pub deck_full_path: str,
+    pub state_label: str,
+    pub front_md: str,
+    pub back_md: str,
+    pub front_html: str,
+    pub back_html: str,
+    pub audio_rel_path: Option<str> = .None,
+    pub curve_retention_now: Option<f32> = .None,
+    pub instant_p_imm: Option<f32> = .None,
+}
+
+/// Editable draft state for `CardEditor` bound to real `ui.View.field` controls.
+@derive(Eq, Show)
+pub struct EditorDraft {
+    pub editing_note_uid: Option<str> = .None,
+    pub deck_uid: str = "",
+    pub front_md: str = "",
+    pub back_md: str = "",
+    pub extra_md: str = "",
+    pub tags_csv: str = "",
+    pub preview_html: str = "",
+    pub dirty: bool = false,
+}
+
+/// Five BYO GGUF import diagnostic fingerprints (RFC v2 P2-3 / §4.5).
+@derive(Eq, Show)
+pub struct ModelFingerprint {
+    pub loaded: bool = false,
+    pub model_sha256: str = "not imported",
+    pub manifest_sha256: str = "not imported",
+    pub feature_schema_sha256: str = recolo.domain.FEATURE_SCHEMA_SHA256_HEX,
+    pub converter_version: str = "not imported",
+    pub sentinel_check_status: str = "not run",
+}
+
+/// Aggregate vault statistics displayed in `DeckOverview` and `SettingsAndStats`.
+@derive(Copy, Eq, Show)
+pub struct StatsSummary {
+    pub total_decks: u64 = 0,
+    pub total_notes: u64 = 0,
+    pub total_cards: u64 = 0,
+    pub due_count: u64 = 0,
+    pub new_count: u64 = 0,
+    pub reviewed_today: u64 = 0,
+    pub total_effective_events: u64 = 0,
+}
+
+/// Side-effect intents emitted by pure `recolo.ui.on` for `recolo.app` to execute
+/// against `recolo.storage`, `recolo.sched`, `SurfaceHost`, `AudioPlayer`, and `FileDialog`.
+@derive(Eq, Show)
+pub enum Command {
+    RefreshVault,
+    RunSearch { query: str, deck_prefix: Option<str> },
+    SelectDeck { deck_uid: Option<str> },
+    CreateDeck { name: str },
+    StartReview,
+    CommitRating { card_uid: str, rating: recolo.domain.Rating },
+    UndoLastReview,
+    SaveNote {
+        editing_note_uid: Option<str>,
+        deck_uid: str,
+        front_md: str,
+        back_md: str,
+        extra_md: str,
+        tags_csv: str,
+    },
+    SwitchToFsrs7,
+    SwitchToRwkv { want_instant: bool },
+    StepRwkvRebuild { max_events: u64 },
+    ImportGgufModel,
+    ExportVault,
+    RenderSurface { doc_rev: u64, html: str, theme: ThemeMode },
+    SetSurfaceModalBlocked { blocked: bool },
+    AudioPlay { rel_path: str, rate: f32 },
+    AudioStop,
+}
+
+/// Pure UI state model for all four routes (zero hardcoded decks/cards/intervals).
 pub struct AppState {
     pub route: AppRoute = .DeckOverview,
     pub theme: ThemeMode = .Dark,
     pub modal_open: bool = false,
+    pub text_input_focused: bool = false,
+    pub search_query: str = "",
+    pub selected_deck_uid: Option<str> = .None,
+    pub new_deck_name: str = "",
+    pub decks: Vec<DeckListItem> = Vec.new(),
+    pub search_hits: Vec<SearchHitView> = Vec.new(),
+    pub current_card: Option<ReviewCardView> = .None,
+    pub card_revealed: bool = false,
+    pub previews: Vec<ReviewPreviewItem> = Vec.new(),
+    pub editor: EditorDraft = EditorDraft {},
+    pub scheduler: SchedulerBadge = .Fsrs7,
+    pub rebuild_want_instant: bool = false,
+    pub rebuild_done: u64 = 0,
+    pub rebuild_total: u64 = 0,
+    pub undo_available: bool = false,
+    pub audio_rate: f32 = 1.0,
+    pub deck_cache_revision: u64 = 1,
+    pub surface_doc_rev: u64 = 1,
+    pub stats: StatsSummary = StatsSummary {},
+    pub fingerprint: ModelFingerprint = ModelFingerprint {},
+    pub status_notice: str = "",
+    pub pending_commands: Vec<Command> = Vec.new(),
 }
 
-/// Minimal pure UI message enum for Wave 0.
-@derive(Copy, Eq, Show)
+/// Pure UI message enum driving all interactive controls and shortcuts.
+@derive(Eq, Show)
 pub enum Msg {
     Navigate { route: AppRoute },
     ToggleTheme,
     SetModalOpen { open: bool },
+    SetTextInputFocused { focused: bool },
+    SearchChanged { value: str },
+    SelectDeck { deck_uid: Option<str> },
+    NewDeckNameChanged { value: str },
+    CreateDeck,
+    StartReview,
+    ToggleCard,
+    Rate { rating: recolo.domain.Rating },
+    ReplayAudio,
+    Undo,
+    EditorFrontChanged { value: str },
+    EditorBackChanged { value: str },
+    EditorExtraChanged { value: str },
+    EditorTagsChanged { value: str },
+    SaveEditorCard,
+    NewEditorCard,
+    SwitchFsrs,
+    SwitchRwkvCurve,
+    SwitchRwkvHybrid,
+    StepRebuild { amount: u64 },
+    ApplyRebuildProgress { done: u64, total: u64 },
+    SyncScheduler { badge: SchedulerBadge, want_instant: bool, done: u64, total: u64 },
+    ImportModel,
+    ExportVault,
+    DismissNotice,
 }
 
-pub fn draw(state: AppState, mut v: ui.View<Msg>) {
-    let label = match state.route {
-        AppRoute.DeckOverview => "Recolo — Decks",
-        AppRoute.ReviewSession => "Recolo — Review",
-        AppRoute.CardEditor => "Recolo — Editor",
-        AppRoute.SettingsAndStats => "Recolo — Settings",
-    }
-    v.col("recolo-root", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("recolo-title", label, ui.StyleId.none())
+pub fn scheduler_label(s: SchedulerBadge) -> str {
+    match s {
+        SchedulerBadge.Fsrs7 => "FSRS-7",
+        SchedulerBadge.RwkvCurve => "RWKV-Curve",
+        SchedulerBadge.RwkvHybrid => "RWKV-Hybrid",
+        SchedulerBadge.RebuildingFallback => "RWKV Rebuilding (FSRS-7 Fallback)",
     }
 }
 
-pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
-    match move msg {
-        Msg.Navigate { route } => state.route = route,
-        Msg.ToggleTheme => {
-            state.theme = match state.theme {
-                ThemeMode.Light => ThemeMode.Dark,
-                ThemeMode.Dark => ThemeMode.Light,
+pub fn rating_label(r: recolo.domain.Rating) -> str {
+    match r {
+        recolo.domain.Rating.Again => "Again",
+        recolo.domain.Rating.Hard => "Hard",
+        recolo.domain.Rating.Good => "Good",
+        recolo.domain.Rating.Easy => "Easy",
+    }
+}
+
+/// Formats an interval in seconds into a compact human-readable label (`<1m`, `10m`, `6h`, `3d`, `1.2y`).
+pub fn format_interval_seconds(seconds: f32) -> str {
+    if !std.f32.is_finite(seconds) || seconds <= 0.0f32 {
+        return "<1m"
+    }
+    if seconds < 60.0f32 {
+        return "<1m"
+    }
+    if seconds < 3600.0f32 {
+        let mins = ((seconds / 60.0f32) + 0.5f32).to_u64()
+        let m = if mins == 0u64 { 1u64 } else { mins }
+        return "${m}m"
+    }
+    if seconds < 86_400.0f32 {
+        let hrs = ((seconds / 3600.0f32) + 0.5f32).to_u64()
+        let h = if hrs == 0u64 { 1u64 } else { hrs }
+        return "${h}h"
+    }
+    let days_f = seconds / 86_400.0f32
+    if days_f < 365.0f32 {
+        let d = (days_f + 0.5f32).to_u64()
+        let days = if d == 0u64 { 1u64 } else { d }
+        return "${days}d"
+    }
+    let tenths = ((days_f / 365.0f32) * 10.0f32 + 0.5f32).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac}y"
+}
+
+/// Converts real `recolo.sched.Fsrs7PreviewRow` rows into pure UI preview items.
+pub fn preview_items_from_fsrs7(rows: [recolo.sched.Fsrs7PreviewRow]) -> Vec<ReviewPreviewItem> {
+    let out: Vec<ReviewPreviewItem> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let secs = row.interval_days * recolo.sched.SECONDS_PER_DAY_F32
+        out.push(ReviewPreviewItem {
+            rating: row.rating,
+            interval_seconds: secs,
+            interval_label: format_interval_seconds(secs),
+            is_estimated: true,
+            engine_label: "FSRS-7",
+        })
+    }
+    out
+}
+
+/// Converts real `recolo.sched.CurvePreviewSet` rows into pure UI preview items.
+pub fn preview_items_from_curve(set: recolo.sched.CurvePreviewSet) -> Vec<ReviewPreviewItem> {
+    let out: Vec<ReviewPreviewItem> = Vec.with_capacity(set.rows.len())
+    for row in set.rows {
+        let engine_label = match row.engine {
+            recolo.sched.PreviewEngine.RwkvCurve => "RWKV-Curve",
+            recolo.sched.PreviewEngine.Fsrs7Fallback => "FSRS-7",
+        }
+        out.push(ReviewPreviewItem {
+            rating: row.rating,
+            interval_seconds: row.interval_seconds,
+            interval_label: format_interval_seconds(row.interval_seconds),
+            is_estimated: row.is_estimated,
+            engine_label,
+        })
+    }
+    out
+}
+
+/// Converts `recolo.sched.ActiveScheduler` into the UI badge + rebuild flags.
+pub fn badge_from_active_scheduler(active: recolo.sched.ActiveScheduler) -> (SchedulerBadge, bool, u64, u64) {
+    match active {
+        recolo.sched.ActiveScheduler.Fsrs7 => (.Fsrs7, false, 0u64, 0u64),
+        recolo.sched.ActiveScheduler.RwkvCurve { .. } => (.RwkvCurve, false, 0u64, 0u64),
+        recolo.sched.ActiveScheduler.RwkvHybrid { .. } => (.RwkvHybrid, true, 0u64, 0u64),
+        recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { want_instant, done, total, .. } => {
+            (.RebuildingFallback, want_instant, done, total)
+        }
+    }
+}
+
+/// Review single-key shortcuts (`Space`, `1-4`, `R`) are strictly enabled ONLY in
+/// `ReviewSession` when no blocking modal is open and no text input holds focus.
+pub fn review_hotkeys_enabled(state: AppState) -> bool {
+    state.route is .ReviewSession && !state.modal_open && !state.text_input_focused
+}
+
+/// Maps a key event polled from the native `RecoloKeyBridge` into a `Msg`, respecting
+/// the exact same modal and focus gating rules as `draw()`.
+pub fn msg_from_surface_key(state: AppState, key: SurfaceKeyEvent) -> Option<Msg> {
+    match key {
+        SurfaceKeyEvent.None => .None,
+        SurfaceKeyEvent.CmdK => .Some(.SetModalOpen { open: !state.modal_open }),
+        SurfaceKeyEvent.CmdZ => {
+            if !state.modal_open && !state.text_input_focused {
+                .Some(.Undo)
+            } else {
+                .None
             }
         }
-        Msg.SetModalOpen { open } => state.modal_open = open,
+        SurfaceKeyEvent.Space => {
+            if review_hotkeys_enabled(state) { .Some(.ToggleCard) } else { .None }
+        }
+        SurfaceKeyEvent.Rating1 => {
+            if review_hotkeys_enabled(state) { .Some(.Rate { rating: .Again }) } else { .None }
+        }
+        SurfaceKeyEvent.Rating2 => {
+            if review_hotkeys_enabled(state) { .Some(.Rate { rating: .Hard }) } else { .None }
+        }
+        SurfaceKeyEvent.Rating3 => {
+            if review_hotkeys_enabled(state) { .Some(.Rate { rating: .Good }) } else { .None }
+        }
+        SurfaceKeyEvent.Rating4 => {
+            if review_hotkeys_enabled(state) { .Some(.Rate { rating: .Easy }) } else { .None }
+        }
+        SurfaceKeyEvent.ReplayAudio => {
+            if review_hotkeys_enabled(state) { .Some(.ReplayAudio) } else { .None }
+        }
     }
+}
+
+/// Drains all queued `Command` intents from `AppState`.
+pub fn drain_commands(mut state: AppState) -> Vec<Command> {
+    let out: Vec<Command> = Vec.with_capacity(state.pending_commands.len())
+    for cmd in state.pending_commands {
+        out.push(cmd.clone())
+    }
+    state.pending_commands.clear()
+    out
 }

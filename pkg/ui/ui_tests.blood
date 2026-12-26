@@ -1,18 +1,347 @@
 namespace recolo.ui
 
-test "ui state transitions navigate, toggle theme, and gate modal" {
-    let state = AppState {}
+priv fn sample_review_state() -> AppState fails { recolo.sched.Error } {
+    let decks: Vec<DeckListItem> = Vec.new()
+    decks.push(DeckListItem {
+        uid: "deck-01",
+        full_path: "Languages::Japanese",
+        name: "Japanese",
+        depth: 1,
+        due_count: 1,
+        new_count: 0,
+        total_count: 1,
+    })
+    let card = ReviewCardView {
+        card_uid: "card-01",
+        note_uid: "note-01",
+        deck_uid: "deck-01",
+        deck_full_path: "Languages::Japanese",
+        state_label: "Review",
+        front_md: "What is **猫**?",
+        back_md: "cat",
+        front_html: recolo.domain.render_safe_html("What is **猫**?"),
+        back_html: recolo.domain.render_safe_html("cat"),
+        audio_rel_path: .Some("media/neko.mp3"),
+        curve_retention_now: .Some(0.88f32),
+        instant_p_imm: .Some(0.79f32),
+    }
+    let model = recolo.sched.Fsrs7Model.default()
+    let target = recolo.sched.ReviewTarget {
+        card_uid: "card-01",
+        note_uid: "note-01",
+        deck_uid: "deck-01",
+        preset_uid: "preset-01",
+    }
+    let rows = recolo.sched.fsrs7_preview_all(model, .None, target, .New, .FirstReview, 3500u32, 0.90f32)?
+    let previews = preview_items_from_fsrs7(rows.view_of())
+    AppState {
+        route: .ReviewSession,
+        theme: .Dark,
+        decks,
+        current_card: .Some(card),
+        previews,
+        undo_available: true,
+        stats: StatsSummary {
+            total_decks: 1,
+            total_notes: 1,
+            total_cards: 1,
+            due_count: 1,
+            new_count: 0,
+            reviewed_today: 0,
+            total_effective_events: 0,
+        },
+    }
+}
+
+priv fn on_for_scene(mut state: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut state, move msg, mut cmds)
+    cmds
+}
+
+priv fn has_audio_play(cmds: [Command], expected_path: str) -> bool {
+    for c in cmds {
+        if c is .AudioPlay { rel_path, .. } && rel_path == expected_path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_audio_stop(cmds: [Command]) -> bool {
+    for c in cmds {
+        if c is .AudioStop { return true }
+    }
+    false
+}
+
+priv fn has_modal_blocked(cmds: [Command], want: bool) -> bool {
+    for c in cmds {
+        if c is .SetSurfaceModalBlocked { blocked } && blocked == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_commit_rating(cmds: [Command], want: recolo.domain.Rating) -> bool {
+    for c in cmds {
+        if c is .CommitRating { rating, .. } && rating == want {
+            return true
+        }
+    }
+    false
+}
+
+test "all four routes render cleanly in FakeShell and expose real SurfacePlacement on review and editor" {
+    let scene = ui.Scene.open<Msg>(256u64, 1080.0, 720.0)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let app = sample_review_state()?
+
+    // 1. DeckOverview: no card surface slot.
+    app.route = .DeckOverview
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert shell.presented >= 1u64
+    assert shell.runs > 0u64
+    assert scene.surfaces().len() == 0u64
+
+    // 2. Navigate to ReviewSession via real nav button Activate: exposes hosted CardSurface slot 0.
+    let nav_root = ui.key("recolo-root").child("shell").child("body").child("nav")
+    scene.input_with(mut app, .Activate { id: nav_root.child("nav-review") }, draw, on_for_scene)
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert app.route == .ReviewSession
+    assert scene.surfaces().len() == 1u64
+    assert scene.surfaces()[0u64].slot_id == CARD_SURFACE_SLOT_ID
+    assert scene.surfaces()[0u64].visible
+
+    // 3. Navigate to CardEditor via real nav button Activate: exposes hosted preview CardSurface slot 0.
+    scene.input_with(mut app, .Activate { id: nav_root.child("nav-editor") }, draw, on_for_scene)
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert app.route == .CardEditor
+    assert scene.surfaces().len() == 1u64
+    assert scene.surfaces()[0u64].slot_id == CARD_SURFACE_SLOT_ID
+
+    // 4. Navigate to SettingsAndStats via real nav button Activate: no card surface slot.
+    scene.input_with(mut app, .Activate { id: nav_root.child("nav-settings") }, draw, on_for_scene)
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert app.route == .SettingsAndStats
+    assert scene.surfaces().len() == 0u64
+}
+
+test "DeckOverview search and CardEditor front/back are real interactive TextFields with XSS escaping" {
+    let scene = ui.Scene.open<Msg>(256u64, 1080.0, 720.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let app = sample_review_state()?
+    app.route = .DeckOverview
+    let _ = scene.step_with(app, mut shell, text, draw)
+
+    let search_id = ui.key("recolo-root")
+        .child("shell")
+        .child("body")
+        .child("content")
+        .child("search-input")
+    let .Some(search_node) = scene.a11y.node(search_id) else {
+        assert false
+        return
+    }
+    assert search_node.role is .TextField
+
+    scene.input_with(mut app, .Focus { id: search_id }, draw, on_for_scene)
+    assert scene.edit_field_with(
+        mut app,
+        search_id,
+        ui.FieldChange {
+            operation: .Type,
+            text: "RWKV 遗忘曲线",
+            selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 },
+        },
+        draw,
+        on_for_scene,
+    )
+    assert app.search_query == "RWKV 遗忘曲线"
+    let search_cmds = drain_commands(mut app)
+    let saw_search_cmd = for c in search_cmds {
+        if c is .RunSearch { query, .. } && query == "RWKV 遗忘曲线" { break true }
+    } else { false }
+    assert saw_search_cmd
+
+    // Switch to CardEditor via nav button and edit real front field with an XSS payload.
+    let nav_editor = ui.key("recolo-root").child("shell").child("body").child("nav").child("nav-editor")
+    scene.input_with(mut app, .Activate { id: nav_editor }, draw, on_for_scene)
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let front_id = ui.key("recolo-root")
+        .child("shell")
+        .child("body")
+        .child("content")
+        .child("editor-columns")
+        .child("editor-pane")
+        .child("editor-front")
+    let .Some(front_node) = scene.a11y.node(front_id) else {
+        assert false
+        return
+    }
+    assert front_node.role is .TextField
+
+    scene.input_with(mut app, .Focus { id: front_id }, draw, on_for_scene)
+    assert scene.edit_field_with(
+        mut app,
+        front_id,
+        ui.FieldChange {
+            operation: .Type,
+            text: "**safe** {{c1::<script>alert(1)</script>}}",
+            selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 },
+        },
+        draw,
+        on_for_scene,
+    )
+    assert !app.editor.preview_html.contains("<script>")
+    assert app.editor.preview_html.contains("&lt;script&gt;")
+    assert app.editor.preview_html.contains("<strong>safe</strong>")
+}
+
+test "ReviewSession hotkeys via Tape: R replays audio, Space/1-4 work when ungated and pause on modal/focus" {
+    let scene = ui.Scene.open<Msg>(256u64, 1080.0, 720.0)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let app = sample_review_state()?
+    let _ = scene.step_with(app, mut shell, text, draw)
+
+    // Press R -> AudioPlay (NOT flip, NOT undo).
+    let _ = drain_commands(mut app)
+    let tape1 = ui.Tape {
+        steps: [
+            ui.Input.Key { key: ui.KeyIn.Char { ch: 114u32 }, mods: ui.Mods {} },
+        ],
+    }
+    let _ = tape1.run_with(mut scene, mut app, mut shell, text, draw, on_for_scene)
+    assert !app.card_revealed
+    let r_cmds = drain_commands(mut app)
+    assert has_audio_play(r_cmds.view_of(), "media/neko.mp3")
+    assert !has_audio_stop(r_cmds.view_of())
+
+    // Press Space -> flips card and emits AudioStop.
+    let tape2 = ui.Tape {
+        steps: [
+            ui.Input.Key { key: ui.KeyIn.Space, mods: ui.Mods {} },
+        ],
+    }
+    let _ = tape2.run_with(mut scene, mut app, mut shell, text, draw, on_for_scene)
+    assert app.card_revealed
+    let flip_cmds = drain_commands(mut app)
+    assert has_audio_stop(flip_cmds.view_of())
+
+    // Press Cmd+K -> opens command palette modal AND emits SetSurfaceModalBlocked(true) + AudioStop.
+    let tape3 = ui.Tape {
+        steps: [
+            ui.Input.Key { key: ui.KeyIn.Char { ch: 107u32 }, mods: ui.Mods { cmd: true } },
+        ],
+    }
+    let _ = tape3.run_with(mut scene, mut app, mut shell, text, draw, on_for_scene)
+    assert app.modal_open
+    let modal_cmds = drain_commands(mut app)
+    assert has_modal_blocked(modal_cmds.view_of(), true)
+    assert has_audio_stop(modal_cmds.view_of())
+
+    // While modal is open, pressing '3' (Good) and Space MUST NOT rate or flip.
+    let tape4 = ui.Tape {
+        steps: [
+            ui.Input.Key { key: ui.KeyIn.Char { ch: 51u32 }, mods: ui.Mods {} },
+            ui.Input.Key { key: ui.KeyIn.Space, mods: ui.Mods {} },
+        ],
+    }
+    let _ = tape4.run_with(mut scene, mut app, mut shell, text, draw, on_for_scene)
+    assert app.card_revealed
+    let blocked_cmds = drain_commands(mut app)
+    assert !has_commit_rating(blocked_cmds.view_of(), .Good)
+
+    // Close modal via Escape -> emits SetSurfaceModalBlocked(false).
+    let tape5 = ui.Tape {
+        steps: [
+            ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} },
+        ],
+    }
+    let _ = tape5.run_with(mut scene, mut app, mut shell, text, draw, on_for_scene)
+    assert !app.modal_open
+    let close_cmds = drain_commands(mut app)
+    assert has_modal_blocked(close_cmds.view_of(), false)
+
+    // When text_input_focused is true, pressing '3' MUST NOT rate.
+    app.text_input_focused = true
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let tape6 = ui.Tape {
+        steps: [
+            ui.Input.Key { key: ui.KeyIn.Char { ch: 51u32 }, mods: ui.Mods {} },
+        ],
+    }
+    let _ = tape6.run_with(mut scene, mut app, mut shell, text, draw, on_for_scene)
+    let focused_cmds = drain_commands(mut app)
+    assert !has_commit_rating(focused_cmds.view_of(), .Good)
+
+    // Unfocus text input -> pressing '3' commits Good and emits AudioStop.
+    app.text_input_focused = false
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let tape7 = ui.Tape {
+        steps: [
+            ui.Input.Key { key: ui.KeyIn.Char { ch: 51u32 }, mods: ui.Mods {} },
+        ],
+    }
+    let _ = tape7.run_with(mut scene, mut app, mut shell, text, draw, on_for_scene)
+    let rate_cmds = drain_commands(mut app)
+    assert has_commit_rating(rate_cmds.view_of(), .Good)
+    assert has_audio_stop(rate_cmds.view_of())
+}
+
+test "P1-9: SwitchRwkvCurve lands on RwkvCurve and SwitchRwkvHybrid lands on RwkvHybrid after rebuild" {
+    let app = AppState {}
     let cmds = ui.Cmds.new<Msg>()
-    assert state.route == .DeckOverview
-    assert state.theme == .Dark
-    assert !state.modal_open
 
-    on(mut state, .Navigate { route: .ReviewSession }, mut cmds)
-    assert state.route == .ReviewSession
+    on(mut app, .SwitchRwkvCurve, mut cmds)
+    assert app.scheduler == .RebuildingFallback
+    assert !app.rebuild_want_instant
+    let c1 = drain_commands(mut app)
+    assert c1.len() == 1u64
+    assert c1[0u64] == .SwitchToRwkv { want_instant: false }
 
-    on(mut state, .ToggleTheme, mut cmds)
-    assert state.theme == .Light
+    on(mut app, .ApplyRebuildProgress { done: 50u64, total: 100u64 }, mut cmds)
+    assert app.scheduler == .RebuildingFallback
+    on(mut app, .ApplyRebuildProgress { done: 100u64, total: 100u64 }, mut cmds)
+    assert app.scheduler == .RwkvCurve
 
-    on(mut state, .SetModalOpen { open: true }, mut cmds)
-    assert state.modal_open
+    on(mut app, .SwitchRwkvHybrid, mut cmds)
+    assert app.scheduler == .RebuildingFallback
+    assert app.rebuild_want_instant
+    let c2 = drain_commands(mut app)
+    assert c2.len() == 1u64
+    assert c2[0u64] == .SwitchToRwkv { want_instant: true }
+
+    on(mut app, .ApplyRebuildProgress { done: 100u64, total: 100u64 }, mut cmds)
+    assert app.scheduler == .RwkvHybrid
+
+    on(mut app, .SwitchFsrs, mut cmds)
+    assert app.scheduler == .Fsrs7
+}
+
+test "surface key bridge respects modal and route gating and real FSRS-7 previews carry is_estimated" {
+    let app = sample_review_state()?
+    assert app.previews.len() == 4u64
+    for pv in app.previews {
+        assert pv.is_estimated
+        assert pv.interval_seconds > 0.0f32
+        assert !pv.interval_label.is_empty()
+    }
+
+    assert msg_from_surface_key(app, .Space) == .Some(.ToggleCard)
+    assert msg_from_surface_key(app, .ReplayAudio) == .Some(.ReplayAudio)
+    assert msg_from_surface_key(app, .Rating3) == .Some(.Rate { rating: .Good })
+    assert msg_from_surface_key(app, .CmdK) == .Some(.SetModalOpen { open: true })
+    assert msg_from_surface_key(app, .CmdZ) == .Some(.Undo)
+
+    app.modal_open = true
+    assert msg_from_surface_key(app, .Space) is .None
+    assert msg_from_surface_key(app, .Rating3) is .None
+    assert msg_from_surface_key(app, .CmdZ) is .None
+    assert msg_from_surface_key(app, .CmdK) == .Some(.SetModalOpen { open: false })
 }

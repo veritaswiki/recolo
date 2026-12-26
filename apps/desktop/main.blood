@@ -1,48 +1,305 @@
 namespace recolo.app
 
-priv fn headless_bootstrap_check() -> u8
+priv fn hex_nibble_ascii(n: u8) -> u8 {
+    let v = n & 15u8
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn random_hex_suffix() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let out = ""
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let hi = hex_nibble_ascii(b >> 4u8)
+        let lo = hex_nibble_ascii(b & 15u8)
+        if hi < 128u8 { out.push_byte(hi) }
+        if lo < 128u8 { out.push_byte(lo) }
+    }
+    out
+}
+
+/// Runs the real end-to-end headless smoke check inside an isolated temporary vault directory
+/// and cleans up the directory before returning, so repeated runs always exit 0 with zero residue.
+pub fn run_end_to_end_smoke(smoke_root: str) -> u8
     needs {
         std.sys.Stdio,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
         blas.Blas,
         recolo.ui.SurfaceHost,
         recolo.ui.AudioPlayer,
+        recolo.ui.FileDialog,
     }
 {
-    // Verify pure domain, sched (BLAS), UI state, and platform C ABI linkage at startup.
-    let html = recolo.domain.render_safe_html("Recolo Wave 0")
-    let a: [f32; 2] = [2.0, 3.0]
-    let b: [f32; 2] = [4.0, 5.0]
-    let dot_ok = try {
-        let d = recolo.sched.dot_f32(a, b)?
-        d == 23.0
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln("recolo.app: BLAS error: $e")
-            false
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(smoke_root)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("recolo.app: warning: failed to remove smoke temp dir '$smoke_root'")
+            }
         }
-    }
-    if !dot_ok {
-        std.sys.Stdio.eprintln("recolo.app: BLAS bootstrap check failed")
-        return 1
     }
 
-    let plat_ok = try {
-        recolo.ui.SurfaceHost.attach(1, 0)?
-        recolo.ui.SurfaceHost.render_document(1, html, .Dark)?
-        recolo.ui.SurfaceHost.dispose()
+    let ok = try {
+        // 1. Verify pure BLAS dot product linkage.
+        let a: [f32; 2] = [2.0, 3.0]
+        let b: [f32; 2] = [4.0, 5.0]
+        if recolo.sched.dot_f32(a, b)? != 23.0f32 {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 1 (BLAS) failed")
+            return 1u8
+        }
+
+        // 2. Open real DesktopSession (binds vault_root to SurfaceHost and AudioPlayer).
+        let vault_dir = std.path.join(smoke_root, "vault")
+        let export_dir = std.path.join(smoke_root, "export")
+        let session = DesktopSession.open(vault_dir, 0)?
+        defer session.close()
+
+        // Attach headless surface slot to exercise real SurfaceHost placement & modal visibility.
+        recolo.ui.SurfaceHost.attach(1u64, recolo.ui.CARD_SURFACE_SLOT_ID)?
+        session.surface_attached = true
+
+        // 3. Seed real deck and card (with audio ref) via storage APIs, then refresh UI.
+        let ts = now_unix_ms()
+        let deck = recolo.storage.create_deck(mut session.db, recolo.storage.NewDeck {
+            name: "Languages",
+            preset_uid: session.default_preset_uid.clone(),
+            updated_at_ms: ts,
+        })?
+        let note = recolo.storage.create_note(mut session.db, recolo.storage.NewNote {
+            deck_uid: deck.uid.clone(),
+            front_md: "What is **Recolo**? $$x = \\frac{1}{2}$$",
+            back_md: "A local-first spaced repetition vault.",
+            tags: ["core", "srs"],
+            media_refs: ["media/sample.mp3"],
+            created_at_ms: ts,
+        })?
+        let _card = recolo.storage.create_card(mut session.db, recolo.storage.NewCard {
+            note_uid: note.uid.clone(),
+            deck_uid: deck.uid.clone(),
+            updated_at_ms: ts,
+        })?
+        refresh_ui_state(mut session)?
+        if session.ui.decks.len() != 1u64 || session.ui.stats.total_cards != 1u64 {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 3 (seed) failed")
+            return 1u8
+        }
+
+        // 4. DeckOverview: real normalized search through `recolo.storage.search_notes`.
+        session.dispatch(.SearchChanged { value: "recolo" })?
+        if session.ui.search_hits.len() != 1u64 {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 4 (search) failed")
+            return 1u8
+        }
+        session.dispatch(.SearchChanged { value: "" })?
+
+        // 5. ReviewSession: real FSRS-7 4-button previews, R audio replay, flip AudioStop,
+        //    real rating commit, and real Cmd+Z retraction undo.
+        session.dispatch(.StartReview)?
+        if !(session.ui.current_card is .Some(_)) || session.ui.previews.len() != 4u64 {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 5a (review preview) failed")
+            return 1u8
+        }
+        for pv in session.ui.previews {
+            if !pv.is_estimated || pv.interval_seconds <= 0.0f32 {
+                std.sys.Stdio.eprintln("recolo.app: smoke step 5b (preview values) failed")
+                return 1u8
+            }
+        }
+
+        // R replays audio through AudioPlayer.
+        session.dispatch(.ReplayAudio)?
+        if recolo.ui.AudioPlayer.poll_state() != .Playing {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 5c (audio play) failed")
+            return 1u8
+        }
+
+        // Flip card automatically stops audio.
+        session.dispatch(.ToggleCard)?
+        if !session.ui.card_revealed || recolo.ui.AudioPlayer.poll_state() != .Idle {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 5d (flip audio stop) failed")
+            return 1u8
+        }
+
+        // Audio path traversal must be rejected.
+        let rejected_escape = try {
+            recolo.ui.AudioPlayer.play_vault_media("media/../escape.mp3", 1.0)?
+            false
+        } catch {
+            recolo.ui.PlatformError.InvalidArgument => true,
+            recolo.ui.PlatformError.Unsupported
+            | recolo.ui.PlatformError.IoFailed
+            | recolo.ui.PlatformError.Internal { .. } => false,
+        }
+        if !rejected_escape {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 5e (traversal reject) failed")
+            return 1u8
+        }
         recolo.ui.AudioPlayer.stop()
-        recolo.ui.AudioPlayer.poll_state() == .Idle
+
+        // Commit real Good rating -> SQLite effective event count becomes 1.
+        session.dispatch(.Rate { rating: .Good })?
+        if recolo.storage.count_effective_events(mut session.db)? != 1 {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 5f (commit rating) failed")
+            return 1u8
+        }
+
+        // Undo via Cmd+Z path -> appends immutable event_retractions row -> effective count returns to 0.
+        session.dispatch(.Undo)?
+        if recolo.storage.count_effective_events(mut session.db)? != 0 {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 5g (undo retraction) failed")
+            return 1u8
+        }
+
+        // 6. CardEditor: edit draft with XSS payload, verify escaped safe HTML preview and real persistence.
+        session.dispatch(.Navigate { route: .CardEditor })?
+        session.dispatch(.EditorFrontChanged { value: "**Safe** {{c1::<script>alert(1)</script>}}" })?
+        session.dispatch(.EditorBackChanged { value: "Escaped answer" })?
+        if session.ui.editor.preview_html.contains("<script>")
+            || !session.ui.editor.preview_html.contains("&lt;script&gt;")
+        {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 6a (xss preview) failed")
+            return 1u8
+        }
+        session.dispatch(.SaveEditorCard)?
+        if recolo.storage.list_notes(mut session.db, false)?.len() != 2u64 {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 6b (save note) failed")
+            return 1u8
+        }
+
+        // 7. SettingsAndStats: exercise scheduler switch and real lossless export.
+        session.dispatch(.Navigate { route: .SettingsAndStats })?
+        session.dispatch(.SwitchFsrs)?
+        if session.ui.scheduler != .Fsrs7 {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 7a (switch fsrs) failed")
+            return 1u8
+        }
+        let report = session.export_vault_to(export_dir)?
+        if report.deck_files.is_empty()
+            || !std.sys.Fs.exists(std.path.join(export_dir, "snapshot.json"))?
+            || !std.sys.Fs.exists(std.path.join(export_dir, "review_events.jsonl"))?
+            || !std.sys.Fs.exists(std.path.join(export_dir, "event_retractions.jsonl"))?
+            || !std.sys.Fs.exists(std.path.join(export_dir, "rwkv_manifest_ref.json"))?
+            || !std.sys.Fs.exists(std.path.join(export_dir, "media/manifest.json"))?
+        {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 7b (export) failed")
+            return 1u8
+        }
+
+        true
     } catch {
-        e => {
-            std.sys.Stdio.eprintln("recolo.app: platform error: $e")
+        _ => {
+            std.sys.Stdio.eprintln("recolo.app: headless smoke failed")
             false
         }
     }
-    if !plat_ok {
-        std.sys.Stdio.eprintln("recolo.app: platform C ABI bootstrap check failed")
-        return 1
+
+    if !ok {
+        return 1u8
     }
-    0
+    0u8
+}
+
+priv fn parse_cli_args(args: [str]) -> (bool, Option<str>) {
+    let gui = false
+    let vault: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--gui" {
+            gui = true
+        } else if a == "--vault" && (i + 1u64) < args.len() {
+            vault = .Some(args[i + 1u64].clone())
+            i = i + 1u64
+        }
+        i = i + 1u64
+    }
+    (gui, vault)
+}
+
+priv fn default_gui_vault_dir() -> str needs { std.sys.Env } {
+    try {
+        let home = std.os.env("HOME")?
+        std.path.join(home, ".recolo/vault")
+    } catch {
+        std.NotFound { .. } => ".recolo-vault",
+    }
+}
+
+priv fn run_gui(vault_dir: str) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
+        blas.Blas,
+        ui.WindowHost,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+        recolo.ui.FileDialog,
+    }
+{
+    let session = try {
+        DesktopSession.open(vault_dir, 0)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("recolo.app: failed to open vault '$vault_dir'")
+            return 1u8
+        }
+    }
+    defer session.close()
+
+    let runner = ui.app.Runner.open<ui.app.Main, recolo.ui.Msg>()
+    defer runner.close()
+
+    while runner.next(
+        mut session.ui,
+        { s, mut sh =>
+            let spec = ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size.new(1080.0, 720.0) },
+                theme: if s.theme is .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },
+            }
+            sh.window_with(ui.app.MAIN, "Recolo", spec)
+        },
+        { _w, s, mut v => recolo.ui.draw(s, mut v) },
+        { mut s, move msg, mut cmds => recolo.ui.on(mut s, move msg, mut cmds) },
+    ) {
+        let had_cmds = !session.ui.pending_commands.is_empty()
+        let cmd_ok = try {
+            session.process_commands()?
+            session.poll_surface_keys()?
+            true
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("recolo.app: command execution failed; vault state preserved")
+                session.ui.status_notice = "Action failed; vault state preserved."
+                false
+            }
+        }
+        if had_cmds || !cmd_ok {
+            runner.invalidate(ui.app.MAIN)
+        }
+        let handle = runner.window_handle(ui.app.MAIN)
+        if handle != 0u64 {
+            match runner.find_slot(ui.app.MAIN) {
+                .Some(ix) => {
+                    let leased = runner.take_slot(ix)
+                    if move leased is .Some(lw) {
+                        defer runner.restore_slot(ix, move lw)
+                        let _ = try {
+                            session.sync_surface(handle, lw.session.scene.surfaces())?
+                        } catch {
+                            e => {
+                                session.ui.status_notice = "Surface sync error: $e"
+                            }
+                        }
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+    0u8
 }
 
 /// Root desktop entry point (RFC v2 §2.1–2.2).
@@ -51,24 +308,43 @@ pub fn main() -> u8 {
     provide {
         std.sys.Host,
         blas.Ref,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
         recolo.platform.mac.SurfaceSys,
         recolo.platform.mac.SurfaceHostLive,
         recolo.platform.mac.AudioSys,
         recolo.platform.mac.AudioPlayerLive,
+        recolo.platform.mac.FileDialogLive,
     } {
         let args = std.os.args()
-        if args.len() > 0 && args[0] == "--gui" {
+        let (gui, vault_opt) = parse_cli_args(args.view_of())
+        if gui {
+            let vault_dir = match vault_opt {
+                .Some(dir) => dir,
+                .None => default_gui_vault_dir(),
+            }
             provide { ui.WindowHost } {
-                return ui.app.run(
-                    "Recolo",
-                    1080.0,
-                    720.0,
-                    recolo.ui.AppState {},
-                    recolo.ui.draw,
-                    recolo.ui.on,
-                )
+                return run_gui(vault_dir)
             }
         }
-        headless_bootstrap_check()
+
+        let pid = std.os.current_pid()
+        let wall_ns = std.sys.Clock.wall().ns
+        let rand_hex = try { random_hex_suffix()? } catch {
+            std.os.Errno { .. } => "00000000",
+        }
+        let smoke_root = "/tmp/recolo-smoke-${pid}-${wall_ns}-${rand_hex}"
+        let code = run_end_to_end_smoke(smoke_root)
+        if code != 0u8 {
+            return code
+        }
+        let leftover = try { std.sys.Fs.exists(smoke_root)? } catch {
+            std.sys.IoError { .. } => true,
+        }
+        if leftover {
+            std.sys.Stdio.eprintln("recolo.app: smoke temp dir was not cleaned up: $smoke_root")
+            return 1u8
+        }
+        0u8
     }
 }

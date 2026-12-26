@@ -1,0 +1,1122 @@
+namespace recolo.app
+
+priv const DEFAULT_ESTIMATED_REVIEW_MS: u32 = 4_000u32
+priv const DEFAULT_MIN_INTERVAL_S: f32 = 60.0f32
+priv const DEFAULT_MAX_INTERVAL_S: f32 = 3_153_600_000.0f32
+
+/// Unified Vault controller connecting `recolo.storage`, `recolo.sched`, `recolo.ui`,
+/// `SurfaceHost`, `AudioPlayer`, and `FileDialog` (used by both `--gui` and headless smoke).
+pub struct DesktopSession {
+    pub vault_dir: str,
+    pub db: bsqlite.Database,
+    pub tz_offset_s: i64 = 0,
+    pub default_preset_uid: str = "",
+    pub active_scheduler: recolo.sched.ActiveScheduler = .Fsrs7,
+    pub rwkv_model: Option<recolo.sched.RwkvModel> = .None,
+    pub rwkv_store: Option<recolo.storage.StateStore> = .None,
+    pub rwkv_diagnostics: Option<recolo.sched.RwkvImportDiagnostics> = .None,
+    pub queue_history: recolo.sched.QueueHistory = recolo.sched.QueueHistory.empty(),
+    pub last_committed_event_uid: Option<str> = .None,
+    pub ui: recolo.ui.AppState = recolo.ui.AppState {},
+    pub surface_attached: bool = false,
+}
+
+priv fn now_unix_ms() -> i64 needs { std.sys.Clock } {
+    let wall_ms = std.sys.Clock.wall().ns / 1_000_000
+    if wall_ms > 1_000_000_000_000 {
+        wall_ms
+    } else {
+        1_700_000_000_000
+    }
+}
+
+priv fn card_state_label(s: recolo.domain.CardState) -> str {
+    match s {
+        recolo.domain.CardState.New => "New",
+        recolo.domain.CardState.Learning => "Learning",
+        recolo.domain.CardState.Review => "Review",
+        recolo.domain.CardState.Relearning => "Relearning",
+    }
+}
+
+priv fn split_csv_tags(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if raw.is_empty() {
+        return out
+    }
+    let parts = std.text.split(raw, ",")
+    for part in parts {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed.clone())
+        }
+    }
+    out
+}
+
+priv fn first_audio_media_ref(media_refs_json: str) -> Option<str> {
+    let refs = try { recolo.storage.decode_str_list_json(media_refs_json)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    for item in refs {
+        if item.starts_with("media/") {
+            if item.ends_with(".mp3")
+                || item.ends_with(".m4a")
+                || item.ends_with(".wav")
+                || item.ends_with(".flac")
+                || item.ends_with(".opus")
+                || item.ends_with(".ogg")
+            {
+                return .Some(item.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_deck_by_uid(decks: [recolo.storage.DeckRecord], uid: str) -> Option<recolo.storage.DeckRecord> {
+    for d in decks {
+        if d.uid == uid {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_note_by_uid(notes: [recolo.storage.NoteRecord], uid: str) -> Option<recolo.storage.NoteRecord> {
+    for n in notes {
+        if n.uid == uid {
+            return .Some(n.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_preset_by_uid(presets: [recolo.storage.PresetRecord], uid: str) -> Option<recolo.storage.PresetRecord> {
+    for p in presets {
+        if p.uid == uid {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_card_by_uid(cards: [recolo.storage.CardRecord], uid: str) -> Option<recolo.storage.CardRecord> {
+    for c in cards {
+        if c.uid == uid {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn fsrs_state_from_card(card: recolo.storage.CardRecord) -> Option<recolo.sched.Fsrs7State> {
+    match (card.fsrs_s, card.fsrs_s_fast, card.fsrs_d) {
+        (.Some(s), .Some(sf), .Some(d)) => .Some(recolo.sched.Fsrs7State {
+            stability: s.to_f32(),
+            stability_fast: sf.to_f32(),
+            difficulty: d.to_f32(),
+        }),
+        _ => .None,
+    }
+}
+
+priv fn elapsed_for_card(card: recolo.storage.CardRecord, now_ms: i64) -> recolo.sched.ElapsedKind {
+    match card.last_review_ms {
+        .None => recolo.sched.ElapsedKind.FirstReview,
+        .Some(last_ms) => {
+            let diff_ms = if now_ms > last_ms { now_ms - last_ms } else { 0 }
+            let secs = (diff_ms.to_f64() / 1000.0).to_f32()
+            let days = secs / recolo.sched.SECONDS_PER_DAY_F32
+            recolo.sched.ElapsedKind.Subsequent { seconds: secs, days }
+        }
+    }
+}
+
+priv fn sentinel_status_text(st: recolo.sched.SentinelCheckStatus) -> str {
+    match st {
+        recolo.sched.SentinelCheckStatus.PassedBasic => "PASS (S1-S3 internal)",
+        recolo.sched.SentinelCheckStatus.PassedWithDigest => "PASS (S1-S4 reference digest)",
+    }
+}
+
+/// Opens (or initializes) a real Vault directory, binds `vault_root` to `SurfaceHost`
+/// and `AudioPlayer`, and hydrates `AppState` from SQLite + scheduler projections.
+pub fn DesktopSession.open(vault_dir: str, tz_offset_s: i64 = 0) -> DesktopSession
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+    }
+    fails {
+        std.sys.IoError,
+        bsqlite.Error,
+        std.os.Errno,
+        recolo.storage.Error,
+        recolo.ui.PlatformError,
+        std.json.Bad,
+        recolo.sched.Error,
+    }
+{
+    std.sys.Fs.make_dir_all(vault_dir)?
+    std.sys.Fs.make_dir_all(std.path.join(vault_dir, "media"))?
+
+    // P0-3 & P0-5: explicitly bind vault_root to SurfaceHost and AudioPlayer.
+    recolo.ui.SurfaceHost.set_vault_root(vault_dir)?
+    recolo.ui.AudioPlayer.set_vault_root(vault_dir)?
+
+    let db_path = std.path.join(vault_dir, "recolo.sqlite3")
+    let db = recolo.storage.open_vault_db(db_path)?
+
+    let session = DesktopSession {
+        vault_dir: vault_dir.clone(),
+        db: move db,
+        tz_offset_s,
+    }
+    errdefer session.close()
+
+    let presets = recolo.storage.list_presets(mut session.db, false)?
+    session.default_preset_uid = if presets.is_empty() {
+        let p = recolo.storage.create_preset(mut session.db, recolo.storage.NewPreset {
+            name: "Default",
+            updated_at_ms: now_unix_ms(),
+        })?
+        p.uid
+    } else {
+        presets[0u64].uid.clone()
+    }
+
+    refresh_ui_state(mut session)?
+    session
+}
+
+/// Gracefully stops audio, disposes any attached CardSurface, and checkpoints/closes SQLite.
+pub fn DesktopSession.close(move s: DesktopSession)
+    needs { std.sys.Fs, recolo.ui.SurfaceHost, recolo.ui.AudioPlayer }
+{
+    recolo.ui.AudioPlayer.stop()
+    if s.surface_attached {
+        recolo.ui.SurfaceHost.dispose()
+    }
+    recolo.storage.close_vault_db(move s.db)
+}
+
+/// Refreshes all `AppState` view models directly from SQLite and the active scheduler.
+pub fn refresh_ui_state(mut s: DesktopSession)
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error, recolo.ui.PlatformError }
+{
+    let now_ms = now_unix_ms()
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    let current_day = recolo.domain.day_offset_since_epoch(
+        now_ms,
+        meta.epoch_day_utc,
+        s.tz_offset_s,
+        meta.day_rollover_hour,
+    )
+
+    let active = recolo.storage.decode_active_scheduler_json(meta.active_scheduler_json)
+    let (badge, want_instant, done, total) = recolo.ui.badge_from_active_scheduler(active)
+    s.active_scheduler = move active
+    s.ui.scheduler = badge
+    s.ui.rebuild_want_instant = want_instant
+    s.ui.rebuild_done = done
+    s.ui.rebuild_total = total
+
+    let presets = recolo.storage.list_presets(mut s.db, false)?
+    let decks = recolo.storage.list_decks(mut s.db, false)?
+    let notes = recolo.storage.list_notes(mut s.db, false)?
+    let cards = recolo.storage.list_cards(mut s.db, false)?
+    let daily = recolo.storage.list_daily_counters(mut s.db)?
+    let effective_events = recolo.storage.list_effective_events(mut s.db)?
+
+    // Compute per-deck and global counts directly from real card projections.
+    let deck_items: Vec<recolo.ui.DeckListItem> = Vec.with_capacity(decks.len())
+    let total_due: u64 = 0u64
+    let total_new: u64 = 0u64
+    for d in decks {
+        let d_due: u64 = 0u64
+        let d_new: u64 = 0u64
+        let d_total: u64 = 0u64
+        for c in cards {
+            if c.deck_uid == d.uid && !c.suspended && c.buried_until_day < current_day {
+                d_total = d_total + 1u64
+                if c.state == 0 {
+                    d_new = d_new + 1u64
+                } else if c.due_at_ms <= now_ms {
+                    d_due = d_due + 1u64
+                }
+            }
+        }
+        total_due = total_due + d_due
+        total_new = total_new + d_new
+        deck_items.push(recolo.ui.DeckListItem {
+            uid: d.uid.clone(),
+            full_path: d.full_path.clone(),
+            name: d.name.clone(),
+            depth: d.depth,
+            due_count: d_due,
+            new_count: d_new,
+            total_count: d_total,
+        })
+    }
+    s.ui.decks = move deck_items
+    s.ui.deck_cache_revision = s.ui.deck_cache_revision + 1u64
+
+    if s.ui.editor.deck_uid.is_empty() && !decks.is_empty() {
+        s.ui.editor.deck_uid = decks[0u64].uid.clone()
+    }
+
+    let reviewed_today: u64 = 0u64
+    let new_today: u64 = 0u64
+    let cum_new_global: i64 = 0
+    let cum_rev_global: i64 = 0
+    for row in daily {
+        if row.cum_new_cards_global > cum_new_global {
+            cum_new_global = row.cum_new_cards_global
+        }
+        if row.cum_reviews_global > cum_rev_global {
+            cum_rev_global = row.cum_reviews_global
+        }
+        if row.day_offset == current_day {
+            if row.reviews_today > 0 {
+                reviewed_today = row.reviews_today.to_u64()
+            }
+            if row.new_cards_today > 0 {
+                new_today = row.new_cards_today.to_u64()
+            }
+        }
+    }
+
+    s.ui.stats = recolo.ui.StatsSummary {
+        total_decks: decks.len(),
+        total_notes: notes.len(),
+        total_cards: cards.len(),
+        due_count: total_due,
+        new_count: total_new,
+        reviewed_today,
+        total_effective_events: effective_events.len(),
+    }
+    s.ui.undo_available = !effective_events.is_empty()
+
+    // Hydrate normalized search hits when a query is active.
+    let selected_prefix: Option<str> = match s.ui.selected_deck_uid {
+        .Some(uid) => match find_deck_by_uid(decks.view_of(), uid) {
+            .Some(d) => .Some(d.full_path),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if !s.ui.search_query.is_empty() {
+        let hits = recolo.storage.search_notes(mut s.db, recolo.storage.SearchQuery {
+            text: s.ui.search_query.clone(),
+            deck_prefix: selected_prefix,
+        })?
+        let hit_views: Vec<recolo.ui.SearchHitView> = Vec.with_capacity(hits.len())
+        for h in hits {
+            hit_views.push(recolo.ui.SearchHitView {
+                note_uid: h.note.uid.clone(),
+                deck_uid: h.note.deck_uid.clone(),
+                deck_full_path: h.deck_full_path.clone(),
+                front_preview: h.note.front_md.clone(),
+                back_preview: h.note.back_md.clone(),
+            })
+        }
+        s.ui.search_hits = move hit_views
+    } else {
+        s.ui.search_hits = Vec.new()
+    }
+
+    // Hydrate BYO GGUF 5-fingerprint diagnostics.
+    s.ui.fingerprint = match s.rwkv_diagnostics {
+        .Some(diag) => recolo.ui.ModelFingerprint {
+            loaded: true,
+            model_sha256: recolo.domain.sha256_to_hex(diag.identity.model_sha256),
+            manifest_sha256: recolo.domain.sha256_to_hex(diag.manifest_sha256),
+            feature_schema_sha256: recolo.domain.sha256_to_hex(diag.identity.feature_schema_sha256),
+            converter_version: diag.converter_version.clone(),
+            sentinel_check_status: sentinel_status_text(diag.sentinel_status),
+        },
+        .None => recolo.ui.ModelFingerprint {},
+    }
+
+    // Select the next fair review card from `queue_snapshot_from_db` + `next_fair_card`.
+    let policy = recolo.sched.QueuePolicy.default(now_ms, current_day)
+    let snap = recolo.storage.queue_snapshot_from_db(mut s.db, policy)?
+    let picked = recolo.sched.next_fair_card(snap, policy, s.queue_history, reviewed_today)
+
+    let next_card_uid: Option<str> = match picked {
+        .Some(qc) => .Some(qc.card_uid),
+        .None => .None,
+    }
+
+    match next_card_uid {
+        .Some(cid) => {
+            let .Some(card) = find_card_by_uid(cards.view_of(), cid) else {
+                s.ui.current_card = .None
+                s.ui.previews = Vec.new()
+                return
+            }
+            let .Some(note) = find_note_by_uid(notes.view_of(), card.note_uid) else {
+                s.ui.current_card = .None
+                s.ui.previews = Vec.new()
+                return
+            }
+            let deck_path = match find_deck_by_uid(decks.view_of(), card.deck_uid) {
+                .Some(d) => d.full_path,
+                .None => "Default",
+            }
+            let preset: Option<recolo.storage.PresetRecord> = match find_deck_by_uid(decks.view_of(), card.deck_uid) {
+                .Some(d) => find_preset_by_uid(presets.view_of(), d.preset_uid),
+                .None => if !presets.is_empty() { .Some(presets[0u64].clone()) } else { .None },
+            }
+            let (preset_uid, desired_ret, fsrs_model) = match preset {
+                .Some(p) => (
+                    p.uid.clone(),
+                    p.desired_retention.to_f32(),
+                    recolo.storage.parse_fsrs7_params_json(p.fsrs7_params_json)?,
+                ),
+                .None => (s.default_preset_uid.clone(), 0.90f32, recolo.sched.Fsrs7Model.default()),
+            }
+
+            let card_state = recolo.domain.CardState.from_i64(card.state) ?? .New
+            let front_html = if note.note_kind == "cloze" {
+                let ord: u32 = if card.ordinal > 0 { card.ordinal.to_u32() } else { 1u32 }
+                recolo.domain.render_card_html(note.front_md, .Question { active_ordinal: ord })
+            } else {
+                recolo.domain.render_safe_html(note.front_md)
+            }
+            let back_html = if note.note_kind == "cloze" {
+                let ord: u32 = if card.ordinal > 0 { card.ordinal.to_u32() } else { 1u32 }
+                recolo.domain.render_card_html(note.front_md, .Answer { active_ordinal: ord })
+            } else {
+                let combined_back = if note.extra_md.is_empty() {
+                    "${note.front_md}\n\n---\n\n${note.back_md}"
+                } else {
+                    "${note.front_md}\n\n---\n\n${note.back_md}\n\n${note.extra_md}"
+                }
+                recolo.domain.render_safe_html(combined_back)
+            }
+
+            let prev_fsrs = fsrs_state_from_card(card)
+            let elapsed = elapsed_for_card(card, now_ms)
+            let target = recolo.sched.ReviewTarget {
+                card_uid: card.uid.clone(),
+                note_uid: card.note_uid.clone(),
+                deck_uid: card.deck_uid.clone(),
+                preset_uid: preset_uid.clone(),
+            }
+
+            // Compute REAL counterfactual previews via `counterfactual_preview` or `fsrs7_preview_all`.
+            let has_rwkv = s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_)
+            let previews = if has_rwkv {
+                let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+                let states = match move taken_store {
+                    .Some(st) => {
+                        let st_mut = move st
+                        let loaded_st = try {
+                            recolo.storage.StateStore.load_five_state(mut st_mut, target)?
+                        } catch {
+                            recolo.storage.StateStoreError.Io { .. }
+                            | recolo.storage.StateStoreError.CorruptHeader { .. }
+                            | recolo.storage.StateStoreError.CorruptPayload { .. }
+                            | recolo.storage.StateStoreError.UidHashMismatch { .. }
+                            | recolo.storage.StateStoreError.CorruptSlotIndex { .. }
+                            | recolo.storage.StateStoreError.CorruptManifest { .. }
+                            | recolo.storage.StateStoreError.CorruptUndoRing { .. }
+                            | recolo.storage.StateStoreError.IdentityMismatch
+                            | recolo.storage.StateStoreError.CheckpointNotFound { .. }
+                            | recolo.storage.StateStoreError.CorruptCheckpoint { .. }
+                            | recolo.storage.StateStoreError.SlotOutOfRange { .. }
+                            | recolo.storage.StateStoreError.InvalidArgument { .. }
+                            | recolo.storage.StateStoreError.RwkvEngine { .. }
+                            | recolo.storage.StateStoreError.Scheduler { .. } => {
+                                recolo.sched.RwkvFiveState.fresh()
+                            }
+                        }
+                        s.rwkv_store = .Some(move st_mut)
+                        loaded_st
+                    }
+                    .None => recolo.sched.RwkvFiveState.fresh(),
+                }
+                let base_input = recolo.sched.ReviewInput {
+                    card_uid: card.uid.clone(),
+                    note_uid: card.note_uid.clone(),
+                    deck_uid: card.deck_uid.clone(),
+                    preset_uid: preset_uid.clone(),
+                    state_before: card_state,
+                    elapsed,
+                    mode: .CounterfactualPreview {
+                        rating: .Good,
+                        duration: .EstimatedMs { ms: DEFAULT_ESTIMATED_REVIEW_MS },
+                    },
+                }
+                let day_diff = match card.last_review_day {
+                    .Some(prev_day) => if current_day > prev_day { current_day - prev_day } else { 0 },
+                    .None => 0,
+                }
+                let diff_new = if cum_new_global > card.last_global_new_seen {
+                    (cum_new_global - card.last_global_new_seen).to_u64()
+                } else {
+                    0u64
+                }
+                let diff_rev = if cum_rev_global > card.last_global_rev_seen {
+                    (cum_rev_global - card.last_global_rev_seen).to_u64()
+                } else {
+                    0u64
+                }
+                let ctx = recolo.sched.RwkvFeatureContext {
+                    elapsed_days_cumulative: card.cum_elapsed_days,
+                    elapsed_seconds_cumulative: card.cum_elapsed_seconds,
+                    day_offset: current_day,
+                    day_offset_diff: day_diff,
+                    first_review_day: card.first_review_day,
+                    diff_new_cards: diff_new,
+                    diff_reviews: diff_rev,
+                    cum_new_cards_today: new_today,
+                    cum_reviews_today: reviewed_today,
+                    note_id_is_nan: false,
+                    deck_id_is_nan: false,
+                    preset_id_is_nan: false,
+                }
+                let set = recolo.sched.counterfactual_preview(
+                    s.active_scheduler,
+                    s.rwkv_model,
+                    .SimdF32x4,
+                    base_input,
+                    ctx,
+                    states,
+                    desired_ret,
+                    DEFAULT_MIN_INTERVAL_S,
+                    DEFAULT_MAX_INTERVAL_S,
+                    DEFAULT_ESTIMATED_REVIEW_MS,
+                    fsrs_model,
+                    prev_fsrs,
+                )?
+                recolo.ui.preview_items_from_curve(set)
+            } else {
+                let rows = recolo.sched.fsrs7_preview_all(
+                    fsrs_model,
+                    prev_fsrs,
+                    target,
+                    card_state,
+                    elapsed,
+                    DEFAULT_ESTIMATED_REVIEW_MS,
+                    desired_ret,
+                )?
+                recolo.ui.preview_items_from_fsrs7(rows.view_of())
+            }
+
+            let ret_now: Option<f32> = match prev_fsrs {
+                .Some(st) => {
+                    let t_days = match elapsed {
+                        .FirstReview => 0.0f32,
+                        .Subsequent { days, .. } => days,
+                    }
+                    .Some(recolo.sched.fsrs7_forgetting_curve(fsrs_model, t_days, st))
+                }
+                .None => .None,
+            }
+
+            let prev_card_uid: Option<str> = match s.ui.current_card {
+                .Some(prev) => .Some(prev.card_uid),
+                .None => .None,
+            }
+            if prev_card_uid != .Some(card.uid.clone()) {
+                s.ui.card_revealed = false
+            }
+
+            s.ui.current_card = .Some(recolo.ui.ReviewCardView {
+                card_uid: card.uid.clone(),
+                note_uid: card.note_uid.clone(),
+                deck_uid: card.deck_uid.clone(),
+                deck_full_path: deck_path,
+                state_label: card_state_label(card_state),
+                front_md: note.front_md.clone(),
+                back_md: note.back_md.clone(),
+                front_html: front_html.clone(),
+                back_html: back_html.clone(),
+                audio_rel_path: first_audio_media_ref(note.media_refs_json),
+                curve_retention_now: ret_now,
+                instant_p_imm: .None,
+            })
+            s.ui.previews = move previews
+
+            if s.ui.route is .ReviewSession {
+                s.ui.surface_doc_rev = s.ui.surface_doc_rev + 1u64
+                let html_to_show = if s.ui.card_revealed { back_html } else { front_html }
+                recolo.ui.SurfaceHost.render_document(s.ui.surface_doc_rev, html_to_show, s.ui.theme)?
+            }
+        }
+        .None => {
+            s.ui.current_card = .None
+            s.ui.previews = Vec.new()
+        }
+    }
+}
+
+priv fn update_queue_history(
+    mut history: recolo.sched.QueueHistory,
+    card_uid: str,
+    rating: recolo.domain.Rating,
+) {
+    let same = match history.last_card_uid {
+        .Some(prev) => prev == card_uid,
+        .None => false,
+    }
+    if same {
+        history.same_card_streak = if history.same_card_streak < 250u8 {
+            history.same_card_streak + 1u8
+        } else {
+            history.same_card_streak
+        }
+    } else {
+        history.last_card_uid = .Some(card_uid.clone())
+        history.same_card_streak = 1u8
+    }
+
+    let i: u64 = 0u64
+    let found_again = false
+    while i < history.again_cards.len() {
+        if history.again_cards[i].card_uid == card_uid {
+            if rating == .Again {
+                history.again_cards[i].other_cards_shown = 0u64
+            }
+            found_again = true
+        } else {
+            history.again_cards[i].other_cards_shown = history.again_cards[i].other_cards_shown + 1u64
+        }
+        i = i + 1u64
+    }
+    if rating == .Again && !found_again {
+        history.again_cards.push(recolo.sched.QueueAgainState {
+            card_uid: card_uid.clone(),
+            other_cards_shown: 0u64,
+        })
+    }
+}
+
+/// Imports a BYO SrsRWKV GGUF v3 model from disk through strict Gates 1–3 (`load_rwkv_gguf_strict`),
+/// opens and reconciles its isolated `StateStore`, and updates the 5 diagnostic fingerprints.
+pub fn DesktopSession.import_gguf_from_path(mut s: DesktopSession, path: str)
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails {
+        std.sys.IoError,
+        recolo.sched.RwkvLoadError,
+        recolo.storage.StateStoreError,
+        bsqlite.Error,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.ui.PlatformError,
+    }
+{
+    let raw = std.sys.Fs.read(path)?
+    let loaded = recolo.sched.load_rwkv_gguf_strict(raw.view_of(), raw.len())?
+    let (store, _action) = recolo.storage.open_and_reconcile_state_store(
+        mut s.db,
+        s.vault_dir,
+        loaded.model,
+        .SimdF32x4,
+        recolo.storage.StateLruConfig {},
+    )?
+    s.rwkv_model = .Some(loaded.model)
+    s.rwkv_store = .Some(store)
+    s.rwkv_diagnostics = .Some(loaded.diagnostics)
+    s.ui.status_notice = "Imported BYO SrsRWKV GGUF model (504 tensors, Gates 1–3 PASS)."
+    refresh_ui_state(mut s)?
+}
+
+/// Performs a lossless RFC v2 §3.5 export to `export_dir`.
+pub fn DesktopSession.export_vault_to(mut s: DesktopSession, export_dir: str) -> recolo.storage.ExportReport
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, std.sys.IoError, recolo.storage.Error, std.json.Bad }
+{
+    let sched_kind = match s.active_scheduler {
+        recolo.sched.ActiveScheduler.Fsrs7 => "fsrs7",
+        recolo.sched.ActiveScheduler.RwkvCurve { .. } => "rwkv_curve",
+        recolo.sched.ActiveScheduler.RwkvHybrid { .. } => "rwkv_hybrid",
+        recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { .. } => "rwkv_rebuilding",
+    }
+    let rwkv_ref: Option<recolo.storage.RwkvManifestRef> = match s.rwkv_diagnostics {
+        .Some(diag) => .Some(recolo.storage.RwkvManifestRef {
+            active_scheduler_kind: sched_kind,
+            model_sha256: .Some(recolo.domain.sha256_to_hex(diag.identity.model_sha256)),
+            manifest_sha256: .Some(recolo.domain.sha256_to_hex(diag.manifest_sha256)),
+            feature_schema_sha256: .Some(recolo.domain.sha256_to_hex(diag.identity.feature_schema_sha256)),
+            state_format_version: diag.identity.state_format_version.to_i64(),
+            converter_version: .Some(diag.converter_version.clone()),
+        }),
+        .None => .None,
+    }
+    recolo.storage.export_vault(mut s.db, export_dir, rwkv_ref)?
+}
+
+/// Executes all queued `recolo.ui.Command` intents against SQLite, schedulers, and platform services.
+pub fn DesktopSession.process_commands(mut s: DesktopSession)
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+        recolo.ui.FileDialog,
+    }
+    fails {
+        bsqlite.Error,
+        std.sys.IoError,
+        std.os.Errno,
+        recolo.storage.Error,
+        recolo.storage.StateStoreError,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.domain.HlcError,
+        recolo.ui.PlatformError,
+    }
+{
+    let cmds = recolo.ui.drain_commands(mut s.ui)
+    for cmd in cmds {
+        match cmd {
+            recolo.ui.Command.RefreshVault => {
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.RunSearch { .. } => {
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.SelectDeck { .. } => {
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.StartReview => {
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.CreateDeck { name } => {
+                let _ = recolo.storage.create_deck(mut s.db, recolo.storage.NewDeck {
+                    name: name.clone(),
+                    preset_uid: s.default_preset_uid.clone(),
+                    updated_at_ms: now_unix_ms(),
+                })?
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.CommitRating { card_uid, rating } => {
+                let ts = now_unix_ms()
+                let is_rwkv_ready = s.active_scheduler is .RwkvCurve { .. } || s.active_scheduler is .RwkvHybrid { .. }
+                let sched_kind = match s.active_scheduler {
+                    recolo.sched.ActiveScheduler.RwkvHybrid { .. } => "rwkv_hybrid",
+                    recolo.sched.ActiveScheduler.RwkvCurve { .. } => "rwkv_curve",
+                    _ => "fsrs7",
+                }
+                let req = recolo.storage.CommitReviewRequest {
+                    card_uid: card_uid.clone(),
+                    rating,
+                    duration_ms: DEFAULT_ESTIMATED_REVIEW_MS,
+                    reviewed_at_ms: ts,
+                    tz_offset_s: s.tz_offset_s,
+                    scheduler_kind: sched_kind,
+                }
+                if is_rwkv_ready && s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+                    let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+                    if move taken_store is .Some(st) {
+                        let st_mut = move st
+                        defer { s.rwkv_store = .Some(move st_mut) }
+                        if s.rwkv_model is .Some(m) {
+                            let res = recolo.storage.commit_review_rwkv(
+                                mut s.db,
+                                mut st_mut,
+                                m,
+                                .SimdF32x4,
+                                req,
+                                .None,
+                            )?
+                            s.last_committed_event_uid = .Some(res.sqlite.event.event_uid)
+                        }
+                    }
+                } else {
+                    let res = recolo.storage.commit_review(mut s.db, req)?
+                    s.last_committed_event_uid = .Some(res.event.event_uid)
+                }
+                update_queue_history(mut s.queue_history, card_uid, rating)
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.UndoLastReview => {
+                let target_uid: Option<str> = match s.last_committed_event_uid {
+                    .Some(u) => .Some(u.clone()),
+                    .None => {
+                        let evs = recolo.storage.list_effective_events(mut s.db)?
+                        if evs.is_empty() {
+                            .None
+                        } else {
+                            .Some(evs[evs.len() - 1u64].event_uid.clone())
+                        }
+                    }
+                }
+                match target_uid {
+                    .Some(uid) => {
+                        let ts = now_unix_ms()
+                        let is_rwkv_ready = s.active_scheduler is .RwkvCurve { .. } || s.active_scheduler is .RwkvHybrid { .. }
+                        if is_rwkv_ready && s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+                            let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+                            if move taken_store is .Some(st) {
+                                let st_mut = move st
+                                defer { s.rwkv_store = .Some(move st_mut) }
+                                if s.rwkv_model is .Some(m) {
+                                    let _ = recolo.storage.undo_review_rwkv(
+                                        mut s.db,
+                                        mut st_mut,
+                                        m,
+                                        .SimdF32x4,
+                                        uid,
+                                        "undo",
+                                        ts,
+                                        s.tz_offset_s,
+                                        .None,
+                                    )?
+                                }
+                            }
+                        } else {
+                            let _ = recolo.storage.retract_review_event(
+                                mut s.db,
+                                uid,
+                                "undo",
+                                ts,
+                                s.tz_offset_s,
+                                .None,
+                            )?
+                        }
+                        s.last_committed_event_uid = .None
+                        refresh_ui_state(mut s)?
+                    }
+                    .None => {
+                        s.ui.status_notice = "No effective review event to undo."
+                    }
+                }
+            }
+            recolo.ui.Command.SaveNote {
+                editing_note_uid,
+                deck_uid,
+                front_md,
+                back_md,
+                extra_md,
+                tags_csv,
+            } => {
+                let ts = now_unix_ms()
+                let tags = split_csv_tags(tags_csv)
+                let cloze_ords = recolo.domain.extract_cloze_ordinals(front_md)
+                let note_kind = if !cloze_ords.is_empty() { "cloze" } else { "basic" }
+                match editing_note_uid {
+                    .Some(nuid) => {
+                        let _ = recolo.storage.update_note(mut s.db, nuid, recolo.storage.UpdateNote {
+                            deck_uid: deck_uid.clone(),
+                            note_kind: note_kind.clone(),
+                            front_md: front_md.clone(),
+                            back_md: back_md.clone(),
+                            extra_md: extra_md.clone(),
+                            tags,
+                            media_refs: Vec.new(),
+                            updated_at_ms: ts,
+                        })?
+                    }
+                    .None => {
+                        let note = recolo.storage.create_note(mut s.db, recolo.storage.NewNote {
+                            deck_uid: deck_uid.clone(),
+                            note_kind: note_kind.clone(),
+                            front_md: front_md.clone(),
+                            back_md: back_md.clone(),
+                            extra_md: extra_md.clone(),
+                            tags,
+                            created_at_ms: ts,
+                        })?
+                        if note_kind == "cloze" {
+                            for ord in cloze_ords {
+                                let _ = recolo.storage.create_card(mut s.db, recolo.storage.NewCard {
+                                    note_uid: note.uid.clone(),
+                                    deck_uid: deck_uid.clone(),
+                                    ordinal: ord.to_i64(),
+                                    updated_at_ms: ts,
+                                })?
+                            }
+                        } else {
+                            let _ = recolo.storage.create_card(mut s.db, recolo.storage.NewCard {
+                                note_uid: note.uid.clone(),
+                                deck_uid: deck_uid.clone(),
+                                ordinal: 0,
+                                updated_at_ms: ts,
+                            })?
+                        }
+                    }
+                }
+                s.ui.status_notice = "Card saved to vault."
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.SwitchToFsrs7 => {
+                recolo.storage.switch_scheduler_to_fsrs7(mut s.db, s.tz_offset_s)?
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.SwitchToRwkv { want_instant } => {
+                if s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+                    let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+                    let switched = false
+                    if move taken_store is .Some(st) {
+                        let st_mut = move st
+                        if s.rwkv_model is .Some(m) {
+                            let next_active = recolo.storage.switch_scheduler_to_rwkv(
+                                mut s.db,
+                                mut st_mut,
+                                m,
+                                .SimdF32x4,
+                                want_instant,
+                                s.tz_offset_s,
+                            )?
+                            s.active_scheduler = next_active
+                            switched = true
+                        }
+                        s.rwkv_store = .Some(move st_mut)
+                    }
+                    if switched {
+                        refresh_ui_state(mut s)?
+                    }
+                } else {
+                    s.ui.status_notice = "Import a BYO SrsRWKV GGUF v3 model before enabling RWKV."
+                    refresh_ui_state(mut s)?
+                }
+            }
+            recolo.ui.Command.StepRwkvRebuild { max_events } => {
+                if s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+                    let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+                    let stepped = false
+                    if move taken_store is .Some(st) {
+                        let st_mut = move st
+                        if s.rwkv_model is .Some(m) {
+                            let next_active = recolo.storage.step_rwkv_rebuild(
+                                mut s.db,
+                                mut st_mut,
+                                m,
+                                .SimdF32x4,
+                                max_events,
+                                s.tz_offset_s,
+                            )?
+                            s.active_scheduler = next_active
+                            stepped = true
+                        }
+                        s.rwkv_store = .Some(move st_mut)
+                    }
+                    if stepped {
+                        refresh_ui_state(mut s)?
+                    }
+                } else {
+                    s.ui.status_notice = "No RWKV rebuild active."
+                }
+            }
+            recolo.ui.Command.ImportGgufModel => {
+                let picked = recolo.ui.FileDialog.pick_gguf_file(.Some(s.vault_dir.clone()))?
+                match picked {
+                    .Some(path) => {
+                        let raw = std.sys.Fs.read(path)?
+                        let loaded_opt: Option<recolo.sched.RwkvLoadOutcome> = try {
+                            .Some(recolo.sched.load_rwkv_gguf_strict(raw.view_of(), raw.len())?)
+                        } catch {
+                            recolo.sched.RwkvLoadError.FileTooLarge { .. }
+                            | recolo.sched.RwkvLoadError.SizeMismatch { .. }
+                            | recolo.sched.RwkvLoadError.ContainerInvalid { .. }
+                            | recolo.sched.RwkvLoadError.UnsupportedVersion { .. }
+                            | recolo.sched.RwkvLoadError.MissingKv
+                            | recolo.sched.RwkvLoadError.InvalidKvType
+                            | recolo.sched.RwkvLoadError.InvalidArch
+                            | recolo.sched.RwkvLoadError.InvalidSpecVersion
+                            | recolo.sched.RwkvLoadError.EmptyConverterVersion
+                            | recolo.sched.RwkvLoadError.FeatureSchemaMismatch
+                            | recolo.sched.RwkvLoadError.InvalidHyperparams
+                            | recolo.sched.RwkvLoadError.InvalidEntityOrder
+                            | recolo.sched.RwkvLoadError.InvalidModuleLayout
+                            | recolo.sched.RwkvLoadError.BypassFlagDisabled
+                            | recolo.sched.RwkvLoadError.ManifestDigestMismatch
+                            | recolo.sched.RwkvLoadError.WrongTensorCount { .. }
+                            | recolo.sched.RwkvLoadError.UnknownTensor
+                            | recolo.sched.RwkvLoadError.DuplicateTensor
+                            | recolo.sched.RwkvLoadError.MissingTensor
+                            | recolo.sched.RwkvLoadError.WrongTensorDtype { .. }
+                            | recolo.sched.RwkvLoadError.WrongTensorShape
+                            | recolo.sched.RwkvLoadError.TruncatedTensorPayload
+                            | recolo.sched.RwkvLoadError.NonFiniteWeight
+                            | recolo.sched.RwkvLoadError.SentinelS1Failed
+                            | recolo.sched.RwkvLoadError.SentinelS2StateMutated
+                            | recolo.sched.RwkvLoadError.SentinelS3Failed
+                            | recolo.sched.RwkvLoadError.SentinelS4DigestInvalid
+                            | recolo.sched.RwkvLoadError.SentinelS4Mismatch => {
+                                s.ui.status_notice = "GGUF import rejected by Gates 1–3."
+                                .None
+                            }
+                        }
+                        if move loaded_opt is .Some(loaded) {
+                            let (store, _action) = recolo.storage.open_and_reconcile_state_store(
+                                mut s.db,
+                                s.vault_dir,
+                                loaded.model,
+                                .SimdF32x4,
+                                recolo.storage.StateLruConfig {},
+                            )?
+                            s.rwkv_model = .Some(loaded.model)
+                            s.rwkv_store = .Some(store)
+                            s.rwkv_diagnostics = .Some(loaded.diagnostics)
+                            s.ui.status_notice = "Imported BYO SrsRWKV GGUF model (504 tensors, Gates 1–3 PASS)."
+                            refresh_ui_state(mut s)?
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            recolo.ui.Command.ExportVault => {
+                let picked = recolo.ui.FileDialog.pick_export_dir(.Some(s.vault_dir.clone()))?
+                match picked {
+                    .Some(dir) => {
+                        let rep = s.export_vault_to(dir)?
+                        s.ui.status_notice = "Exported ${rep.deck_files.len()} decks and ${rep.review_event_count} events."
+                    }
+                    .None => (),
+                }
+            }
+            recolo.ui.Command.RenderSurface { doc_rev, html, theme } => {
+                recolo.ui.SurfaceHost.render_document(doc_rev, html, theme)?
+            }
+            recolo.ui.Command.SetSurfaceModalBlocked { blocked } => {
+                recolo.ui.SurfaceHost.set_modal_blocked(blocked)?
+            }
+            recolo.ui.Command.AudioPlay { rel_path, rate } => {
+                try {
+                    recolo.ui.AudioPlayer.play_vault_media(rel_path, rate)?
+                } catch {
+                    recolo.ui.PlatformError.InvalidArgument => {
+                        s.ui.status_notice = "Audio playback rejected: invalid media path or rate."
+                    }
+                    recolo.ui.PlatformError.IoFailed => {
+                        s.ui.status_notice = "Audio playback failed: media file could not be opened."
+                    }
+                    recolo.ui.PlatformError.Unsupported => {
+                        s.ui.status_notice = "Audio playback is unsupported on this host."
+                    }
+                    recolo.ui.PlatformError.Internal { code } => {
+                        s.ui.status_notice = "Audio playback internal error ($code)."
+                    }
+                }
+            }
+            recolo.ui.Command.AudioStop => {
+                recolo.ui.AudioPlayer.stop()
+            }
+        }
+    }
+}
+
+/// Dispatches one UI message through pure `recolo.ui.on` and executes all resulting commands.
+pub fn DesktopSession.dispatch(mut s: DesktopSession, move msg: recolo.ui.Msg)
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+        recolo.ui.FileDialog,
+    }
+    fails {
+        bsqlite.Error,
+        std.sys.IoError,
+        std.os.Errno,
+        recolo.storage.Error,
+        recolo.storage.StateStoreError,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.domain.HlcError,
+        recolo.ui.PlatformError,
+    }
+{
+    let cmds = ui.Cmds.new<recolo.ui.Msg>()
+    recolo.ui.on(mut s.ui, move msg, mut cmds)
+    s.process_commands()?
+}
+
+/// Polls any queued key events from the native `RecoloKeyBridge` and routes them through `dispatch`.
+pub fn DesktopSession.poll_surface_keys(mut s: DesktopSession)
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+        recolo.ui.FileDialog,
+    }
+    fails {
+        bsqlite.Error,
+        std.sys.IoError,
+        std.os.Errno,
+        recolo.storage.Error,
+        recolo.storage.StateStoreError,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.domain.HlcError,
+        recolo.ui.PlatformError,
+    }
+{
+    let drained: u64 = 0u64
+    while drained < 32u64 {
+        let key = recolo.ui.SurfaceHost.poll_key()
+        if key == .None {
+            break
+        }
+        match recolo.ui.msg_from_surface_key(s.ui, key) {
+            .Some(msg) => s.dispatch(move msg)?,
+            .None => (),
+        }
+        drained = drained + 1u64
+    }
+}
+
+/// Synchronizes native `SurfaceHost` attachment and placement from the committed `Scene.surfaces()`.
+pub fn DesktopSession.sync_surface(
+    mut s: DesktopSession,
+    win_handle: u64,
+    placements: [ui.engine.SurfacePlacement],
+)
+    needs { recolo.ui.SurfaceHost }
+    fails { recolo.ui.PlatformError }
+{
+    if win_handle == 0u64 {
+        return
+    }
+    if !s.surface_attached {
+        recolo.ui.SurfaceHost.attach(win_handle, recolo.ui.CARD_SURFACE_SLOT_ID)?
+        s.surface_attached = true
+    }
+    let found = for p in placements {
+        if p.slot_id == recolo.ui.CARD_SURFACE_SLOT_ID {
+            let vis = p.visible && !s.ui.modal_open
+            let inter = vis && !s.ui.text_input_focused
+            recolo.ui.SurfaceHost.sync_placement(
+                p.slot_id,
+                recolo.ui.SurfaceRect {
+                    x: p.rect.x,
+                    y: p.rect.y,
+                    width: p.rect.w,
+                    height: p.rect.h,
+                },
+                p.radii.tl,
+                vis,
+                inter,
+            )?
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        recolo.ui.SurfaceHost.sync_placement(
+            recolo.ui.CARD_SURFACE_SLOT_ID,
+            recolo.ui.SurfaceRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+            0.0,
+            false,
+            false,
+        )?
+    }
+}

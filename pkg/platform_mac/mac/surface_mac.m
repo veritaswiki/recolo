@@ -1,10 +1,17 @@
-/* Wave 0 minimal POD C ABI skeleton for macOS SurfaceHost (WKWebView + NSWindow).
+/* Native macOS offline CardSurface host (WKWebView + UiOverlayMetalView protocol).
  * Compiled with: -std=c23 -fobjc-arc -Wall -Wextra
- * Full WKWebView z-order, WKURLSchemeHandler, focus forwarding, and modal blocking land in Wave 4.
+ * Zero pkg/objc dependency; exposes POD C ABI only.
  */
 #include "../platform_abi.h"
 
+#include <dlfcn.h>
+#include <math.h>
+#include <os/lock.h>
+#include <string.h>
+
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <WebKit/WebKit.h>
@@ -13,17 +20,531 @@
 #error "pkg/platform_mac/mac/surface_mac.m must be compiled with -fobjc-arc"
 #endif
 
-static uint64_t g_attached_window = 0;
-static uint32_t g_attached_slot = 0;
-static uint64_t g_last_doc_rev = 0;
-static bool g_modal_blocked = false;
+#define RECOLO_KEY_RING_CAP 64u
 
-int32_t recolo_mac_surface_attach(uint64_t win_handle, uint32_t slot_id) {
-    if (win_handle == 0) {
+typedef void *(*RecoloBloodNsWindowFn)(uint64_t host);
+typedef uint64_t (*RecoloBloodSetExternalTexFn)(
+    uint64_t host, uint64_t slot, uint64_t kind, uint64_t object, uint64_t flags
+);
+
+@interface RecoloAssetScheme : NSObject <WKURLSchemeHandler>
+@property(nonatomic, strong, nullable) NSURL *vaultMediaRoot;
+@end
+
+@interface RecoloNavigation : NSObject <WKNavigationDelegate>
+@end
+
+@interface RecoloKeyBridge : NSObject <WKScriptMessageHandler>
+@end
+
+static os_unfair_lock g_key_lock = OS_UNFAIR_LOCK_INIT;
+static int32_t g_key_ring[RECOLO_KEY_RING_CAP];
+static uint32_t g_key_head = 0u;
+static uint32_t g_key_tail = 0u;
+
+static uint64_t g_host_handle = 0uLL;
+static __weak NSWindow *g_window = nil;
+static __weak NSView *g_metal_view = nil;
+static __weak NSView *g_overlay_metal_view = nil;
+static WKWebView *g_webview = nil;
+static WKContentRuleList *g_content_rule_list = nil;
+static NSURL *g_vault_media_root = nil;
+static uint32_t g_slot = 0u;
+static uint64_t g_doc_rev = 0uLL;
+static BOOL g_visible = NO;
+static BOOL g_interactive = NO;
+static BOOL g_modal_blocked = NO;
+static BOOL g_dark_mode = YES;
+static RecoloAssetScheme *g_assets = nil;
+static RecoloNavigation *g_navigation = nil;
+static RecoloKeyBridge *g_keys = nil;
+
+static void recolo_on_main_sync(dispatch_block_t block) {
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), block);
+    }
+}
+
+static void recolo_key_ring_push(int32_t key_code) {
+    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_CMD_K) {
+        return;
+    }
+    os_unfair_lock_lock(&g_key_lock);
+    uint32_t next_tail = (g_key_tail + 1u) % RECOLO_KEY_RING_CAP;
+    if (next_tail == g_key_head) {
+        g_key_head = (g_key_head + 1u) % RECOLO_KEY_RING_CAP;
+    }
+    g_key_ring[g_key_tail] = key_code;
+    g_key_tail = next_tail;
+    os_unfair_lock_unlock(&g_key_lock);
+}
+
+static int32_t recolo_key_ring_pop(void) {
+    int32_t out = RECOLO_KEY_NONE;
+    os_unfair_lock_lock(&g_key_lock);
+    if (g_key_head != g_key_tail) {
+        out = g_key_ring[g_key_head];
+        g_key_head = (g_key_head + 1u) % RECOLO_KEY_RING_CAP;
+    }
+    os_unfair_lock_unlock(&g_key_lock);
+    return out;
+}
+
+static void recolo_key_ring_clear(void) {
+    os_unfair_lock_lock(&g_key_lock);
+    g_key_head = 0u;
+    g_key_tail = 0u;
+    os_unfair_lock_unlock(&g_key_lock);
+}
+
+static BOOL recolo_safe_relative_path(NSString *path) {
+    if (path == nil || path.length == 0) return NO;
+    const unichar nul = 0;
+    NSString *nulStr = [NSString stringWithCharacters:&nul length:1];
+    if ([path hasPrefix:@"/"] || [path containsString:@"\\"] || [path rangeOfString:nulStr].location != NSNotFound) {
+        return NO;
+    }
+    NSArray<NSString *> *parts = [path componentsSeparatedByString:@"/"];
+    for (NSString *part in parts) {
+        if (part.length == 0 || [part isEqualToString:@"."] || [part isEqualToString:@".."]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static NSString *recolo_mime_for_extension(NSString *ext) {
+    NSString *lower = ext.lowercaseString ?: @"";
+    if ([lower isEqualToString:@"png"]) return @"image/png";
+    if ([lower isEqualToString:@"jpg"] || [lower isEqualToString:@"jpeg"]) return @"image/jpeg";
+    if ([lower isEqualToString:@"gif"]) return @"image/gif";
+    if ([lower isEqualToString:@"webp"]) return @"image/webp";
+    if ([lower isEqualToString:@"svg"]) return @"image/svg+xml";
+    if ([lower isEqualToString:@"mp3"]) return @"audio/mpeg";
+    if ([lower isEqualToString:@"m4a"] || [lower isEqualToString:@"aac"]) return @"audio/mp4";
+    if ([lower isEqualToString:@"wav"]) return @"audio/wav";
+    if ([lower isEqualToString:@"flac"]) return @"audio/flac";
+    if ([lower isEqualToString:@"opus"] || [lower isEqualToString:@"ogg"]) return @"audio/ogg";
+    if ([lower isEqualToString:@"css"]) return @"text/css";
+    if ([lower isEqualToString:@"js"]) return @"application/javascript";
+    if ([lower isEqualToString:@"woff2"]) return @"font/woff2";
+    return @"application/octet-stream";
+}
+
+static NSString *recolo_bundle_css(void) {
+    return
+        @":root {\n"
+        @"  color-scheme: light dark;\n"
+        @"  --rc-bg: #ffffff;\n"
+        @"  --rc-fg: #1c2128;\n"
+        @"  --rc-muted: #57606a;\n"
+        @"  --rc-border: #d0d7de;\n"
+        @"  --rc-accent: #0969da;\n"
+        @"  --rc-code-bg: rgba(175, 184, 193, 0.22);\n"
+        @"  --rc-cloze-bg: rgba(9, 105, 218, 0.14);\n"
+        @"  --rc-cloze-fg: #0550ae;\n"
+        @"}\n"
+        @":root[data-theme='dark'] {\n"
+        @"  color-scheme: dark;\n"
+        @"  --rc-bg: #14171f;\n"
+        @"  --rc-fg: #edf1f7;\n"
+        @"  --rc-muted: #98a2b3;\n"
+        @"  --rc-border: #2a3140;\n"
+        @"  --rc-accent: #7aa2f7;\n"
+        @"  --rc-code-bg: rgba(148, 163, 184, 0.18);\n"
+        @"  --rc-cloze-bg: rgba(122, 162, 247, 0.22);\n"
+        @"  --rc-cloze-fg: #b4d0ff;\n"
+        @"}\n"
+        @"html, body {\n"
+        @"  margin: 0; padding: 0; background: transparent; color: var(--rc-fg);\n"
+        @"  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif;\n"
+        @"  font-size: 16px; line-height: 1.65; -webkit-font-smoothing: antialiased;\n"
+        @"}\n"
+        @"main.recolo-card { padding: 24px 28px; box-sizing: border-box; }\n"
+        @"h1, h2, h3 { color: var(--rc-fg); margin: 0 0 12px 0; line-height: 1.3; }\n"
+        @"p { margin: 0 0 12px 0; }\n"
+        @"code, pre { font-family: 'SF Mono', ui-monospace, Menlo, monospace; background: var(--rc-code-bg); border-radius: 6px; }\n"
+        @"code { padding: 2px 6px; font-size: 0.92em; }\n"
+        @"pre { padding: 12px 14px; overflow-x: auto; border: 1px solid var(--rc-border); }\n"
+        @"blockquote { margin: 12px 0; padding: 6px 14px; border-left: 3px solid var(--rc-accent); color: var(--rc-muted); }\n"
+        @".recolo-cloze, .recolo-cloze-active, .recolo-cloze-reveal, .cloze {\n"
+        @"  display: inline-block; padding: 1px 7px; border-radius: 5px;\n"
+        @"  background: var(--rc-cloze-bg); color: var(--rc-cloze-fg);\n"
+        @"  border: 1px solid var(--rc-accent); font-weight: 600;\n"
+        @"}\n"
+        @".recolo-math-inline, .recolo-math-display, .math-inline, .math-display {\n"
+        @"  font-family: 'STIX Two Math', 'Cambria Math', 'Times New Roman', serif;\n"
+        @"  color: var(--rc-fg);\n"
+        @"}\n"
+        @".recolo-math-display, .math-display { display: block; text-align: center; margin: 14px 0; font-size: 1.12em; }\n"
+        @"img { max-width: 100%; height: auto; border-radius: 8px; }\n"
+        @"hr { border: none; border-top: 1px solid var(--rc-border); margin: 16px 0; }\n";
+}
+
+static NSString *recolo_bundle_math_js(void) {
+    return
+        @"(function(){\n"
+        @"  function normalizeMath(el){\n"
+        @"    if(!el) return;\n"
+        @"    var t = el.textContent || '';\n"
+        @"    t = t.replace(/\\\\frac\\{([^}]+)\\}\\{([^}]+)\\}/g, '($1)/($2)');\n"
+        @"    t = t.replace(/\\\\times/g, '\\u00d7').replace(/\\\\cdot/g, '\\u00b7').replace(/\\\\pm/g, '\\u00b1');\n"
+        @"    t = t.replace(/\\\\le/g, '\\u2264').replace(/\\\\ge/g, '\\u2265').replace(/\\\\ne/g, '\\u2260');\n"
+        @"    t = t.replace(/\\\\alpha/g, '\\u03b1').replace(/\\\\beta/g, '\\u03b2').replace(/\\\\gamma/g, '\\u03b3');\n"
+        @"    t = t.replace(/\\\\delta/g, '\\u03b4').replace(/\\\\pi/g, '\\u03c0').replace(/\\\\sigma/g, '\\u03c3');\n"
+        @"    t = t.replace(/\\\\infty/g, '\\u221e').replace(/\\\\rightarrow/g, '\\u2192');\n"
+        @"    el.textContent = t;\n"
+        @"  }\n"
+        @"  document.addEventListener('DOMContentLoaded', function(){\n"
+        @"    var nodes = document.querySelectorAll('.recolo-math-inline, .recolo-math-display, [data-latex], .math-inline, .math-display');\n"
+        @"    for (var i = 0; i < nodes.length; i++) normalizeMath(nodes[i]);\n"
+        @"  });\n"
+        @"})();\n";
+}
+
+@implementation RecoloAssetScheme
+
+- (void)webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)task {
+    (void)webView;
+    NSURLRequest *request = task.request;
+    NSString *host = request.URL.host.lowercaseString ?: @"";
+    NSString *rawPath = request.URL.path ?: @"";
+    NSString *relPath = [rawPath hasPrefix:@"/"] ? [rawPath substringFromIndex:1] : rawPath;
+
+    if (![host isEqualToString:@"bundle"] && ![host isEqualToString:@"media"]) {
+        [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:2 userInfo:nil]];
+        return;
+    }
+
+    NSData *body = nil;
+    NSString *mime = @"application/octet-stream";
+    NSString *encoding = nil;
+
+    if ([host isEqualToString:@"bundle"]) {
+        if ([relPath isEqualToString:@"recolo.css"] || relPath.length == 0) {
+            body = [recolo_bundle_css() dataUsingEncoding:NSUTF8StringEncoding];
+            mime = @"text/css";
+            encoding = @"utf-8";
+        } else if ([relPath isEqualToString:@"math-cloze.js"]) {
+            body = [recolo_bundle_math_js() dataUsingEncoding:NSUTF8StringEncoding];
+            mime = @"application/javascript";
+            encoding = @"utf-8";
+        } else {
+            [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:6 userInfo:nil]];
+            return;
+        }
+    } else {
+        if (!recolo_safe_relative_path(relPath) || self.vaultMediaRoot == nil) {
+            [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:3 userInfo:nil]];
+            return;
+        }
+        NSURL *rootResolved = self.vaultMediaRoot.URLByResolvingSymlinksInPath;
+        NSString *rootPath = rootResolved.path ?: @"";
+        if (rootPath.length == 0) {
+            [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:4 userInfo:nil]];
+            return;
+        }
+        NSString *rootPrefix = [rootPath hasSuffix:@"/"] ? rootPath : [rootPath stringByAppendingString:@"/"];
+        NSURL *candidate = [rootResolved URLByAppendingPathComponent:relPath isDirectory:NO];
+        NSURL *resolved = candidate.URLByResolvingSymlinksInPath;
+        if (resolved == nil || resolved.path == nil || ![resolved.path hasPrefix:rootPrefix]) {
+            [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:4 userInfo:nil]];
+            return;
+        }
+        body = [NSData dataWithContentsOfURL:resolved];
+        mime = recolo_mime_for_extension(resolved.pathExtension);
+    }
+
+    if (body == nil) {
+        [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:5 userInfo:nil]];
+        return;
+    }
+
+    NSURLResponse *response = [[NSURLResponse alloc] initWithURL:request.URL
+                                                        MIMEType:mime
+                                           expectedContentLength:(NSInteger)body.length
+                                                textEncodingName:encoding];
+    [task didReceiveResponse:response];
+    [task didReceiveData:body];
+    [task didFinish];
+}
+
+- (void)webView:(WKWebView *)webView stopURLSchemeTask:(id<WKURLSchemeTask>)task {
+    (void)webView;
+    (void)task;
+}
+
+@end
+
+@implementation RecoloNavigation
+
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationAction:(WKNavigationAction *)action
+                    decisionHandler:(void (^)(WKNavigationActionPolicy))handler {
+    (void)webView;
+    NSString *scheme = action.request.URL.scheme.lowercaseString ?: @"";
+    BOOL allowed = [scheme isEqualToString:@"recolo-asset"];
+    handler(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+}
+
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationResponse:(WKNavigationResponse *)response
+                      decisionHandler:(void (^)(WKNavigationResponsePolicy))handler {
+    (void)webView;
+    NSString *scheme = response.response.URL.scheme.lowercaseString ?: @"";
+    BOOL allowed = [scheme isEqualToString:@"recolo-asset"];
+    handler(allowed ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
+}
+
+@end
+
+static void recolo_return_focus_to_metal(void) {
+    NSWindow *win = g_window;
+    if (win == nil) return;
+    NSResponder *fr = win.firstResponder;
+    if (g_webview != nil && [fr isKindOfClass:[NSView class]]) {
+        NSView *frView = (NSView *)fr;
+        if (frView == g_webview || [frView isDescendantOf:g_webview]) {
+            NSView *target = g_metal_view ?: win.contentView;
+            if (target != nil) {
+                [win makeFirstResponder:target];
+            }
+        }
+    }
+}
+
+@implementation RecoloKeyBridge
+
+- (void)userContentController:(WKUserContentController *)controller
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)controller;
+    if (![message.body isKindOfClass:[NSString class]]) {
+        return;
+    }
+    NSString *token = (NSString *)message.body;
+    int32_t code = RECOLO_KEY_NONE;
+    if ([token isEqualToString:@"space"]) code = RECOLO_KEY_SPACE;
+    else if ([token isEqualToString:@"1"]) code = RECOLO_KEY_RATING_1;
+    else if ([token isEqualToString:@"2"]) code = RECOLO_KEY_RATING_2;
+    else if ([token isEqualToString:@"3"]) code = RECOLO_KEY_RATING_3;
+    else if ([token isEqualToString:@"4"]) code = RECOLO_KEY_RATING_4;
+    else if ([token isEqualToString:@"r"]) code = RECOLO_KEY_REPLAY_AUDIO;
+    else if ([token isEqualToString:@"cmd+z"]) code = RECOLO_KEY_CMD_Z;
+    else if ([token isEqualToString:@"cmd+k"]) code = RECOLO_KEY_CMD_K;
+
+    if (code != RECOLO_KEY_NONE) {
+        recolo_key_ring_push(code);
+        recolo_return_focus_to_metal();
+    }
+}
+
+@end
+
+static NSString *recolo_block_external_rules_json(void) {
+    return
+        @"[\n"
+        @"  {\n"
+        @"    \"trigger\": {\n"
+        @"      \"url-filter\": \"^(https?|file|wss?|ftp):\",\n"
+        @"      \"resource-type\": [\"document\",\"image\",\"style-sheet\",\"script\",\"font\",\"raw\",\"svg-document\",\"media\",\"popup\"]\n"
+        @"    },\n"
+        @"    \"action\": { \"type\": \"block\" }\n"
+        @"  }\n"
+        @"]";
+}
+
+static void recolo_install_content_rules(WKUserContentController *controller) {
+    if (controller == nil) return;
+    if (g_content_rule_list != nil) {
+        [controller addContentRuleList:g_content_rule_list];
+        return;
+    }
+    WKContentRuleListStore *store = [WKContentRuleListStore defaultStore];
+    if (store == nil) return;
+    __weak WKUserContentController *weakController = controller;
+    [store compileContentRuleListForIdentifier:@"recolo.offline.block-external.v1"
+                        encodedContentRuleList:recolo_block_external_rules_json()
+                             completionHandler:^(WKContentRuleList *ruleList, NSError *error) {
+        (void)error;
+        if (ruleList == nil) return;
+        g_content_rule_list = ruleList;
+        WKUserContentController *strongController = weakController;
+        if (strongController != nil) {
+            [strongController addContentRuleList:ruleList];
+        }
+    }];
+}
+
+static void recolo_discover_shell_views(NSWindow *win) {
+    g_metal_view = nil;
+    g_overlay_metal_view = nil;
+    if (win == nil || win.contentView == nil) return;
+    Class metalCls = NSClassFromString(@"UiMetalView");
+    Class overlayCls = NSClassFromString(@"UiOverlayMetalView");
+    for (NSView *sub in win.contentView.subviews) {
+        if (metalCls != Nil && [sub isKindOfClass:metalCls]) {
+            g_metal_view = sub;
+        } else if (overlayCls != Nil && [sub isKindOfClass:overlayCls]) {
+            g_overlay_metal_view = sub;
+        }
+    }
+}
+
+static void recolo_sync_z_order(void) {
+    NSWindow *win = g_window;
+    if (win == nil || win.contentView == nil || g_webview == nil) return;
+    NSView *root = win.contentView;
+    recolo_discover_shell_views(win);
+    if (g_overlay_metal_view != nil) {
+        [root addSubview:g_webview positioned:NSWindowBelow relativeTo:g_overlay_metal_view];
+    } else if (g_metal_view != nil) {
+        [root addSubview:g_webview positioned:NSWindowAbove relativeTo:g_metal_view];
+    } else if (g_webview.superview != root) {
+        [root addSubview:g_webview];
+    }
+}
+
+static void recolo_apply_theme_appearance(BOOL dark) {
+    g_dark_mode = dark;
+    if (g_webview == nil) return;
+    g_webview.wantsLayer = YES;
+    NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+    g_webview.appearance = [NSAppearance appearanceNamed:name];
+    NSColor *bg = dark
+        ? [NSColor colorWithSRGBRed:0.078 green:0.090 blue:0.122 alpha:1.0]
+        : [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:1.0];
+    if (g_webview.layer != nil) {
+        g_webview.layer.backgroundColor = bg.CGColor;
+    }
+    if (@available(macOS 12.0, *)) {
+        g_webview.underPageBackgroundColor = bg;
+    }
+}
+
+static void recolo_apply_visibility_and_interaction(void) {
+    if (g_webview == nil) return;
+    BOOL should_show = (g_visible && !g_modal_blocked);
+    g_webview.hidden = !should_show;
+    if (!should_show || !g_interactive) {
+        recolo_return_focus_to_metal();
+    }
+    NSString *pe = (should_show && g_interactive) ? @"auto" : @"none";
+    NSString *js = [NSString stringWithFormat:@"if(document.documentElement){document.documentElement.style.pointerEvents='%@';}", pe];
+    [g_webview evaluateJavaScript:js completionHandler:nil];
+}
+
+static void recolo_prepare_webview_main(void) {
+    if (g_webview != nil) {
+        if (g_assets != nil) {
+            g_assets.vaultMediaRoot = g_vault_media_root;
+        }
+        return;
+    }
+    WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
+    g_assets = [RecoloAssetScheme new];
+    g_assets.vaultMediaRoot = g_vault_media_root;
+    [configuration setURLSchemeHandler:g_assets forURLScheme:@"recolo-asset"];
+
+    WKUserContentController *controller = configuration.userContentController;
+    g_keys = [RecoloKeyBridge new];
+    [controller addScriptMessageHandler:g_keys name:@"recoloKey"];
+
+    NSString *keyScript =
+        @"(function(){\n"
+        @"  var dragging = false;\n"
+        @"  document.addEventListener('mousedown', function(){ dragging = true; }, true);\n"
+        @"  document.addEventListener('mouseup', function(){ dragging = false; }, true);\n"
+        @"  document.addEventListener('keydown', function(e){\n"
+        @"    if (e.isComposing) return;\n"
+        @"    var k = (e.key || '').toLowerCase();\n"
+        @"    if (e.metaKey && !e.ctrlKey && !e.altKey) {\n"
+        @"      if (k === 'k') { e.preventDefault(); window.webkit.messageHandlers.recoloKey.postMessage('cmd+k'); return; }\n"
+        @"      if (k === 'z') { e.preventDefault(); window.webkit.messageHandlers.recoloKey.postMessage('cmd+z'); return; }\n"
+        @"      return;\n"
+        @"    }\n"
+        @"    if (e.ctrlKey || e.altKey || e.metaKey) return;\n"
+        @"    var t = e.target;\n"
+        @"    if (t && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;\n"
+        @"    var sel = window.getSelection ? window.getSelection() : null;\n"
+        @"    if (dragging || (sel && !sel.isCollapsed)) return;\n"
+        @"    if (e.key === ' ') { e.preventDefault(); window.webkit.messageHandlers.recoloKey.postMessage('space'); }\n"
+        @"    else if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') {\n"
+        @"      e.preventDefault(); window.webkit.messageHandlers.recoloKey.postMessage(e.key);\n"
+        @"    } else if (k === 'r') {\n"
+        @"      e.preventDefault(); window.webkit.messageHandlers.recoloKey.postMessage('r');\n"
+        @"    }\n"
+        @"  }, true);\n"
+        @"})();\n";
+    WKUserScript *userScript = [[WKUserScript alloc] initWithSource:keyScript
+                                                      injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                   forMainFrameOnly:YES];
+    [controller addUserScript:userScript];
+    recolo_install_content_rules(controller);
+
+    g_navigation = [RecoloNavigation new];
+    g_webview = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
+    g_webview.navigationDelegate = g_navigation;
+    /* P0-1: WKWebView does not expose a public drawsBackground property in macOS SDK headers. */
+    [g_webview setValue:@NO forKey:@"drawsBackground"];
+    if (@available(macOS 12.0, *)) {
+        g_webview.underPageBackgroundColor = [NSColor clearColor];
+    }
+    /* P0-4: wantsLayer MUST be enabled before configuring layer properties on AppKit. */
+    g_webview.wantsLayer = YES;
+    g_webview.layer.cornerRadius = 12.0;
+    g_webview.layer.masksToBounds = YES;
+    g_webview.hidden = YES;
+    recolo_apply_theme_appearance(g_dark_mode);
+}
+
+static NSWindow *recolo_resolve_nswindow(uint64_t win_handle) {
+    if (win_handle == 0uLL) return nil;
+    RecoloBloodNsWindowFn fn = (RecoloBloodNsWindowFn)dlsym(RTLD_DEFAULT, "blood_mac_nswindow");
+    if (fn == NULL) {
+        return nil;
+    }
+    void *ptr = fn(win_handle);
+    if (ptr == NULL) {
+        return nil;
+    }
+    id obj = (__bridge id)ptr;
+    return [obj isKindOfClass:[NSWindow class]] ? (NSWindow *)obj : nil;
+}
+
+int32_t recolo_mac_surface_set_vault_root(const char *path_utf8) {
+    if (path_utf8 == NULL || path_utf8[0] == '\0') {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
-    g_attached_window = win_handle;
-    g_attached_slot = slot_id;
+    NSString *rootStr = [NSString stringWithUTF8String:path_utf8];
+    if (rootStr == nil || rootStr.length == 0) {
+        return RECOLO_PLAT_ERR_INVALID_ARG;
+    }
+    __block int32_t status = RECOLO_PLAT_OK;
+    recolo_on_main_sync(^{
+        NSURL *rootUrl = [[NSURL fileURLWithPath:rootStr isDirectory:YES] URLByResolvingSymlinksInPath];
+        NSURL *mediaUrl = [rootUrl URLByAppendingPathComponent:@"media" isDirectory:YES];
+        g_vault_media_root = mediaUrl.URLByResolvingSymlinksInPath;
+        if (g_assets != nil) {
+            g_assets.vaultMediaRoot = g_vault_media_root;
+        }
+        status = (g_vault_media_root != nil) ? RECOLO_PLAT_OK : RECOLO_PLAT_ERR_INVALID_ARG;
+    });
+    return status;
+}
+
+int32_t recolo_mac_surface_attach(uint64_t win_handle, uint32_t slot_id) {
+    if (win_handle == 0uLL) {
+        return RECOLO_PLAT_ERR_INVALID_ARG;
+    }
+    recolo_on_main_sync(^{
+        recolo_prepare_webview_main();
+        g_host_handle = win_handle;
+        g_slot = slot_id;
+        g_window = recolo_resolve_nswindow(win_handle);
+        recolo_sync_z_order();
+    });
     return RECOLO_PLAT_OK;
 }
 
@@ -37,18 +558,41 @@ int32_t recolo_mac_surface_sync_placement(
     uint8_t visible,
     uint8_t interactive
 ) {
-    (void)x;
-    (void)y;
-    (void)corner_radius;
-    (void)visible;
-    (void)interactive;
+    if (!isfinite(x) || !isfinite(y) || !isfinite(width) || !isfinite(height) || !isfinite(corner_radius)) {
+        return RECOLO_PLAT_ERR_INVALID_ARG;
+    }
     if (width < 0.0f || height < 0.0f) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
-    if (g_attached_window == 0 || slot_id != g_attached_slot) {
-        return RECOLO_PLAT_ERR_INVALID_ARG;
-    }
-    return RECOLO_PLAT_OK;
+    __block int32_t status = RECOLO_PLAT_OK;
+    recolo_on_main_sync(^{
+        if (g_host_handle == 0uLL || slot_id != g_slot || g_webview == nil) {
+            status = RECOLO_PLAT_ERR_INVALID_ARG;
+            return;
+        }
+        recolo_sync_z_order();
+        g_visible = (visible != 0u);
+        g_interactive = (interactive != 0u);
+
+        CGFloat fy = (CGFloat)y;
+        NSWindow *win = g_window;
+        if (win != nil && win.contentView != nil && !win.contentView.isFlipped) {
+            CGFloat ch = win.contentView.bounds.size.height;
+            fy = ch - (CGFloat)y - (CGFloat)height;
+        }
+
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        g_webview.wantsLayer = YES;
+        g_webview.frame = NSMakeRect((CGFloat)x, fy, (CGFloat)width, (CGFloat)height);
+        if (g_webview.layer != nil) {
+            g_webview.layer.cornerRadius = (CGFloat)(corner_radius > 0.0f ? corner_radius : 0.0f);
+            g_webview.layer.masksToBounds = YES;
+        }
+        recolo_apply_visibility_and_interaction();
+        [CATransaction commit];
+    });
+    return status;
 }
 
 int32_t recolo_mac_surface_render_document(
@@ -57,22 +601,149 @@ int32_t recolo_mac_surface_render_document(
     size_t html_len,
     uint8_t dark_mode
 ) {
-    (void)dark_mode;
-    if (html_ptr == NULL && html_len > 0) {
+    if (html_ptr == NULL && html_len > 0u) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
-    g_last_doc_rev = doc_rev;
+    NSData *raw = (html_len > 0u) ? [NSData dataWithBytes:html_ptr length:html_len] : [NSData data];
+    NSString *bodyHtml = [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] ?: @"";
+
+    recolo_on_main_sync(^{
+        recolo_prepare_webview_main();
+        g_doc_rev = (doc_rev == 0uLL) ? (g_doc_rev + 1uLL) : doc_rev;
+        BOOL dark = (dark_mode != 0u);
+        recolo_apply_theme_appearance(dark);
+        NSString *themeAttr = dark ? @"dark" : @"light";
+        NSString *doc = [NSString stringWithFormat:
+            @"<!DOCTYPE html>"
+            @"<html lang='en' data-theme='%@'>"
+            @"<head>"
+            @"<meta charset='utf-8'>"
+            @"<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline' recolo-asset:; script-src 'unsafe-inline' recolo-asset:; img-src recolo-asset:; media-src recolo-asset:; font-src recolo-asset:; connect-src 'none'; frame-src 'none'; object-src 'none';\">"
+            @"<link rel='stylesheet' href='recolo-asset://bundle/recolo.css'>"
+            @"<script src='recolo-asset://bundle/math-cloze.js' defer></script>"
+            @"</head>"
+            @"<body><main class='recolo-card'>%@</main></body>"
+            @"</html>",
+            themeAttr,
+            bodyHtml
+        ];
+        [g_webview loadHTMLString:doc baseURL:[NSURL URLWithString:@"recolo-asset://bundle/"]];
+    });
     return RECOLO_PLAT_OK;
 }
 
 int32_t recolo_mac_surface_set_modal_blocked(uint8_t blocked) {
-    g_modal_blocked = (blocked != 0);
+    recolo_on_main_sync(^{
+        g_modal_blocked = (blocked != 0u);
+        if (g_modal_blocked) {
+            recolo_return_focus_to_metal();
+        }
+        recolo_apply_visibility_and_interaction();
+    });
     return RECOLO_PLAT_OK;
 }
 
+int32_t recolo_mac_surface_is_visible(void) {
+    __block int32_t vis = 0;
+    recolo_on_main_sync(^{
+        vis = (g_visible && !g_modal_blocked) ? 1 : 0;
+    });
+    return vis;
+}
+
+int32_t recolo_mac_surface_poll_key(void) {
+    return recolo_key_ring_pop();
+}
+
+int32_t recolo_mac_surface_inject_key(int32_t key_code) {
+    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_CMD_K) {
+        return RECOLO_PLAT_ERR_INVALID_ARG;
+    }
+    recolo_key_ring_push(key_code);
+    return RECOLO_PLAT_OK;
+}
+
+int32_t recolo_mac_surface_capture_snapshot(uint32_t external_slot) {
+    __block int32_t status = RECOLO_PLAT_OK;
+    recolo_on_main_sync(^{
+        if (g_webview == nil || g_host_handle == 0uLL) {
+            status = RECOLO_PLAT_ERR_INVALID_ARG;
+            return;
+        }
+        WKSnapshotConfiguration *cfg = [WKSnapshotConfiguration new];
+        cfg.rect = g_webview.bounds;
+        uint64_t host = g_host_handle;
+        [g_webview takeSnapshotWithConfiguration:cfg completionHandler:^(NSImage *snapshotImage, NSError *error) {
+            if (error != nil || snapshotImage == nil) {
+                return;
+            }
+            CGImageRef cgImg = [snapshotImage CGImageForProposedRect:NULL context:nil hints:nil];
+            if (cgImg == NULL) return;
+            size_t w = CGImageGetWidth(cgImg);
+            size_t h = CGImageGetHeight(cgImg);
+            if (w == 0u || h == 0u) return;
+
+            CVPixelBufferRef px = NULL;
+            NSDictionary *attrs = @{
+                (id)kCVPixelBufferCGImageCompatibilityKey: @YES,
+                (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES,
+                (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+            };
+            if (CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA,
+                                    (__bridge CFDictionaryRef)attrs, &px) != kCVReturnSuccess || px == NULL) {
+                return;
+            }
+            CVPixelBufferLockBaseAddress(px, 0);
+            void *base = CVPixelBufferGetBaseAddress(px);
+            size_t bpr = CVPixelBufferGetBytesPerRow(px);
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(
+                base, w, h, 8, bpr, cs,
+                (uint32_t)kCGBitmapByteOrder32Little | (uint32_t)kCGImageAlphaPremultipliedFirst
+            );
+            if (ctx != NULL) {
+                CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cgImg);
+                CGContextRelease(ctx);
+            }
+            CGColorSpaceRelease(cs);
+            CVPixelBufferUnlockBaseAddress(px, 0);
+
+            RecoloBloodSetExternalTexFn bindFn =
+                (RecoloBloodSetExternalTexFn)dlsym(RTLD_DEFAULT, "blood_mac_set_external_texture");
+            if (bindFn != NULL && external_slot > 0u) {
+                /* kind = 2 (CVPixelBufferRef), flags = 1 (UI_EXT_PREMULTIPLIED) */
+                (void)bindFn(host, (uint64_t)external_slot, 2uLL, (uint64_t)(uintptr_t)px, 1uLL);
+            }
+            CVPixelBufferRelease(px);
+        }];
+    });
+    return status;
+}
+
 void recolo_mac_surface_dispose(void) {
-    g_attached_window = 0;
-    g_attached_slot = 0;
-    g_last_doc_rev = 0;
-    g_modal_blocked = false;
+    recolo_on_main_sync(^{
+        if (g_webview != nil) {
+            WKUserContentController *controller = g_webview.configuration.userContentController;
+            [controller removeScriptMessageHandlerForName:@"recoloKey"];
+            [controller removeAllUserScripts];
+            [controller removeAllContentRuleLists];
+            g_webview.navigationDelegate = nil;
+            [g_webview stopLoading];
+            [g_webview removeFromSuperview];
+        }
+        g_webview = nil;
+        g_assets = nil;
+        g_navigation = nil;
+        g_keys = nil;
+        g_window = nil;
+        g_metal_view = nil;
+        g_overlay_metal_view = nil;
+        g_host_handle = 0uLL;
+        g_slot = 0u;
+        g_doc_rev = 0uLL;
+        g_visible = NO;
+        g_interactive = NO;
+        g_modal_blocked = NO;
+        recolo_key_ring_clear();
+    });
 }

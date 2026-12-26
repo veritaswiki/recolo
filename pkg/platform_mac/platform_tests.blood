@@ -1,20 +1,65 @@
 namespace recolo.platform.mac
 
-test "surface and audio C ABI layers roundtrip cleanly" {
+test "surface and audio C ABI layers enforce vault_root, modal visibility, key ring, and path confinement" {
     provide { SurfaceSys, SurfaceHostLive, AudioSys, AudioPlayerLive } {
-        recolo.ui.SurfaceHost.attach(1, 0)?
+        // Vault root validation rejects empty path.
+        let bad_surface_root = try {
+            recolo.ui.SurfaceHost.set_vault_root("")?
+            false
+        } catch {
+            recolo.ui.PlatformError.InvalidArgument => true,
+            e => fail e,
+        }
+        assert bad_surface_root
+
+        recolo.ui.SurfaceHost.set_vault_root("/tmp/recolo-test-vault")?
+        recolo.ui.SurfaceHost.attach(1u64, 0u32)?
+        defer recolo.ui.SurfaceHost.dispose()
+
+        // Hidden surface MUST stay hidden after modal unblock (P0-4 regression test).
         recolo.ui.SurfaceHost.sync_placement(
-            0,
+            0u32,
+            recolo.ui.SurfaceRect { x: 16.0, y: 24.0, width: 640.0, height: 420.0 },
+            12.0,
+            false,
+            false,
+        )?
+        assert !recolo.ui.SurfaceHost.is_visible()
+        recolo.ui.SurfaceHost.set_modal_blocked(true)?
+        assert !recolo.ui.SurfaceHost.is_visible()
+        recolo.ui.SurfaceHost.set_modal_blocked(false)?
+        assert !recolo.ui.SurfaceHost.is_visible()
+
+        // Visible surface hides under modal and restores when unblocked.
+        recolo.ui.SurfaceHost.sync_placement(
+            0u32,
             recolo.ui.SurfaceRect { x: 16.0, y: 24.0, width: 640.0, height: 420.0 },
             12.0,
             true,
             true,
         )?
-        recolo.ui.SurfaceHost.render_document(1, "<p>Recolo</p>", .Dark)?
+        assert recolo.ui.SurfaceHost.is_visible()
         recolo.ui.SurfaceHost.set_modal_blocked(true)?
+        assert !recolo.ui.SurfaceHost.is_visible()
         recolo.ui.SurfaceHost.set_modal_blocked(false)?
-        recolo.ui.SurfaceHost.dispose()
+        assert recolo.ui.SurfaceHost.is_visible()
 
+        recolo.ui.SurfaceHost.render_document(1u64, "<p>Recolo</p>", .Dark)?
+        recolo.ui.SurfaceHost.capture_snapshot(1u32)?
+
+        // Key ring bridge FIFO polling.
+        assert recolo.ui.SurfaceHost.poll_key() == .None
+        assert SurfaceSys.inject_key(1) == 0
+        assert SurfaceSys.inject_key(6) == 0
+        assert SurfaceSys.inject_key(8) == 0
+        assert recolo.ui.SurfaceHost.poll_key() == .Space
+        assert recolo.ui.SurfaceHost.poll_key() == .ReplayAudio
+        assert recolo.ui.SurfaceHost.poll_key() == .CmdK
+        assert recolo.ui.SurfaceHost.poll_key() == .None
+
+        // AudioPlayer requires explicit vault_root and rejects traversal or non-media paths.
+        recolo.ui.AudioPlayer.set_vault_root("/tmp/recolo-test-vault")?
+        recolo.ui.AudioPlayer.stop()
         assert recolo.ui.AudioPlayer.poll_state() == .Idle
         recolo.ui.AudioPlayer.play_vault_media("media/sample.mp3", 1.0)?
         assert recolo.ui.AudioPlayer.poll_state() == .Playing
@@ -22,13 +67,22 @@ test "surface and audio C ABI layers roundtrip cleanly" {
         assert recolo.ui.AudioPlayer.poll_state() == .Idle
 
         let bad_traversal = try {
-            recolo.ui.AudioPlayer.play_vault_media("../escape.mp3", 1.0)?
+            recolo.ui.AudioPlayer.play_vault_media("media/../escape.mp3", 1.0)?
             false
         } catch {
             recolo.ui.PlatformError.InvalidArgument => true,
             e => fail e,
         }
         assert bad_traversal
+
+        let bad_prefix = try {
+            recolo.ui.AudioPlayer.play_vault_media("outside.mp3", 1.0)?
+            false
+        } catch {
+            recolo.ui.PlatformError.InvalidArgument => true,
+            e => fail e,
+        }
+        assert bad_prefix
     }
 }
 

@@ -24,6 +24,20 @@ enum {
     RECOLO_AUDIO_FAILED = 3,
 };
 
+enum {
+    RECOLO_KEY_NONE = 0,
+    RECOLO_KEY_SPACE = 1,
+    RECOLO_KEY_RATING_1 = 2,
+    RECOLO_KEY_RATING_2 = 3,
+    RECOLO_KEY_RATING_3 = 4,
+    RECOLO_KEY_RATING_4 = 5,
+    RECOLO_KEY_REPLAY_AUDIO = 6,
+    RECOLO_KEY_CMD_Z = 7,
+    RECOLO_KEY_CMD_K = 8,
+};
+
+/* SurfaceHost POD C ABI */
+int32_t recolo_mac_surface_set_vault_root(const char *path_utf8);
 int32_t recolo_mac_surface_attach(uint64_t win_handle, uint32_t slot_id);
 int32_t recolo_mac_surface_sync_placement(
     uint32_t slot_id,
@@ -42,8 +56,14 @@ int32_t recolo_mac_surface_render_document(
     uint8_t dark_mode
 );
 int32_t recolo_mac_surface_set_modal_blocked(uint8_t blocked);
+int32_t recolo_mac_surface_is_visible(void);
+int32_t recolo_mac_surface_poll_key(void);
+int32_t recolo_mac_surface_inject_key(int32_t key_code);
+int32_t recolo_mac_surface_capture_snapshot(uint32_t external_slot);
 void recolo_mac_surface_dispose(void);
 
+/* AudioPlayer POD C ABI */
+int32_t recolo_mac_audio_set_vault_root(const char *path_utf8);
 int32_t recolo_mac_audio_play(
     const uint8_t *path_ptr,
     size_t path_len,

@@ -2,6 +2,7 @@ namespace recolo.platform.mac
 
 /// Raw POD C ABI bindings for the macOS SurfaceHost (Linux links `stub/platform_stub.c`).
 pub extern service SurfaceSys {
+    fn set_vault_root(path_utf8: std.ffi.CStr) -> i32 = "recolo_mac_surface_set_vault_root"
     fn attach(win_handle: u64, slot_id: u32) -> i32 = "recolo_mac_surface_attach"
     fn sync_placement(
         slot_id: u32,
@@ -15,11 +16,16 @@ pub extern service SurfaceSys {
     ) -> i32 = "recolo_mac_surface_sync_placement"
     fn render_document(doc_rev: u64, html: [u8], dark_mode: u8) -> i32 = "recolo_mac_surface_render_document"
     fn set_modal_blocked(blocked: u8) -> i32 = "recolo_mac_surface_set_modal_blocked"
+    fn is_visible() -> i32 = "recolo_mac_surface_is_visible"
+    fn poll_key() -> i32 = "recolo_mac_surface_poll_key"
+    fn inject_key(key_code: i32) -> i32 = "recolo_mac_surface_inject_key"
+    fn capture_snapshot(external_slot: u32) -> i32 = "recolo_mac_surface_capture_snapshot"
     fn dispose() = "recolo_mac_surface_dispose"
 }
 
 /// Raw POD C ABI bindings for the macOS offline AudioPlayer (Linux links `stub/platform_stub.c`).
 pub extern service AudioSys {
+    fn set_vault_root(path_utf8: std.ffi.CStr) -> i32 = "recolo_mac_audio_set_vault_root"
     fn play(path: [u8], rate: f32) -> i32 = "recolo_mac_audio_play"
     fn stop() = "recolo_mac_audio_stop"
     fn poll_state() -> i32 = "recolo_mac_audio_poll_state"
@@ -44,8 +50,34 @@ priv fn map_desktop_error(err: ui.desktop.Error) -> recolo.ui.PlatformError {
     }
 }
 
+priv fn decode_surface_key(code: i32) -> recolo.ui.SurfaceKeyEvent {
+    match code {
+        1 => recolo.ui.SurfaceKeyEvent.Space,
+        2 => recolo.ui.SurfaceKeyEvent.Rating1,
+        3 => recolo.ui.SurfaceKeyEvent.Rating2,
+        4 => recolo.ui.SurfaceKeyEvent.Rating3,
+        5 => recolo.ui.SurfaceKeyEvent.Rating4,
+        6 => recolo.ui.SurfaceKeyEvent.ReplayAudio,
+        7 => recolo.ui.SurfaceKeyEvent.CmdZ,
+        8 => recolo.ui.SurfaceKeyEvent.CmdK,
+        _ => recolo.ui.SurfaceKeyEvent.None,
+    }
+}
+
 /// Live `recolo.ui.SurfaceHost` provider backed by `SurfaceSys`.
 pub layer SurfaceHostLive: recolo.ui.SurfaceHost needs { SurfaceSys } {
+    fn set_vault_root(vault_root: str) fails { recolo.ui.PlatformError } {
+        if vault_root.is_empty() {
+            fail recolo.ui.PlatformError.InvalidArgument
+        }
+        provide { std.mem.Arena } {
+            let cpath = try { std.ffi.CStr.from_str(vault_root)? } catch {
+                std.Malformed { .. } => fail recolo.ui.PlatformError.InvalidArgument,
+            }
+            map_status(SurfaceSys.set_vault_root(cpath))?
+        }
+    }
+
     fn attach(win_handle: u64, slot_id: u32) fails { recolo.ui.PlatformError } {
         map_status(SurfaceSys.attach(win_handle, slot_id))?
     }
@@ -57,8 +89,8 @@ pub layer SurfaceHostLive: recolo.ui.SurfaceHost needs { SurfaceSys } {
         visible: bool,
         interactive: bool,
     ) fails { recolo.ui.PlatformError } {
-        let vis: u8 = if visible { 1 } else { 0 }
-        let inter: u8 = if interactive { 1 } else { 0 }
+        let vis: u8 = if visible { 1u8 } else { 0u8 }
+        let inter: u8 = if interactive { 1u8 } else { 0u8 }
         map_status(SurfaceSys.sync_placement(
             slot_id,
             rect.x,
@@ -76,13 +108,25 @@ pub layer SurfaceHostLive: recolo.ui.SurfaceHost needs { SurfaceSys } {
         html: str,
         theme_mode: recolo.ui.ThemeMode,
     ) fails { recolo.ui.PlatformError } {
-        let dark: u8 = if theme_mode is .Dark { 1 } else { 0 }
+        let dark: u8 = if theme_mode is .Dark { 1u8 } else { 0u8 }
         map_status(SurfaceSys.render_document(doc_rev, std.bytes.of_str(html), dark))?
     }
 
     fn set_modal_blocked(blocked: bool) fails { recolo.ui.PlatformError } {
-        let flag: u8 = if blocked { 1 } else { 0 }
+        let flag: u8 = if blocked { 1u8 } else { 0u8 }
         map_status(SurfaceSys.set_modal_blocked(flag))?
+    }
+
+    fn is_visible() -> bool {
+        SurfaceSys.is_visible() != 0
+    }
+
+    fn poll_key() -> recolo.ui.SurfaceKeyEvent {
+        decode_surface_key(SurfaceSys.poll_key())
+    }
+
+    fn capture_snapshot(external_slot: u32) fails { recolo.ui.PlatformError } {
+        map_status(SurfaceSys.capture_snapshot(external_slot))?
     }
 
     fn dispose() {
@@ -92,8 +136,25 @@ pub layer SurfaceHostLive: recolo.ui.SurfaceHost needs { SurfaceSys } {
 
 /// Live `recolo.ui.AudioPlayer` provider backed by `AudioSys`.
 pub layer AudioPlayerLive: recolo.ui.AudioPlayer needs { AudioSys } {
+    fn set_vault_root(vault_root: str) fails { recolo.ui.PlatformError } {
+        if vault_root.is_empty() {
+            fail recolo.ui.PlatformError.InvalidArgument
+        }
+        provide { std.mem.Arena } {
+            let cpath = try { std.ffi.CStr.from_str(vault_root)? } catch {
+                std.Malformed { .. } => fail recolo.ui.PlatformError.InvalidArgument,
+            }
+            map_status(AudioSys.set_vault_root(cpath))?
+        }
+    }
+
     fn play_vault_media(rel_path: str, rate: f32) fails { recolo.ui.PlatformError } {
-        if rel_path.is_empty() || rel_path.starts_with("/") || rel_path.contains("..") {
+        if rel_path.is_empty()
+            || !rel_path.starts_with("media/")
+            || rel_path.starts_with("/")
+            || rel_path.contains("..")
+            || rel_path.contains("\\")
+        {
             fail recolo.ui.PlatformError.InvalidArgument
         }
         map_status(AudioSys.play(std.bytes.of_str(rel_path), rate))?
