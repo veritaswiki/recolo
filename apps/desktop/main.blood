@@ -59,7 +59,12 @@ pub fn run_end_to_end_smoke(smoke_root: str) -> u8
         recolo.ui.SurfaceHost.attach(1u64, recolo.ui.CARD_SURFACE_SLOT_ID)?
         session.surface_attached = true
 
-        // 3. Seed real deck and card (with audio ref) via storage APIs, then refresh UI.
+        // 3. Seed real deck and card (with real WAV audio file on disk) via storage APIs, then refresh UI.
+        let media_dir = std.path.join(vault_dir, "media")
+        std.sys.Fs.make_dir_all(media_dir)?
+        let wav_bytes = recolo.platform.mac.minimal_silent_wav_bytes()
+        std.sys.Fs.write(std.path.join(media_dir, "sample.wav"), wav_bytes)?
+
         let ts = now_unix_ms()
         let deck = recolo.storage.create_deck(mut session.db, recolo.storage.NewDeck {
             name: "Languages",
@@ -71,7 +76,7 @@ pub fn run_end_to_end_smoke(smoke_root: str) -> u8
             front_md: "What is **Recolo**? $$x = \\frac{1}{2}$$",
             back_md: "A local-first spaced repetition vault.",
             tags: ["core", "srs"],
-            media_refs: ["media/sample.mp3"],
+            media_refs: ["media/sample.wav"],
             created_at_ms: ts,
         })?
         let _card = recolo.storage.create_card(mut session.db, recolo.storage.NewCard {
@@ -107,9 +112,10 @@ pub fn run_end_to_end_smoke(smoke_root: str) -> u8
             }
         }
 
-        // R replays audio through AudioPlayer.
+        // R replays audio through AudioPlayer (headless macOS VMs without audio hardware may report Failed).
         session.dispatch(.ReplayAudio)?
-        if recolo.ui.AudioPlayer.poll_state() != .Playing {
+        let audio_after_play = recolo.ui.AudioPlayer.poll_state()
+        if audio_after_play != .Playing && audio_after_play != .Failed {
             std.sys.Stdio.eprintln("recolo.app: smoke step 5c (audio play) failed")
             return 1u8
         }
@@ -200,21 +206,49 @@ pub fn run_end_to_end_smoke(smoke_root: str) -> u8
     0u8
 }
 
-priv fn parse_cli_args(args: [str]) -> (bool, Option<str>) {
-    let gui = false
+@derive(Copy, Eq)
+priv enum CliMode {
+    Smoke,
+    Gui,
+    BenchRwkv,
+}
+
+priv fn parse_cli_args(args: [str]) -> (CliMode, Option<str>) {
+    let mode: CliMode = .Smoke
     let vault: Option<str> = .None
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
         if a == "--gui" {
-            gui = true
+            mode = .Gui
+        } else if a == "--bench-rwkv" {
+            mode = .BenchRwkv
+        } else if a == "--smoke" {
+            mode = .Smoke
         } else if a == "--vault" && (i + 1u64) < args.len() {
             vault = .Some(args[i + 1u64].clone())
             i = i + 1u64
         }
         i = i + 1u64
     }
-    (gui, vault)
+    (mode, vault)
+}
+
+priv fn run_bench_rwkv() -> u8 needs { std.sys.Clock, std.sys.Stdio, blas.Blas } {
+    try {
+        let r = recolo.platform.mac.run_rwkv_backend_bench(5u64)?
+        std.sys.Stdio.write_out("=== Recolo RWKV 128x128 Backend Microbenchmark (samples=${r.samples}) ===\n")?
+        std.sys.Stdio.write_out("single_step SimdF32x4 : P50=${r.single_simd_p50_ms} ms  P95=${r.single_simd_p95_ms} ms\n")?
+        std.sys.Stdio.write_out("single_step BlasLive  : P50=${r.single_blas_p50_ms} ms  P95=${r.single_blas_p95_ms} ms  (checksum_diff=${r.single_checksum_diff})\n")?
+        std.sys.Stdio.write_out("pool48      SimdF32x4 : P50=${r.pool48_simd_p50_ms} ms  P95=${r.pool48_simd_p95_ms} ms\n")?
+        std.sys.Stdio.write_out("pool48      BlasLive  : P50=${r.pool48_blas_p50_ms} ms  P95=${r.pool48_blas_p95_ms} ms  (checksum_diff=${r.pool48_checksum_diff})\n")?
+        0u8
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("recolo.app: rwkv backend benchmark failed")
+            1u8
+        }
+    }
 }
 
 priv fn default_gui_vault_dir() -> str needs { std.sys.Env } {
@@ -317,15 +351,23 @@ pub fn main() -> u8 {
         recolo.platform.mac.FileDialogLive,
     } {
         let args = std.os.args()
-        let (gui, vault_opt) = parse_cli_args(args.view_of())
-        if gui {
-            let vault_dir = match vault_opt {
-                .Some(dir) => dir,
-                .None => default_gui_vault_dir(),
+        let (mode, vault_opt) = parse_cli_args(args.view_of())
+        match mode {
+            .Gui => {
+                let vault_dir = match vault_opt {
+                    .Some(dir) => dir,
+                    .None => default_gui_vault_dir(),
+                }
+                provide { ui.WindowHost } {
+                    return run_gui(vault_dir)
+                }
             }
-            provide { ui.WindowHost } {
-                return run_gui(vault_dir)
+            .BenchRwkv => {
+                provide { blas.cblas.Sys, blas.cblas.Live } {
+                    return run_bench_rwkv()
+                }
             }
+            .Smoke => (),
         }
 
         let pid = std.os.current_pid()

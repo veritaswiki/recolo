@@ -38,6 +38,7 @@ typedef uint64_t (*RecoloBloodSetExternalTexFn)(
 @end
 
 static os_unfair_lock g_key_lock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock g_surface_lock = OS_UNFAIR_LOCK_INIT;
 static int32_t g_key_ring[RECOLO_KEY_RING_CAP];
 static uint32_t g_key_head = 0u;
 static uint32_t g_key_tail = 0u;
@@ -65,6 +66,13 @@ static void recolo_on_main_sync(dispatch_block_t block) {
     } else {
         dispatch_sync(dispatch_get_main_queue(), block);
     }
+}
+
+static NSURL *recolo_copy_vault_media_root(void) {
+    os_unfair_lock_lock(&g_surface_lock);
+    NSURL *root = g_vault_media_root;
+    os_unfair_lock_unlock(&g_surface_lock);
+    return root;
 }
 
 static void recolo_key_ring_push(int32_t key_code) {
@@ -236,11 +244,12 @@ static NSString *recolo_bundle_math_js(void) {
             return;
         }
     } else {
-        if (!recolo_safe_relative_path(relPath) || self.vaultMediaRoot == nil) {
+        NSURL *vaultRoot = self.vaultMediaRoot ?: recolo_copy_vault_media_root();
+        if (!recolo_safe_relative_path(relPath) || vaultRoot == nil) {
             [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:3 userInfo:nil]];
             return;
         }
-        NSURL *rootResolved = self.vaultMediaRoot.URLByResolvingSymlinksInPath;
+        NSURL *rootResolved = vaultRoot.URLByResolvingSymlinksInPath;
         NSString *rootPath = rootResolved.path ?: @"";
         if (rootPath.length == 0) {
             [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:4 userInfo:nil]];
@@ -438,13 +447,13 @@ static void recolo_apply_visibility_and_interaction(void) {
 static void recolo_prepare_webview_main(void) {
     if (g_webview != nil) {
         if (g_assets != nil) {
-            g_assets.vaultMediaRoot = g_vault_media_root;
+            g_assets.vaultMediaRoot = recolo_copy_vault_media_root();
         }
         return;
     }
     WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
     g_assets = [RecoloAssetScheme new];
-    g_assets.vaultMediaRoot = g_vault_media_root;
+    g_assets.vaultMediaRoot = recolo_copy_vault_media_root();
     [configuration setURLSchemeHandler:g_assets forURLScheme:@"recolo-asset"];
 
     WKUserContentController *controller = configuration.userContentController;
@@ -521,30 +530,45 @@ int32_t recolo_mac_surface_set_vault_root(const char *path_utf8) {
     if (rootStr == nil || rootStr.length == 0) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
-    __block int32_t status = RECOLO_PLAT_OK;
-    recolo_on_main_sync(^{
-        NSURL *rootUrl = [[NSURL fileURLWithPath:rootStr isDirectory:YES] URLByResolvingSymlinksInPath];
-        NSURL *mediaUrl = [rootUrl URLByAppendingPathComponent:@"media" isDirectory:YES];
-        g_vault_media_root = mediaUrl.URLByResolvingSymlinksInPath;
-        if (g_assets != nil) {
-            g_assets.vaultMediaRoot = g_vault_media_root;
-        }
-        status = (g_vault_media_root != nil) ? RECOLO_PLAT_OK : RECOLO_PLAT_ERR_INVALID_ARG;
-    });
-    return status;
+    NSURL *rootUrl = [[NSURL fileURLWithPath:rootStr isDirectory:YES] URLByResolvingSymlinksInPath];
+    NSURL *mediaUrl = [rootUrl URLByAppendingPathComponent:@"media" isDirectory:YES];
+    NSURL *resolvedRoot = mediaUrl.URLByResolvingSymlinksInPath;
+    if (resolvedRoot == nil || resolvedRoot.path.length == 0) {
+        return RECOLO_PLAT_ERR_INVALID_ARG;
+    }
+
+    os_unfair_lock_lock(&g_surface_lock);
+    g_vault_media_root = resolvedRoot;
+    BOOL has_webview = (g_webview != nil);
+    os_unfair_lock_unlock(&g_surface_lock);
+
+    if (has_webview && NSApp != nil) {
+        recolo_on_main_sync(^{
+            if (g_assets != nil) {
+                g_assets.vaultMediaRoot = resolvedRoot;
+            }
+        });
+    }
+    return RECOLO_PLAT_OK;
 }
 
 int32_t recolo_mac_surface_attach(uint64_t win_handle, uint32_t slot_id) {
     if (win_handle == 0uLL) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
-    recolo_on_main_sync(^{
-        recolo_prepare_webview_main();
-        g_host_handle = win_handle;
-        g_slot = slot_id;
-        g_window = recolo_resolve_nswindow(win_handle);
-        recolo_sync_z_order();
-    });
+    NSWindow *resolved = recolo_resolve_nswindow(win_handle);
+    os_unfair_lock_lock(&g_surface_lock);
+    g_host_handle = win_handle;
+    g_slot = slot_id;
+    g_window = resolved;
+    os_unfair_lock_unlock(&g_surface_lock);
+
+    if (resolved != nil && NSApp != nil) {
+        recolo_on_main_sync(^{
+            recolo_prepare_webview_main();
+            recolo_sync_z_order();
+        });
+    }
     return RECOLO_PLAT_OK;
 }
 
@@ -564,15 +588,25 @@ int32_t recolo_mac_surface_sync_placement(
     if (width < 0.0f || height < 0.0f) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
-    __block int32_t status = RECOLO_PLAT_OK;
+    os_unfair_lock_lock(&g_surface_lock);
+    if (g_host_handle == 0uLL || slot_id != g_slot) {
+        os_unfair_lock_unlock(&g_surface_lock);
+        return RECOLO_PLAT_ERR_INVALID_ARG;
+    }
+    g_visible = (visible != 0u);
+    g_interactive = (interactive != 0u);
+    BOOL has_gui = (g_webview != nil && NSApp != nil);
+    os_unfair_lock_unlock(&g_surface_lock);
+
+    if (!has_gui) {
+        return RECOLO_PLAT_OK;
+    }
+
     recolo_on_main_sync(^{
-        if (g_host_handle == 0uLL || slot_id != g_slot || g_webview == nil) {
-            status = RECOLO_PLAT_ERR_INVALID_ARG;
+        if (g_webview == nil) {
             return;
         }
         recolo_sync_z_order();
-        g_visible = (visible != 0u);
-        g_interactive = (interactive != 0u);
 
         CGFloat fy = (CGFloat)y;
         NSWindow *win = g_window;
@@ -592,7 +626,7 @@ int32_t recolo_mac_surface_sync_placement(
         recolo_apply_visibility_and_interaction();
         [CATransaction commit];
     });
-    return status;
+    return RECOLO_PLAT_OK;
 }
 
 int32_t recolo_mac_surface_render_document(
@@ -606,11 +640,20 @@ int32_t recolo_mac_surface_render_document(
     }
     NSData *raw = (html_len > 0u) ? [NSData dataWithBytes:html_ptr length:html_len] : [NSData data];
     NSString *bodyHtml = [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] ?: @"";
+    BOOL dark = (dark_mode != 0u);
+
+    os_unfair_lock_lock(&g_surface_lock);
+    g_doc_rev = (doc_rev == 0uLL) ? (g_doc_rev + 1uLL) : doc_rev;
+    g_dark_mode = dark;
+    BOOL has_gui = ((g_webview != nil || g_window != nil) && NSApp != nil);
+    os_unfair_lock_unlock(&g_surface_lock);
+
+    if (!has_gui) {
+        return RECOLO_PLAT_OK;
+    }
 
     recolo_on_main_sync(^{
         recolo_prepare_webview_main();
-        g_doc_rev = (doc_rev == 0uLL) ? (g_doc_rev + 1uLL) : doc_rev;
-        BOOL dark = (dark_mode != 0u);
         recolo_apply_theme_appearance(dark);
         NSString *themeAttr = dark ? @"dark" : @"light";
         NSString *doc = [NSString stringWithFormat:
@@ -633,8 +676,16 @@ int32_t recolo_mac_surface_render_document(
 }
 
 int32_t recolo_mac_surface_set_modal_blocked(uint8_t blocked) {
+    os_unfair_lock_lock(&g_surface_lock);
+    g_modal_blocked = (blocked != 0u);
+    BOOL has_gui = (g_webview != nil && NSApp != nil);
+    os_unfair_lock_unlock(&g_surface_lock);
+
+    if (!has_gui) {
+        return RECOLO_PLAT_OK;
+    }
+
     recolo_on_main_sync(^{
-        g_modal_blocked = (blocked != 0u);
         if (g_modal_blocked) {
             recolo_return_focus_to_metal();
         }
@@ -644,10 +695,9 @@ int32_t recolo_mac_surface_set_modal_blocked(uint8_t blocked) {
 }
 
 int32_t recolo_mac_surface_is_visible(void) {
-    __block int32_t vis = 0;
-    recolo_on_main_sync(^{
-        vis = (g_visible && !g_modal_blocked) ? 1 : 0;
-    });
+    os_unfair_lock_lock(&g_surface_lock);
+    int32_t vis = (g_visible && !g_modal_blocked) ? 1 : 0;
+    os_unfair_lock_unlock(&g_surface_lock);
     return vis;
 }
 
@@ -664,6 +714,18 @@ int32_t recolo_mac_surface_inject_key(int32_t key_code) {
 }
 
 int32_t recolo_mac_surface_capture_snapshot(uint32_t external_slot) {
+    os_unfair_lock_lock(&g_surface_lock);
+    uint64_t host = g_host_handle;
+    BOOL has_gui = (g_webview != nil && NSApp != nil);
+    os_unfair_lock_unlock(&g_surface_lock);
+
+    if (host == 0uLL) {
+        return RECOLO_PLAT_ERR_INVALID_ARG;
+    }
+    if (!has_gui) {
+        return RECOLO_PLAT_OK;
+    }
+
     __block int32_t status = RECOLO_PLAT_OK;
     recolo_on_main_sync(^{
         if (g_webview == nil || g_host_handle == 0uLL) {
@@ -672,7 +734,6 @@ int32_t recolo_mac_surface_capture_snapshot(uint32_t external_slot) {
         }
         WKSnapshotConfiguration *cfg = [WKSnapshotConfiguration new];
         cfg.rect = g_webview.bounds;
-        uint64_t host = g_host_handle;
         [g_webview takeSnapshotWithConfiguration:cfg completionHandler:^(NSImage *snapshotImage, NSError *error) {
             if (error != nil || snapshotImage == nil) {
                 return;
@@ -685,9 +746,9 @@ int32_t recolo_mac_surface_capture_snapshot(uint32_t external_slot) {
 
             CVPixelBufferRef px = NULL;
             NSDictionary *attrs = @{
-                (id)kCVPixelBufferCGImageCompatibilityKey: @YES,
-                (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES,
-                (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+                (__bridge id)kCVPixelBufferCGImageCompatibilityKey: @YES,
+                (__bridge id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES,
+                (__bridge id)kCVPixelBufferMetalCompatibilityKey: @YES,
             };
             if (CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA,
                                     (__bridge CFDictionaryRef)attrs, &px) != kCVReturnSuccess || px == NULL) {
@@ -699,7 +760,7 @@ int32_t recolo_mac_surface_capture_snapshot(uint32_t external_slot) {
             CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
             CGContextRef ctx = CGBitmapContextCreate(
                 base, w, h, 8, bpr, cs,
-                (uint32_t)kCGBitmapByteOrder32Little | (uint32_t)kCGImageAlphaPremultipliedFirst
+                (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst
             );
             if (ctx != NULL) {
                 CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cgImg);
@@ -721,29 +782,35 @@ int32_t recolo_mac_surface_capture_snapshot(uint32_t external_slot) {
 }
 
 void recolo_mac_surface_dispose(void) {
-    recolo_on_main_sync(^{
-        if (g_webview != nil) {
-            WKUserContentController *controller = g_webview.configuration.userContentController;
-            [controller removeScriptMessageHandlerForName:@"recoloKey"];
-            [controller removeAllUserScripts];
-            [controller removeAllContentRuleLists];
-            g_webview.navigationDelegate = nil;
-            [g_webview stopLoading];
-            [g_webview removeFromSuperview];
-        }
-        g_webview = nil;
-        g_assets = nil;
-        g_navigation = nil;
-        g_keys = nil;
-        g_window = nil;
-        g_metal_view = nil;
-        g_overlay_metal_view = nil;
-        g_host_handle = 0uLL;
-        g_slot = 0u;
-        g_doc_rev = 0uLL;
-        g_visible = NO;
-        g_interactive = NO;
-        g_modal_blocked = NO;
-        recolo_key_ring_clear();
-    });
+    os_unfair_lock_lock(&g_surface_lock);
+    BOOL has_gui = (g_webview != nil && NSApp != nil);
+    g_window = nil;
+    g_metal_view = nil;
+    g_overlay_metal_view = nil;
+    g_host_handle = 0uLL;
+    g_slot = 0u;
+    g_doc_rev = 0uLL;
+    g_visible = NO;
+    g_interactive = NO;
+    g_modal_blocked = NO;
+    os_unfair_lock_unlock(&g_surface_lock);
+    recolo_key_ring_clear();
+
+    if (has_gui) {
+        recolo_on_main_sync(^{
+            if (g_webview != nil) {
+                WKUserContentController *controller = g_webview.configuration.userContentController;
+                [controller removeScriptMessageHandlerForName:@"recoloKey"];
+                [controller removeAllUserScripts];
+                [controller removeAllContentRuleLists];
+                g_webview.navigationDelegate = nil;
+                [g_webview stopLoading];
+                [g_webview removeFromSuperview];
+            }
+            g_webview = nil;
+            g_assets = nil;
+            g_navigation = nil;
+            g_keys = nil;
+        });
+    }
 }

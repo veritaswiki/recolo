@@ -1,7 +1,22 @@
 namespace recolo.platform.mac
 
 test "surface and audio C ABI layers enforce vault_root, modal visibility, key ring, and path confinement" {
-    provide { SurfaceSys, SurfaceHostLive, AudioSys, AudioPlayerLive } {
+    provide { std.sys.Host, SurfaceSys, SurfaceHostLive, AudioSys, AudioPlayerLive } {
+        let test_root = "/tmp/recolo-platform-test-vault"
+        let media_dir = std.path.join(test_root, "media")
+        std.sys.Fs.make_dir_all(media_dir)?
+        defer {
+            let _ = try {
+                std.sys.Fs.remove_tree(test_root)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        let wav_path = std.path.join(media_dir, "sample.wav")
+        let wav_bytes = minimal_silent_wav_bytes()
+        std.sys.Fs.write(wav_path, wav_bytes)?
+
         // Vault root validation rejects empty path.
         let bad_surface_root = try {
             recolo.ui.SurfaceHost.set_vault_root("")?
@@ -12,7 +27,7 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
         }
         assert bad_surface_root
 
-        recolo.ui.SurfaceHost.set_vault_root("/tmp/recolo-test-vault")?
+        recolo.ui.SurfaceHost.set_vault_root(test_root)?
         recolo.ui.SurfaceHost.attach(1u64, 0u32)?
         defer recolo.ui.SurfaceHost.dispose()
 
@@ -58,11 +73,19 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
         assert recolo.ui.SurfaceHost.poll_key() == .None
 
         // AudioPlayer requires explicit vault_root and rejects traversal or non-media paths.
-        recolo.ui.AudioPlayer.set_vault_root("/tmp/recolo-test-vault")?
+        recolo.ui.AudioPlayer.set_vault_root(test_root)?
         recolo.ui.AudioPlayer.stop()
         assert recolo.ui.AudioPlayer.poll_state() == .Idle
-        recolo.ui.AudioPlayer.play_vault_media("media/sample.mp3", 1.0)?
-        assert recolo.ui.AudioPlayer.poll_state() == .Playing
+        // Real WAV file under <vault>/media: must never fail path confinement (InvalidArgument);
+        // headless macOS CI VMs without CoreAudio hardware may report IoFailed/Failed instead of Playing.
+        let play_accepted = try {
+            recolo.ui.AudioPlayer.play_vault_media("media/sample.wav", 1.0)?
+            recolo.ui.AudioPlayer.poll_state() == .Playing
+        } catch {
+            recolo.ui.PlatformError.IoFailed => recolo.ui.AudioPlayer.poll_state() == .Failed,
+            e => fail e,
+        }
+        assert play_accepted
         recolo.ui.AudioPlayer.stop()
         assert recolo.ui.AudioPlayer.poll_state() == .Idle
 

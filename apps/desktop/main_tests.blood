@@ -1,5 +1,46 @@
 namespace recolo.app
 
+struct MemoryAudioState {
+    vault_root: str = "",
+    state: recolo.ui.AudioState = .Idle,
+}
+
+/// Deterministic in-memory AudioPlayer layer for `MemFs` unit tests so macOS `blood test`
+/// does not ask `AVFoundation` to open non-existent in-memory `/mem-*` paths on APFS.
+priv layer AudioPlayer.Memory: recolo.ui.AudioPlayer {
+    let inner: std.sync.Shared<std.sync.Mutex<MemoryAudioState>> =
+        std.sync.Shared.new_mutex(MemoryAudioState {})
+
+    fn set_vault_root(root_dir: str) -> () fails { recolo.ui.PlatformError } {
+        if root_dir.is_empty() {
+            fail recolo.ui.PlatformError.InvalidArgument
+        }
+        inner.with_mutex { s => s.vault_root = root_dir.clone() }
+    }
+
+    fn play_vault_media(rel_path: str, rate: f32) -> () fails { recolo.ui.PlatformError } {
+        let has_root = inner.with_mutex { s => !s.vault_root.is_empty() }
+        if !has_root
+            || !rel_path.starts_with("media/")
+            || rel_path.contains("..")
+            || rel_path.contains("\\")
+            || !(rate > 0.0f32 && rate <= 4.0f32)
+        {
+            inner.with_mutex { s => s.state = .Failed }
+            fail recolo.ui.PlatformError.InvalidArgument
+        }
+        inner.with_mutex { s => s.state = .Playing }
+    }
+
+    fn stop() -> () {
+        inner.with_mutex { s => s.state = .Idle }
+    }
+
+    fn poll_state() -> recolo.ui.AudioState {
+        inner.with_mutex { s => s.state }
+    }
+}
+
 test "end-to-end DesktopSession smoke succeeds twice consecutively with clean cleanup" {
     provide {
         std.sys.MemFs,
@@ -10,8 +51,7 @@ test "end-to-end DesktopSession smoke succeeds twice consecutively with clean cl
         ui.desktop.Host.Memory,
         recolo.platform.mac.SurfaceSys,
         recolo.platform.mac.SurfaceHostLive,
-        recolo.platform.mac.AudioSys,
-        recolo.platform.mac.AudioPlayerLive,
+        AudioPlayer.Memory,
         recolo.platform.mac.FileDialogLive,
     } {
         assert run_end_to_end_smoke("/mem-smoke-run-1") == 0u8
@@ -31,8 +71,7 @@ test "DesktopSession polls RecoloKeyBridge events and gates them on modal state"
         ui.desktop.Host.Memory,
         recolo.platform.mac.SurfaceSys,
         recolo.platform.mac.SurfaceHostLive,
-        recolo.platform.mac.AudioSys,
-        recolo.platform.mac.AudioPlayerLive,
+        AudioPlayer.Memory,
         recolo.platform.mac.FileDialogLive,
     } {
         let session = DesktopSession.open("/mem-key-bridge-vault", 0)?

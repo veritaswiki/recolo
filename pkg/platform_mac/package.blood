@@ -15,7 +15,7 @@ Package {
         macos: Link {
             c_sources: ["mac/surface_mac.m", "mac/audio_mac.m"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
-            frameworks: ["AppKit", "CoreGraphics", "CoreVideo", "Foundation", "QuartzCore", "WebKit", "AVFoundation"]
+            frameworks: ["AppKit", "CoreFoundation", "CoreGraphics", "CoreVideo", "Foundation", "QuartzCore", "WebKit", "AVFoundation"]
         }
         linux: Link {
             c_sources: ["stub/platform_stub.c"]

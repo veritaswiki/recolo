@@ -56,14 +56,14 @@ The script automatically executes Items 1–3 (toolchain/native build/linkage, R
   2. Zero `pkg/objc` dependency across `workspace.blood` and all `package.blood` manifests.
   3. `blood pkg fetch`, `blood check`, `blood lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac` (`0 lint findings`), and `BLOOD_NO_VERDICT_CACHE=1 blood test --show-output` all exit `0`.
   4. `blood build recolo.app.main -o <out>/recolo-macos` compiles `pkg/platform_mac/mac/surface_mac.m` and `pkg/platform_mac/mac/audio_mac.m` with `-std=c23 -fobjc-arc -Wall -Wextra` and zero compiler/linker warnings.
-  5. `otool -L <out>/recolo-macos` confirms linkage against macOS frameworks (`AppKit`, `Foundation`, `QuartzCore`, `WebKit`, `AVFoundation`, and `Accelerate` when BLAS CBLAS is linked).
-  6. Running `<out>/recolo-macos` (headless bootstrap smoke check) exits `0`.
+  5. `otool -L <out>/recolo-macos` confirms linkage against macOS frameworks (`AppKit`, `CoreFoundation`, `CoreGraphics`, `CoreVideo`, `Foundation`, `QuartzCore`, `WebKit`, `AVFoundation`, and `Accelerate` when BLAS CBLAS is linked).
+  6. Running `<out>/recolo-macos` twice consecutively (idempotent headless end-to-end vault smoke check, also selectable via `--smoke`) exits `0` with zero `/tmp/recolo-smoke-*` residue.
 - **Pass criteria**: All 6 sub-checks exit `0` with zero warnings and zero `pkg/objc` references.
 
 ### Item 2 — 128×128 Operator Backend Hardware Microbenchmark (`std.simd.f32x4` vs `blas.cblas.Live` Accelerate)
-- **Automated hook**: `./scripts/mac-layer-c-verify.sh` runs RWKV tests/benchmarks if present and records raw timings.
+- **Automated hook**: `./scripts/mac-layer-c-verify.sh` builds a release binary (`blood build --release recolo.app.main -o <out>/recolo-macos-release`) and executes `<out>/recolo-macos-release --bench-rwkv` (invoking `recolo.sched.benchmark_rwkv_single_step` and `recolo.sched.benchmark_rwkv_pool` from `pkg/sched/benchmarks.blood` under `blas.cblas.Live`), plus `blood test --release -k benchmark --show-output` and `blood test --release -k rwkv --show-output`.
 - **What must be measured on Apple Silicon**:
-  - Compare pure-Blood **`std.simd.f32x4`** microkernel (`RwkvBackend.SimdF32x4`) vs **`blas.cblas.Live`** (Apple Accelerate `cblas_sgemv`, `RwkvBackend.Blas`) on the exact same synthetic 504-tensor model in release/opt mode (`blood test --release -k rwkv` / `blood bench`):
+  - Compare pure-Blood **`std.simd.f32x4`** microkernel (`RwkvBackend.SimdF32x4`) vs **`blas.cblas.Live`** (Apple Accelerate `cblas_sgemv`, `RwkvBackend.Blas`) on the exact same synthetic 504-tensor model in release/opt mode (`<out>/recolo-macos-release --bench-rwkv` / `blood test --release -k benchmark`):
     1. Single committed step (`skip = false`): P50 and P95 latency (ms).
     2. 48-card `InstantQuery` candidate pool (`skip = true` × 48): P50 and P95 latency (ms).
 - **Backend decision template** (fill in during Wave 3A/4 sign-off):
@@ -86,9 +86,9 @@ The script automatically executes Items 1–3 (toolchain/native build/linkage, R
 - **Pass criteria**: Zero SQLite corruption (`integrity_check == ok`), zero unrecoverable `StateStore` corruption, and deterministic recovery after every `SIGKILL`.
 
 ### Item 4 — `WKWebView` + `UiOverlayMetalView` Focus, Hotkeys & Modal Click-Through
-- **Manual interactive check** (launch `<out>/recolo-macos --gui`):
+- **Manual interactive check** (launch `<out>/recolo-macos --gui --vault <dir>`, or `--gui` for default `$HOME/.recolo/vault`):
   1. Enter `ReviewSession` with a rendered card in `WKWebView`.
-  2. Click blank areas of the card surface, then press `Space` (reveal), `1`/`2`/`3`/`4` (rate), `Cmd+Z` (undo), and `Cmd+K` (command palette). Verify **100% hotkey hit rate** with zero swallowed keys.
+  2. Click blank areas of the card surface, then press `Space` (reveal), `1`/`2`/`3`/`4` (rate), `R` (replay audio), `Cmd+Z` (undo), and `Cmd+K` (command palette). Verify **100% hotkey hit rate** with zero swallowed keys.
   3. Drag-select text inside the card, copy with `Cmd+C`, then press `Space` or `1-4`. Verify focus returns cleanly to `metal_view` and review hotkeys still fire.
   4. Open a blocking modal (`Cmd+K` command palette or GGUF import dialog):
      - Confirm the modal renders cleanly above `WKWebView` (Z-order via `UiOverlayMetalView`).

@@ -219,3 +219,161 @@ pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host } {
 pub fn cblas_dot_f32(x: [f32], y: [f32]) -> f32 needs { blas.Blas } fails { blas.Error } {
     recolo.sched.dot_f32(x, y)?
 }
+
+/// Generates a minimal, valid 16-bit mono 8 kHz PCM RIFF/WAVE payload (0.5 s silence)
+/// so native `AVAudioPlayer` smoke tests exercise real file decode and playback on macOS.
+pub fn minimal_silent_wav_bytes() -> Vec<u8> {
+    // 4000 samples * 2 bytes = 8000 bytes PCM payload; RIFF chunk size = 36 + 8000 = 8036 (0x00001F64).
+    let header: [u8; 44] = [
+        0x52u8, 0x49u8, 0x46u8, 0x46u8, // "RIFF"
+        0x64u8, 0x1Fu8, 0x00u8, 0x00u8, // ChunkSize = 8036
+        0x57u8, 0x41u8, 0x56u8, 0x45u8, // "WAVE"
+        0x66u8, 0x6Du8, 0x74u8, 0x20u8, // "fmt "
+        0x10u8, 0x00u8, 0x00u8, 0x00u8, // Subchunk1Size = 16 (PCM)
+        0x01u8, 0x00u8,                 // AudioFormat = 1 (PCM)
+        0x01u8, 0x00u8,                 // NumChannels = 1 (mono)
+        0x40u8, 0x1Fu8, 0x00u8, 0x00u8, // SampleRate = 8000 Hz
+        0x80u8, 0x3Eu8, 0x00u8, 0x00u8, // ByteRate = 16000
+        0x02u8, 0x00u8,                 // BlockAlign = 2
+        0x10u8, 0x00u8,                 // BitsPerSample = 16
+        0x64u8, 0x61u8, 0x74u8, 0x61u8, // "data"
+        0x40u8, 0x1Fu8, 0x00u8, 0x00u8, // Subchunk2Size = 8000
+    ]
+    let out: Vec<u8> = Vec.with_capacity(8044)
+    for b in header {
+        out.push(b)
+    }
+    for _ in 0u64..8000u64 {
+        out.push(0u8)
+    }
+    out
+}
+
+/// Measured Layer C RWKV backend latency comparison (milliseconds) across `SimdF32x4` and `blas.cblas.Live`.
+@derive(Eq, Show)
+pub struct RwkvBackendBenchReport {
+    pub samples: u64,
+    pub single_simd_p50_ms: f64,
+    pub single_simd_p95_ms: f64,
+    pub single_blas_p50_ms: f64,
+    pub single_blas_p95_ms: f64,
+    pub pool48_simd_p50_ms: f64,
+    pub pool48_simd_p95_ms: f64,
+    pub pool48_blas_p50_ms: f64,
+    pub pool48_blas_p95_ms: f64,
+    pub single_checksum_diff: f32,
+    pub pool48_checksum_diff: f32,
+}
+
+priv fn sort_f64_asc(mut xs: Vec<f64>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j = j - 1u64
+        }
+        xs[j] = key
+        i = i + 1u64
+    }
+}
+
+priv fn percentile_ms(sorted: [f64], num: u64, den: u64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0
+    }
+    let idx = ((sorted.len() - 1u64) * num) / den
+    sorted[idx]
+}
+
+priv fn synthetic_bench_model() -> recolo.sched.RwkvModel {
+    let weights: Vec<f32> = Vec.with_capacity(recolo.sched.RWKV_TOTAL_PARAMS)
+    let state: u32 = 0x5245434Fu32
+    for _ in 0u64..recolo.sched.RWKV_TOTAL_PARAMS {
+        state = state ^ (state << 13u32)
+        state = state ^ (state >> 17u32)
+        state = state ^ (state << 5u32)
+        let centered = ((state & 0xFFFFu32).to_f32() / 32768.0f32) - 1.0f32
+        weights.push(centered * 0.02f32)
+    }
+    recolo.sched.RwkvModel {
+        weights,
+        identity: recolo.sched.ModelIdentity {
+            model_sha256: [0x11u8; 32],
+            feature_schema_sha256: [0x22u8; 32],
+            state_format_version: 1u16,
+        },
+        manifest_sha256: [0x33u8; 32],
+        converter_version: "recolo-bench-synthetic-v1",
+        sentinel_status: .PassedBasic,
+    }
+}
+
+/// Runs Layer C Item 2 microbenchmarks (`recolo.sched.benchmark_rwkv_single_step` and
+/// `recolo.sched.benchmark_rwkv_pool`) under the provided `blas.Blas` layer (`blas.cblas.Live` on macOS/Linux).
+pub fn run_rwkv_backend_bench(samples: u64) -> RwkvBackendBenchReport
+    needs { std.sys.Clock, blas.Blas }
+    fails { recolo.sched.RwkvError, recolo.domain.FeatureError }
+{
+    let n = if samples == 0u64 { 5u64 } else { samples }
+    let model = synthetic_bench_model()
+    let feats = recolo.sched.rwkv_sentinel_s1_features()?
+    let pool_feats: [[f32; 92]; 48] = [feats; 48]
+    let initial = recolo.sched.RwkvFiveState.fresh()
+
+    // Warmup both backends once before timing.
+    let _ = recolo.sched.benchmark_rwkv_single_step(model, .SimdF32x4, feats, initial, 1u64)?
+    let _ = recolo.sched.benchmark_rwkv_single_step(model, .Blas, feats, initial, 1u64)?
+
+    let single_simd: Vec<f64> = Vec.with_capacity(n)
+    let single_blas: Vec<f64> = Vec.with_capacity(n)
+    let pool_simd: Vec<f64> = Vec.with_capacity(n)
+    let pool_blas: Vec<f64> = Vec.with_capacity(n)
+    let single_diff: f32 = 0.0f32
+    let pool_diff: f32 = 0.0f32
+
+    for _ in 0u64..n {
+        let t0 = std.sys.Clock.now()
+        let r_simd = recolo.sched.benchmark_rwkv_single_step(model, .SimdF32x4, feats, initial, 1u64)?
+        let t1 = std.sys.Clock.now()
+        single_simd.push((t1 - t0).to_f64() / 1_000_000.0)
+
+        let t2 = std.sys.Clock.now()
+        let r_blas = recolo.sched.benchmark_rwkv_single_step(model, .Blas, feats, initial, 1u64)?
+        let t3 = std.sys.Clock.now()
+        single_blas.push((t3 - t2).to_f64() / 1_000_000.0)
+        single_diff = std.f32.abs(r_simd.checksum - r_blas.checksum)
+
+        let p0 = std.sys.Clock.now()
+        let pr_simd = recolo.sched.benchmark_rwkv_pool(model, .SimdF32x4, pool_feats, initial)?
+        let p1 = std.sys.Clock.now()
+        pool_simd.push((p1 - p0).to_f64() / 1_000_000.0)
+
+        let p2 = std.sys.Clock.now()
+        let pr_blas = recolo.sched.benchmark_rwkv_pool(model, .Blas, pool_feats, initial)?
+        let p3 = std.sys.Clock.now()
+        pool_blas.push((p3 - p2).to_f64() / 1_000_000.0)
+        pool_diff = std.f32.abs(pr_simd.checksum - pr_blas.checksum)
+    }
+
+    sort_f64_asc(mut single_simd)
+    sort_f64_asc(mut single_blas)
+    sort_f64_asc(mut pool_simd)
+    sort_f64_asc(mut pool_blas)
+
+    RwkvBackendBenchReport {
+        samples: n,
+        single_simd_p50_ms: percentile_ms(single_simd.view_of(), 50u64, 100u64),
+        single_simd_p95_ms: percentile_ms(single_simd.view_of(), 95u64, 100u64),
+        single_blas_p50_ms: percentile_ms(single_blas.view_of(), 50u64, 100u64),
+        single_blas_p95_ms: percentile_ms(single_blas.view_of(), 95u64, 100u64),
+        pool48_simd_p50_ms: percentile_ms(pool_simd.view_of(), 50u64, 100u64),
+        pool48_simd_p95_ms: percentile_ms(pool_simd.view_of(), 95u64, 100u64),
+        pool48_blas_p50_ms: percentile_ms(pool_blas.view_of(), 50u64, 100u64),
+        pool48_blas_p95_ms: percentile_ms(pool_blas.view_of(), 95u64, 100u64),
+        single_checksum_diff: single_diff,
+        pool48_checksum_diff: pool_diff,
+    }
+}

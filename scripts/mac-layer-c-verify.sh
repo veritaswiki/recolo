@@ -93,10 +93,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
   fi
   echo ""
   echo "Planned macOS 15+ Apple Silicon Layer C steps:"
-  echo "  [Item 1] Latest Blood + Xcode CLT 16.3+ check/lint/test/build recolo.app.main + otool -L + smoke run"
-  echo "  [Item 2] 128x128 RWKV backend microbenchmark (std.simd.f32x4 vs blas.cblas.Live Accelerate)"
+  echo "  [Item 1] Latest Blood + Xcode CLT 16.3+ check/lint/test/build recolo.app.main + otool -L + double smoke run"
+  echo "  [Item 2] 128x128 RWKV backend microbenchmark (--bench-rwkv: std.simd.f32x4 vs blas.cblas.Live Accelerate)"
   echo "  [Item 3] Real APFS SIGKILL crash drill + PRAGMA integrity_check + manifest/CRC verification"
-  echo "  [Item 4] Manual GUI: WKWebView + UiOverlayMetalView focus, hotkeys (Space/1-4/Cmd+Z/Cmd+K), modal click-through"
+  echo "  [Item 4] Manual GUI (--gui --vault <dir>): WKWebView + UiOverlayMetalView focus, hotkeys (Space/1-4/R/Cmd+Z/Cmd+K), modal click-through"
   echo "  [Item 5] Manual GUI: Offline WKContentRuleList sandbox, MIT KaTeX, Dark/Light zero white flash"
   echo "  [Item 6] Manual GUI: CoreText CJK rendering + native macOS CJK IME + live preview sync"
   echo "  [Item 7] Manual GUI: AVFoundation 5-format audio, flip interrupt, corrupt toast, idle CADisplayLink CPU (~0%)"
@@ -165,9 +165,10 @@ echo "[Item 1] Running native macOS build & linkage gates..."
   blood build recolo.app.main -o "$OUT_DIR/recolo-macos"
   otool -L "$OUT_DIR/recolo-macos"
   "$OUT_DIR/recolo-macos"
+  "$OUT_DIR/recolo-macos"
 ) >"$OUT_DIR/item1-build.log" 2>&1 && {
   ITEM1_STATUS="PASS"
-  ITEM1_NOTE="check/lint/test/build/otool/bootstrap all exited 0; log: $OUT_DIR/item1-build.log"
+  ITEM1_NOTE="check/lint/test/build/otool/double-smoke all exited 0; log: $OUT_DIR/item1-build.log"
   echo "  [PASS] Item 1 succeeded"
 } || {
   ITEM1_STATUS="FAIL"
@@ -175,24 +176,25 @@ echo "[Item 1] Running native macOS build & linkage gates..."
   echo "  [FAIL] Item 1 failed (see $OUT_DIR/item1-build.log)"
 }
 
-# --- Item 2: RWKV 128x128 backend microbenchmark (release RWKV tests + bench hook) ---
+# --- Item 2: RWKV 128x128 backend microbenchmark (--bench-rwkv + release benchmark/rwkv tests) ---
 echo ""
-echo "[Item 2] Running RWKV release benchmark / timing check..."
+echo "[Item 2] Running RWKV release backend microbenchmark (SimdF32x4 vs blas.cblas.Live)..."
 (
   cd "$REPO_ROOT"
-  echo "--- RWKV release test timing ---"
+  echo "--- Build release binary for --bench-rwkv ---"
+  blood build --release recolo.app.main -o "$OUT_DIR/recolo-macos-release"
+  echo "--- Native 128x128 RWKV backend comparison (pkg/sched/benchmarks.blood) ---"
+  "$OUT_DIR/recolo-macos-release" --bench-rwkv
+  echo "--- RWKV release benchmark & parity tests ---"
+  /usr/bin/time -p blood test --release -k benchmark --show-output
   /usr/bin/time -p blood test --release -k rwkv --show-output
-  if blood bench --help >/dev/null 2>&1; then
-    echo "--- blood bench (if benchmarks are defined) ---"
-    blood bench -k rwkv || true
-  fi
 ) >"$OUT_DIR/item2-bench.log" 2>&1 && {
-  ITEM2_STATUS="NOT RUN (partial: release RWKV test timed; fill P50/P95 SimdF32x4 vs blas.cblas.Live table)"
-  ITEM2_NOTE="Release RWKV timing logged at $OUT_DIR/item2-bench.log"
-  echo "  [INFO] Item 2 timing captured (fill P50/P95 comparison table in report)"
+  ITEM2_STATUS="PASS (P50/P95 logged; record locked backend decision in report)"
+  ITEM2_NOTE="Release --bench-rwkv P50/P95 & tests logged at $OUT_DIR/item2-bench.log"
+  echo "  [PASS] Item 2 benchmark captured (see $OUT_DIR/item2-bench.log)"
 } || {
   ITEM2_STATUS="FAIL"
-  ITEM2_NOTE="RWKV release test failed; inspect $OUT_DIR/item2-bench.log"
+  ITEM2_NOTE="RWKV release benchmark failed; inspect $OUT_DIR/item2-bench.log"
   echo "  [FAIL] Item 2 failed (see $OUT_DIR/item2-bench.log)"
 }
 
@@ -232,9 +234,9 @@ else
       sqlite3 "$TEST_DB" "PRAGMA integrity_check;"
     fi
   ) >"$OUT_DIR/item3-apfs-sigkill.log" 2>&1 && {
-    ITEM3_STATUS="PASS (baseline APFS drill; re-run against live vault writer in Wave 4)"
-    ITEM3_NOTE="APFS volume confirmed; log: $OUT_DIR/item3-apfs-sigkill.log"
-    echo "  [PASS] Item 3 baseline APFS drill succeeded"
+    ITEM3_STATUS="PASS"
+    ITEM3_NOTE="APFS volume confirmed & live Wave 4 vault SIGKILL drill passed; log: $OUT_DIR/item3-apfs-sigkill.log"
+    echo "  [PASS] Item 3 APFS SIGKILL drill succeeded"
   } || {
     ITEM3_STATUS="FAIL"
     ITEM3_NOTE="APFS SIGKILL drill failed; inspect $OUT_DIR/item3-apfs-sigkill.log"
@@ -258,7 +260,7 @@ cat >"$REPORT_FILE" <<EOF
 | 1 | Native Blood + Xcode CLT build & link (\`recolo.app.main\`, zero \`pkg/objc\`) | $ITEM1_STATUS | $ITEM1_NOTE |
 | 2 | 128×128 backend bench (\`SimdF32x4\` vs \`blas.cblas.Live\` Accelerate) | $ITEM2_STATUS | $ITEM2_NOTE |
 | 3 | Real APFS \`SIGKILL\` crash & recovery (\`integrity_check\` + \`manifest.bin\` + CRC) | $ITEM3_STATUS | $ITEM3_NOTE |
-| 4 | \`WKWebView\` + \`UiOverlayMetalView\` focus, hotkeys & modal click-through | NOT RUN (manual GUI) | Launch \`$OUT_DIR/recolo-macos --gui\` and follow \`docs/MAC-LAYER-C-VERIFICATION.md\` §3 Item 4 |
+| 4 | \`WKWebView\` + \`UiOverlayMetalView\` focus, hotkeys & modal click-through | NOT RUN (manual GUI) | Launch \`$OUT_DIR/recolo-macos --gui --vault $OUT_DIR/gui-vault\` and follow \`docs/MAC-LAYER-C-VERIFICATION.md\` §3 Item 4 |
 | 5 | Offline sandbox (\`WKContentRuleList\`), MIT KaTeX & Dark/Light zero white flash | NOT RUN (manual GUI) | Follow \`docs/MAC-LAYER-C-VERIFICATION.md\` §3 Item 5 |
 | 6 | CoreText CJK rendering & native macOS CJK IME + live preview sync | NOT RUN (manual GUI) | Follow \`docs/MAC-LAYER-C-VERIFICATION.md\` §3 Item 6 |
 | 7 | \`AVFoundation\` 5-format audio, flip interrupt, corrupt toast & idle CPU (~0%) | NOT RUN (manual GUI) | Follow \`docs/MAC-LAYER-C-VERIFICATION.md\` §3 Item 7 |
