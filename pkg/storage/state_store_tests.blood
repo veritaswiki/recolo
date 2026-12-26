@@ -1427,3 +1427,125 @@ test "Layer B [P1-2, P2-1/2/3]: TailFastPath undo keeps slot_generation monotoni
         assert open_bad is .Err(StateStoreError.CorruptSlotIndex { .. })
     }
 }
+
+// ---------------------------------------------------------------------------
+// Test 13 (Astra P1): Case B Crash Catch-Up Never Captures Post-Event SQLite Curve as Undo `prev_curve`
+// ---------------------------------------------------------------------------
+
+test "Layer B [Astra P1]: Case B catch-up after Step 1 crash restores bit-exact prior card_rwkv_curve on undo across single and multi-tail events" {
+    let model = make_fast_synthetic_model(0x2B0B_000Bu32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let t0: i64 = 1_700_000_010_000
+
+        // Scenario 1: Same card reviewed twice; 2nd review crashes at `AfterStep1Sqlite`
+        // (SQLite already has review #2's curve). Restart runs Case B catch-up, then undo #2
+        // MUST restore review #1's bit-exact oracle curve (never review #2's post-event curve).
+        let db1 = open_vault_db("/vault_caseb1/recolo.sqlite3")?
+        defer close_vault_db(move db1)
+        seed_state_test_vault(mut db1)?
+
+        let store1 = StateStore.open_or_create_default("/vault_caseb1", model.identity)?
+        let r1 = commit_review_rwkv(mut db1, mut store1, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0,
+        }, CommitCrashPoint.None)?
+        let curve_after_r1 = encode_rwkv_curve_blob(r1.step_output)
+        assert_curves_match_oracle(mut db1, model)?
+
+        let r2 = commit_review_rwkv(mut db1, mut store1, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Again, duration_ms: 4500, reviewed_at_ms: t0 + 86_400_000,
+        }, CommitCrashPoint.AfterStep1Sqlite)?
+        assert !r2.completed_all_steps
+        let curve_after_r2 = encode_rwkv_curve_blob(r2.step_output)
+        assert curve_after_r1 != curve_after_r2
+
+        let (healed1, act1) = open_and_reconcile_state_store(mut db1, "/vault_caseb1", model, .SimdF32x4, StateLruConfig {})?
+        assert act1 == ReconcileAction.CatchUpTail { replayed_events: 1, rolled_back_partial_step3: false }
+        assert StateStore.read_tail_undo_header(healed1)?.count == 0u32
+        assert_curves_match_oracle(mut db1, model)?
+
+        let u2 = undo_review_rwkv(
+            mut db1, mut healed1, model, .SimdF32x4,
+            r2.sqlite.event.event_uid, "undo", t0 + 86_450_000, 0, .None,
+        )?
+        assert u2 is UndoRwkvOutcome.CheckpointReplay { .. }
+        assert_store_matches_from_zero_oracle(mut db1, mut healed1, model)?
+        assert_curves_match_oracle(mut db1, model)?
+        let row_after_u2 = db1.query("SELECT curve_blob FROM card_rwkv_curve WHERE card_uid = 'card-1'")?
+        assert row_after_u2.len() == 1u64
+        let got_after_u2 = match cell_opt_blob(row_after_u2, 0, 0) {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        assert got_after_u2 == curve_after_r1
+        assert got_after_u2 != curve_after_r2
+
+        // Scenario 2: Same card commits #1 cleanly, then accumulates 2 unapplied tail events (#2 and #3)
+        // in SQLite before Case B catch-up. Undoing #3 then #2 MUST match the from-zero oracle bit-exact
+        // at every step, and a subsequent normal commit (#4) + undo MUST take O(1) `TailFastPath`.
+        let db2 = open_vault_db("/vault_caseb2/recolo.sqlite3")?
+        defer close_vault_db(move db2)
+        seed_state_test_vault(mut db2)?
+
+        let store2 = StateStore.open_or_create_default("/vault_caseb2", model.identity)?
+        let s1 = commit_review_rwkv(mut db2, mut store2, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 1900, reviewed_at_ms: t0,
+        }, CommitCrashPoint.None)?
+        let curve_s1 = encode_rwkv_curve_blob(s1.step_output)
+
+        // Two unapplied tail events for `card-1` in SQLite while `StateStore` remains at revision 1.
+        let s2 = commit_review_rwkv(mut db2, mut store2, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Hard, duration_ms: 3100, reviewed_at_ms: t0 + 86_400_000,
+        }, CommitCrashPoint.AfterStep1Sqlite)?
+        assert !s2.completed_all_steps
+        let s3 = commit_review(mut db2, CommitReviewRequest {
+            card_uid: "card-1", rating: .Easy, duration_ms: 1400, reviewed_at_ms: t0 + 172_800_000,
+        })?
+
+        let (healed2, act2) = open_and_reconcile_state_store(mut db2, "/vault_caseb2", model, .SimdF32x4, StateLruConfig {})?
+        assert act2 == ReconcileAction.CatchUpTail { replayed_events: 2, rolled_back_partial_step3: false }
+        assert StateStore.read_tail_undo_header(healed2)?.count == 0u32
+        assert_store_matches_from_zero_oracle(mut db2, mut healed2, model)?
+        assert_curves_match_oracle(mut db2, model)?
+
+        // Undo #3 -> exact `[s1, s2]` oracle parity (states + card_rwkv_curve).
+        let us3 = undo_review_rwkv(
+            mut db2, mut healed2, model, .SimdF32x4,
+            s3.event.event_uid, "undo", t0 + 172_850_000, 0, .None,
+        )?
+        assert us3 is UndoRwkvOutcome.CheckpointReplay { .. }
+        assert_store_matches_from_zero_oracle(mut db2, mut healed2, model)?
+        assert_curves_match_oracle(mut db2, model)?
+
+        // Undo #2: because `us3` rebuilt `[s1, s2]` from zero using pure in-memory `replayed_curves`,
+        // `tail_undo_ring.bin` now holds the exact `curve_s1` pre-image so `us2` takes `TailFastPath`
+        // and restores `curve_s1` bit-exact!
+        let us2 = undo_review_rwkv(
+            mut db2, mut healed2, model, .SimdF32x4,
+            s2.sqlite.event.event_uid, "undo", t0 + 172_900_000, 0, .None,
+        )?
+        assert us2 is UndoRwkvOutcome.TailFastPath { .. }
+        assert_store_matches_from_zero_oracle(mut db2, mut healed2, model)?
+        assert_curves_match_oracle(mut db2, model)?
+        let row_s1 = db2.query("SELECT curve_blob FROM card_rwkv_curve WHERE card_uid = 'card-1'")?
+        assert match cell_opt_blob(row_s1, 0, 0) { .Some(b) => b == curve_s1, .None => false }
+
+        // Subsequent normal live commit (#4) + undo MUST take O(1) `TailFastPath` and restore `curve_s1` bit-exact!
+        let s4 = commit_review_rwkv(mut db2, mut healed2, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Again, duration_ms: 4000, reviewed_at_ms: t0 + 259_200_000,
+        }, CommitCrashPoint.None)?
+        assert s4.completed_all_steps
+        let curve_s4 = encode_rwkv_curve_blob(s4.step_output)
+        assert curve_s4 != curve_s1
+        assert_curves_match_oracle(mut db2, model)?
+
+        let us4 = undo_review_rwkv(
+            mut db2, mut healed2, model, .SimdF32x4,
+            s4.sqlite.event.event_uid, "undo", t0 + 259_250_000, 0, .None,
+        )?
+        assert us4 is UndoRwkvOutcome.TailFastPath { .. }
+        assert_store_matches_from_zero_oracle(mut db2, mut healed2, model)?
+        assert_curves_match_oracle(mut db2, model)?
+        let row_after_us4 = db2.query("SELECT curve_blob FROM card_rwkv_curve WHERE card_uid = 'card-1'")?
+        assert match cell_opt_blob(row_after_us4, 0, 0) { .Some(b) => b == curve_s1, .None => false }
+    }
+}

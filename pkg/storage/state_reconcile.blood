@@ -403,19 +403,11 @@ priv fn persist_one_entity_step3(
     )?
 }
 
-/// Applies Steps 2, 3, and 4 of RFC v2 §3.4 for one already-committed SQLite event `ev`:
-/// - Step 2: Append 5-entity pre-image + `prev_curve` + `event_uid` + `prev_cursor` + `prev/post_prefix`
-///   to `tail_undo_ring.bin` and `Fs.sync(.Stable)`.
-/// - Step 3: Stage index mutations on a cloned `SlotIndex`, update all 5 affected shard slots
-///   (with `SlotHeader` CRC32C and `state_revision = next_rev`), and sync every modified shard
-///   and `slot_index.bin`. In-memory `store.slot_index` and `store.lru` are NEVER mutated yet (P1-1).
-/// - Step 4: Write `manifest.bin.tmp` -> `Fs.sync(.Stable)` -> atomic `Fs.rename` -> `Fs.sync_dir_os`,
-///   and ONLY AFTER Step 4 succeeds swap `store.slot_index`, `store.manifest`, and update `store.lru`.
-pub fn StateStore.apply_event_steps_2_to_4(
+priv fn apply_event_steps_internal(
     mut store: StateStore,
     ev: ReviewEventRecord,
     next_states: recolo.sched.RwkvFiveState,
-    prev_curve: TailUndoCurvePreImage,
+    tail_undo_curve: Option<TailUndoCurvePreImage>,
     crash_at: CommitCrashPoint,
 ) -> bool needs { std.sys.Fs } fails { StateStoreError } {
     let prev_rev = store.manifest.state_revision
@@ -428,35 +420,39 @@ pub fn StateStore.apply_event_steps_2_to_4(
     }
     let prev_applied = store.manifest.applied_event_count
 
-    // Step 2: Capture exact 5-entity pre-images and persist to `tail_undo_ring.bin`.
-    let (pre_c, pre_n, pre_d, pre_p, pre_u) = StateStore.capture_five_pre_images(
-        store,
-        recolo.sched.ReviewTarget {
-            card_uid: ev.card_uid.clone(),
-            note_uid: ev.note_uid.clone(),
-            deck_uid: ev.deck_uid.clone(),
-            preset_uid: ev.preset_uid.clone(),
-        },
-    )?
-    let undo_entry = TailUndoEntry {
-        ring_seq: 0,
-        event_uid: ev.event_uid.clone(),
-        prev_cursor,
-        prev_prefix_sha256: prev_prefix,
-        post_prefix_sha256: post_prefix,
-        prev_state_revision: prev_rev,
-        post_state_revision: next_rev,
-        prev_applied_count: prev_applied,
-        card: pre_c,
-        note: pre_n,
-        deck: pre_d,
-        preset: pre_p,
-        user: pre_u,
-        prev_curve: TailUndoCurvePreImage.clone_curve(prev_curve),
-    }
-    let _ = StateStore.push_tail_undo_entry(store, undo_entry)?
-    if crash_at == .AfterStep2UndoRing {
-        return false
+    // Step 2: Optionally capture exact 5-entity pre-images + trusted `prev_curve` and persist to
+    // `tail_undo_ring.bin`. Omitted during `start_idx > 0` replay where `tail_undo_ring.bin` has
+    // already been cleared before publishing `manifest.bin` so no untrusted pre-image is recorded.
+    if tail_undo_curve is .Some(prev_curve) {
+        let (pre_c, pre_n, pre_d, pre_p, pre_u) = StateStore.capture_five_pre_images(
+            store,
+            recolo.sched.ReviewTarget {
+                card_uid: ev.card_uid.clone(),
+                note_uid: ev.note_uid.clone(),
+                deck_uid: ev.deck_uid.clone(),
+                preset_uid: ev.preset_uid.clone(),
+            },
+        )?
+        let undo_entry = TailUndoEntry {
+            ring_seq: 0,
+            event_uid: ev.event_uid.clone(),
+            prev_cursor,
+            prev_prefix_sha256: prev_prefix,
+            post_prefix_sha256: post_prefix,
+            prev_state_revision: prev_rev,
+            post_state_revision: next_rev,
+            prev_applied_count: prev_applied,
+            card: pre_c,
+            note: pre_n,
+            deck: pre_d,
+            preset: pre_p,
+            user: pre_u,
+            prev_curve: TailUndoCurvePreImage.clone_curve(prev_curve),
+        }
+        let _ = StateStore.push_tail_undo_entry(store, undo_entry)?
+        if crash_at == .AfterStep2UndoRing {
+            return false
+        }
     }
 
     // Step 3: Stage index changes on a clone and update all 5 affected shard slots + `slot_index.bin`.
@@ -510,6 +506,30 @@ pub fn StateStore.apply_event_steps_2_to_4(
     StateLruCache.put(mut store.lru, EntityKind.Preset, ev.preset_uid, next_states.preset)
     StateLruCache.put(mut store.lru, EntityKind.User, USER_ENTITY_UID, next_states.user)
     true
+}
+
+/// Applies Steps 2, 3, and 4 of RFC v2 §3.4 for one already-committed SQLite event `ev`:
+/// - Step 2: Append 5-entity pre-image + `prev_curve` + `event_uid` + `prev_cursor` + `prev/post_prefix`
+///   to `tail_undo_ring.bin` and `Fs.sync(.Stable)`.
+/// - Step 3: Stage index mutations on a cloned `SlotIndex`, update all 5 affected shard slots
+///   (with `SlotHeader` CRC32C and `state_revision = next_rev`), and sync every modified shard
+///   and `slot_index.bin`. In-memory `store.slot_index` and `store.lru` are NEVER mutated yet (P1-1).
+/// - Step 4: Write `manifest.bin.tmp` -> `Fs.sync(.Stable)` -> atomic `Fs.rename` -> `Fs.sync_dir_os`,
+///   and ONLY AFTER Step 4 succeeds swap `store.slot_index`, `store.manifest`, and update `store.lru`.
+pub fn StateStore.apply_event_steps_2_to_4(
+    mut store: StateStore,
+    ev: ReviewEventRecord,
+    next_states: recolo.sched.RwkvFiveState,
+    prev_curve: TailUndoCurvePreImage,
+    crash_at: CommitCrashPoint,
+) -> bool needs { std.sys.Fs } fails { StateStoreError } {
+    apply_event_steps_internal(
+        mut store,
+        ev,
+        next_states,
+        .Some(TailUndoCurvePreImage.clone_curve(prev_curve)),
+        crash_at,
+    )?
 }
 
 /// Full 4-step RWKV review commit (RFC v2 §3.4):
@@ -857,10 +877,21 @@ priv fn replay_tail_into_store(
     let schema_sha_hex = recolo.domain.sha256_to_hex(model.identity.feature_schema_sha256)
     let tracker = ReplayFeatureTracker.new()
     ReplayFeatureTracker.fast_forward_prefix(mut tracker, events, start_idx)?
+
+    // NEVER read current SQLite `card_rwkv_curve` as an undo `prev_curve` during replay:
+    // after a crash (e.g. `AfterStep1Sqlite`), SQLite already holds the POST-event curve.
+    // - Always clear & sync `tail_undo_ring.bin` before publishing any replayed `manifest.bin`.
+    // - For full from-zero replay (`start_idx == 0`), track exact curve pre-images purely in memory.
+    // - For partial tail replay (`start_idx > 0`, Case B catch-up / Case C checkpoint replay),
+    //   omit pushing untrusted entries to `tail_undo_ring.bin` so any undo of replayed tail events
+    //   uses deterministic `CheckpointReplay`, while subsequent live commits resume O(1) `TailFastPath`.
+    StateStore.clear_tail_undo_ring(store)?
+    let from_zero = start_idx == 0u64
+    let replayed_curves: Map<str, TailUndoCurvePreImage> = Map.new()
+
     let replayed: u64 = 0
     for i in start_idx..events.len() {
         let ev = events[i]
-        let prev_curve = read_card_rwkv_curve_pre_image(mut db, ev.card_uid, model_sha_hex, schema_sha_hex)?
         let feats = ReplayFeatureTracker.advance_and_build_features(mut tracker, ev)?
         let five = StateStore.load_five_state(
             mut store,
@@ -874,17 +905,37 @@ priv fn replay_tail_into_store(
         let step_out = try { recolo.sched.rwkv_step(model, backend, feats, mut five, false)? } catch {
             e => fail StateStoreError.RwkvEngine { err: e }
         }
-        let _ = StateStore.apply_event_steps_2_to_4(mut store, ev, five, prev_curve, CommitCrashPoint.None)?
+        let undo_curve: Option<TailUndoCurvePreImage> = if from_zero {
+            match replayed_curves.lookup(ev.card_uid) {
+                .Some(prev_c) => .Some(TailUndoCurvePreImage.clone_curve(prev_c)),
+                .None => .Some(TailUndoCurvePreImage.none()),
+            }
+        } else {
+            .None
+        }
+        let _ = apply_event_steps_internal(mut store, ev, five, undo_curve, CommitCrashPoint.None)?
         let curve_blob = encode_rwkv_curve_blob(step_out)
+        let cur_rev = store.manifest.state_revision.to_i64()
         upsert_card_rwkv_curve_raw(
             mut db,
             ev.card_uid,
             model_sha_hex,
             schema_sha_hex,
-            store.manifest.state_revision.to_i64(),
+            cur_rev,
             curve_blob,
             ev.reviewed_at_ms,
         )?
+        if from_zero {
+            replayed_curves.insert(
+                ev.card_uid.clone(),
+                TailUndoCurvePreImage {
+                    existed: true,
+                    state_revision: cur_rev,
+                    updated_at_ms: ev.reviewed_at_ms,
+                    curve_blob,
+                },
+            )
+        }
         replayed = replayed + 1u64
     }
     replayed

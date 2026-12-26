@@ -289,22 +289,25 @@ priv fn reconcile_abstract(m: StoreProtoModel, s: StoreProtoState) -> StoreProto
             let st = cur_shard_state
             let pref = s.mf_prefix
             let i = s.mf_len
-            let top_slot = u_top
-            let prev_slot = u_prev
+            let from_zero = s.mf_len == 0u8
+            let top_slot = AbstractUndoSlot.empty()
+            let prev_slot = AbstractUndoSlot.empty()
             while i < target_len {
                 let ev = EventSeq.at(s.eff, i)
                 let next_pref = step_prefix_hash(pref, ev)
                 let next_st = step_state(st, ev)
-                let entry = AbstractUndoSlot {
-                    valid: true,
-                    prev_len: i,
-                    prev_prefix: pref,
-                    post_prefix: next_pref,
-                    prev_state: st,
-                    post_epoch: s.slot_epoch,
+                if from_zero {
+                    let entry = AbstractUndoSlot {
+                        valid: true,
+                        prev_len: i,
+                        prev_prefix: pref,
+                        post_prefix: next_pref,
+                        prev_state: st,
+                        post_epoch: s.slot_epoch,
+                    }
+                    prev_slot = top_slot
+                    top_slot = entry
                 }
-                prev_slot = top_slot
-                top_slot = entry
                 st = next_st
                 pref = next_pref
                 i = i + 1u8
@@ -334,6 +337,7 @@ priv fn reconcile_abstract(m: StoreProtoModel, s: StoreProtoState) -> StoreProto
         st = s.cp_state
         pref = s.cp_prefix
     }
+    let from_zero = start_len == 0u8
     let top_slot = AbstractUndoSlot.empty()
     let prev_slot = AbstractUndoSlot.empty()
     let i = start_len
@@ -341,16 +345,18 @@ priv fn reconcile_abstract(m: StoreProtoModel, s: StoreProtoState) -> StoreProto
         let ev = EventSeq.at(s.eff, i)
         let next_pref = step_prefix_hash(pref, ev)
         let next_st = step_state(st, ev)
-        let entry = AbstractUndoSlot {
-            valid: true,
-            prev_len: i,
-            prev_prefix: pref,
-            post_prefix: next_pref,
-            prev_state: st,
-            post_epoch: s.slot_epoch,
+        if from_zero {
+            let entry = AbstractUndoSlot {
+                valid: true,
+                prev_len: i,
+                prev_prefix: pref,
+                post_prefix: next_pref,
+                prev_state: st,
+                post_epoch: s.slot_epoch,
+            }
+            prev_slot = top_slot
+            top_slot = entry
         }
-        prev_slot = top_slot
-        top_slot = entry
         st = next_st
         pref = next_pref
         i = i + 1u8
