@@ -127,6 +127,8 @@ priv struct AbstractUndoSlot {
     pub prev_prefix: u16,
     pub post_prefix: u16,
     pub prev_state: u16,
+    /// Abstract `card_rwkv_curve` pre-image recorded in the undo slot (P0-2 / Astra P1).
+    pub prev_curve: u16,
     /// Physical layout / revision epoch at which this undo entry's slot_ids are valid (models `post_state_revision`).
     pub post_epoch: u8,
 }
@@ -138,16 +140,20 @@ priv fn AbstractUndoSlot.empty() -> AbstractUndoSlot {
         prev_prefix: 0,
         post_prefix: 0,
         prev_state: 0,
+        prev_curve: 0,
         post_epoch: 0,
     }
 }
 
-/// Abstract state of SQLite `E_eff` + `StateStore` (`manifest`, `shards`, `tail_undo_ring`, `checkpoint`).
+/// Abstract state of SQLite `E_eff` + `card_rwkv_curve` + `StateStore` (`manifest`, `shards`, `tail_undo_ring`, `checkpoint`).
 @derive(Eq, Hash, Show, Copy)
 priv struct StoreProtoState {
     pub phase: ProtoPhase,
     /// SQLite single-source-of-truth effective event stream `E_eff`.
     pub eff: EventSeq,
+    /// SQLite `card_rwkv_curve` persisted curve tag for the modeled single card (written at Step 1,
+    /// cleared on `rebuild_projections_in_tx`, rolled back on `TailFastPath`, synced on reconciliation).
+    pub curve_in_db: u16,
     /// Pending event class being committed across Steps 1 -> 4 (`0` when `Idle`).
     pub pending_ev: u8,
     /// `manifest.bin` durable state.
@@ -196,7 +202,7 @@ priv enum StoreProtoAct {
     Recover,
 }
 
-/// Sound protocol vs five deliberate RFC v2 protocol mutations for `verify.breaks`.
+/// Sound protocol vs six deliberate RFC v2 protocol mutations for `verify.breaks`.
 @derive(Eq, Copy)
 priv enum StoreProtoFault {
     None,
@@ -213,6 +219,10 @@ priv enum StoreProtoFault {
     /// validating `post_state_revision` / `post_epoch`, allowing stale pre-compaction/tombstone
     /// undo slots to resurrect tombstones or corrupt compacted shards.
     SkipUndoClearOnCompactOrTombstone,
+    /// Bug 6 (Astra P1): During Case B tail replay (`start_idx > 0`), reads current SQLite
+    /// `curve_in_db` (already mutated by Step 1 to the POST-event curve) into the undo slot's
+    /// `prev_curve`, corrupting `card_rwkv_curve` on subsequent `TailFastPath` undo.
+    ReadSqlitePostCurveOnCaseBReplay,
 }
 
 @derive(Copy)
@@ -269,6 +279,7 @@ priv fn reconcile_abstract(m: StoreProtoModel, s: StoreProtoState) -> StoreProto
         if case_a_match {
             return StoreProtoState {
                 phase: ProtoPhase.Idle,
+                curve_in_db: seq_eval_state(s.eff, target_len),
                 pending_ev: 0,
                 mf_valid: true,
                 shard_valid: true,
@@ -292,28 +303,48 @@ priv fn reconcile_abstract(m: StoreProtoModel, s: StoreProtoState) -> StoreProto
             let from_zero = s.mf_len == 0u8
             let top_slot = AbstractUndoSlot.empty()
             let prev_slot = AbstractUndoSlot.empty()
+            let cur_db_curve = s.curve_in_db
             while i < target_len {
                 let ev = EventSeq.at(s.eff, i)
                 let next_pref = step_prefix_hash(pref, ev)
                 let next_st = step_state(st, ev)
                 if from_zero {
+                    // Full from-zero replay (`start_idx == 0`): track exact `prev_curve` purely
+                    // in memory (`st`), never reading SQLite `curve_in_db`.
                     let entry = AbstractUndoSlot {
                         valid: true,
                         prev_len: i,
                         prev_prefix: pref,
                         post_prefix: next_pref,
                         prev_state: st,
+                        prev_curve: st,
+                        post_epoch: s.slot_epoch,
+                    }
+                    prev_slot = top_slot
+                    top_slot = entry
+                } else if m.fault is StoreProtoFault.ReadSqlitePostCurveOnCaseBReplay {
+                    // Deliberate Astra P1 bug: pushes an undo entry during `start_idx > 0` Case B
+                    // replay using SQLite's current `cur_db_curve` (already post-event after Step 1!).
+                    let entry = AbstractUndoSlot {
+                        valid: true,
+                        prev_len: i,
+                        prev_prefix: pref,
+                        post_prefix: next_pref,
+                        prev_state: st,
+                        prev_curve: cur_db_curve,
                         post_epoch: s.slot_epoch,
                     }
                     prev_slot = top_slot
                     top_slot = entry
                 }
+                cur_db_curve = next_st
                 st = next_st
                 pref = next_pref
                 i = i + 1u8
             }
             return StoreProtoState {
                 phase: ProtoPhase.Idle,
+                curve_in_db: cur_db_curve,
                 pending_ev: 0,
                 mf_valid: true,
                 mf_len: target_len,
@@ -352,6 +383,7 @@ priv fn reconcile_abstract(m: StoreProtoModel, s: StoreProtoState) -> StoreProto
                 prev_prefix: pref,
                 post_prefix: next_pref,
                 prev_state: st,
+                prev_curve: st,
                 post_epoch: s.slot_epoch,
             }
             prev_slot = top_slot
@@ -363,6 +395,7 @@ priv fn reconcile_abstract(m: StoreProtoModel, s: StoreProtoState) -> StoreProto
     }
     StoreProtoState {
         phase: ProtoPhase.Idle,
+        curve_in_db: st,
         pending_ev: 0,
         mf_valid: true,
         mf_len: target_len,
@@ -381,6 +414,7 @@ impl verify.Model<StoreProtoState, StoreProtoAct> for StoreProtoModel {
         out.push(StoreProtoState {
             phase: ProtoPhase.Idle,
             eff: EventSeq.empty(),
+            curve_in_db: 0u16,
             pending_ev: 0,
             mf_valid: true,
             mf_len: 0,
@@ -460,9 +494,12 @@ impl verify.Model<StoreProtoState, StoreProtoAct> for StoreProtoModel {
                     return .None
                 }
                 let next_eff = EventSeq.push(s.eff, ev)
+                // Step 1 writes the new review event AND the post-event `card_rwkv_curve` in one SQLite tx.
+                let next_curve = step_state(s.curve_in_db, ev)
                 .Some(StoreProtoState {
                     phase: ProtoPhase.Step1SqlCommitted,
                     eff: next_eff,
+                    curve_in_db: next_curve,
                     pending_ev: ev,
                     ..s
                 })
@@ -472,12 +509,14 @@ impl verify.Model<StoreProtoState, StoreProtoAct> for StoreProtoModel {
                     return .None
                 }
                 let post_pref = step_prefix_hash(s.mf_prefix, s.pending_ev)
+                // Live commit captured `prev_curve` from SQLite BEFORE Step 1 (`== s.shard_state`).
                 let entry = AbstractUndoSlot {
                     valid: true,
                     prev_len: s.mf_len,
                     prev_prefix: s.mf_prefix,
                     post_prefix: post_pref,
                     prev_state: s.shard_state,
+                    prev_curve: s.shard_state,
                     post_epoch: s.slot_epoch,
                 }
                 let (top_s, prev_s) = push_undo_ring(s, entry)
@@ -583,6 +622,7 @@ impl verify.Model<StoreProtoState, StoreProtoAct> for StoreProtoModel {
                         if s.u_top.post_epoch != s.slot_epoch {
                             return .Some(StoreProtoState {
                                 eff: next_eff,
+                                curve_in_db: s.u_top.prev_curve,
                                 mf_len: s.u_top.prev_len,
                                 mf_prefix: s.u_top.prev_prefix,
                                 shard_valid: false,
@@ -596,6 +636,7 @@ impl verify.Model<StoreProtoState, StoreProtoAct> for StoreProtoModel {
                         }
                         return .Some(StoreProtoState {
                             eff: next_eff,
+                            curve_in_db: s.u_top.prev_curve,
                             mf_len: s.u_top.prev_len,
                             mf_prefix: s.u_top.prev_prefix,
                             shard_state: s.u_top.prev_state,
@@ -617,6 +658,7 @@ impl verify.Model<StoreProtoState, StoreProtoAct> for StoreProtoModel {
                     let (next_top, next_prev) = pop_undo_ring(s)
                     return .Some(StoreProtoState {
                         eff: next_eff,
+                        curve_in_db: s.u_top.prev_curve,
                         mf_len: s.u_top.prev_len,
                         mf_prefix: s.u_top.prev_prefix,
                         shard_state: s.u_top.prev_state,
@@ -626,8 +668,9 @@ impl verify.Model<StoreProtoState, StoreProtoAct> for StoreProtoModel {
                         ..s
                     })
                 }
-                // Ring exhausted or invalidated by compaction/tombstone: fall back to checkpoint/zero reconciliation!
-                let retracted = StoreProtoState { eff: next_eff, ..s }
+                // Ring exhausted or invalidated by compaction/tombstone/Case B: `retract_review_event`
+                // clears `card_rwkv_curve`, then falls back to checkpoint/zero reconciliation!
+                let retracted = StoreProtoState { eff: next_eff, curve_in_db: 0u16, ..s }
                 .Some(reconcile_abstract(m, retracted))
             }
             StoreProtoAct.RetractMiddle => {
@@ -641,6 +684,7 @@ impl verify.Model<StoreProtoState, StoreProtoAct> for StoreProtoModel {
                         let (next_top, next_prev) = pop_undo_ring(s)
                         return .Some(StoreProtoState {
                             eff: next_eff,
+                            curve_in_db: s.u_top.prev_curve,
                             mf_len: s.u_top.prev_len,
                             mf_prefix: s.u_top.prev_prefix,
                             shard_state: s.u_top.prev_state,
@@ -651,9 +695,9 @@ impl verify.Model<StoreProtoState, StoreProtoAct> for StoreProtoModel {
                         })
                     }
                 }
-                // Sound protocol: SQLite appends `event_retractions`; StateStore detects prefix
-                // divergence and reconciles from highest prefix-matching checkpoint or genesis.
-                let retracted = StoreProtoState { eff: next_eff, ..s }
+                // Sound protocol: SQLite appends `event_retractions` & clears `card_rwkv_curve`;
+                // StateStore detects prefix divergence and reconciles from checkpoint or genesis.
+                let retracted = StoreProtoState { eff: next_eff, curve_in_db: 0u16, ..s }
                 .Some(reconcile_abstract(m, retracted))
             }
             StoreProtoAct.RemoteInsertEarlier { ev } => {
@@ -743,6 +787,9 @@ impl verify.Model<StoreProtoState, StoreProtoAct> for StoreProtoModel {
             if s.shard_state != want_state {
                 broken.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("replay_equivalence")))
             }
+            if s.curve_in_db != want_state {
+                broken.push(verify.FailureId.invariant("curve", verify.FailureKind.Custom("curve_oracle_match")))
+            }
         }
     }
 }
@@ -794,6 +841,7 @@ impl verify.Temporal<StoreProtoState, StoreProtoAct, StoreProtoPred, StoreProtoL
                     && !s.shard_ahead
                     && s.mf_prefix == seq_prefix_hash(s.eff, s.eff.len)
                     && s.shard_state == seq_eval_state(s.eff, s.eff.len)
+                    && s.curve_in_db == seq_eval_state(s.eff, s.eff.len)
             }
         }
     }
@@ -860,10 +908,10 @@ test "Layer A [PROVED]: StateStore 4-step commit, crash recovery, prefix monoton
 }
 
 /// Layer A Gate 2: Fail-first mutation gates (`verify.breaks` + `verify.assert_all_break`).
-/// Proves that none of the Layer A safety invariants pass vacuously by injecting 5 real RFC v2 bugs
-/// (including P0-1 stale undo after compaction/tombstone) and requiring `pkg/verify` to catch every
-/// single mutant with its exact `FailureId`.
-test "Layer A [BREAKS]: fail-first mutation gates catch manifest-ahead, illegal mid-tail undo, skipped prefix check, skipped Step 3 rollback, and stale undo after compact/tombstone" {
+/// Proves that none of the Layer A safety invariants pass vacuously by injecting 6 real RFC v2 bugs
+/// (including P0-1 stale undo after compaction/tombstone and Astra P1 Case B post-event curve capture)
+/// and requiring `pkg/verify` to catch every single mutant with its exact `FailureId`.
+test "Layer A [BREAKS]: fail-first mutation gates catch all 6 RFC v2 protocol bugs including stale compact undo and Case B post-event curve capture" {
     let m1 = verify.spec<StoreProtoModel, StoreProtoState, StoreProtoAct>(
         StoreProtoModel { max_len: 3, fault: StoreProtoFault.AdvanceManifestBeforeShards },
     ).try_explore(.{ name: "mutant_early_manifest", deadlock: true, max_states: .Some(100_000) }).verdict
@@ -883,6 +931,10 @@ test "Layer A [BREAKS]: fail-first mutation gates catch manifest-ahead, illegal 
     let m5 = verify.spec<StoreProtoModel, StoreProtoState, StoreProtoAct>(
         StoreProtoModel { max_len: 3, fault: StoreProtoFault.SkipUndoClearOnCompactOrTombstone },
     ).try_explore(.{ name: "mutant_stale_undo_after_compact", deadlock: true, max_states: .Some(100_000) }).verdict
+
+    let m6 = verify.spec<StoreProtoModel, StoreProtoState, StoreProtoAct>(
+        StoreProtoModel { max_len: 3, fault: StoreProtoFault.ReadSqlitePostCurveOnCaseBReplay },
+    ).try_explore(.{ name: "mutant_case_b_post_curve_undo", deadlock: true, max_states: .Some(100_000) }).verdict
 
     let checks: Vec<verify.BreakVerdict> = [
         verify.breaks(
@@ -914,6 +966,12 @@ test "Layer A [BREAKS]: fail-first mutation gates catch manifest-ahead, illegal 
             m5,
             op: Option.Some("undo_ring"),
             kind: Option.Some(verify.FailureKind.Custom("no_stale_undo_after_compact")),
+        ),
+        verify.breaks(
+            "read_sqlite_post_curve_on_case_b_replay",
+            m6,
+            op: Option.Some("curve"),
+            kind: Option.Some(verify.FailureKind.Custom("curve_oracle_match")),
         ),
     ]
     verify.assert_all_break(checks)
