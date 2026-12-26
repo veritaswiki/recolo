@@ -19,6 +19,7 @@ static os_unfair_lock g_audio_lock = OS_UNFAIR_LOCK_INIT;
 static NSURL *g_audio_media_root = nil;
 static AVAudioPlayer *g_player = nil;
 static int32_t g_audio_state = RECOLO_AUDIO_IDLE;
+static uint64_t g_audio_gen = 0uLL;
 
 static BOOL recolo_audio_rel_path_is_safe(const uint8_t *ptr, size_t len) {
     if (ptr == NULL || len < 7u || memcmp(ptr, "media/", 6u) != 0) {
@@ -116,26 +117,48 @@ int32_t recolo_mac_audio_play(
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
 
+    /* Claim a monotonic generation and stop any active player before preparing the next one
+     * so rapid card flips, replays, or concurrent play/stop calls never overlap audio.
+     */
+    os_unfair_lock_lock(&g_audio_lock);
+    uint64_t my_gen = ++g_audio_gen;
+    if (g_player != nil) {
+        [g_player stop];
+        g_player = nil;
+    }
+    g_audio_state = RECOLO_AUDIO_IDLE;
+    os_unfair_lock_unlock(&g_audio_lock);
+
     NSError *error = nil;
     AVAudioPlayer *nextPlayer = [[AVAudioPlayer alloc] initWithContentsOfURL:resolvedTarget error:&error];
     if (nextPlayer == nil || error != nil) {
         os_unfair_lock_lock(&g_audio_lock);
-        g_audio_state = RECOLO_AUDIO_FAILED;
+        if (g_audio_gen == my_gen) {
+            g_audio_state = RECOLO_AUDIO_FAILED;
+        }
         os_unfair_lock_unlock(&g_audio_lock);
         return RECOLO_PLAT_ERR_IO;
     }
     nextPlayer.enableRate = YES;
     nextPlayer.rate = rate;
+    [nextPlayer prepareToPlay];
+
+    /* Strict stop-before-play under lock with generation check: discard stale player if a newer
+     * stop() or play() superseded my_gen while decoding/preparing.
+     */
+    os_unfair_lock_lock(&g_audio_lock);
+    if (g_audio_gen != my_gen) {
+        os_unfair_lock_unlock(&g_audio_lock);
+        return RECOLO_PLAT_OK;
+    }
+    if (g_player != nil) {
+        [g_player stop];
+        g_player = nil;
+    }
     if (![nextPlayer play]) {
-        os_unfair_lock_lock(&g_audio_lock);
         g_audio_state = RECOLO_AUDIO_FAILED;
         os_unfair_lock_unlock(&g_audio_lock);
         return RECOLO_PLAT_ERR_IO;
-    }
-
-    os_unfair_lock_lock(&g_audio_lock);
-    if (g_player != nil) {
-        [g_player stop];
     }
     g_player = nextPlayer;
     g_audio_state = RECOLO_AUDIO_PLAYING;
@@ -145,6 +168,7 @@ int32_t recolo_mac_audio_play(
 
 void recolo_mac_audio_stop(void) {
     os_unfair_lock_lock(&g_audio_lock);
+    ++g_audio_gen;
     if (g_player != nil) {
         [g_player stop];
         g_player = nil;

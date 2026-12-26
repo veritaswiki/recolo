@@ -333,6 +333,10 @@ static void recolo_return_focus_to_metal(void) {
         return;
     }
     NSString *token = (NSString *)message.body;
+    if ([token isEqualToString:@"focus-metal"]) {
+        recolo_return_focus_to_metal();
+        return;
+    }
     int32_t code = RECOLO_KEY_NONE;
     if ([token isEqualToString:@"space"]) code = RECOLO_KEY_SPACE;
     else if ([token isEqualToString:@"1"]) code = RECOLO_KEY_RATING_1;
@@ -463,26 +467,38 @@ static void recolo_prepare_webview_main(void) {
     NSString *keyScript =
         @"(function(){\n"
         @"  var dragging = false;\n"
+        @"  function clearSelection(){\n"
+        @"    var sel = window.getSelection ? window.getSelection() : null;\n"
+        @"    if (sel && !sel.isCollapsed && sel.removeAllRanges) { sel.removeAllRanges(); }\n"
+        @"  }\n"
+        @"  function postKey(token){\n"
+        @"    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.recoloKey) {\n"
+        @"      window.webkit.messageHandlers.recoloKey.postMessage(token);\n"
+        @"    }\n"
+        @"  }\n"
         @"  document.addEventListener('mousedown', function(){ dragging = true; }, true);\n"
         @"  document.addEventListener('mouseup', function(){ dragging = false; }, true);\n"
+        @"  window.addEventListener('blur', function(){ dragging = false; }, true);\n"
+        @"  document.addEventListener('copy', function(){\n"
+        @"    setTimeout(function(){ clearSelection(); postKey('focus-metal'); }, 0);\n"
+        @"  }, true);\n"
         @"  document.addEventListener('keydown', function(e){\n"
         @"    if (e.isComposing) return;\n"
         @"    var k = (e.key || '').toLowerCase();\n"
         @"    if (e.metaKey && !e.ctrlKey && !e.altKey) {\n"
-        @"      if (k === 'k') { e.preventDefault(); window.webkit.messageHandlers.recoloKey.postMessage('cmd+k'); return; }\n"
-        @"      if (k === 'z') { e.preventDefault(); window.webkit.messageHandlers.recoloKey.postMessage('cmd+z'); return; }\n"
+        @"      if (k === 'k') { clearSelection(); e.preventDefault(); postKey('cmd+k'); return; }\n"
+        @"      if (k === 'z') { clearSelection(); e.preventDefault(); postKey('cmd+z'); return; }\n"
         @"      return;\n"
         @"    }\n"
         @"    if (e.ctrlKey || e.altKey || e.metaKey) return;\n"
         @"    var t = e.target;\n"
         @"    if (t && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;\n"
-        @"    var sel = window.getSelection ? window.getSelection() : null;\n"
-        @"    if (dragging || (sel && !sel.isCollapsed)) return;\n"
-        @"    if (e.key === ' ') { e.preventDefault(); window.webkit.messageHandlers.recoloKey.postMessage('space'); }\n"
+        @"    if (dragging) return;\n"
+        @"    if (e.key === ' ') { clearSelection(); e.preventDefault(); postKey('space'); }\n"
         @"    else if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') {\n"
-        @"      e.preventDefault(); window.webkit.messageHandlers.recoloKey.postMessage(e.key);\n"
+        @"      clearSelection(); e.preventDefault(); postKey(e.key);\n"
         @"    } else if (k === 'r') {\n"
-        @"      e.preventDefault(); window.webkit.messageHandlers.recoloKey.postMessage('r');\n"
+        @"      clearSelection(); e.preventDefault(); postKey('r');\n"
         @"    }\n"
         @"  }, true);\n"
         @"})();\n";
