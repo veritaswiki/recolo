@@ -1,5 +1,603 @@
 namespace recolo.sched
 
+// ---------------------------------------------------------------------------
+// Layer A Finite Model 1: Queue Fairness, Per-Card Cooldown, All-Blocked Fallback,
+// and 5:1 / Drain New-Card Anti-Starvation (Non-Vacuous Safety + Liveness)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash, Show, Copy)
+priv struct FairQueueState {
+    pub rev_a_left: u8,
+    pub rev_b_left: u8,
+    /// Ground-truth count (0..=2) of other cards shown since card A/B received Again.
+    pub a_other_shown: u8,
+    pub b_other_shown: u8,
+    /// Scheduler cooldown flags for card A and card B (must clear once `*_other_shown >= 2`).
+    pub a_cooling: bool,
+    pub b_cooling: bool,
+    pub new_left: u8,
+    pub new_served: bool,
+    /// Last shown card: 0=None, 1=A, 2=B, 3=New.
+    pub last_card: u8,
+    /// Real uncapped consecutive streak of `last_card` (NEVER clamped via `min(..., 2)`).
+    pub same_streak: u8,
+    /// Reviews served since the last new card (real counter; triggers 5:1 quota at 5).
+    pub reviews_since_new: u8,
+    /// Latched violation flags set by real scheduling step decisions.
+    pub picked_blocked_when_unblocked_existed: bool,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv enum FairQueueAct {
+    ServeReviewGood,
+    ServeReviewAgain,
+    ServeNew,
+    SessionIdle,
+}
+
+@derive(Eq, Copy)
+priv enum FairQueueFault {
+    None,
+    /// Fails to unlock per-card cooldown after 2 other cards are shown.
+    BreakCooldownUnlock,
+    /// Picks a cooldown- or streak-blocked card even when an unblocked card exists.
+    IgnoreCooldownAndStreak,
+    /// Drops the deterministic all-blocked fallback (dead-ends when all reviews are blocked).
+    DropAllBlockedFallback,
+    /// Drops the 5:1 new-card quota (breaks both bounded quota safety and anti-starvation).
+    DropNewQuota,
+    /// Drops the 5:1 new-card quota with saturated counter so BFS completes and liveness catches starvation.
+    StarveNewCardLiveness,
+    /// Drops the empty-review new-card fallback (stalls when review queue is empty).
+    DropEmptyReviewNewFallback,
+}
+
+@derive(Eq, Copy)
+priv struct FairQueueModel {
+    pub fault: FairQueueFault,
+}
+
+/// Returns: 0 = none (session finished or dead-ended), 1 = review A, 2 = review B, 3 = new card.
+priv fn fair_queue_pick(m: FairQueueModel, s: FairQueueState) -> (u8, bool) {
+    // 5:1 interleave new-card quota (unless mutated away).
+    if m.fault != .DropNewQuota && m.fault != .StarveNewCardLiveness && s.new_left > 0u8 && s.reviews_since_new >= 5u8 {
+        return (3u8, false)
+    }
+
+    let a_elig = s.rev_a_left > 0u8
+    let b_elig = s.rev_b_left > 0u8
+    let a_blocked = s.a_cooling || (s.last_card == 1u8 && s.same_streak >= 2u8)
+    let b_blocked = s.b_cooling || (s.last_card == 2u8 && s.same_streak >= 2u8)
+    let a_unblocked = a_elig && !a_blocked
+    let b_unblocked = b_elig && !b_blocked
+
+    // Fault: ignore cooldown/streak and blindly take priority-first A even when B is unblocked.
+    if m.fault == .IgnoreCooldownAndStreak && a_elig {
+        return (1u8, a_blocked && b_unblocked)
+    }
+
+    // Normal priority scan: first unblocked candidate in order A -> B.
+    if a_unblocked {
+        return (1u8, false)
+    }
+    if b_unblocked {
+        return (2u8, false)
+    }
+
+    // All review candidates are blocked: deterministic fallback to first eligible review card.
+    if a_elig || b_elig {
+        if m.fault == .DropAllBlockedFallback {
+            return (0u8, false)
+        }
+        return (if a_elig { 1u8 } else { 2u8 }, false)
+    }
+
+    // Review queue is empty: release new card (unless mutated away).
+    if s.new_left > 0u8 && m.fault != .DropEmptyReviewNewFallback {
+        return (3u8, false)
+    }
+    (0u8, false)
+}
+
+priv fn advance_other_cooldown(
+    other_shown: u8,
+    cooling: bool,
+    break_unlock: bool,
+) -> (u8, bool) {
+    if !cooling {
+        return (other_shown, false)
+    }
+    let next_other = if other_shown < 2u8 { other_shown + 1u8 } else { 2u8 }
+    let next_cooling = if break_unlock {
+        true
+    } else {
+        next_other < 2u8
+    }
+    (next_other, next_cooling)
+}
+
+impl verify.Model<FairQueueState, FairQueueAct> for FairQueueModel {
+    fn init(_m: Self, mut out: Vec<FairQueueState>) {
+        // State 1: Two review cards + 1 new card (exercises multi-card cooldown + 5:1 / drain).
+        out.push(FairQueueState {
+            rev_a_left: 2, rev_b_left: 2,
+            a_other_shown: 0, b_other_shown: 0,
+            a_cooling: false, b_cooling: false,
+            new_left: 1, new_served: false,
+            last_card: 0, same_streak: 0, reviews_since_new: 0,
+            picked_blocked_when_unblocked_existed: false,
+        })
+        // State 2: Both review cards simultaneously cooling + 1 new card (exercises all-blocked fallback).
+        out.push(FairQueueState {
+            rev_a_left: 1, rev_b_left: 1,
+            a_other_shown: 0, b_other_shown: 0,
+            a_cooling: true, b_cooling: true,
+            new_left: 1, new_served: false,
+            last_card: 0, same_streak: 0, reviews_since_new: 0,
+            picked_blocked_when_unblocked_existed: false,
+        })
+        // State 3: Empty review queue + 1 new card (exercises empty-review new-card fallback).
+        out.push(FairQueueState {
+            rev_a_left: 0, rev_b_left: 0,
+            a_other_shown: 0, b_other_shown: 0,
+            a_cooling: false, b_cooling: false,
+            new_left: 1, new_served: false,
+            last_card: 0, same_streak: 0, reviews_since_new: 0,
+            picked_blocked_when_unblocked_existed: false,
+        })
+    }
+
+    fn actions(m: Self, s: FairQueueState, mut out: Vec<FairQueueAct>) {
+        if s.rev_a_left == 0u8 && s.rev_b_left == 0u8 && s.new_left == 0u8 {
+            out.push(FairQueueAct.SessionIdle)
+            return
+        }
+        let (picked, _) = fair_queue_pick(m, s)
+        if picked == 1u8 || picked == 2u8 {
+            out.push(FairQueueAct.ServeReviewGood)
+            out.push(FairQueueAct.ServeReviewAgain)
+        } else if picked == 3u8 {
+            out.push(FairQueueAct.ServeNew)
+        }
+        // Notice: if `picked == 0` while cards remain (e.g. `DropAllBlockedFallback` or
+        // `DropEmptyReviewNewFallback`), no action is enabled -> verifier reports `Deadlock`.
+    }
+
+    fn step(m: Self, s: FairQueueState, a: FairQueueAct) -> Option<FairQueueState> {
+        let break_unlock = m.fault == .BreakCooldownUnlock
+        match a {
+            FairQueueAct.SessionIdle => if s.rev_a_left == 0u8 && s.rev_b_left == 0u8 && s.new_left == 0u8 {
+                .Some(s)
+            } else {
+                .None
+            },
+            FairQueueAct.ServeReviewGood => {
+                let (picked, violated) = fair_queue_pick(m, s)
+                if picked != 1u8 && picked != 2u8 {
+                    return .None
+                }
+                let next_streak = if s.last_card == picked {
+                    if s.same_streak < 4u8 { s.same_streak + 1u8 } else { 4u8 }
+                } else {
+                    1u8
+                }
+                let next_rev_since = if s.reviews_since_new < 6u8 { s.reviews_since_new + 1u8 } else { 6u8 }
+                if picked == 1u8 {
+                    let (b_other, b_cool) = advance_other_cooldown(s.b_other_shown, s.b_cooling, break_unlock)
+                    .Some(FairQueueState {
+                        rev_a_left: s.rev_a_left - 1u8,
+                        b_other_shown: b_other,
+                        b_cooling: b_cool,
+                        last_card: 1u8,
+                        same_streak: next_streak,
+                        reviews_since_new: next_rev_since,
+                        picked_blocked_when_unblocked_existed: s.picked_blocked_when_unblocked_existed || violated,
+                        ..s,
+                    })
+                } else {
+                    let (a_other, a_cool) = advance_other_cooldown(s.a_other_shown, s.a_cooling, break_unlock)
+                    .Some(FairQueueState {
+                        rev_b_left: s.rev_b_left - 1u8,
+                        a_other_shown: a_other,
+                        a_cooling: a_cool,
+                        last_card: 2u8,
+                        same_streak: next_streak,
+                        reviews_since_new: next_rev_since,
+                        picked_blocked_when_unblocked_existed: s.picked_blocked_when_unblocked_existed || violated,
+                        ..s,
+                    })
+                }
+            }
+            FairQueueAct.ServeReviewAgain => {
+                let (picked, violated) = fair_queue_pick(m, s)
+                if picked != 1u8 && picked != 2u8 {
+                    return .None
+                }
+                let next_streak = if s.last_card == picked {
+                    if s.same_streak < 4u8 { s.same_streak + 1u8 } else { 4u8 }
+                } else {
+                    1u8
+                }
+                let next_rev_since = if s.reviews_since_new < 6u8 { s.reviews_since_new + 1u8 } else { 6u8 }
+                if picked == 1u8 {
+                    let (b_other, b_cool) = advance_other_cooldown(s.b_other_shown, s.b_cooling, break_unlock)
+                    .Some(FairQueueState {
+                        a_other_shown: 0u8,
+                        a_cooling: true,
+                        b_other_shown: b_other,
+                        b_cooling: b_cool,
+                        last_card: 1u8,
+                        same_streak: next_streak,
+                        reviews_since_new: next_rev_since,
+                        picked_blocked_when_unblocked_existed: s.picked_blocked_when_unblocked_existed || violated,
+                        ..s,
+                    })
+                } else {
+                    let (a_other, a_cool) = advance_other_cooldown(s.a_other_shown, s.a_cooling, break_unlock)
+                    .Some(FairQueueState {
+                        b_other_shown: 0u8,
+                        b_cooling: true,
+                        a_other_shown: a_other,
+                        a_cooling: a_cool,
+                        last_card: 2u8,
+                        same_streak: next_streak,
+                        reviews_since_new: next_rev_since,
+                        picked_blocked_when_unblocked_existed: s.picked_blocked_when_unblocked_existed || violated,
+                        ..s,
+                    })
+                }
+            }
+            FairQueueAct.ServeNew => {
+                let (picked, _) = fair_queue_pick(m, s)
+                if picked != 3u8 || s.new_left == 0u8 {
+                    return .None
+                }
+                let (a_other, a_cool) = advance_other_cooldown(s.a_other_shown, s.a_cooling, break_unlock)
+                let (b_other, b_cool) = advance_other_cooldown(s.b_other_shown, s.b_cooling, break_unlock)
+                .Some(FairQueueState {
+                    a_other_shown: a_other,
+                    a_cooling: a_cool,
+                    b_other_shown: b_other,
+                    b_cooling: b_cool,
+                    new_left: s.new_left - 1u8,
+                    new_served: true,
+                    last_card: 3u8,
+                    same_streak: 1u8,
+                    reviews_since_new: 0u8,
+                    ..s,
+                })
+            }
+        }
+    }
+
+    fn check(m: Self, s: FairQueueState, mut broken: Vec<verify.FailureId>) {
+        if s.picked_blocked_when_unblocked_existed {
+            broken.push(verify.FailureId.invariant("queue", verify.FailureKind.Custom("cooldown_and_streak_respected")))
+        }
+        if (s.a_cooling && s.a_other_shown >= 2u8) || (s.b_cooling && s.b_other_shown >= 2u8) {
+            broken.push(verify.FailureId.invariant("queue", verify.FailureKind.Custom("cooldown_unlocks_after_two_others")))
+        }
+        if m.fault != .StarveNewCardLiveness && s.new_left > 0u8 && s.reviews_since_new > 5u8 {
+            broken.push(verify.FailureId.invariant("queue", verify.FailureKind.Custom("new_card_quota_bounded")))
+        }
+    }
+}
+
+impl verify.Named<FairQueueAct> for FairQueueModel {
+    fn action_name(_m: Self, a: FairQueueAct) -> str {
+        match a {
+            FairQueueAct.ServeReviewGood => "serve_review_good",
+            FairQueueAct.ServeReviewAgain => "serve_review_again",
+            FairQueueAct.ServeNew => "serve_new",
+            FairQueueAct.SessionIdle => "session_idle",
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum FairQueuePred {
+    HasNewCard,
+    NewCardServed,
+}
+
+@derive(Copy, Eq, Show)
+priv enum FairQueueLaw {
+    ServeNew,
+    ServeStep,
+}
+
+impl verify.Temporal<FairQueueState, FairQueueAct, FairQueuePred, FairQueueLaw> for FairQueueModel {
+    fn holds(_m: Self, p: FairQueuePred, s: FairQueueState) -> bool {
+        match p {
+            FairQueuePred.HasNewCard => s.new_left > 0u8,
+            FairQueuePred.NewCardServed => s.new_served,
+        }
+    }
+
+    fn law(_m: Self, a: FairQueueAct) -> Option<FairQueueLaw> {
+        match a {
+            FairQueueAct.ServeNew => .Some(FairQueueLaw.ServeNew),
+            FairQueueAct.ServeReviewGood | FairQueueAct.ServeReviewAgain => .Some(FairQueueLaw.ServeStep),
+            FairQueueAct.SessionIdle => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: FairQueueLaw) -> u8 {
+        match law {
+            FairQueueLaw.ServeNew => 0u8,
+            FairQueueLaw.ServeStep => 1u8,
+        }
+    }
+
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<FairQueuePred>>,
+        mut fair: Vec<verify.Fairness<FairQueueLaw>>,
+    ) {
+        // Non-trivial liveness: initial states have `HasNewCard == true` and `NewCardServed == false`.
+        props.push(verify.Property.LeadsTo {
+            trigger: FairQueuePred.HasNewCard,
+            response: FairQueuePred.NewCardServed,
+        })
+        fair.push(verify.Fairness.Weak { law: FairQueueLaw.ServeNew })
+        fair.push(verify.Fairness.Weak { law: FairQueueLaw.ServeStep })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer A Finite Model 2: Incremental RWKV Rebuild + FSRS Fallback Safety & Liveness
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash, Show, Copy)
+priv struct RebuildState {
+    /// 0 = Fsrs7, 1 = RwkvRebuildingFallbackFsrs7, 2 = RwkvReady.
+    pub mode: u8,
+    /// Total committed effective events `E_eff.len()` (grows dynamically during rebuild).
+    pub fsrs_events: u8,
+    /// Visible RWKV projection revision (MUST stay frozen while `mode == 1`).
+    pub rwkv_visible_rev: u8,
+    /// Snapshot of `rwkv_visible_rev` when rebuild started.
+    pub rebuild_base_rev: u8,
+    /// Events replayed into target `StateStore` so far.
+    pub rebuild_done: u8,
+    /// Current target total events to replay (tracks `fsrs_events` dynamically).
+    pub rebuild_total: u8,
+    /// Latched true if `FinishRebuild` promoted while `rebuild_done < fsrs_events`.
+    pub premature_promotion: bool,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv enum RebuildAct {
+    SwitchToFsrs,
+    SwitchToRwkvNew,
+    SwitchToRwkvSame,
+    CommitReview,
+    RebuildStep,
+    FinishRebuild,
+}
+
+@derive(Eq, Copy)
+priv enum RebuildFault {
+    None,
+    /// `RebuildStep` makes no progress (stutters) -> breaks liveness `IsRebuilding ~> IsReady`.
+    StuckRebuildStep,
+    /// Drops `rebuild_done >= rebuild_total` guard on `FinishRebuild` -> premature promotion.
+    WeakFinishRebuildGuard,
+    /// Writes stale RWKV visible projection during rebuild -> breaks `no_rwkv_write_during_rebuild`.
+    WriteStaleRwkvDuringRebuild,
+}
+
+@derive(Eq, Copy)
+priv struct RebuildModel {
+    pub fault: RebuildFault,
+}
+
+impl verify.Model<RebuildState, RebuildAct> for RebuildModel {
+    fn init(_m: Self, mut out: Vec<RebuildState>) {
+        out.push(RebuildState {
+            mode: 0u8,
+            fsrs_events: 0u8,
+            rwkv_visible_rev: 0u8,
+            rebuild_base_rev: 0u8,
+            rebuild_done: 0u8,
+            rebuild_total: 0u8,
+            premature_promotion: false,
+        })
+    }
+
+    fn actions(m: Self, s: RebuildState, mut out: Vec<RebuildAct>) {
+        if s.mode == 2u8 {
+            out.push(RebuildAct.SwitchToFsrs)
+        }
+        if s.mode == 0u8 {
+            out.push(RebuildAct.SwitchToRwkvSame)
+            out.push(RebuildAct.SwitchToRwkvNew)
+        }
+        if s.mode == 2u8 {
+            out.push(RebuildAct.SwitchToRwkvNew)
+        }
+        if s.fsrs_events < 3u8 {
+            out.push(RebuildAct.CommitReview)
+        }
+        if s.mode == 1u8 && s.rebuild_done < s.rebuild_total {
+            out.push(RebuildAct.RebuildStep)
+        }
+        if s.mode == 1u8 {
+            if m.fault == .WeakFinishRebuildGuard || (s.rebuild_done >= s.rebuild_total && s.rebuild_done == s.fsrs_events) {
+                out.push(RebuildAct.FinishRebuild)
+            }
+        }
+    }
+
+    fn step(m: Self, s: RebuildState, a: RebuildAct) -> Option<RebuildState> {
+        match a {
+            RebuildAct.SwitchToFsrs => if s.mode == 2u8 {
+                // Zero-replay instant switch: retains `rebuild_done` on disk.
+                .Some(RebuildState { mode: 0u8, ..s })
+            } else {
+                .None
+            },
+            RebuildAct.SwitchToRwkvSame => if s.mode == 0u8 {
+                if s.rebuild_done == s.fsrs_events {
+                    // Already caught up -> direct activation.
+                    .Some(RebuildState { mode: 2u8, rwkv_visible_rev: s.fsrs_events, rebuild_total: s.fsrs_events, ..s })
+                } else {
+                    // Behind -> incremental tail catch-up from retained `rebuild_done`.
+                    .Some(RebuildState {
+                        mode: 1u8,
+                        rebuild_base_rev: s.rwkv_visible_rev,
+                        rebuild_total: s.fsrs_events,
+                        ..s,
+                    })
+                }
+            } else {
+                .None
+            },
+            RebuildAct.SwitchToRwkvNew => if s.mode != 1u8 {
+                if s.fsrs_events == 0u8 {
+                    .Some(RebuildState { mode: 2u8, rwkv_visible_rev: 0u8, rebuild_done: 0u8, rebuild_total: 0u8, ..s })
+                } else {
+                    .Some(RebuildState {
+                        mode: 1u8,
+                        rebuild_base_rev: s.rwkv_visible_rev,
+                        rebuild_done: 0u8,
+                        rebuild_total: s.fsrs_events,
+                        ..s,
+                    })
+                }
+            } else {
+                .None
+            },
+            RebuildAct.CommitReview => if s.fsrs_events < 3u8 {
+                let next_ev = s.fsrs_events + 1u8
+                if s.mode == 2u8 {
+                    .Some(RebuildState {
+                        fsrs_events: next_ev,
+                        rwkv_visible_rev: next_ev,
+                        rebuild_done: next_ev,
+                        rebuild_total: next_ev,
+                        ..s,
+                    })
+                } else if s.mode == 1u8 {
+                    // Real FSRS-7 commit mid-rebuild dynamically grows `rebuild_total`
+                    // without touching `rwkv_visible_rev`.
+                    let next_vis = if m.fault == .WriteStaleRwkvDuringRebuild { next_ev } else { s.rwkv_visible_rev }
+                    .Some(RebuildState {
+                        fsrs_events: next_ev,
+                        rwkv_visible_rev: next_vis,
+                        rebuild_total: next_ev,
+                        ..s,
+                    })
+                } else {
+                    .Some(RebuildState { fsrs_events: next_ev, ..s })
+                }
+            } else {
+                .None
+            },
+            RebuildAct.RebuildStep => if s.mode == 1u8 && s.rebuild_done < s.rebuild_total {
+                let next_done = if m.fault == .StuckRebuildStep { s.rebuild_done } else { s.rebuild_done + 1u8 }
+                let next_vis = if m.fault == .WriteStaleRwkvDuringRebuild { next_done } else { s.rwkv_visible_rev }
+                .Some(RebuildState {
+                    rebuild_done: next_done,
+                    rwkv_visible_rev: next_vis,
+                    ..s,
+                })
+            } else {
+                .None
+            },
+            RebuildAct.FinishRebuild => if s.mode == 1u8 {
+                let incomplete = s.rebuild_done < s.rebuild_total || s.rebuild_done < s.fsrs_events
+                if incomplete && m.fault != .WeakFinishRebuildGuard {
+                    return .None
+                }
+                .Some(RebuildState {
+                    mode: 2u8,
+                    rwkv_visible_rev: s.rebuild_done,
+                    premature_promotion: s.premature_promotion || incomplete,
+                    ..s,
+                })
+            } else {
+                .None
+            },
+        }
+    }
+
+    fn check(_m: Self, s: RebuildState, mut broken: Vec<verify.FailureId>) {
+        if s.mode == 1u8 && s.rwkv_visible_rev != s.rebuild_base_rev {
+            broken.push(verify.FailureId.invariant("scheduler", verify.FailureKind.Custom("no_rwkv_write_during_rebuild")))
+        }
+        if s.premature_promotion {
+            broken.push(verify.FailureId.invariant("scheduler", verify.FailureKind.Custom("no_premature_promotion")))
+        }
+        if s.mode == 2u8 && (s.rebuild_done != s.fsrs_events || s.rwkv_visible_rev != s.fsrs_events) {
+            broken.push(verify.FailureId.invariant("scheduler", verify.FailureKind.Custom("ready_matches_effective_events")))
+        }
+    }
+}
+
+impl verify.Named<RebuildAct> for RebuildModel {
+    fn action_name(_m: Self, a: RebuildAct) -> str {
+        match a {
+            RebuildAct.SwitchToFsrs => "switch_to_fsrs",
+            RebuildAct.SwitchToRwkvNew => "switch_to_rwkv_new",
+            RebuildAct.SwitchToRwkvSame => "switch_to_rwkv_same",
+            RebuildAct.CommitReview => "commit_review",
+            RebuildAct.RebuildStep => "rebuild_step",
+            RebuildAct.FinishRebuild => "finish_rebuild",
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum RebuildPred {
+    IsRebuilding,
+    IsReady,
+}
+
+@derive(Copy, Eq, Show)
+priv enum RebuildLaw {
+    RebuildStep,
+    FinishRebuild,
+}
+
+impl verify.Temporal<RebuildState, RebuildAct, RebuildPred, RebuildLaw> for RebuildModel {
+    fn holds(_m: Self, p: RebuildPred, s: RebuildState) -> bool {
+        match p {
+            RebuildPred.IsRebuilding => s.mode == 1u8,
+            RebuildPred.IsReady => s.mode == 2u8,
+        }
+    }
+
+    fn law(_m: Self, a: RebuildAct) -> Option<RebuildLaw> {
+        match a {
+            RebuildAct.RebuildStep => .Some(RebuildLaw.RebuildStep),
+            RebuildAct.FinishRebuild => .Some(RebuildLaw.FinishRebuild),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: RebuildLaw) -> u8 {
+        match law {
+            RebuildLaw.RebuildStep => 0u8,
+            RebuildLaw.FinishRebuild => 1u8,
+        }
+    }
+
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<RebuildPred>>,
+        mut fair: Vec<verify.Fairness<RebuildLaw>>,
+    ) {
+        props.push(verify.Property.LeadsTo {
+            trigger: RebuildPred.IsRebuilding,
+            response: RebuildPred.IsReady,
+        })
+        // Weak fairness on `RebuildStep` AND `FinishRebuild` (strictly guarded by `done >= total`).
+        fair.push(verify.Fairness.Weak { law: RebuildLaw.RebuildStep })
+        fair.push(verify.Fairness.Weak { law: RebuildLaw.FinishRebuild })
+    }
+}
+
 test "blas.Blas contract executes via pure blas.Ref" {
     provide { blas.Ref } {
         let x: [f32; 3] = [1.0, 2.0, 3.0]
@@ -206,4 +804,469 @@ test "fsrs7 matches upstream fsrs-rs doctest first-review values, previews, and 
         e => fail e,
     }
     assert bad_nan
+}
+
+test "wave3a curve inversion clamps, records rebounds, refines, builds strictly monotone 512-point grids, and rejects non-finite samples" {
+    // Strictly monotone 512-point grid covering [1.0, 1024.0] with zero duplicate points
+    // (previously hard clamping collapsed slots 125..511 to 1024.0 and produced 0/0 NaN).
+    let zero_samples: [f32; 512] = [0.95; 512]
+    let short_grid = curve_grid_from_samples(1.0, 1024.0, zero_samples)
+    assert short_grid.times[0] == 1.0
+    assert short_grid.times[511] == 1024.0
+    for i in 1u64..512 {
+        assert std.f32.is_finite(short_grid.times[i])
+        assert short_grid.times[i] > short_grid.times[i - 1]
+    }
+
+    // Default 36,500-day range covers strictly beyond native anchor p_127 (~1.32e9 s)
+    // with strictly monotone log-uniform points up to 36500 * 86400 s.
+    let max_36500_s: f32 = 36_500.0 * 86_400.0
+    let full_grid = curve_grid_from_samples(1.0, max_36500_s, zero_samples)
+    let anchors = rwkv_anchor_grid()
+    assert full_grid.times[0] == 1.0
+    assert full_grid.times[511] == max_36500_s
+    let has_tail_beyond_p127 = false
+    for i in 1u64..512 {
+        assert std.f32.is_finite(full_grid.times[i])
+        assert full_grid.times[i] > full_grid.times[i - 1]
+        if full_grid.times[i].to_f64() > anchors[127] {
+            has_tail_beyond_p127 = true
+        }
+    }
+    assert has_tail_beyond_p127
+
+    // Crossing near max_s = 1024.0 refines cleanly without NaN.
+    let tail_cross: [f32; 512] = [0.95; 512]
+    tail_cross[511] = 0.85
+    match curve_solve_samples(1.0, 1024.0, 0.9, tail_cross) {
+        .ExactCrossing { interval_seconds, .. } => {
+            assert std.f32.is_finite(interval_seconds)
+            assert interval_seconds > short_grid.times[510] && interval_seconds <= 1024.0
+        }
+        _ => assert false,
+    }
+
+    let high: [f32; 512] = [0.95; 512]
+    let high_result = curve_solve_samples(1.0, 1024.0, 0.9, high)
+    match high_result {
+        .ClampedMax { interval_seconds } => assert interval_seconds == 1024.0,
+        _ => assert false,
+    }
+
+    let low: [f32; 512] = [0.2; 512]
+    let low_result = curve_solve_samples(1.0, 1024.0, 0.9, low)
+    match low_result {
+        .ClampedMin { interval_seconds } => assert interval_seconds == 1.0,
+        _ => assert false,
+    }
+
+    let pathological: [f32; 512] = [0.95; 512]
+    pathological[100] = 0.80
+    pathological[101] = 0.93
+    pathological[260] = 0.89
+    let solved = curve_solve_samples(1.0, 1024.0, 0.9, pathological)
+    assert solved is .ExactCrossing { had_rebound: true, .. }
+    match solved {
+        .ExactCrossing { interval_seconds, .. } => assert interval_seconds > 1.0 && interval_seconds < 1024.0,
+        _ => assert false,
+    }
+
+    let nan_samples: [f32; 512] = [0.95; 512]
+    nan_samples[17] = std.f32.NAN
+    assert curve_solve_samples(1.0, 1024.0, 0.9, nan_samples) is .InvalidNumerical
+
+    let valid_w: [f32; 128] = [0.0078125; 128]
+    let valid_ahead: [f32; 128] = [0.0; 128]
+    assert !(rwkv_solve_curve(valid_w, valid_ahead, 0.9, 1.0, 1024.0) is .InvalidNumerical)
+    let negative_w: [f32; 128] = [0.0078125; 128]
+    negative_w[9] = -0.1
+    assert rwkv_solve_curve(negative_w, valid_ahead, 0.9, 1.0, 1024.0) is .InvalidNumerical
+}
+
+test "wave3a curve blob decoder is strict and byte aligned" {
+    let w: [f32; 128] = [0.0078125; 128]
+    let a: [f32; 128] = [0.0; 128]
+    let bytes = std.bytes.Bytes.with_capacity(1024)
+    for i in 0u64..128 { bytes.push_u32_le(w[i].to_bits()) }
+    for i in 0u64..128 { bytes.push_u32_le(a[i].to_bits()) }
+    let encoded = bytes.into_vec()
+    assert encoded.len() == 1024
+    let decoded = decode_rwkv_curve_blob(encoded)?
+    assert decoded.out_w[0].to_bits() == w[0].to_bits()
+    assert decoded.out_ahead_logits[127].to_bits() == a[127].to_bits()
+    let short: [u8; 1023] = [0; 1023]
+    let rejected = try { let _ = decode_rwkv_curve_blob(short)?; false } catch {
+        RwkvError.InvalidWeightBuffer => true,
+        e => fail e,
+    }
+    assert rejected
+    let nan_blob = encoded
+    nan_blob[0] = 0
+    nan_blob[1] = 0
+    nan_blob[2] = 192
+    nan_blob[3] = 127
+    let nan_rejected = try { let _ = decode_rwkv_curve_blob(nan_blob)?; false } catch {
+        RwkvError.NonFiniteOutput => true,
+        e => fail e,
+    }
+    assert nan_rejected
+    let saturated: [f32; 512] = [0.0; 512]
+    assert !(curve_solve_samples(1.0, 2.0, 0.9, saturated) is .InvalidNumerical)
+}
+
+test "wave3a fairness queue applies sibling burying, buckets, limits, cooldown, and 5:1 new quota" {
+    let p = QueuePolicy.default(1_000_000, 10)
+    let items: Vec<QueueCard> = [
+        QueueCard { card_uid: "learn", note_uid: "n1", state: .Learning, due_at_ms: 900_000, suspended: false, buried_until_day: -1, overdue_severity: 0.2, retention_now: .Some(0.4), last_again_at_ms: .None },
+        QueueCard { card_uid: "review", note_uid: "n2", state: .Review, due_at_ms: 900_000, suspended: false, buried_until_day: -1, overdue_severity: 0.0, retention_now: .Some(0.8), last_again_at_ms: .None },
+        QueueCard { card_uid: "buried-sibling", note_uid: "n3", state: .Review, due_at_ms: 900_000, suspended: false, buried_until_day: 10, overdue_severity: 0.0, retention_now: .Some(0.8), last_again_at_ms: .None },
+        QueueCard { card_uid: "visible-sibling", note_uid: "n3", state: .Review, due_at_ms: 900_000, suspended: false, buried_until_day: -1, overdue_severity: 0.9, retention_now: .Some(0.1), last_again_at_ms: .None },
+        QueueCard { card_uid: "new", note_uid: "n4", state: .New, due_at_ms: 0, suspended: false, buried_until_day: -1, overdue_severity: 0.0, retention_now: .None, last_again_at_ms: .None },
+        QueueCard { card_uid: "near", note_uid: "n5", state: .Review, due_at_ms: 1_000_001, suspended: false, buried_until_day: -1, overdue_severity: 0.0, retention_now: .Some(0.93), last_again_at_ms: .None },
+        QueueCard { card_uid: "far", note_uid: "n6", state: .Review, due_at_ms: 1_000_000 + 2 * 86_400_000, suspended: false, buried_until_day: -1, overdue_severity: 0.0, retention_now: .Some(0.1), last_again_at_ms: .None },
+        QueueCard { card_uid: "neg-inf-near", note_uid: "n7", state: .Review, due_at_ms: 1_000_001, suspended: false, buried_until_day: -1, overdue_severity: 0.0, retention_now: .Some(-std.f32.INFINITY), last_again_at_ms: .None },
+    ]
+    let snap = build_queue_snapshot(items.view_of(), p)
+    assert snap.bucket0_count == 2
+    assert snap.bucket1_count == 1
+    assert snap.bucket3_count == 1
+    assert snap.new_cards.len() == 1
+    assert snap.candidate_pool.len() == 4
+    let has_visible_sibling = false
+    let has_buried_sibling = false
+    let has_neg_inf = false
+    for item in snap.candidate_pool {
+        if item.card_uid == "visible-sibling" { has_visible_sibling = true }
+        if item.card_uid == "buried-sibling" { has_buried_sibling = true }
+        if item.card_uid == "neg-inf-near" { has_neg_inf = true }
+    }
+    assert has_visible_sibling
+    assert !has_buried_sibling
+    assert !has_neg_inf
+    assert match next_fair_card(snap, p, QueueHistory.empty(), 5) {
+        .Some(c) => c.card_uid == "new",
+        .None => false,
+    }
+
+    let blocked_items: Vec<QueueCard> = [
+        QueueCard { card_uid: "a", note_uid: "a", state: .Learning, due_at_ms: 0, suspended: false, buried_until_day: -1, overdue_severity: 1.0, retention_now: .Some(0.1), last_again_at_ms: .Some(999_950) },
+        QueueCard { card_uid: "b", note_uid: "b", state: .Learning, due_at_ms: 0, suspended: false, buried_until_day: -1, overdue_severity: 0.9, retention_now: .Some(0.1), last_again_at_ms: .None },
+    ]
+    let blocked = build_queue_snapshot(blocked_items.view_of(), p)
+    let picked = next_base_card(blocked, p, QueueHistory.empty())
+    assert picked is .Some(_)
+    match picked { .Some(card) => assert card.card_uid == "b", .None => assert false }
+
+    // Two simultaneously cooling Again cards still produce a deterministic
+    // candidate instead of returning `None` and dead-ending the session.
+    let all_blocked_items: Vec<QueueCard> = [
+        QueueCard { card_uid: "a", note_uid: "a", state: .Learning, due_at_ms: 0, suspended: false, buried_until_day: -1, overdue_severity: 0.0, retention_now: .Some(0.1), last_again_at_ms: .Some(999_950) },
+        QueueCard { card_uid: "b", note_uid: "b", state: .Learning, due_at_ms: 0, suspended: false, buried_until_day: -1, overdue_severity: 0.0, retention_now: .Some(0.1), last_again_at_ms: .Some(999_950) },
+    ]
+    let all_blocked = build_queue_snapshot(all_blocked_items.view_of(), p)
+    assert next_base_card(all_blocked, p, QueueHistory.empty()) is .Some(_)
+}
+
+test "wave3a fairness queue boundary cases: unix timestamps New isolation, review-empty fallback, Bucket 2 sort-before-limit, independent again cooldowns, streak >= 2, and NaN severity" {
+    let now_ms: i64 = 1_700_000_000_000
+    let policy = QueuePolicy {
+        current_day: 100,
+        daily_new_limit: 2,
+        daily_review_limit: 50,
+        now_ms,
+        target_retention: 0.9,
+        interleave_reviews: 5,
+    }
+
+    // 1. Realistic Unix ms timestamps: `.New` cards with `due_at_ms = 0` or past timestamp
+    //    MUST stay in Bucket 2 (`new_cards`) and NEVER enter Bucket 0 (`overdue_severe`).
+    // 2. Bucket 2 MUST sort all new cards before truncating to `daily_new_limit = 2`.
+    let new_only: Vec<QueueCard> = [
+        QueueCard { card_uid: "n-late", note_uid: "nn3", state: .New, due_at_ms: now_ms - 10_000, suspended: false, buried_until_day: -1, overdue_severity: 0.0, retention_now: .None, last_again_at_ms: .None },
+        QueueCard { card_uid: "n-earliest", note_uid: "nn1", state: .New, due_at_ms: 0, suspended: false, buried_until_day: -1, overdue_severity: 0.0, retention_now: .None, last_again_at_ms: .None },
+        QueueCard { card_uid: "n-mid", note_uid: "nn2", state: .New, due_at_ms: now_ms - 500_000, suspended: false, buried_until_day: -1, overdue_severity: 0.0, retention_now: .None, last_again_at_ms: .None },
+    ]
+    let snap_new = build_queue_snapshot(new_only.view_of(), policy)
+    assert snap_new.bucket0_count == 0
+    assert snap_new.candidate_pool.len() == 0
+    assert snap_new.new_cards.len() == 2
+    assert snap_new.new_cards[0].card_uid == "n-earliest"
+    assert snap_new.new_cards[1].card_uid == "n-mid"
+
+    // 3. Review queue empty with `reviews_since_new < 5` falls back to serving a new card.
+    assert match next_fair_card(snap_new, policy, QueueHistory.empty(), 2) {
+        .Some(c) => c.card_uid == "n-earliest",
+        .None => false,
+    }
+
+    // 4. Multi-card independent `again_cards` cooldown unlocking (`other_cards_shown >= 2` unlocks A while B stays blocked).
+    let multi_items: Vec<QueueCard> = [
+        QueueCard { card_uid: "a", note_uid: "na", state: .Learning, due_at_ms: now_ms - 1000, suspended: false, buried_until_day: -1, overdue_severity: 1.0, retention_now: .Some(0.2), last_again_at_ms: .Some(now_ms - 10_000) },
+        QueueCard { card_uid: "b", note_uid: "nb", state: .Learning, due_at_ms: now_ms - 1000, suspended: false, buried_until_day: -1, overdue_severity: 0.9, retention_now: .Some(0.2), last_again_at_ms: .Some(now_ms - 10_000) },
+        QueueCard { card_uid: "c", note_uid: "nc", state: .Learning, due_at_ms: now_ms - 1000, suspended: false, buried_until_day: -1, overdue_severity: 0.8, retention_now: .Some(0.2), last_again_at_ms: .None },
+    ]
+    let snap_multi = build_queue_snapshot(multi_items.view_of(), policy)
+    let hist_a_unlocked = QueueHistory {
+        last_card_uid: .Some("c"),
+        same_card_streak: 1,
+        again_cards: [
+            QueueAgainState { card_uid: "a", other_cards_shown: 2 },
+            QueueAgainState { card_uid: "b", other_cards_shown: 1 },
+        ],
+    }
+    assert match next_base_card(snap_multi, policy, hist_a_unlocked) {
+        .Some(c) => c.card_uid == "a",
+        .None => false,
+    }
+    let hist_both_blocked = QueueHistory {
+        last_card_uid: .Some("b"),
+        same_card_streak: 1,
+        again_cards: [
+            QueueAgainState { card_uid: "a", other_cards_shown: 1 },
+            QueueAgainState { card_uid: "b", other_cards_shown: 0 },
+        ],
+    }
+    assert match next_base_card(snap_multi, policy, hist_both_blocked) {
+        .Some(c) => c.card_uid == "c",
+        .None => false,
+    }
+
+    // 5. `same_card_streak >= 2` blocks A even without `last_again_at_ms`; `streak == 1` allows A.
+    let streak_items: Vec<QueueCard> = [
+        QueueCard { card_uid: "a", note_uid: "na", state: .Review, due_at_ms: now_ms - 1000, suspended: false, buried_until_day: -1, overdue_severity: 1.0, retention_now: .None, last_again_at_ms: .None },
+        QueueCard { card_uid: "b", note_uid: "nb", state: .Review, due_at_ms: now_ms - 1000, suspended: false, buried_until_day: -1, overdue_severity: 0.5, retention_now: .None, last_again_at_ms: .None },
+    ]
+    let snap_streak = build_queue_snapshot(streak_items.view_of(), policy)
+    let hist_streak2 = QueueHistory { last_card_uid: .Some("a"), same_card_streak: 2, again_cards: Vec.new() }
+    assert match next_base_card(snap_streak, policy, hist_streak2) {
+        .Some(c) => c.card_uid == "b",
+        .None => false,
+    }
+    let hist_streak1 = QueueHistory { last_card_uid: .Some("a"), same_card_streak: 1, again_cards: Vec.new() }
+    assert match next_base_card(snap_streak, policy, hist_streak1) {
+        .Some(c) => c.card_uid == "a",
+        .None => false,
+    }
+
+    // 6. `NaN` `overdue_severity` sorts safely without breaking strict weak ordering.
+    let nan_items: Vec<QueueCard> = [
+        QueueCard { card_uid: "nan-card", note_uid: "n1", state: .Review, due_at_ms: now_ms - 1000, suspended: false, buried_until_day: -1, overdue_severity: std.f32.NAN, retention_now: .None, last_again_at_ms: .None },
+        QueueCard { card_uid: "finite-high", note_uid: "n2", state: .Review, due_at_ms: now_ms - 500, suspended: false, buried_until_day: -1, overdue_severity: 0.7, retention_now: .None, last_again_at_ms: .None },
+        QueueCard { card_uid: "zero-early", note_uid: "n3", state: .Review, due_at_ms: now_ms - 2000, suspended: false, buried_until_day: -1, overdue_severity: 0.0, retention_now: .None, last_again_at_ms: .None },
+    ]
+    let snap_nan = build_queue_snapshot(nan_items.view_of(), policy)
+    assert snap_nan.candidate_pool.len() == 3
+    assert snap_nan.candidate_pool[0].card_uid == "finite-high"
+    assert snap_nan.candidate_pool[1].card_uid == "zero-early"
+    assert snap_nan.candidate_pool[2].card_uid == "nan-card"
+}
+
+test "wave3a coordinator keeps FSRS current during rebuild, ignores CommittedRwkv in Fsrs7, and atomically activates new RWKV" {
+    let zero: [u8; 32] = [0; 32]
+    let id = ModelIdentity { model_sha256: zero, feature_schema_sha256: zero, state_format_version: 1 }
+    let c0 = SchedulerCoordinator.new()
+    // In `.Fsrs7` mode, `CommittedRwkv` must not increment `rwkv_revision` or `rwkv_applied_events`.
+    let c_fsrs = SchedulerCoordinator.record(move c0, .CommittedRwkv)
+    assert c_fsrs.fsrs_revision == 1 && c_fsrs.rwkv_revision == 0 && c_fsrs.rwkv_applied_events == 0
+
+    let c1 = SchedulerCoordinator.switch_to_rwkv(mut c_fsrs, id, RwkvSwitchOptions { want_instant: true, same_identity: false }, 3)
+    assert SchedulerCoordinator.projection(c1) == .Fsrs
+    let c2 = SchedulerCoordinator.record(move c1, .CommittedRwkv)
+    assert c2.fsrs_revision == 2 && c2.rwkv_revision == 0
+    let c3 = SchedulerCoordinator.record(move c2, .CommittedFsrs)
+    assert SchedulerCoordinator.projection(c3) == .Fsrs
+    let c4 = SchedulerCoordinator.rebuild_step(mut c3, 3)
+    assert SchedulerCoordinator.projection(c4) == .Fsrs
+    let c5 = SchedulerCoordinator.rebuild_step(mut c4, 2)
+    assert SchedulerCoordinator.projection(c5) == .Rwkv
+    assert c5.rwkv_revision == c5.state_revision
+    let c6 = SchedulerCoordinator.record(move c5, .NumericalFailure)
+    assert SchedulerCoordinator.projection(c6) == .Fsrs
+}
+
+test "wave3a counterfactual_preview covers all 4 branches with 504-tensor synthetic model and bitwise state invariance" {
+    provide { blas.Ref } {
+        let weights = gen_synthetic_weights(0x5245434Fu32)
+        let gguf_bytes = build_synthetic_gguf(weights, .None, .None)
+        let loaded = load_rwkv_gguf_strict(gguf_bytes, gguf_bytes.len())?
+        let model_id = clone_model_identity(loaded.model.identity)
+        let model_opt: Option<RwkvModel> = .Some(loaded.model)
+
+        let input = ReviewInput {
+            card_uid: "card-1", note_uid: "note-1", deck_uid: "deck-1", preset_uid: "preset-1",
+            state_before: .New, elapsed: .FirstReview,
+            mode: .CounterfactualPreview { rating: .Good, duration: .EstimatedMs { ms: 1800 } },
+        }
+        let ctx = RwkvFeatureContext {
+            elapsed_days_cumulative: 0.0, elapsed_seconds_cumulative: 0.0,
+            day_offset: 1, day_offset_diff: 0, first_review_day: .None,
+            diff_new_cards: 0, diff_reviews: 0, cum_new_cards_today: 0, cum_reviews_today: 0,
+            note_id_is_nan: false, deck_id_is_nan: false, preset_id_is_nan: false,
+        }
+        let states = RwkvFiveState.fresh()
+        let before = RwkvFiveState.clone_state(states)
+        let fsrs = Fsrs7Model.default()
+
+        // Branch 1: `.Fsrs7` without any RWKV model (`model: .None`).
+        let p_fsrs = counterfactual_preview(
+            .Fsrs7, .None, .SimdF32x4, input, ctx, states, 0.9, 1.0, 86_400.0, 1800, fsrs, .None,
+        )?
+        assert p_fsrs.engine == .Fsrs7Fallback
+        assert p_fsrs.rows.len() == 4
+        for row in p_fsrs.rows {
+            assert row.is_estimated && row.engine == .Fsrs7Fallback
+        }
+        assert RwkvFiveState.equals_bitwise(before, states)
+
+        // Branch 2: `.RwkvRebuildingFallbackFsrs7` without any RWKV model (`model: .None`).
+        let p_rebuilding = counterfactual_preview(
+            .RwkvRebuildingFallbackFsrs7 { target: clone_model_identity(model_id), want_instant: false, done: 1, total: 5 },
+            .None, .SimdF32x4, input, ctx, states, 0.9, 1.0, 86_400.0, 1800, fsrs, .None,
+        )?
+        assert p_rebuilding.engine == .Fsrs7Fallback
+        assert p_rebuilding.rows.len() == 4
+        assert RwkvFiveState.equals_bitwise(before, states)
+
+        // Branch 3: `.RwkvCurve` main path with real 504-tensor synthetic model.
+        let p_rwkv = counterfactual_preview(
+            .RwkvCurve { id: clone_model_identity(model_id) },
+            model_opt, .SimdF32x4, input, ctx, states, 0.9, 1.0, 36_500.0 * 86_400.0, 1800, fsrs, .None,
+        )?
+        assert p_rwkv.engine == .RwkvCurve
+        assert p_rwkv.rows.len() == 4
+        assert p_rwkv.rows[0].rating == .Again
+        assert p_rwkv.rows[1].rating == .Hard
+        assert p_rwkv.rows[2].rating == .Good
+        assert p_rwkv.rows[3].rating == .Easy
+        for row in p_rwkv.rows {
+            assert row.is_estimated
+            assert row.engine == .RwkvCurve
+            assert std.f32.is_finite(row.interval_seconds)
+            assert row.interval_seconds >= 1.0 && row.interval_seconds <= 36_500.0 * 86_400.0
+        }
+        // All 4 counterfactual ratings used `skip=true` on clones: original state is bitwise identical.
+        assert RwkvFiveState.equals_bitwise(before, states)
+
+        // Branch 4: `.RwkvCurve` with `InvalidNumerical` (`max_interval_s <= min_interval_s`) falls back cleanly to FSRS-7.
+        let p_invalid = counterfactual_preview(
+            .RwkvCurve { id: clone_model_identity(model_id) },
+            model_opt, .SimdF32x4, input, ctx, states, 0.9, 100.0, 10.0, 1800, fsrs, .None,
+        )?
+        assert p_invalid.engine == .Fsrs7Fallback
+        assert p_invalid.rows.len() == 4
+        for row in p_invalid.rows {
+            assert row.is_estimated && row.engine == .Fsrs7Fallback
+        }
+        assert RwkvFiveState.equals_bitwise(before, states)
+    }
+}
+
+test "wave3a benchmarks single-step and 48-card pool smoke test under blas.Ref with bitwise initial-state preservation" {
+    provide { blas.Ref } {
+        let weights = gen_synthetic_weights(0x5245434Fu32)
+        let gguf_bytes = build_synthetic_gguf(weights, .None, .None)
+        let loaded = load_rwkv_gguf_strict(gguf_bytes, gguf_bytes.len())?
+        let model = loaded.model
+
+        let feats = rwkv_sentinel_s1_features()?
+        let initial = RwkvFiveState.fresh()
+        let before = RwkvFiveState.clone_state(initial)
+
+        let step_simd = benchmark_rwkv_single_step(model, .SimdF32x4, feats, initial, 2)?
+        let step_blas = benchmark_rwkv_single_step(model, .Blas, feats, initial, 2)?
+        assert step_simd.operations == 2u64 && step_blas.operations == 2u64
+        assert std.f32.is_finite(step_simd.checksum) && std.f32.is_finite(step_blas.checksum)
+        assert std.f32.abs(step_simd.checksum - step_blas.checksum) < 1e-4
+        assert RwkvFiveState.equals_bitwise(before, initial)
+
+        let pool_feats: [[f32; 92]; 48] = [feats; 48]
+        let pool_simd = benchmark_rwkv_pool(model, .SimdF32x4, pool_feats, initial)?
+        let pool_blas = benchmark_rwkv_pool(model, .Blas, pool_feats, initial)?
+        assert pool_simd.operations == 48u64 && pool_blas.operations == 48u64
+        assert std.f32.is_finite(pool_simd.checksum) && std.f32.is_finite(pool_blas.checksum)
+        assert std.f32.abs(pool_simd.checksum - pool_blas.checksum) < 1e-3
+        assert RwkvFiveState.equals_bitwise(before, initial)
+    }
+}
+
+test "Layer A [PROVED] Wave 3A queue fairness safety and non-trivial liveness (HasNewCard ~> NewCardServed)" {
+    let spec = verify.spec<FairQueueModel, FairQueueState, FairQueueAct>(FairQueueModel { fault: .None })
+    let explored = spec.try_explore(.{ name: "wave3a_fair_queue_safety", deadlock: true, max_states: .Some(50_000) })
+    verify.Proof.assert_proved(explored.verdict)
+    assert match explored.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } => states >= 25u64 && edges >= 40u64,
+        _ => false,
+    }
+    let live = spec.try_liveness(explored.space, .{ name: "wave3a_fair_queue_liveness" })
+    verify.Proof.assert_proved(live)
+}
+
+test "Layer A [PROVED] Wave 3A incremental rebuild fallback safety and liveness (IsRebuilding ~> IsReady)" {
+    let spec = verify.spec<RebuildModel, RebuildState, RebuildAct>(RebuildModel { fault: .None })
+    let explored = spec.try_explore(.{ name: "wave3a_rebuild_safety", deadlock: true, max_states: .Some(50_000) })
+    verify.Proof.assert_proved(explored.verdict)
+    assert match explored.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } => states >= 20u64 && edges >= 40u64,
+        _ => false,
+    }
+    let live = spec.try_liveness(explored.space, .{ name: "wave3a_rebuild_liveness" })
+    verify.Proof.assert_proved(live)
+}
+
+test "Layer A [BREAKS] Wave 3A safety and liveness mutation gates catch every queue and rebuild bug" {
+    // Queue safety + deadlock + liveness mutants:
+    let q_unlock = verify.spec<FairQueueModel, FairQueueState, FairQueueAct>(
+        FairQueueModel { fault: .BreakCooldownUnlock },
+    ).try_explore(.{ name: "wave3a_mut_q_unlock", deadlock: true, max_states: .Some(50_000) }).verdict
+
+    let q_ignore = verify.spec<FairQueueModel, FairQueueState, FairQueueAct>(
+        FairQueueModel { fault: .IgnoreCooldownAndStreak },
+    ).try_explore(.{ name: "wave3a_mut_q_ignore", deadlock: true, max_states: .Some(50_000) }).verdict
+
+    let q_all_blocked = verify.spec<FairQueueModel, FairQueueState, FairQueueAct>(
+        FairQueueModel { fault: .DropAllBlockedFallback },
+    ).try_explore(.{ name: "wave3a_mut_q_all_blocked", deadlock: true, max_states: .Some(50_000) }).verdict
+
+    let q_empty_new = verify.spec<FairQueueModel, FairQueueState, FairQueueAct>(
+        FairQueueModel { fault: .DropEmptyReviewNewFallback },
+    ).try_explore(.{ name: "wave3a_mut_q_empty_new", deadlock: true, max_states: .Some(50_000) }).verdict
+
+    let q_drop_quota = verify.spec<FairQueueModel, FairQueueState, FairQueueAct>(
+        FairQueueModel { fault: .DropNewQuota },
+    ).try_explore(.{ name: "wave3a_mut_q_drop_quota_safety", deadlock: true, max_states: .Some(50_000) }).verdict
+
+    let q_starve_spec = verify.spec<FairQueueModel, FairQueueState, FairQueueAct>(
+        FairQueueModel { fault: .StarveNewCardLiveness },
+    )
+    let q_starve_exp = q_starve_spec.try_explore(.{ name: "wave3a_mut_q_starve_safety", deadlock: true, max_states: .Some(50_000) })
+    verify.Proof.assert_proved(q_starve_exp.verdict)
+    let q_starve_live = q_starve_spec.try_liveness(q_starve_exp.space, .{ name: "wave3a_mut_q_starve_live" })
+
+    // Rebuild safety + liveness mutants:
+    let r_stuck_spec = verify.spec<RebuildModel, RebuildState, RebuildAct>(
+        RebuildModel { fault: .StuckRebuildStep },
+    )
+    let r_stuck_exp = r_stuck_spec.try_explore(.{ name: "wave3a_mut_r_stuck_safety", deadlock: true, max_states: .Some(50_000) })
+    verify.Proof.assert_proved(r_stuck_exp.verdict)
+    let r_stuck_live = r_stuck_spec.try_liveness(r_stuck_exp.space, .{ name: "wave3a_mut_r_stuck_live" })
+
+    let r_weak_guard = verify.spec<RebuildModel, RebuildState, RebuildAct>(
+        RebuildModel { fault: .WeakFinishRebuildGuard },
+    ).try_explore(.{ name: "wave3a_mut_r_weak_guard", deadlock: true, max_states: .Some(50_000) }).verdict
+
+    let r_stale_rwkv = verify.spec<RebuildModel, RebuildState, RebuildAct>(
+        RebuildModel { fault: .WriteStaleRwkvDuringRebuild },
+    ).try_explore(.{ name: "wave3a_mut_r_stale_rwkv", deadlock: true, max_states: .Some(50_000) }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("wave3a_q_break_cooldown_unlock", q_unlock, op: Option.Some("queue"), kind: Option.Some(verify.FailureKind.Custom("cooldown_unlocks_after_two_others"))),
+        verify.breaks("wave3a_q_ignore_cooldown_streak", q_ignore, op: Option.Some("queue"), kind: Option.Some(verify.FailureKind.Custom("cooldown_and_streak_respected"))),
+        verify.breaks("wave3a_q_drop_all_blocked_fallback", q_all_blocked, op: Option.None, kind: Option.Some(verify.FailureKind.Deadlock)),
+        verify.breaks("wave3a_q_drop_empty_review_new_fallback", q_empty_new, op: Option.None, kind: Option.Some(verify.FailureKind.Deadlock)),
+        verify.breaks("wave3a_q_drop_new_quota_safety", q_drop_quota, op: Option.Some("queue"), kind: Option.Some(verify.FailureKind.Custom("new_card_quota_bounded"))),
+        verify.breaks("wave3a_q_starve_new_liveness", q_starve_live, op: Option.None, kind: Option.Some(verify.FailureKind.Liveness)),
+        verify.breaks("wave3a_r_stuck_rebuild_step_liveness", r_stuck_live, op: Option.None, kind: Option.Some(verify.FailureKind.Liveness)),
+        verify.breaks("wave3a_r_weak_finish_guard", r_weak_guard, op: Option.Some("scheduler"), kind: Option.Some(verify.FailureKind.Custom("no_premature_promotion"))),
+        verify.breaks("wave3a_r_stale_rwkv_write", r_stale_rwkv, op: Option.Some("scheduler"), kind: Option.Some(verify.FailureKind.Custom("no_rwkv_write_during_rebuild"))),
+    ])
 }

@@ -1072,6 +1072,11 @@ test "Layer B [P0-2]: card_rwkv_curve stays consistent across undo, crash catch-
         let e1 = commit_review_rwkv(mut db, mut store, model_a, .SimdF32x4, CommitReviewRequest {
             card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0,
         }, CommitCrashPoint.None)?
+        // A successful RWKV-Curve commit must materialize the solved interval in
+        // both the RWKV column and the visible due projection.
+        assert cell_i64(db.query(
+            "SELECT COUNT(*) FROM cards WHERE uid = 'card-1' AND rwkv_due_at_ms IS NOT NULL AND due_at_ms = rwkv_due_at_ms",
+        )?, 0, 0) == 1
         let e2 = commit_review_rwkv(mut db, mut store, model_a, .SimdF32x4, CommitReviewRequest {
             card_uid: "card-2", rating: .Hard, duration_ms: 2500, reviewed_at_ms: t0 + 30_000,
         }, CommitCrashPoint.None)?
@@ -1547,5 +1552,449 @@ test "Layer B [Astra P1]: Case B catch-up after Step 1 crash restores bit-exact 
         assert_curves_match_oracle(mut db2, model)?
         let row_after_us4 = db2.query("SELECT curve_blob FROM card_rwkv_curve WHERE card_uid = 'card-1'")?
         assert match cell_opt_blob(row_after_us4, 0, 0) { .Some(b) => b == curve_s1, .None => false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 14 (Wave 3A P0-1): ActiveScheduler std.json Codec & Dual-Engine Switching / Batched Rebuild
+// ---------------------------------------------------------------------------
+
+test "Layer B [Wave 3A P0-1]: ActiveScheduler std.json codec, zero-replay FSRS switch, same-model tail catch-up, and new-model batched rebuild with mid-rebuild FSRS commits" {
+    let model_a = make_fast_synthetic_model(0x3A01_000Au32)
+    let model_b = make_fast_synthetic_model(0x3A01_000Bu32)
+    assert model_a.identity != model_b.identity
+
+    // 1. Strict `std.json` codec round-trip across all 4 variants + malformed/identity checks.
+    let fsrs_json = encode_active_scheduler_json(.Fsrs7)
+    assert decode_active_scheduler_json(fsrs_json) == .Fsrs7
+
+    let curve_a = recolo.sched.ActiveScheduler.RwkvCurve { id: clone_model_identity(model_a.identity) }
+    let curve_a_json = encode_active_scheduler_json(curve_a)
+    let decoded_a = decode_active_scheduler_json(curve_a_json)
+    assert decoded_a == curve_a
+    // Decoding Model A JSON MUST preserve Model A's exact triplet and NEVER masquerade as Model B.
+    assert decoded_a != recolo.sched.ActiveScheduler.RwkvCurve { id: clone_model_identity(model_b.identity) }
+
+    let hybrid_a = recolo.sched.ActiveScheduler.RwkvHybrid { id: clone_model_identity(model_a.identity), pool_size: 32u16 }
+    assert decode_active_scheduler_json(encode_active_scheduler_json(hybrid_a)) == hybrid_a
+
+    let rebuild_b = recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 {
+        target: clone_model_identity(model_b.identity), want_instant: true, done: 3u64, total: 7u64,
+    }
+    assert decode_active_scheduler_json(encode_active_scheduler_json(rebuild_b)) == rebuild_b
+
+    // Malformed JSON, substring spoofing, missing identity fields, invalid hex, done > total,
+    // and zero pool_size MUST all fail closed to `.Fsrs7`.
+    assert decode_active_scheduler_json("junk rwkv_curve") == .Fsrs7
+    assert decode_active_scheduler_json("{\"kind\":\"rwkv_curve\"}") == .Fsrs7
+    assert decode_active_scheduler_json("{\"kind\":\"rwkv_curve\",\"model_sha256\":\"not-hex\",\"feature_schema_sha256\":\"00\",\"state_format_version\":1}") == .Fsrs7
+    assert decode_active_scheduler_json("{\"kind\":\"rwkv_hybrid\",\"model_sha256\":\"${recolo.domain.sha256_to_hex(model_a.identity.model_sha256)}\",\"feature_schema_sha256\":\"${recolo.domain.sha256_to_hex(model_a.identity.feature_schema_sha256)}\",\"state_format_version\":1,\"pool_size\":0}") == .Fsrs7
+    assert decode_active_scheduler_json("{\"kind\":\"rwkv_rebuilding_fallback_fsrs7\",\"model_sha256\":\"${recolo.domain.sha256_to_hex(model_a.identity.model_sha256)}\",\"feature_schema_sha256\":\"${recolo.domain.sha256_to_hex(model_a.identity.feature_schema_sha256)}\",\"state_format_version\":1,\"want_instant\":false,\"done\":5,\"total\":3}") == .Fsrs7
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let t0: i64 = 1_700_000_000_000
+        let tz: i64 = 28_800 // +08:00 to verify real tz_offset_s propagation
+        let db = open_vault_db("/vault_w3a_p01/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        // Start on Model A (`RwkvCurve`) with 2 committed RWKV reviews.
+        let store_a = StateStore.open_or_create_default("/vault_w3a_p01", model_a.identity)?
+        let act0 = switch_scheduler_to_rwkv(mut db, mut store_a, model_a, .SimdF32x4, false, tz)?
+        assert act0 == recolo.sched.ActiveScheduler.RwkvCurve { id: clone_model_identity(model_a.identity) }
+
+        let _ = commit_review_rwkv(mut db, mut store_a, model_a, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 2100, reviewed_at_ms: t0, tz_offset_s: tz,
+        }, CommitCrashPoint.None)?
+        let _ = commit_review_rwkv(mut db, mut store_a, model_a, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-2", rating: .Hard, duration_ms: 2600, reviewed_at_ms: t0 + 60_000, tz_offset_s: tz,
+        }, CommitCrashPoint.None)?
+        let c1_rwkv_before = match get_card(mut db, "card-1")? { .Some(c) => c, .None => { assert false; return } }
+        let c1_rwkv_due: i64 = match c1_rwkv_before.rwkv_due_at_ms { .Some(v) => v, .None => { assert false; 0i64 } }
+        assert c1_rwkv_before.due_at_ms == c1_rwkv_due
+        assert c1_rwkv_before.fsrs_due_at_ms != c1_rwkv_due
+
+        // Switch RWKV -> FSRS-7: zero replay, preserves `rwkv_state/<hash_A>/`, sets `due_at_ms = fsrs_due_at_ms`.
+        switch_scheduler_to_fsrs7(mut db, tz)?
+        assert decode_active_scheduler_json(read_vault_meta(mut db)?.active_scheduler_json) == .Fsrs7
+        let c1_fsrs = match get_card(mut db, "card-1")? { .Some(c) => c, .None => { assert false; return } }
+        assert c1_fsrs.due_at_ms == c1_fsrs.fsrs_due_at_ms
+        // `store_a` directory is still intact on disk at applied_event_count == 2.
+        let (mf_a_still, _) = verify_store_directory(store_a.store_dir, model_a.identity)?
+        assert mf_a_still.applied_event_count == 2u64
+
+        // Immediate switch back to same Model A with 0 new FSRS reviews -> direct instant activation!
+        let direct_back = switch_scheduler_to_rwkv(mut db, mut store_a, model_a, .SimdF32x4, false, tz)?
+        assert direct_back == recolo.sched.ActiveScheduler.RwkvCurve { id: clone_model_identity(model_a.identity) }
+        let c1_restored = match get_card(mut db, "card-1")? { .Some(c) => c, .None => { assert false; return } }
+        assert c1_restored.due_at_ms == c1_rwkv_due
+
+        // Now switch back to FSRS-7, submit a real FSRS-7 review on card-3, then switch back to Model A:
+        // Model A lags by 1 event (done=2, total=3), so it enters `RwkvRebuildingFallbackFsrs7` and catches up tail only.
+        switch_scheduler_to_fsrs7(mut db, tz)?
+        let _ = commit_review(mut db, CommitReviewRequest {
+            card_uid: "card-3", rating: .Easy, duration_ms: 1500, reviewed_at_ms: t0 + 120_000, tz_offset_s: tz,
+        })?
+        let tail_start = switch_scheduler_to_rwkv(mut db, mut store_a, model_a, .SimdF32x4, false, tz)?
+        assert tail_start == recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 {
+            target: clone_model_identity(model_a.identity), want_instant: false, done: 2u64, total: 3u64,
+        }
+        let tail_done = step_rwkv_rebuild(mut db, mut store_a, model_a, .SimdF32x4, 4u64, tz)?
+        assert tail_done == recolo.sched.ActiveScheduler.RwkvCurve { id: clone_model_identity(model_a.identity) }
+        assert_store_matches_from_zero_oracle(mut db, mut store_a, model_a)?
+        assert_curves_match_oracle(mut db, model_a)?
+
+        // Switch to a DIFFERENT model B (isolated `rwkv_state/<hash_B>/`) with batched `step_rwkv_rebuild`
+        // and a real FSRS-7 commit interleaved mid-rebuild.
+        let store_b = StateStore.open_or_create_default("/vault_w3a_p01", model_b.identity)?
+        assert store_b.store_dir != store_a.store_dir
+
+        let b_start = switch_scheduler_to_rwkv(mut db, mut store_b, model_b, .SimdF32x4, true, tz)?
+        assert b_start == recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 {
+            target: clone_model_identity(model_b.identity), want_instant: true, done: 0u64, total: 3u64,
+        }
+        // Visible due times MUST stay on FSRS-7 during rebuild.
+        let c1_during0 = match get_card(mut db, "card-1")? { .Some(c) => c, .None => { assert false; return } }
+        assert c1_during0.due_at_ms == c1_during0.fsrs_due_at_ms
+
+        // Batch 1: replay 2 of 3 events into `store_b`; MUST NOT promote or overwrite `cards.due_at_ms`.
+        let b_step1 = step_rwkv_rebuild(mut db, mut store_b, model_b, .SimdF32x4, 2u64, tz)?
+        assert b_step1 == recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 {
+            target: clone_model_identity(model_b.identity), want_instant: true, done: 2u64, total: 3u64,
+        }
+        assert store_b.manifest.applied_event_count == 2u64
+        let c1_during1 = match get_card(mut db, "card-1")? { .Some(c) => c, .None => { assert false; return } }
+        assert c1_during1.due_at_ms == c1_during1.fsrs_due_at_ms
+
+        // Interleave a real FSRS-7 review on card-4 mid-rebuild: `E_eff` grows from 3 -> 4!
+        let _ = commit_review(mut db, CommitReviewRequest {
+            card_uid: "card-4", rating: .Good, duration_ms: 1900, reviewed_at_ms: t0 + 180_000, tz_offset_s: tz,
+        })?
+
+        // Batch 2: replay at most 1 event -> `done = 3`, `total` dynamically reflects `4` (MUST NOT promote yet!).
+        let b_step2 = step_rwkv_rebuild(mut db, mut store_b, model_b, .SimdF32x4, 1u64, tz)?
+        assert b_step2 == recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 {
+            target: clone_model_identity(model_b.identity), want_instant: true, done: 3u64, total: 4u64,
+        }
+        let c4_during2 = match get_card(mut db, "card-4")? { .Some(c) => c, .None => { assert false; return } }
+        assert c4_during2.rwkv_due_at_ms is .None
+        assert c4_during2.due_at_ms == c4_during2.fsrs_due_at_ms
+
+        // Final batch: catches up event 4/4, verifies prefix == E_eff, atomically promotes to `.RwkvHybrid`.
+        let b_final = step_rwkv_rebuild(mut db, mut store_b, model_b, .SimdF32x4, 4u64, tz)?
+        assert b_final == recolo.sched.ActiveScheduler.RwkvHybrid { id: clone_model_identity(model_b.identity), pool_size: 48u16 }
+        assert decode_active_scheduler_json(read_vault_meta(mut db)?.active_scheduler_json) == b_final
+
+        // Bit-for-bit parity with from-zero oracle for Model B, plus all 4 cards have RWKV due dates active.
+        assert_store_matches_from_zero_oracle(mut db, mut store_b, model_b)?
+        assert_curves_match_oracle(mut db, model_b)?
+        assert cell_i64(db.query(
+            "SELECT COUNT(*) FROM cards WHERE rwkv_due_at_ms IS NOT NULL AND due_at_ms = rwkv_due_at_ms",
+        )?, 0, 0) == 4
+
+        // Model A's isolated `rwkv_state/<hash_A>/` remained completely intact on disk!
+        let (mf_a_after, _) = verify_store_directory(store_a.store_dir, model_a.identity)?
+        assert mf_a_after.applied_event_count == 3u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 15 (Wave 3A P0-2): TailFastPath Undo Two-Card & Undo-to-Zero Projection Consistency
+// ---------------------------------------------------------------------------
+
+test "Layer B [Wave 3A P0-2]: TailFastPath undo restores retracted card rwkv_due_at_ms, clears to NULL at 0 reviews, and preserves untouched cards due_at_ms" {
+    let model = make_fast_synthetic_model(0x3A02_000Au32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let t0: i64 = 1_700_000_000_000
+        let tz: i64 = 3600
+        let db = open_vault_db("/vault_w3a_p02/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        let store = StateStore.open_or_create_default("/vault_w3a_p02", model.identity)?
+        let _ = switch_scheduler_to_rwkv(mut db, mut store, model, .SimdF32x4, false, tz)?
+
+        // e1 on card-1 -> R1
+        let e1 = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0, tz_offset_s: tz,
+        }, CommitCrashPoint.None)?
+        let c1_after_e1 = match get_card(mut db, "card-1")? { .Some(c) => c, .None => { assert false; return } }
+        let r1: i64 = match c1_after_e1.rwkv_due_at_ms { .Some(v) => v, .None => { assert false; 0i64 } }
+        assert c1_after_e1.due_at_ms == r1
+
+        // e2 on card-2 -> R2
+        let e2 = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-2", rating: .Hard, duration_ms: 2500, reviewed_at_ms: t0 + 30_000, tz_offset_s: tz,
+        }, CommitCrashPoint.None)?
+        let c2_after_e2 = match get_card(mut db, "card-2")? { .Some(c) => c, .None => { assert false; return } }
+        let r2: i64 = match c2_after_e2.rwkv_due_at_ms { .Some(v) => v, .None => { assert false; 0i64 } }
+        assert c2_after_e2.due_at_ms == r2
+        assert c2_after_e2.fsrs_due_at_ms != r2
+
+        // e3 on card-1 -> R3 (distinct from R1)
+        let e3 = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Again, duration_ms: 4000, reviewed_at_ms: t0 + 86_400_000, tz_offset_s: tz,
+        }, CommitCrashPoint.None)?
+        let c1_after_e3 = match get_card(mut db, "card-1")? { .Some(c) => c, .None => { assert false; return } }
+        let r3: i64 = match c1_after_e3.rwkv_due_at_ms { .Some(v) => v, .None => { assert false; 0i64 } }
+        assert r3 != r1
+
+        // TailFastPath undo of e3: card-1 MUST revert to R1 (NOT keep stale R3), and
+        // untouched card-2 MUST keep due_at_ms == R2 (NOT be overwritten with F2).
+        let u3 = undo_review_rwkv(
+            mut db, mut store, model, .SimdF32x4,
+            e3.sqlite.event.event_uid, "undo", t0 + 86_410_000, tz, .None,
+        )?
+        assert u3 is UndoRwkvOutcome.TailFastPath { .. }
+        let c1_after_u3 = match get_card(mut db, "card-1")? { .Some(c) => c, .None => { assert false; return } }
+        let c2_after_u3 = match get_card(mut db, "card-2")? { .Some(c) => c, .None => { assert false; return } }
+        assert c1_after_u3.rwkv_due_at_ms == .Some(r1)
+        assert c1_after_u3.due_at_ms == r1
+        assert c2_after_u3.rwkv_due_at_ms == .Some(r2)
+        assert c2_after_u3.due_at_ms == r2
+
+        // TailFastPath undo of e2 (undo-to-zero for card-2): card-2 MUST clear rwkv_due_at_ms = NULL
+        // and delete its `card_rwkv_curve`, while card-1 keeps R1.
+        let u2 = undo_review_rwkv(
+            mut db, mut store, model, .SimdF32x4,
+            e2.sqlite.event.event_uid, "undo", t0 + 86_420_000, tz, .None,
+        )?
+        assert u2 is UndoRwkvOutcome.TailFastPath { .. }
+        let c1_after_u2 = match get_card(mut db, "card-1")? { .Some(c) => c, .None => { assert false; return } }
+        let c2_after_u2 = match get_card(mut db, "card-2")? { .Some(c) => c, .None => { assert false; return } }
+        assert c2_after_u2.review_count == 0
+        assert c2_after_u2.rwkv_due_at_ms is .None
+        assert c2_after_u2.due_at_ms == c2_after_u2.fsrs_due_at_ms
+        assert cell_i64(db.query("SELECT COUNT(*) FROM card_rwkv_curve WHERE card_uid = 'card-2'")?, 0, 0) == 0
+        assert c1_after_u2.rwkv_due_at_ms == .Some(r1)
+        assert c1_after_u2.due_at_ms == r1
+
+        // TailFastPath undo of e1 (undo-to-zero for card-1): card-1 also clears to NULL.
+        let u1 = undo_review_rwkv(
+            mut db, mut store, model, .SimdF32x4,
+            e1.sqlite.event.event_uid, "undo", t0 + 86_430_000, tz, .None,
+        )?
+        assert u1 is UndoRwkvOutcome.TailFastPath { .. }
+        let c1_after_u1 = match get_card(mut db, "card-1")? { .Some(c) => c, .None => { assert false; return } }
+        assert c1_after_u1.review_count == 0
+        assert c1_after_u1.rwkv_due_at_ms is .None
+        assert cell_i64(db.query("SELECT COUNT(*) FROM card_rwkv_curve")?, 0, 0) == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 16 (Wave 3A P0-3): Reconcile Backfill / Stale Cleanup & InvalidNumerical Stale Curve Removal
+// ---------------------------------------------------------------------------
+
+test "Layer B [Wave 3A P0-3]: RebuiltFromCheckpoint backfills pre-checkpoint rwkv_due_at_ms, stale cleanup clears rwkv_due_at_ms, and FSRS/InvalidNumerical deletes stale curve rows" {
+    let model = make_fast_synthetic_model(0x3A03_000Au32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let t0: i64 = 1_700_000_000_000
+        let tz: i64 = 7200
+        let db = open_vault_db("/vault_w3a_p03/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        let store = StateStore.open_or_create_default("/vault_w3a_p03", model.identity)?
+        let _ = switch_scheduler_to_rwkv(mut db, mut store, model, .SimdF32x4, false, tz)?
+
+        // Review card-1 then take a portable checkpoint at event 1.
+        let _e1 = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0, tz_offset_s: tz,
+        }, CommitCrashPoint.None)?
+        let c1_orig = match get_card(mut db, "card-1")? { .Some(c) => c, .None => { assert false; return } }
+        let r1: i64 = match c1_orig.rwkv_due_at_ms { .Some(v) => v, .None => { assert false; 0i64 } }
+        let _cp = StateStore.create_checkpoint(store)?
+
+        // Review card-2 and card-3 after the checkpoint.
+        let e2 = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-2", rating: .Hard, duration_ms: 2200, reviewed_at_ms: t0 + 30_000, tz_offset_s: tz,
+        }, CommitCrashPoint.None)?
+        let _e3 = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-3", rating: .Easy, duration_ms: 1500, reviewed_at_ms: t0 + 60_000, tz_offset_s: tz,
+        }, CommitCrashPoint.None)?
+
+        // Mid-history retraction of e2 triggers Case C `RebuiltFromCheckpoint`:
+        // pre-checkpoint card-1 MUST get BOTH its `card_rwkv_curve` AND `rwkv_due_at_ms == r1` backfilled,
+        // while retracted card-2 MUST have `rwkv_due_at_ms IS NULL`!
+        let u2 = undo_review_rwkv(
+            mut db, mut store, model, .SimdF32x4,
+            e2.sqlite.event.event_uid, "undo", t0 + 90_000, tz, .None,
+        )?
+        assert match u2 {
+            UndoRwkvOutcome.CheckpointReplay { reconcile: ReconcileAction.RebuiltFromCheckpoint { .. }, .. } => true,
+            _ => false,
+        }
+        let c1_after = match get_card(mut db, "card-1")? { .Some(c) => c, .None => { assert false; return } }
+        let c2_after = match get_card(mut db, "card-2")? { .Some(c) => c, .None => { assert false; return } }
+        let c3_after = match get_card(mut db, "card-3")? { .Some(c) => c, .None => { assert false; return } }
+        assert c1_after.rwkv_due_at_ms == .Some(r1)
+        assert c1_after.due_at_ms == r1
+        assert c2_after.rwkv_due_at_ms is .None
+        assert c3_after.rwkv_due_at_ms is .Some(_)
+        assert match c3_after.rwkv_due_at_ms { .Some(v) => c3_after.due_at_ms == v, .None => false }
+
+        // Inject a stale `card_rwkv_curve` + bogus `rwkv_due_at_ms` on unreviewed card-4 (0 reviews),
+        // then run Case A reconcile: stale cleanup MUST delete the curve AND clear `rwkv_due_at_ms = NULL`.
+        let bogus_blob: Vec<u8> = Vec.with_capacity(1024)
+        for _ in 0u64..1024u64 { bogus_blob.push(0u8) }
+        upsert_card_rwkv_curve_raw(
+            mut db, "card-4",
+            recolo.domain.sha256_to_hex(model.identity.model_sha256),
+            recolo.domain.sha256_to_hex(model.identity.feature_schema_sha256),
+            1, bogus_blob, t0,
+        )?
+        let _ = db.exec("UPDATE cards SET rwkv_due_at_ms = 999999, due_at_ms = 999999 WHERE uid = 'card-4'")?
+        let rec_a = reconcile_state_store_with_db_tz(mut db, mut store, model, .SimdF32x4, tz)?
+        assert rec_a == ReconcileAction.Ready
+        let c4_clean = match get_card(mut db, "card-4")? { .Some(c) => c, .None => { assert false; return } }
+        assert c4_clean.rwkv_due_at_ms is .None
+        assert c4_clean.due_at_ms == c4_clean.fsrs_due_at_ms
+        assert cell_i64(db.query("SELECT COUNT(*) FROM card_rwkv_curve WHERE card_uid = 'card-4'")?, 0, 0) == 0
+
+        // FSRS downgrade commit on card-1 MUST delete card-1's old `card_rwkv_curve` row atomically
+        // so it can never remain paired with the new `last_review_ms`.
+        assert cell_i64(db.query("SELECT COUNT(*) FROM card_rwkv_curve WHERE card_uid = 'card-1'")?, 0, 0) == 1
+        let _ = commit_review(mut db, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 1800, reviewed_at_ms: t0 + 120_000,
+            tz_offset_s: tz, scheduler_kind: "fsrs7",
+        })?
+        assert cell_i64(db.query("SELECT COUNT(*) FROM card_rwkv_curve WHERE card_uid = 'card-1'")?, 0, 0) == 0
+        let c1_downgraded = match get_card(mut db, "card-1")? { .Some(c) => c, .None => { assert false; return } }
+        assert c1_downgraded.rwkv_due_at_ms is .None
+        assert c1_downgraded.due_at_ms == c1_downgraded.fsrs_due_at_ms
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 17 (Wave 3A P0-4): Database-Backed Queue Adapter (`queue_snapshot_from_db`) E2E
+// ---------------------------------------------------------------------------
+
+test "Layer B [Wave 3A P0-4]: queue_snapshot_from_db filters soft-deleted cards, handles valid/corrupt/zero curves safely, incorporates retention deficit, and excludes retracted Again" {
+    let model = make_fast_synthetic_model(0x3A04_000Au32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let t0: i64 = 1_700_000_000_000
+        let db = open_vault_db("/vault_w3a_p04/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+        // Add two extra cards so we can exercise all buckets & edge cases simultaneously.
+        let _ = create_card(mut db, NewCard { uid: .Some("card-5"), note_uid: "note-1", deck_uid: "deck-a", ordinal: 1, updated_at_ms: t0 })?
+        let _ = create_card(mut db, NewCard { uid: .Some("card-6"), note_uid: "note-3", deck_uid: "deck-b", ordinal: 1, updated_at_ms: t0 })?
+
+        let msha = recolo.domain.sha256_to_hex(model.identity.model_sha256)
+        let fsha = recolo.domain.sha256_to_hex(model.identity.feature_schema_sha256)
+
+        // Build two deterministic 1024B valid curves:
+        // - `low_ret_blob`: short stability (w[0] = 1.0, ahead = -2.0) -> very low retention -> Bucket 0!
+        // - `near_ret_blob`: medium stability (w[64] = 1.0, ahead = 0.0) -> retention <= target + 0.05 -> Bucket 3!
+        let low_bytes = std.bytes.Bytes.with_capacity(1024)
+        for i in 0u64..128u64 {
+            let w: f32 = if i == 0u64 { 1.0f32 } else { 0.0f32 }
+            low_bytes.push_u32_le(w.to_bits())
+        }
+        for _ in 0u64..128u64 {
+            low_bytes.push_u32_le((-2.0f32).to_bits())
+        }
+        let low_ret_blob = low_bytes.into_vec()
+
+        let near_bytes = std.bytes.Bytes.with_capacity(1024)
+        for i in 0u64..128u64 {
+            let w: f32 = if i == 56u64 { 1.0f32 } else { 0.0f32 }
+            near_bytes.push_u32_le(w.to_bits())
+        }
+        for _ in 0u64..128u64 {
+            near_bytes.push_u32_le(0.0f32.to_bits())
+        }
+        let near_ret_blob = near_bytes.into_vec()
+
+        // Corrupt 1024B all-zero curve blob (previously produced fabricated `retention_now ≈ 1e-5`!).
+        let all_zero_blob: Vec<u8> = Vec.with_capacity(1024)
+        for _ in 0u64..1024u64 { all_zero_blob.push(0u8) }
+
+        // Now set up the 6 cards at `now_ms = t0 + 10 * 86_400_000`:
+        let now_ms = t0 + 10 * 86_400_000
+
+        // Commit an ACTIVE Again event on card-2 (10s ago) and a RETRACTED Again event on card-6 (9s ago)
+        // while both cards are clean `.New` cards, then retract card-6's Again event.
+        let _ = commit_review(mut db, CommitReviewRequest {
+            card_uid: "card-2", rating: .Again, duration_ms: 2000, reviewed_at_ms: now_ms - 10_000,
+        })?
+        let ev_retracted_again = commit_review(mut db, CommitReviewRequest {
+            card_uid: "card-6", rating: .Again, duration_ms: 2000, reviewed_at_ms: now_ms - 9_000,
+        })?
+        let _ = retract_review_event(
+            mut db, ev_retracted_again.event.event_uid, "undo", now_ms - 5_000, 0, .None,
+        )?
+
+        // Configure deterministic card projections & curve blobs for all 6 cards:
+        let _ = db.exec("UPDATE cards SET state = 2, review_count = 1, last_review_ms = ${now_ms - 86_400_000}, due_at_ms = ${now_ms - 3_600_000}, fsrs_due_at_ms = ${now_ms - 3_600_000} WHERE uid = 'card-1'")?
+        upsert_card_rwkv_curve_raw(mut db, "card-1", msha, fsha, 1, all_zero_blob, now_ms - 86_400_000)?
+        let _ = db.exec("UPDATE cards SET state = 2, review_count = 1, last_review_ms = ${now_ms - 86_400_000}, due_at_ms = ${now_ms - 3_600_000}, fsrs_due_at_ms = ${now_ms - 3_600_000} WHERE uid = 'card-2'")?
+        upsert_card_rwkv_curve_raw(mut db, "card-2", msha, fsha, 1, low_ret_blob, now_ms - 86_400_000)?
+        let _ = db.exec("UPDATE cards SET state = 2, review_count = 1, last_review_ms = ${now_ms - 86_400_000}, due_at_ms = ${now_ms + 7_200_000}, fsrs_due_at_ms = ${now_ms + 7_200_000} WHERE uid = 'card-3'")?
+        upsert_card_rwkv_curve_raw(mut db, "card-3", msha, fsha, 1, near_ret_blob, now_ms - 86_400_000)?
+        let _ = db.exec("UPDATE cards SET state = 2, review_count = 1, due_at_ms = ${now_ms - 5 * 86_400_000}, deleted_at_ms = ${now_ms} WHERE uid = 'card-4'")?
+        let _ = db.exec("UPDATE cards SET state = 2, review_count = 1, due_at_ms = ${now_ms - 5 * 86_400_000}, fsrs_due_at_ms = ${now_ms - 5 * 86_400_000} WHERE uid = 'card-6'")?
+
+        let policy = recolo.sched.QueuePolicy.default(now_ms, 20)
+        let snap = queue_snapshot_from_db(mut db, policy)?
+
+        // Expect: Bucket 0 = {card-2 (low retention), card-6 (>3d overdue)}, Bucket 1 = {card-1 (corrupt -> None)},
+        // Bucket 3 = {card-3 (near-due)}, Bucket 2 = {card-5 (New)}; card-4 excluded (soft-deleted).
+        assert snap.bucket0_count == 2u64
+        assert snap.bucket1_count == 1u64
+        assert snap.bucket3_count == 1u64
+        assert snap.new_cards.len() == 1u64
+        assert snap.new_cards[0].card_uid == "card-5"
+        assert snap.new_cards[0].overdue_severity == 0.0f32
+
+        let c1_sev: f32 = -1.0
+        let c2_sev: f32 = -1.0
+        let saw_card4 = false
+        for qc in snap.candidate_pool {
+            if qc.card_uid == "card-1" {
+                assert qc.retention_now is .None
+                c1_sev = qc.overdue_severity
+            }
+            if qc.card_uid == "card-2" {
+                assert qc.retention_now is .Some(_)
+                assert qc.last_again_at_ms == .Some(now_ms - 10_000)
+                c2_sev = qc.overdue_severity
+            }
+            if qc.card_uid == "card-6" {
+                // Retracted Again event MUST NOT populate `last_again_at_ms`!
+                assert qc.last_again_at_ms is .None
+            }
+            if qc.card_uid == "card-4" {
+                saw_card4 = true
+            }
+        }
+        assert !saw_card4
+        // `card-2` has the same overdue_ms as `card-1`, plus a real retention deficit -> strictly higher severity!
+        assert c2_sev > c1_sev
+
+        // Because `card-2` has an active Again 10s ago (<60s cooldown) while `card-6` had its Again
+        // retracted, `next_base_card` MUST skip cooling `card-2` and pick `card-6`!
+        assert match recolo.sched.next_base_card(snap, policy, recolo.sched.QueueHistory.empty()) {
+            .Some(picked) => picked.card_uid == "card-6",
+            .None => false,
+        }
+
+        // Also verify a NaN-corrupted 1024B BLOB on `card-1` falls back cleanly to `retention_now = .None`
+        // (staying in Bucket 1 rather than fabricating `1e-5`).
+        let nan_blob = all_zero_blob
+        nan_blob[0] = 0u8
+        nan_blob[1] = 0u8
+        nan_blob[2] = 192u8
+        nan_blob[3] = 127u8
+        upsert_card_rwkv_curve_raw(mut db, "card-1", msha, fsha, 2, nan_blob, now_ms - 86_400_000)?
+        let snap_nan = queue_snapshot_from_db(mut db, policy)?
+        assert snap_nan.bucket0_count == 2u64
+        assert snap_nan.bucket1_count == 1u64
+        for qc in snap_nan.candidate_pool {
+            if qc.card_uid == "card-1" {
+                assert qc.retention_now is .None
+            }
+        }
     }
 }
