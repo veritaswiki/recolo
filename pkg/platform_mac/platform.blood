@@ -93,8 +93,15 @@ pub layer SurfaceHostLive: recolo.ui.SurfaceHost needs { SurfaceSys } {
 /// Live `recolo.ui.AudioPlayer` provider backed by `AudioSys`.
 pub layer AudioPlayerLive: recolo.ui.AudioPlayer needs { AudioSys } {
     fn play_vault_media(rel_path: str, rate: f32) fails { recolo.ui.PlatformError } {
-        if rel_path.is_empty() || rel_path.starts_with("/") || rel_path.contains("..") {
+        if rel_path.is_empty() || rel_path.starts_with("/") || rel_path.contains("\\") {
             fail recolo.ui.PlatformError.InvalidArgument
+        }
+        let segments = rel_path.split("/")
+        let first = true
+        for segment in segments {
+            if segment.is_empty() || segment == "." || segment == ".." { fail recolo.ui.PlatformError.InvalidArgument }
+            if first && segment != "media" { fail recolo.ui.PlatformError.InvalidArgument }
+            first = false
         }
         map_status(AudioSys.play(std.bytes.of_str(rel_path), rate))?
     }

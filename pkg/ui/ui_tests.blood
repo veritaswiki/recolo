@@ -16,3 +16,57 @@ test "ui state transitions navigate, toggle theme, and gate modal" {
     on(mut state, .SetModalOpen { open: true }, mut cmds)
     assert state.modal_open
 }
+
+test "wave4 review shortcuts are isolated by modal and text focus" {
+    let state = AppState {}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut state, .Navigate { route: .ReviewSession }, mut cmds)
+    assert review_hotkeys_enabled(state)
+    handle_key(mut state, "Space")
+    assert state.card_revealed
+    handle_key(mut state, "3")
+    assert state.review_count == 1
+    assert state.undo_available
+
+    on(mut state, .SetModalOpen { open: true }, mut cmds)
+    assert !review_hotkeys_enabled(state)
+    let before = state.review_count
+    handle_key(mut state, "4")
+    assert state.review_count == before
+    handle_key(mut state, "Cmd+Z")
+    assert state.undo_available
+
+    on(mut state, .SetModalOpen { open: false }, mut cmds)
+    on(mut state, .SetTextInputFocused { focused: true }, mut cmds)
+    assert !review_hotkeys_enabled(state)
+    handle_key(mut state, "1")
+    assert state.review_count == before
+}
+
+test "wave4 editor preview escapes hostile HTML and search is normalized" {
+    let state = AppState {}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut state, .Navigate { route: .CardEditor }, mut cmds)
+    on(mut state, .EditorChanged { value: "<script>alert(1)</script> {{c1::Tokyo::Japan}}" }, mut cmds)
+    let safe = recolo.domain.render_safe_html(state.editor)
+    assert !safe.contains("<script>")
+    assert safe.contains("&lt;script&gt;")
+    on(mut state, .Navigate { route: .DeckOverview }, mut cmds)
+    on(mut state, .SearchChanged { value: "  **RWKV**   遗忘曲线  " }, mut cmds)
+    assert state.search_query == "rwkv 遗忘曲线"
+    assert state.deck_cache_revision == 2
+}
+
+test "wave4 engine switch exposes rebuilding progress and diagnostics actions" {
+    let state = AppState {}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut state, .Navigate { route: .SettingsAndStats }, mut cmds)
+    on(mut state, .SwitchRwkvCurve, mut cmds)
+    assert state.scheduler == .RebuildingFallback
+    assert state.rebuild_total == 100
+    on(mut state, .RebuildStep { amount: 100 }, mut cmds)
+    assert state.scheduler == .RwkvHybrid
+    on(mut state, .ImportModel, mut cmds)
+    on(mut state, .ExportVault, mut cmds)
+    assert state.import_requested && state.export_requested
+}

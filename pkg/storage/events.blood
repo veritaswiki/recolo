@@ -13,6 +13,8 @@ pub struct CommitReviewRequest {
     pub feature_schema_hash: Option<str> = .None,
     pub rwkv_state_revision: Option<i64> = .None,
     pub rwkv_curve_blob: Option<Vec<u8>> = .None,
+    /// RWKV-Curve's already-solved due time. It is optional so FSRS callers remain unchanged.
+    pub rwkv_due_at_ms: Option<i64> = .None,
 }
 
 /// Output of a committed review transaction (event row + updated FSRS-7 card projection + daily counter).
@@ -544,6 +546,31 @@ pub fn commit_review(mut db: bsqlite.Database, req: CommitReviewRequest) -> Comm
             global_new_before,
             global_rev_before,
         )?
+        // The FSRS projection is always updated first. When Curve is active, the
+        // caller supplies its validated solve result and only the visible due
+        // projection switches; the RWKV curve itself remains in the same Step 1
+        // transaction as the immutable review event.
+        if (req.scheduler_kind == "rwkv_curve" || req.scheduler_kind == "rwkv_hybrid")
+            && req.rwkv_due_at_ms is .Some(_)
+        {
+            let rwkv_due = match req.rwkv_due_at_ms { .Some(v) => v, .None => step.card.fsrs_due_at_ms }
+            step.card.rwkv_due_at_ms = .Some(rwkv_due)
+            step.card.due_at_ms = rwkv_due
+            step.card.due_day = recolo.domain.day_offset_since_epoch(
+                rwkv_due, meta.epoch_day_utc, req.tz_offset_s, meta.day_rollover_hour,
+            )
+        } else if req.scheduler_kind == "fsrs7" {
+            // FSRS fallback owns the visible projection and must not retain a
+            // stale RWKV due time or curve row after a numerical downgrade or FSRS review.
+            if req.rwkv_curve_blob is .None {
+                delete_card_rwkv_curve_in_tx(mut tx, card.uid)?
+            }
+            step.card.rwkv_due_at_ms = .None
+            step.card.due_at_ms = step.card.fsrs_due_at_ms
+            step.card.due_day = recolo.domain.day_offset_since_epoch(
+                step.card.fsrs_due_at_ms, meta.epoch_day_utc, req.tz_offset_s, meta.day_rollover_hour,
+            )
+        }
         persist_card_projection(mut tx, step.card)?
 
         let new_inc: i64 = if step.is_first_review { 1 } else { 0 }
@@ -712,11 +739,11 @@ priv fn rebuild_projections_in_tx_opts(
             fsrs_s = NULL,
             fsrs_s_fast = NULL,
             fsrs_d = NULL,
-            fsrs_due_at_ms = 0,
-            rwkv_due_at_ms = NULL"#,
+            fsrs_due_at_ms = 0"#,
     )?
     let _ = tx.exec("DELETE FROM daily_counters")?
     if clear_rwkv_curves {
+        let _ = tx.exec("UPDATE cards SET rwkv_due_at_ms = NULL")?
         let _ = tx.exec("DELETE FROM card_rwkv_curve")?
     }
 
@@ -933,22 +960,75 @@ priv fn retract_review_event_for_rwkv_tail_undo(
         let _ = insert_retraction_returning_seq(mut tx, ret)?
         let _ = rebuild_projections_in_tx_opts(mut tx, tz_offset_s, false)?
 
-        let remaining_reviews: i64 = match get_card(mut tx, card_uid.clone())? {
-            .Some(c) => c.review_count,
-            .None => 0,
+        let active_sched = decode_active_scheduler_json(meta.active_scheduler_json)
+        let restore_visible_rwkv = !(active_sched is recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { .. })
+
+        match get_card(mut tx, card_uid)? {
+            .Some(card) => {
+                let restored_due: Option<i64> = if prev_curve.existed && prev_curve.curve_blob.len() == 1024u64 && card.review_count > 0 {
+                    match decode_valid_rwkv_curve_blob(prev_curve.curve_blob.view_of()) {
+                        .Some(curve) => {
+                            let anchor: Option<i64> = match card.last_review_ms {
+                                .Some(t) => .Some(t),
+                                .None => .Some(prev_curve.updated_at_ms),
+                            }
+                            solve_rwkv_curve_due_at_ms(
+                                mut tx,
+                                card,
+                                curve.out_w,
+                                curve.out_ahead_logits,
+                                anchor,
+                            )?
+                        }
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                match restored_due {
+                    .Some(rwkv_due) => {
+                        upsert_card_rwkv_curve_raw(
+                            mut tx,
+                            card_uid,
+                            model_sha256,
+                            feature_schema_hash,
+                            prev_curve.state_revision,
+                            prev_curve.curve_blob,
+                            prev_curve.updated_at_ms,
+                        )?
+                        update_card_rwkv_due_in_db(mut tx, card, .Some(rwkv_due), restore_visible_rwkv, tz_offset_s)?
+                    }
+                    .None => {
+                        delete_card_rwkv_curve_in_tx(mut tx, card_uid)?
+                        update_card_rwkv_due_in_db(mut tx, card, .None, true, tz_offset_s)?
+                    }
+                }
+            }
+            .None => {
+                delete_card_rwkv_curve_in_tx(mut tx, card_uid)?
+            }
         }
-        if prev_curve.existed && prev_curve.curve_blob.len() == 1024u64 && remaining_reviews > 0 {
-            upsert_card_rwkv_curve_raw(
-                mut tx,
-                card_uid.clone(),
-                model_sha256.clone(),
-                feature_schema_hash.clone(),
-                prev_curve.state_revision,
-                prev_curve.curve_blob.clone(),
-                prev_curve.updated_at_ms,
-            )?
-        } else {
-            delete_card_rwkv_curve_in_tx(mut tx, card_uid.clone())?
+
+        // Preserve visible `due_at_ms = rwkv_due_at_ms` (and `due_day`) for all other
+        // active RWKV cards untouched by this tail undo, and clear any orphaned
+        // `rwkv_due_at_ms` on cards that have 0 remaining reviews.
+        let all_cards = list_cards(mut tx, true)?
+        for other in all_cards {
+            if other.uid == card_uid {
+                continue
+            }
+            if other.review_count <= 0 {
+                if other.rwkv_due_at_ms is .Some(_) {
+                    delete_card_rwkv_curve_in_tx(mut tx, other.uid)?
+                    update_card_rwkv_due_in_db(mut tx, other, .None, true, tz_offset_s)?
+                }
+            } else if restore_visible_rwkv {
+                if other.rwkv_due_at_ms is .Some(rd) {
+                    if other.due_at_ms != rd {
+                        update_card_rwkv_due_in_db(mut tx, other, .Some(rd), true, tz_offset_s)?
+                    }
+                }
+            }
         }
         ret
     })?

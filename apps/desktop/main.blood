@@ -3,6 +3,9 @@ namespace recolo.app
 priv fn headless_bootstrap_check() -> u8
     needs {
         std.sys.Stdio,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
         blas.Blas,
         recolo.ui.SurfaceHost,
         recolo.ui.AudioPlayer,
@@ -40,6 +43,49 @@ priv fn headless_bootstrap_check() -> u8
     }
     if !plat_ok {
         std.sys.Stdio.eprintln("recolo.app: platform C ABI bootstrap check failed")
+        return 1
+    }
+
+    // Walking-skeleton smoke: create the same records the four routes consume, then
+    // replay navigation, reveal, rating, undo, engine rebuild, and export intents.
+    let vault_ok = try {
+        let db = recolo.storage.open_vault_db("/tmp/recolo-wave4.sqlite3")?
+        defer recolo.storage.close_vault_db(move db)
+        let preset = recolo.storage.create_preset(mut db, recolo.storage.NewPreset {
+            uid: .Some("00000000-0000-7000-8000-000000000001"), name: "Default", updated_at_ms: 1700000000000,
+        })?
+        let deck = recolo.storage.create_deck(mut db, recolo.storage.NewDeck {
+            uid: .Some("00000000-0000-7000-8000-000000000002"), name: "Languages", preset_uid: preset.uid, updated_at_ms: 1700000000000,
+        })?
+        let note = recolo.storage.create_note(mut db, recolo.storage.NewNote {
+            uid: .Some("00000000-0000-7000-8000-000000000003"), deck_uid: deck.uid.clone(),
+            front_md: "What is <Recolo>?", back_md: "A local-first vault.", created_at_ms: 1700000000000,
+        })?
+        let _card = recolo.storage.create_card(mut db, recolo.storage.NewCard {
+            uid: .Some("00000000-0000-7000-8000-000000000004"), note_uid: note.uid.clone(), deck_uid: deck.uid.clone(), updated_at_ms: 1700000000000,
+        })?
+        let decks = recolo.storage.list_decks(mut db, false)?
+        let notes = recolo.storage.list_notes(mut db, false)?
+        let cards = recolo.storage.list_cards(mut db, false)?
+        let state = recolo.ui.AppState {}
+        let cmds = ui.Cmds.new<recolo.ui.Msg>()
+        recolo.ui.on(mut state, .Navigate { route: .ReviewSession }, mut cmds)
+        recolo.ui.on(mut state, .ToggleCard, mut cmds)
+        recolo.ui.on(mut state, .Rate { rating: .Good }, mut cmds)
+        recolo.ui.on(mut state, .Undo, mut cmds)
+        recolo.ui.on(mut state, .Navigate { route: .CardEditor }, mut cmds)
+        recolo.ui.on(mut state, .EditorChanged { value: "<script>blocked</script>" }, mut cmds)
+        recolo.ui.on(mut state, .Navigate { route: .SettingsAndStats }, mut cmds)
+        recolo.ui.on(mut state, .SwitchRwkvCurve, mut cmds)
+        recolo.ui.on(mut state, .RebuildStep { amount: 100 }, mut cmds)
+        recolo.ui.on(mut state, .ExportVault, mut cmds)
+        decks.len() > 0 && notes.len() > 0 && cards.len() > 0
+            && state.route is .SettingsAndStats && state.scheduler == .RwkvHybrid && state.export_requested
+    } catch {
+        e => { let _ = e; std.sys.Stdio.eprintln("recolo.app: vault smoke failed"); false },
+    }
+    if !vault_ok {
+        std.sys.Stdio.eprintln("recolo.app: vault/UI smoke failed")
         return 1
     }
     0

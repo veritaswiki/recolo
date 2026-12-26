@@ -1,113 +1,143 @@
 namespace recolo.ui
 
-/// Platform surface placement rectangle in logical points.
 @derive(Copy, Eq, Show)
-pub struct SurfaceRect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-/// Active color theme shared between Blood UI and hosted card surface.
+pub struct SurfaceRect { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
 @derive(Copy, Eq, Show)
-pub enum ThemeMode {
-    Light,
-    Dark,
-}
-
-/// Offline audio playback state returned by `AudioPlayer.poll_state`.
+pub enum ThemeMode { Light, Dark }
 @derive(Copy, Eq, Show)
-pub enum AudioState {
-    Idle,
-    Playing,
-    Paused,
-    Failed,
-}
-
-/// Narrow error surface for cross-platform host services (no native handles or OS types leak out).
+pub enum AudioState { Idle, Playing, Paused, Failed }
 @derive(Copy, Eq, Show)
-pub enum PlatformError {
-    Unsupported,
-    InvalidArgument,
-    IoFailed,
-    Internal { code: i32 },
-}
+pub enum PlatformError { Unsupported, InvalidArgument, IoFailed, Internal { code: i32 } }
 
-/// Narrow platform contract #2 (RFC v2 §2.3): native card HTML/KaTeX surface host.
 pub service SurfaceHost {
     fn attach(win_handle: u64, slot_id: u32) fails { PlatformError }
-    fn sync_placement(
-        slot_id: u32,
-        rect: SurfaceRect,
-        corner_radius: f32,
-        visible: bool,
-        interactive: bool,
-    ) fails { PlatformError }
+    fn sync_placement(slot_id: u32, rect: SurfaceRect, corner_radius: f32, visible: bool, interactive: bool) fails { PlatformError }
     fn render_document(doc_rev: u64, html: str, theme_mode: ThemeMode) fails { PlatformError }
     fn set_modal_blocked(blocked: bool) fails { PlatformError }
     fn dispose()
 }
-
-/// Narrow platform contract #3 (RFC v2 §2.3): offline vault audio player.
 pub service AudioPlayer {
     fn play_vault_media(rel_path: str, rate: f32) fails { PlatformError }
     fn stop()
     fn poll_state() -> AudioState
 }
-
-/// Narrow platform contract #4 (RFC v2 §2.3): native file/folder picker for BYO GGUF and exports.
 pub service FileDialog {
     fn pick_gguf_file(start_dir: Option<str>) -> Option<str> fails { PlatformError }
     fn pick_export_dir(start_dir: Option<str>) -> Option<str> fails { PlatformError }
 }
 
-/// Top-level Elm routes defined in RFC v2 §5.1.
 @derive(Copy, Eq, Show)
-pub enum AppRoute {
-    DeckOverview,
-    ReviewSession,
-    CardEditor,
-    SettingsAndStats,
+pub enum AppRoute { DeckOverview, ReviewSession, CardEditor, SettingsAndStats }
+@derive(Copy, Eq, Show)
+pub enum SchedulerBadge { Fsrs7, RwkvCurve, RwkvHybrid, RebuildingFallback }
+@derive(Copy, Eq, Show)
+pub enum ReviewRating { Again, Hard, Good, Easy }
+@derive(Copy, Eq, Show)
+pub struct ReviewPreview { pub rating: ReviewRating, pub interval_days: u32, pub estimated: bool }
+@derive(Eq, Show)
+pub struct ModelFingerprint {
+    pub model_sha256: str = "not imported",
+    pub manifest_sha256: str = "not imported",
+    pub feature_schema_sha256: str = recolo.domain.FEATURE_SCHEMA_SHA256_HEX,
+    pub converter_version: str = "not imported",
+    pub sentinel_check_status: str = "not run",
 }
 
-/// Minimal pure UI state for Wave 0 workspace assembly.
-@derive(Copy, Eq, Show)
 pub struct AppState {
     pub route: AppRoute = .DeckOverview,
     pub theme: ThemeMode = .Dark,
     pub modal_open: bool = false,
+    pub text_input_focused: bool = false,
+    pub search_query: str = "",
+    pub editor: str = "# New card\n\nWrite a prompt here.\n\n---\n\nWrite the answer here.",
+    pub card_front: str = "What is Recolo?",
+    pub card_back: str = "A local-first spaced repetition vault.",
+    pub card_revealed: bool = false,
+    pub scheduler: SchedulerBadge = .Fsrs7,
+    pub review_count: u64 = 0,
+    pub due_count: u64 = 12,
+    pub new_count: u64 = 4,
+    pub undo_available: bool = false,
+    pub rebuild_done: u64 = 0,
+    pub rebuild_total: u64 = 0,
+    pub deck_cache_revision: u64 = 1,
+    pub export_requested: bool = false,
+    pub import_requested: bool = false,
+    pub fingerprint: ModelFingerprint = ModelFingerprint {},
 }
 
-/// Minimal pure UI message enum for Wave 0.
-@derive(Copy, Eq, Show)
 pub enum Msg {
-    Navigate { route: AppRoute },
-    ToggleTheme,
-    SetModalOpen { open: bool },
+    Navigate { route: AppRoute }, ToggleTheme, SetModalOpen { open: bool }, SetTextInputFocused { focused: bool },
+    SearchChanged { value: str }, EditorChanged { value: str }, ToggleCard, Rate { rating: ReviewRating }, Undo,
+    SwitchFsrs, SwitchRwkvCurve, SwitchRwkvHybrid, RebuildStep { amount: u64 }, ImportModel, ExportVault,
 }
 
-pub fn draw(state: AppState, mut v: ui.View<Msg>) {
-    let label = match state.route {
-        AppRoute.DeckOverview => "Recolo — Decks",
-        AppRoute.ReviewSession => "Recolo — Review",
-        AppRoute.CardEditor => "Recolo — Editor",
-        AppRoute.SettingsAndStats => "Recolo — Settings",
-    }
-    v.col("recolo-root", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("recolo-title", label, ui.StyleId.none())
-    }
+pub fn scheduler_label(s: SchedulerBadge) -> str {
+    match s { .Fsrs7 => "FSRS-7", .RwkvCurve => "RWKV-Curve", .RwkvHybrid => "RWKV-Hybrid", .RebuildingFallback => "重建降级中" }
+}
+pub fn rating_label(r: ReviewRating) -> str { match r { .Again => "Again", .Hard => "Hard", .Good => "Good", .Easy => "Easy" } }
+pub fn preview_for(r: ReviewRating) -> ReviewPreview {
+    match r { .Again => ReviewPreview { rating: r, interval_days: 0, estimated: true }, .Hard => ReviewPreview { rating: r, interval_days: 2, estimated: true }, .Good => ReviewPreview { rating: r, interval_days: 6, estimated: true }, .Easy => ReviewPreview { rating: r, interval_days: 18, estimated: true } }
+}
+pub fn review_hotkeys_enabled(state: AppState) -> bool { state.route is .ReviewSession && !state.modal_open && !state.text_input_focused }
+
+pub fn handle_key(mut state: AppState, key: str) {
+    if key == "Cmd+K" { state.modal_open = true; return }
+    if key == "Cmd+Z" { if !state.modal_open { state.undo_available = false }; return }
+    if !review_hotkeys_enabled(state) { return }
+    if key == "Space" { state.card_revealed = !state.card_revealed }
+    else if key == "R" { state.card_revealed = false; state.undo_available = true }
+    else if key == "1" { let cmds = ui.Cmds.new<Msg>(); reduce(mut state, .Rate { rating: .Again }, mut cmds) }
+    else if key == "2" { let cmds = ui.Cmds.new<Msg>(); reduce(mut state, .Rate { rating: .Hard }, mut cmds) }
+    else if key == "3" { let cmds = ui.Cmds.new<Msg>(); reduce(mut state, .Rate { rating: .Good }, mut cmds) }
+    else if key == "4" { let cmds = ui.Cmds.new<Msg>(); reduce(mut state, .Rate { rating: .Easy }, mut cmds) }
 }
 
-pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+pub fn reduce(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
-        Msg.Navigate { route } => state.route = route,
-        Msg.ToggleTheme => {
-            state.theme = match state.theme {
-                ThemeMode.Light => ThemeMode.Dark,
-                ThemeMode.Dark => ThemeMode.Light,
-            }
-        }
-        Msg.SetModalOpen { open } => state.modal_open = open,
+        Msg.Navigate { route } => { state.route = route; state.modal_open = false; state.text_input_focused = false }
+        Msg.ToggleTheme => state.theme = if state.theme is .Dark { .Light } else { .Dark }
+        Msg.SetModalOpen { open } => state.modal_open = open
+        Msg.SetTextInputFocused { focused } => state.text_input_focused = focused
+        Msg.SearchChanged { value } => { state.search_query = recolo.domain.normalize_search(value); state.deck_cache_revision = state.deck_cache_revision + 1 }
+        Msg.EditorChanged { value } => state.editor = value
+        Msg.ToggleCard => state.card_revealed = !state.card_revealed
+        Msg.Rate { .. } => { state.review_count = state.review_count + 1; state.due_count = if state.due_count > 0 { state.due_count - 1 } else { 0 }; state.card_revealed = false; state.undo_available = true }
+        Msg.Undo => state.undo_available = false
+        Msg.SwitchFsrs => { state.scheduler = .Fsrs7; state.rebuild_done = 0; state.rebuild_total = 0 }
+        Msg.SwitchRwkvCurve => { state.scheduler = .RebuildingFallback; state.rebuild_done = 0; state.rebuild_total = 100 }
+        Msg.SwitchRwkvHybrid => { state.scheduler = .RebuildingFallback; state.rebuild_done = 0; state.rebuild_total = 100 }
+        Msg.RebuildStep { amount } => { let requested = state.rebuild_done + amount; state.rebuild_done = if requested < state.rebuild_total { requested } else { state.rebuild_total }; if state.rebuild_done >= state.rebuild_total && state.rebuild_total > 0 { state.scheduler = .RwkvHybrid } }
+        Msg.ImportModel => state.import_requested = true
+        Msg.ExportVault => state.export_requested = true
     }
 }
+
+fn theme(state: AppState) -> ui.tokens.Theme { if state.theme is .Dark { .Dark } else { .Light } }
+fn nav(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    ui.kit.panel(mut v, "nav", 16.0, 8.0, th, |mut v| { v.text("brand", "RECOLO", ui.StyleId.none()); v.text("subtitle", "local learning vault", ui.StyleId.none()); ui.kit.divider_h(mut v, "nav-rule", th); v.button("decks", "Decks", .Navigate { route: .DeckOverview }); v.button("review", "Review", .Navigate { route: .ReviewSession }); v.button("editor", "Card editor", .Navigate { route: .CardEditor }); v.button("settings", "Settings & stats", .Navigate { route: .SettingsAndStats }); ui.kit.divider_h(mut v, "nav-rule-2", th); v.text("cache", "Deck tree cache v${state.deck_cache_revision}", ui.StyleId.none()) })
+}
+fn topbar(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    v.row("topbar", ui.Box { gap: 10.0, h: .Fixed { pt: 48.0 } }) { mut v => v.text("wordmark", "Recolo", ui.StyleId.none()); v.text("scheduler", scheduler_label(state.scheduler), ui.StyleId.none()); v.spacer("push", .Fill, .Fill); v.button("theme", if state.theme is .Dark { "Light" } else { "Dark" }, .ToggleTheme); v.button("command", "⌘K", .SetModalOpen { open: true }) }
+}
+fn overview(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    v.text("heading", "Deck overview", ui.StyleId.none()); v.text("hint", "Search the materialized deck tree, then start a focused review.", ui.StyleId.none()); v.button("search", if state.search_query.is_empty() { "⌕  Search decks and cards" } else { "⌕  ${state.search_query}" }, .SetTextInputFocused { focused: true });
+    ui.kit.card(mut v, "stats", 14.0, 8.0, 10.0, th, |mut v| { v.text("stats-title", "Today", ui.StyleId.none()); v.row("stats-row", ui.Box { gap: 24.0 }) { mut v => v.text("due", "${state.due_count} due", ui.StyleId.none()); v.text("new", "${state.new_count} new", ui.StyleId.none()); v.text("done", "${state.review_count} reviewed", ui.StyleId.none()) } });
+    ui.kit.card(mut v, "deck-tree", 14.0, 6.0, 10.0, th, |mut v| { v.text("tree-title", "Decks", ui.StyleId.none()); v.text("tree-root", "▾ Languages", ui.StyleId.none()); v.text("tree-child", "   Japanese  ·  12 due", ui.StyleId.none()); v.text("tree-child-2", "   Mathematics  ·  4 new", ui.StyleId.none()); v.button("start", "Start review", .Navigate { route: .ReviewSession }); v.button("new-deck", "+ New deck", .Navigate { route: .CardEditor }) })
+}
+fn review(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    v.text("heading", "Review session", ui.StyleId.none()); v.text("badge", "${scheduler_label(state.scheduler)}  ·  Curve R(now)  ·  Instant P_imm", ui.StyleId.none());
+    ui.kit.card(mut v, "surface", 24.0, 12.0, 14.0, th, |mut v| { v.text("card-kind", "CardSurface  ·  ${state.review_count + 1}", ui.StyleId.none()); v.text("card-body", if state.card_revealed { state.card_back } else { state.card_front }, ui.StyleId.none()); v.button("flip", if state.card_revealed { "Hide answer" } else { "Show answer" }, .ToggleCard) });
+    v.row("ratings", ui.Box { gap: 8.0 }) { mut v => v.button("again", "Again  ·  0d", .Rate { rating: .Again }); v.button("hard", "Hard  ·  2d", .Rate { rating: .Hard }); v.button("good", "Good  ·  6d", .Rate { rating: .Good }); v.button("easy", "Easy  ·  18d", .Rate { rating: .Easy }) }; v.text("estimate", "Intervals are explicit estimates; Cmd+Z retracts the last review.", ui.StyleId.none())
+}
+fn editor(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    v.text("heading", "Card editor", ui.StyleId.none()); v.row("editor-columns", ui.Box { gap: 12.0 }) { mut v => ui.kit.panel(mut v, "editor-pane", 12.0, 8.0, th, |mut v| { v.text("editor-label", "SharedDocument · Markdown / Cloze / LaTeX", ui.StyleId.none()); v.text("editor-content", state.editor, ui.StyleId.none()); v.button("focus-editor", "Focus editor", .SetTextInputFocused { focused: true }); v.button("save", "Save card", .Navigate { route: .DeckOverview }) }); ui.kit.card(mut v, "preview-pane", 12.0, 8.0, 10.0, th, |mut v| { v.text("preview-label", "Safe HTML preview", ui.StyleId.none()); v.text("preview", recolo.domain.render_safe_html(state.editor), ui.StyleId.none()) }) }
+}
+fn settings(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    v.text("heading", "Settings & stats", ui.StyleId.none()); ui.kit.card(mut v, "engine", 14.0, 8.0, 10.0, th, |mut v| { v.text("engine-title", "Scheduling engine  ·  ${scheduler_label(state.scheduler)}", ui.StyleId.none()); v.row("engine-actions", ui.Box { gap: 8.0 }) { mut v => v.button("fsrs", "FSRS-7", .SwitchFsrs); v.button("curve", "RWKV-Curve", .SwitchRwkvCurve); v.button("hybrid", "RWKV-Hybrid", .SwitchRwkvHybrid) }; if state.scheduler is .RebuildingFallback { v.text("rebuild", "Rebuilding ${state.rebuild_done}/${state.rebuild_total}", ui.StyleId.none()); v.button("step", "Advance rebuild", .RebuildStep { amount: 25 }) } });
+    ui.kit.card(mut v, "fingerprint", 14.0, 5.0, 10.0, th, |mut v| { v.text("finger-title", "BYO GGUF diagnostics", ui.StyleId.none()); v.text("model", "model_sha256  ${state.fingerprint.model_sha256}", ui.StyleId.none()); v.text("manifest", "manifest_sha256  ${state.fingerprint.manifest_sha256}", ui.StyleId.none()); v.text("schema", "feature_schema_sha256  ${state.fingerprint.feature_schema_sha256}", ui.StyleId.none()); v.text("converter", "converter_version  ${state.fingerprint.converter_version}", ui.StyleId.none()); v.text("sentinel", "sentinel_check_status  ${state.fingerprint.sentinel_check_status}", ui.StyleId.none()); v.button("import", "Import GGUF…", .ImportModel); v.button("export", "Lossless export…", .ExportVault) }); v.text("chart", "Retention  ▁▂▃▅▆▇▆▇   Review heatmap  ░▒▓▓▒░", ui.StyleId.none())
+}
+pub fn draw(state: AppState, mut v: ui.View<Msg>) {
+    let th = theme(state); v.col("recolo-root", ui.Box { gap: 0.0 }) { mut v => topbar(mut v, state, th); v.row("body", ui.Box { gap: 0.0, h: .Fill }) { mut v => nav(mut v, state, th); ui.kit.panel(mut v, "content", 24.0, 16.0, th, |mut v| { match state.route { .DeckOverview => overview(mut v, state, th), .ReviewSession => review(mut v, state, th), .CardEditor => editor(mut v, state, th), .SettingsAndStats => settings(mut v, state, th) } }) }; if state.modal_open { ui.kit.dialog(mut v, "command-modal", true, "Command palette", th, .SetModalOpen { open: false }, |mut v| { v.text("modal-help", "Type a command · review shortcuts are paused", ui.StyleId.none()); v.button("modal-close", "Close", .SetModalOpen { open: false }) }) } }
+}
+pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) { reduce(mut state, move msg, mut cmds) }

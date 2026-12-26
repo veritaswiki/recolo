@@ -1,0 +1,161 @@
+namespace recolo.sched
+
+@derive(Copy, Eq, Show)
+pub enum DueProjection {
+    Fsrs,
+    Rwkv,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SchedulerEvent {
+    CommittedFsrs,
+    CommittedRwkv,
+    RebuildStep,
+    RebuildFinished,
+    NumericalFailure,
+}
+
+pub struct SchedulerCoordinator {
+    pub active: ActiveScheduler,
+    pub fsrs_revision: u64,
+    pub rwkv_revision: u64,
+    pub state_revision: u64,
+    pub rebuilding: bool,
+    pub last_rwkv_identity: Option<ModelIdentity>,
+    pub rwkv_applied_events: u64,
+    pub total_events: u64,
+}
+
+/// Named model-switch options avoid transposed boolean flags at call sites.
+@derive(Copy, Eq, Show)
+pub struct RwkvSwitchOptions {
+    pub want_instant: bool,
+    pub same_identity: bool,
+}
+
+priv fn clone_model_identity(id: ModelIdentity) -> ModelIdentity {
+    ModelIdentity {
+        model_sha256: id.model_sha256,
+        feature_schema_sha256: id.feature_schema_sha256,
+        state_format_version: id.state_format_version,
+    }
+}
+
+pub fn SchedulerCoordinator.new() -> SchedulerCoordinator {
+    SchedulerCoordinator {
+        active: .Fsrs7,
+        fsrs_revision: 0,
+        rwkv_revision: 0,
+        state_revision: 0,
+        rebuilding: false,
+        last_rwkv_identity: .None,
+        rwkv_applied_events: 0,
+        total_events: 0,
+    }
+}
+
+pub fn SchedulerCoordinator.projection(c: SchedulerCoordinator) -> DueProjection {
+    match c.active {
+        ActiveScheduler.Fsrs7 | ActiveScheduler.RwkvRebuildingFallbackFsrs7 { .. } => .Fsrs,
+        ActiveScheduler.RwkvCurve { .. } | ActiveScheduler.RwkvHybrid { .. } => .Rwkv,
+    }
+}
+
+/// Switches to FSRS immediately without deleting the old RWKV state directory.
+pub fn SchedulerCoordinator.switch_to_fsrs(mut c: SchedulerCoordinator) -> SchedulerCoordinator {
+    c.active = .Fsrs7
+    c.rebuilding = false
+    c
+}
+
+/// Same-identity activation can catch up a missing tail; a new identity starts in
+/// FSRS fallback and never writes an old model's hidden state.
+pub fn SchedulerCoordinator.switch_to_rwkv(
+    mut c: SchedulerCoordinator,
+    id: ModelIdentity,
+    options: RwkvSwitchOptions,
+    total_events: u64,
+) -> SchedulerCoordinator {
+    let identity_matches = match c.last_rwkv_identity {
+        .Some(previous) => previous == id,
+        .None => false,
+    }
+    if options.same_identity && identity_matches && c.rwkv_applied_events >= total_events {
+        c.active = if options.want_instant { .RwkvHybrid { id: clone_model_identity(id), pool_size: 48 } } else { .RwkvCurve { id: clone_model_identity(id) } }
+        c.rebuilding = false
+    } else {
+        let done = if options.same_identity && identity_matches { c.rwkv_applied_events } else { 0u64 }
+        c.active = .RwkvRebuildingFallbackFsrs7 { target: clone_model_identity(id), want_instant: options.want_instant, done, total: total_events }
+        c.rebuilding = true
+    }
+    c
+}
+
+/// Advances a model rebuild. No RWKV revision is advanced until the final atomic step.
+pub fn SchedulerCoordinator.rebuild_step(mut c: SchedulerCoordinator, amount: u64) -> SchedulerCoordinator {
+    match c.active {
+        ActiveScheduler.RwkvRebuildingFallbackFsrs7 { target, want_instant, done, total } => {
+            let requested = done + amount
+            let next = if requested < total { requested } else { total }
+            if next >= total {
+                let activated_id = clone_model_identity(target)
+                c.active = if want_instant { .RwkvHybrid { id: target, pool_size: 48 } } else { .RwkvCurve { id: target } }
+                c.rebuilding = false
+                c.rwkv_revision = c.state_revision
+                c.rwkv_applied_events = total
+                c.last_rwkv_identity = .Some(activated_id)
+            } else {
+                c.active = .RwkvRebuildingFallbackFsrs7 { target, want_instant, done: next, total }
+            }
+        }
+        _ => (),
+    }
+    c
+}
+
+/// Records one real review. FSRS always advances; RWKV advances only when active and ready.
+pub fn SchedulerCoordinator.record(move c: SchedulerCoordinator, event: SchedulerEvent) -> SchedulerCoordinator {
+    let out = c
+    match event {
+        SchedulerEvent.CommittedFsrs => {
+            out.state_revision = out.state_revision + 1
+            out.total_events = out.total_events + 1
+            out.fsrs_revision = out.state_revision
+            match out.active {
+                ActiveScheduler.RwkvRebuildingFallbackFsrs7 { target, want_instant, done, total } => {
+                    // A real FSRS review appended during rebuild increases the
+                    // replay target. It is never written to the new RWKV state.
+                    out.active = .RwkvRebuildingFallbackFsrs7 {
+                        target, want_instant, done, total: total + 1,
+                    }
+                }
+                _ => (),
+            }
+        }
+        SchedulerEvent.CommittedRwkv => {
+            out.state_revision = out.state_revision + 1
+            out.total_events = out.total_events + 1
+            out.fsrs_revision = out.state_revision
+            if out.active is ActiveScheduler.RwkvCurve { .. } || out.active is ActiveScheduler.RwkvHybrid { .. } {
+                out.rwkv_revision = out.state_revision
+                out.rwkv_applied_events = out.rwkv_applied_events + 1
+            } else {
+                match out.active {
+                    ActiveScheduler.RwkvRebuildingFallbackFsrs7 { target, want_instant, done, total } => {
+                        out.active = .RwkvRebuildingFallbackFsrs7 {
+                            target, want_instant, done, total: total + 1,
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        SchedulerEvent.RebuildStep => (),
+        SchedulerEvent.RebuildFinished => out = SchedulerCoordinator.rebuild_step(mut out, 0),
+        SchedulerEvent.NumericalFailure => {
+            out.active = .Fsrs7
+            out.rebuilding = false
+        }
+    }
+    out
+}
