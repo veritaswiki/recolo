@@ -1,0 +1,289 @@
+namespace recolo.domain
+
+priv fn max_abs_diff_92(a: [f32; 92], b: [f32; 92]) -> f32 {
+    let mx: f32 = 0.0f32
+    for i in 0u64..92 {
+        let d = std.f32.abs(a[i] - b[i])
+        if d > mx {
+            mx = d
+        }
+    }
+    mx
+}
+
+test "rwkv feature schema hash and dual entity orders are locked and distinct" {
+    assert compute_feature_schema_sha256() == FEATURE_SCHEMA_SHA256
+    assert feature_schema_sha256_hex() == FEATURE_SCHEMA_SHA256_HEX
+    assert hex_to_sha256(FEATURE_SCHEMA_SHA256_HEX) == .Some(FEATURE_SCHEMA_SHA256)
+    assert hex_to_sha256("not-hex") == .None
+
+    // Hard isolation: feature ID order (card, note, deck, preset) != exec module order (card, deck, note, preset, user).
+    assert RWKV_FEATURE_ID_ORDER[0] == "card"
+    assert RWKV_FEATURE_ID_ORDER[1] == "note"
+    assert RWKV_FEATURE_ID_ORDER[2] == "deck"
+    assert RWKV_FEATURE_ID_ORDER[3] == "preset"
+
+    assert RWKV_EXEC_MODULE_ORDER[0] == "card"
+    assert RWKV_EXEC_MODULE_ORDER[1] == "deck"
+    assert RWKV_EXEC_MODULE_ORDER[2] == "note"
+    assert RWKV_EXEC_MODULE_ORDER[3] == "preset"
+    assert RWKV_EXEC_MODULE_ORDER[4] == "user"
+
+    assert RWKV_FEATURE_ID_ORDER[1] != RWKV_EXEC_MODULE_ORDER[1]
+    assert RWKV_FEATURE_ID_ORDER[2] != RWKV_EXEC_MODULE_ORDER[2]
+}
+
+test "rwkv 92-dim features match independent reference within 1e-6 across first, subsequent, and query modes" {
+    // Independent reference vectors generated from verbatim upstream formulas (data_processing.py / prepare_batch.py).
+    let ref_first: [f32; 92] = [
+        -0.93209875f32, -0.95111114f32, -1.9117082f32, -0.000072722054f32, 1.0f32,
+        -1.8724138f32, -0.000072722054f32, 1.0f32, 1.964735f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, -0.91814405f32, -1.3673311f32,
+        -0.82532316f32, -2.6856828f32, -2.0f32, 0.0f32,
+        1.5f32, -0.5f32, -1.5f32, -0.5f32, -0.5f32, 0.5f32, -0.5f32, -1.5f32, -0.5f32, 0.5f32, -0.5f32, 1.5f32,
+        0.5f32, 0.5f32, -1.5f32, 1.5f32, 1.5f32, 1.5f32, -0.5f32, -1.5f32, 0.5f32, -0.5f32, 0.5f32, -0.5f32,
+        0.5f32, 0.5f32, 1.5f32, -0.5f32, -0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        -1.5f32, -0.5f32, 0.5f32, -1.5f32, 0.5f32, -0.5f32, -1.5f32, -0.5f32,
+        0.8660254f32, -0.5f32, 0.8660254f32, -0.5f32,
+        0.43388373f32, -0.90096885f32, 0.43388373f32, -0.90096885f32,
+        0.8660254f32, -0.5f32, 0.8660254f32, -0.5f32,
+        0.58778524f32, 0.809017f32, 0.58778524f32, 0.809017f32,
+        0.17129314f32, 0.98522013f32, 0.17129314f32, 0.98522013f32,
+        0.017213356f32, 0.9998518f32, 0.017213356f32, 0.9998518f32,
+        0.0017214197f32, 0.9999985f32, 0.0017214197f32, 0.9999985f32,
+    ]
+    let f_first = build_rwkv_feature_vector(RwkvFeatureInput {
+        card_uid: "card-a",
+        note_uid: .Some("note-a"),
+        deck_uid: .Some("deck-a"),
+        preset_uid: .Some("preset-a"),
+        is_first_review: true,
+        elapsed_days: 0.0,
+        elapsed_days_cumulative: 0.0,
+        elapsed_seconds: 0.0,
+        elapsed_seconds_cumulative: 0.0,
+        duration_ms: 75_000, // exceeds 60_000 ms -> clamped to 60_000
+        rating: .Some(.Good),
+        state_before: .New,
+        is_query: false,
+        day_offset: 10,
+        day_offset_diff: 0,
+        first_review_day: .None,
+        diff_new_cards: 0,
+        diff_reviews: 0,
+        cum_new_cards_today: 1,
+        cum_reviews_today: 0,
+    })?
+    assert max_abs_diff_92(f_first, ref_first) <= 1e-6f32
+
+    // Verify 60,000 ms clamp: 60,000 ms and 75,000 ms produce bit-identical scaled_duration.
+    let f_first_60k = build_rwkv_feature_vector(RwkvFeatureInput {
+        card_uid: "card-a",
+        note_uid: .Some("note-a"),
+        deck_uid: .Some("deck-a"),
+        preset_uid: .Some("preset-a"),
+        is_first_review: true,
+        elapsed_days: 0.0,
+        elapsed_days_cumulative: 0.0,
+        elapsed_seconds: 0.0,
+        elapsed_seconds_cumulative: 0.0,
+        duration_ms: 60_000,
+        rating: .Some(.Good),
+        state_before: .New,
+        is_query: false,
+        day_offset: 10,
+        day_offset_diff: 0,
+        first_review_day: .None,
+        diff_new_cards: 0,
+        diff_reviews: 0,
+        cum_new_cards_today: 1,
+        cum_reviews_today: 0,
+    })?
+    assert f_first[8].to_bits() == f_first_60k[8].to_bits()
+
+    let ref_sub: [f32; 92] = [
+        -0.15878652f32, -0.11919835f32, 0.44598994f32, -0.008944693f32, -0.99996f32,
+        0.38133654f32, -0.008944693f32, -0.99996f32, -0.51848793f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.5559912f32, -0.6666667f32, -0.49681246f32, -0.50494033f32,
+        -0.53775924f32, -1.4476537f32, 0.0f32, 0.0f32,
+        1.5f32, -0.5f32, -1.5f32, -0.5f32, -0.5f32, 0.5f32, -0.5f32, -1.5f32, -0.5f32, 0.5f32, -0.5f32, 1.5f32,
+        0.5f32, 0.5f32, -1.5f32, 1.5f32, 1.5f32, 1.5f32, -0.5f32, -1.5f32, 0.5f32, -0.5f32, 0.5f32, -0.5f32,
+        0.5f32, 0.5f32, 1.5f32, -0.5f32, -0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        -1.5f32, -0.5f32, 0.5f32, -1.5f32, 0.5f32, -0.5f32, -1.5f32, -0.5f32,
+        0.0f32, 1.0f32, 0.8660254f32, -0.5f32,
+        0.7818315f32, 0.6234898f32, 0.43388373f32, -0.90096885f32,
+        0.0f32, -1.0f32, 0.8660254f32, -0.5f32,
+        0.809017f32, 0.58778524f32, 0.58778524f32, 0.809017f32,
+        0.2553533f32, 0.96684784f32, 0.17129314f32, 0.98522013f32,
+        0.025818441f32, 0.99966663f32, 0.017213356f32, 0.9998518f32,
+        0.0025821282f32, 0.99999666f32, 0.0017214197f32, 0.9999985f32,
+    ]
+    let f_sub = build_rwkv_feature_vector(RwkvFeatureInput {
+        card_uid: "card-a",
+        note_uid: .Some("note-a"),
+        deck_uid: .Some("deck-a"),
+        preset_uid: .Some("preset-a"),
+        is_first_review: false,
+        elapsed_days: 2.5,
+        elapsed_days_cumulative: 5.5,
+        elapsed_seconds: 216_123.0,
+        elapsed_seconds_cumulative: 475_323.0,
+        duration_ms: 4200,
+        rating: .Some(.Hard),
+        state_before: .Review,
+        is_query: false,
+        day_offset: 15,
+        day_offset_diff: 3,
+        first_review_day: .Some(10),
+        diff_new_cards: 4,
+        diff_reviews: 25,
+        cum_new_cards_today: 3,
+        cum_reviews_today: 12,
+    })?
+    assert max_abs_diff_92(f_sub, ref_sub) <= 1e-6f32
+
+    // Anti-double-subtraction rule: `first_review_day` sin/cos slots (base+2, base+3) stay
+    // bit-identical across subsequent days when `first_review_day` is fixed at 10.
+    for p_idx in 0u64..7 {
+        let base = 64 + p_idx * 4
+        assert f_sub[base + 2].to_bits() == f_first[base + 2].to_bits()
+        assert f_sub[base + 3].to_bits() == f_first[base + 3].to_bits()
+    }
+
+    // InstantQuery with NaN note/deck/preset IDs zeros duration(8), rating(9..12), state(22), sets is_query(23)=1.0.
+    let ref_query: [f32; 92] = [
+        -0.15878652f32, -0.11919835f32, 0.44598994f32, -0.008944693f32, -0.99996f32,
+        0.38133654f32, -0.008944693f32, -0.99996f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32,
+        1.0f32, 0.5559912f32, -0.6666667f32, -0.49681246f32, -0.50494033f32,
+        -0.53775924f32, -1.4476537f32, 0.0f32, 1.0f32,
+        1.5f32, -0.5f32, -1.5f32, -0.5f32, -0.5f32, 0.5f32, -0.5f32, -1.5f32, -0.5f32, 0.5f32, -0.5f32, 1.5f32,
+        0.5f32, -0.5f32, -1.5f32, -0.5f32, 1.5f32, -0.5f32, -1.5f32, 1.5f32, 0.5f32, 0.5f32, 1.5f32, -0.5f32,
+        -0.5f32, 0.5f32, -0.5f32, 0.5f32, 1.5f32, 0.5f32, -1.5f32, 0.5f32,
+        -1.5f32, -0.5f32, 0.5f32, 1.5f32, 0.5f32, 1.5f32, 1.5f32, 1.5f32,
+        0.0f32, 1.0f32, 0.8660254f32, -0.5f32,
+        0.7818315f32, 0.6234898f32, 0.43388373f32, -0.90096885f32,
+        0.0f32, -1.0f32, 0.8660254f32, -0.5f32,
+        0.809017f32, 0.58778524f32, 0.58778524f32, 0.809017f32,
+        0.2553533f32, 0.96684784f32, 0.17129314f32, 0.98522013f32,
+        0.025818441f32, 0.99966663f32, 0.017213356f32, 0.9998518f32,
+        0.0025821282f32, 0.99999666f32, 0.0017214197f32, 0.9999985f32,
+    ]
+    let f_query = build_rwkv_feature_vector(RwkvFeatureInput {
+        card_uid: "card-a",
+        note_uid: .None,
+        deck_uid: .None,
+        preset_uid: .None,
+        is_first_review: false,
+        elapsed_days: 2.5,
+        elapsed_days_cumulative: 5.5,
+        elapsed_seconds: 216_123.0,
+        elapsed_seconds_cumulative: 475_323.0,
+        duration_ms: 99_999,
+        rating: .Some(.Easy),
+        state_before: .Relearning,
+        is_query: true,
+        day_offset: 15,
+        day_offset_diff: 3,
+        first_review_day: .Some(10),
+        diff_new_cards: 4,
+        diff_reviews: 25,
+        cum_new_cards_today: 3,
+        cum_reviews_today: 12,
+    })?
+    assert max_abs_diff_92(f_query, ref_query) <= 1e-6f32
+}
+
+test "rwkv feature builder rejects invalid inputs" {
+    let empty_card_err = try {
+        let _ = build_rwkv_feature_vector(RwkvFeatureInput {
+            card_uid: "",
+            note_uid: .None,
+            deck_uid: .None,
+            preset_uid: .None,
+            is_first_review: true,
+            elapsed_days: 0.0,
+            elapsed_days_cumulative: 0.0,
+            elapsed_seconds: 0.0,
+            elapsed_seconds_cumulative: 0.0,
+            duration_ms: 1000,
+            rating: .Some(.Good),
+            state_before: .New,
+            is_query: false,
+            day_offset: 0,
+            day_offset_diff: 0,
+            first_review_day: .None,
+            diff_new_cards: 0,
+            diff_reviews: 0,
+            cum_new_cards_today: 1,
+            cum_reviews_today: 0,
+        })?
+        false
+    } catch {
+        FeatureError.EmptyCardUid => true,
+        e => fail e,
+    }
+    assert empty_card_err
+
+    let neg_elapsed_err = try {
+        let _ = build_rwkv_feature_vector(RwkvFeatureInput {
+            card_uid: "card-a",
+            note_uid: .None,
+            deck_uid: .None,
+            preset_uid: .None,
+            is_first_review: false,
+            elapsed_days: -1.0,
+            elapsed_days_cumulative: 0.0,
+            elapsed_seconds: 0.0,
+            elapsed_seconds_cumulative: 0.0,
+            duration_ms: 1000,
+            rating: .Some(.Good),
+            state_before: .Review,
+            is_query: false,
+            day_offset: 5,
+            day_offset_diff: 1,
+            first_review_day: .Some(1),
+            diff_new_cards: 0,
+            diff_reviews: 0,
+            cum_new_cards_today: 0,
+            cum_reviews_today: 0,
+        })?
+        false
+    } catch {
+        FeatureError.NegativeElapsed => true,
+        e => fail e,
+    }
+    assert neg_elapsed_err
+
+    let missing_rating_err = try {
+        let _ = build_rwkv_feature_vector(RwkvFeatureInput {
+            card_uid: "card-a",
+            note_uid: .None,
+            deck_uid: .None,
+            preset_uid: .None,
+            is_first_review: true,
+            elapsed_days: 0.0,
+            elapsed_days_cumulative: 0.0,
+            elapsed_seconds: 0.0,
+            elapsed_seconds_cumulative: 0.0,
+            duration_ms: 1000,
+            rating: .None,
+            state_before: .New,
+            is_query: false,
+            day_offset: 5,
+            day_offset_diff: 0,
+            first_review_day: .None,
+            diff_new_cards: 0,
+            diff_reviews: 0,
+            cum_new_cards_today: 1,
+            cum_reviews_today: 0,
+        })?
+        false
+    } catch {
+        FeatureError.MissingRatingForReview => true,
+        e => fail e,
+    }
+    assert missing_rating_err
+}

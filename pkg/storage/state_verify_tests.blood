@@ -1,0 +1,914 @@
+namespace recolo.storage
+
+// Layer A: Exhaustive Finite-Model Formal Verification Gate (`pkg/verify`)
+// for Recolo's `review_events + event_retractions + StateStore + manifest + tail_undo_ring + checkpoints`
+// crash-consistency, prefix-monotonicity, and rollback-equivalence protocol (RFC v2 §3.4 & §6.1).
+//
+// Hard Anti-"Fake-Green" Rules enforced in this suite:
+// 1. Every positive property MUST call `verify.Proof.assert_proved(...)` — any `Bounded`,
+//    `Sampled`, `Unknown`, `BudgetExceeded`, or `IncompleteSpace` verdict FAILS the test.
+// 2. Every safety invariant is paired with a fail-first mutation gate (`verify.breaks` +
+//    `verify.assert_all_break`) that deliberately breaks the protocol and proves the verifier
+//    catches the exact counterexample.
+
+/// Finite protocol phase for the strict 4-step commit + crash/recovery state machine.
+@derive(Eq, Hash, Show, Copy)
+priv enum ProtoPhase {
+    Idle,
+    Step1SqlCommitted,
+    Step2UndoWritten,
+    Step3ShardsWritten,
+    Crashed,
+}
+
+/// Deterministic order-sensitive event sequence of length `0..=3` over two event classes `{1, 2}`.
+/// Canonicalized so unused slots (`i >= len`) are always `0`.
+@derive(Eq, Hash, Show, Copy)
+priv struct EventSeq {
+    pub len: u8,
+    pub e0: u8,
+    pub e1: u8,
+    pub e2: u8,
+}
+
+priv fn EventSeq.empty() -> EventSeq {
+    EventSeq { len: 0, e0: 0, e1: 0, e2: 0 }
+}
+
+priv fn EventSeq.at(s: EventSeq, idx: u8) -> u8 {
+    if idx >= s.len {
+        return 0
+    }
+    match idx {
+        0 => s.e0,
+        1 => s.e1,
+        2 => s.e2,
+        _ => 0,
+    }
+}
+
+priv fn EventSeq.push(s: EventSeq, ev: u8) -> EventSeq {
+    match s.len {
+        0 => EventSeq { len: 1, e0: ev, e1: 0, e2: 0 },
+        1 => EventSeq { len: 2, e0: s.e0, e1: ev, e2: 0 },
+        2 => EventSeq { len: 3, e0: s.e0, e1: s.e1, e2: ev },
+        _ => s,
+    }
+}
+
+priv fn EventSeq.pop_tail(s: EventSeq) -> EventSeq {
+    match s.len {
+        3 => EventSeq { len: 2, e0: s.e0, e1: s.e1, e2: 0 },
+        2 => EventSeq { len: 1, e0: s.e0, e1: 0, e2: 0 },
+        1 => EventSeq.empty(),
+        _ => s,
+    }
+}
+
+/// Retracts the oldest event (`e0`) while keeping subsequent events (models mid-history retraction).
+priv fn EventSeq.retract_first(s: EventSeq) -> EventSeq {
+    match s.len {
+        3 => EventSeq { len: 2, e0: s.e1, e1: s.e2, e2: 0 },
+        2 => EventSeq { len: 1, e0: s.e1, e1: 0, e2: 0 },
+        1 => EventSeq.empty(),
+        _ => s,
+    }
+}
+
+/// Inserts an earlier remote event before `e0` (models out-of-order multi-device HLC merge).
+priv fn EventSeq.prepend(s: EventSeq, ev: u8) -> EventSeq {
+    match s.len {
+        0 => EventSeq { len: 1, e0: ev, e1: 0, e2: 0 },
+        1 => EventSeq { len: 2, e0: ev, e1: s.e0, e2: 0 },
+        2 => EventSeq { len: 3, e0: ev, e1: s.e0, e2: s.e1 },
+        _ => s,
+    }
+}
+
+/// Collision-free chained prefix digest over `s[0..k]` (models `effective_prefix_sha256`).
+/// Base-3 encoding with sentinel `1` distinguishes every sequence & length uniquely.
+priv fn seq_prefix_hash(s: EventSeq, k: u8) -> u16 {
+    let h: u16 = 1u16
+    let i: u8 = 0
+    while i < k && i < s.len {
+        h = h * 3u16 + EventSeq.at(s, i).to_u16()
+        i = i + 1u8
+    }
+    h
+}
+
+/// Order-sensitive pure RWKV hidden-state oracle over `s[0..k]` (`[1,2] != [2,1]`).
+priv fn seq_eval_state(s: EventSeq, k: u8) -> u16 {
+    let st: u16 = 0u16
+    let i: u8 = 0
+    while i < k && i < s.len {
+        st = st * 5u16 + EventSeq.at(s, i).to_u16()
+        i = i + 1u8
+    }
+    st
+}
+
+/// One step of the order-sensitive state transition function.
+priv fn step_state(prev: u16, ev: u8) -> u16 {
+    prev * 5u16 + ev.to_u16()
+}
+
+/// One step of the chained prefix digest.
+priv fn step_prefix_hash(prev_h: u16, ev: u8) -> u16 {
+    prev_h * 3u16 + ev.to_u16()
+}
+
+/// Single pre-image slot in the abstract `tail_undo_ring` (capacity 2 so both in-ring O(1)
+/// and ring-overflow > capacity fallback are exhaustively proved).
+@derive(Eq, Hash, Show, Copy)
+priv struct AbstractUndoSlot {
+    pub valid: bool,
+    pub prev_len: u8,
+    pub prev_prefix: u16,
+    pub post_prefix: u16,
+    pub prev_state: u16,
+    /// Physical layout / revision epoch at which this undo entry's slot_ids are valid (models `post_state_revision`).
+    pub post_epoch: u8,
+}
+
+priv fn AbstractUndoSlot.empty() -> AbstractUndoSlot {
+    AbstractUndoSlot {
+        valid: false,
+        prev_len: 0,
+        prev_prefix: 0,
+        post_prefix: 0,
+        prev_state: 0,
+        post_epoch: 0,
+    }
+}
+
+/// Abstract state of SQLite `E_eff` + `StateStore` (`manifest`, `shards`, `tail_undo_ring`, `checkpoint`).
+@derive(Eq, Hash, Show, Copy)
+priv struct StoreProtoState {
+    pub phase: ProtoPhase,
+    /// SQLite single-source-of-truth effective event stream `E_eff`.
+    pub eff: EventSeq,
+    /// Pending event class being committed across Steps 1 -> 4 (`0` when `Idle`).
+    pub pending_ev: u8,
+    /// `manifest.bin` durable state.
+    pub mf_valid: bool,
+    pub mf_len: u8,
+    pub mf_prefix: u16,
+    /// Shard durable state (with `shard_ahead` modeling `SlotHeader.state_revision > manifest.state_revision`).
+    pub shard_valid: bool,
+    pub shard_ahead: bool,
+    pub shard_state: u16,
+    /// Physical slot layout epoch bumped by `CompactOrTombstone` without changing `eff` or `mf_prefix`.
+    pub slot_epoch: u8,
+    /// 2-slot `tail_undo_ring` (`u_top` = most recent, `u_prev` = second most recent).
+    pub u_top: AbstractUndoSlot,
+    pub u_prev: AbstractUndoSlot,
+    /// Portable versioned checkpoint slot.
+    pub cp_valid: bool,
+    pub cp_len: u8,
+    pub cp_prefix: u16,
+    pub cp_state: u16,
+    /// Remaining fault injections (bounded so state space is compact and finite).
+    pub crashes_left: u8,
+    /// Remaining `CompactOrTombstone` actions (bounded so state space is compact and finite).
+    pub compacts_left: u8,
+    /// Ghost flag: true once `manifest` was ever published out of order before shards.
+    pub manifest_published_early: bool,
+    /// Ghost flag: true if `TailFastPath` undo ever applied a pre-compaction/pre-tombstone undo slot (P0-1).
+    pub stale_undo_applied: bool,
+}
+
+/// Transitions of the 4-step commit, crash/self-heal, tail undo, compaction/tombstone, retraction, and checkpoint model.
+@derive(Eq, Hash, Show, Copy)
+priv enum StoreProtoAct {
+    Step1CommitSql { ev: u8 },
+    Step2WriteUndo,
+    Step3WriteShards,
+    Step4PublishManifest,
+    CreateCheckpoint,
+    CompactOrTombstone,
+    UndoTail,
+    RetractMiddle,
+    RemoteInsertEarlier { ev: u8 },
+    CrashClean,
+    CrashCorruptManifest,
+    CrashCorruptShard,
+    Recover,
+}
+
+/// Sound protocol vs five deliberate RFC v2 protocol mutations for `verify.breaks`.
+@derive(Eq, Copy)
+priv enum StoreProtoFault {
+    None,
+    /// Bug 1: Advances `manifest.bin` at Step 3 BEFORE shards are synced (violates 4-step commit order).
+    AdvanceManifestBeforeShards,
+    /// Bug 2: Relaxes tail undo guard to pop `tail_undo_ring` even on a middle-event retraction.
+    AllowMidTailUndo,
+    /// Bug 3: Startup recovery compares only `mf_len == eff.len` and ignores `effective_prefix_sha256`.
+    SkipPrefixCheckOnRecovery,
+    /// Bug 4: Case B recovery ignores uncommitted Step 3 dirty shard writes (`shard_ahead == true`)
+    /// and replays the event on top of already-mutated shards.
+    SkipStep3RollbackOnCrash,
+    /// Bug 5 (P0-1): `CompactOrTombstone` fails to clear `tail_undo_ring` and `UndoTail` skips
+    /// validating `post_state_revision` / `post_epoch`, allowing stale pre-compaction/tombstone
+    /// undo slots to resurrect tombstones or corrupt compacted shards.
+    SkipUndoClearOnCompactOrTombstone,
+}
+
+@derive(Copy)
+priv struct StoreProtoModel {
+    pub max_len: u8,
+    pub fault: StoreProtoFault,
+}
+
+priv fn push_undo_ring(s: StoreProtoState, slot: AbstractUndoSlot) -> (AbstractUndoSlot, AbstractUndoSlot) {
+    (slot, s.u_top)
+}
+
+priv fn pop_undo_ring(s: StoreProtoState) -> (AbstractUndoSlot, AbstractUndoSlot) {
+    (s.u_prev, AbstractUndoSlot.empty())
+}
+
+/// Executes Cases A / B / C reconciliation on `s` and returns the reconciled `Idle` state.
+priv fn reconcile_abstract(m: StoreProtoModel, s: StoreProtoState) -> StoreProtoState {
+    let target_len = s.eff.len
+    let target_prefix = seq_prefix_hash(s.eff, target_len)
+
+    let mf_ok = s.mf_valid
+    let shard_ok = s.shard_valid
+    let cur_shard_state = s.shard_state
+    let cur_shard_ahead = s.shard_ahead
+    let u_top = s.u_top
+    let u_prev = s.u_prev
+
+    // Clean up uncommitted Step 2 / Step 3 state using `tail_undo_ring` if manifest is intact.
+    if mf_ok && cur_shard_ahead {
+        if !(m.fault is StoreProtoFault.SkipStep3RollbackOnCrash) {
+            if u_top.valid && u_top.prev_prefix == s.mf_prefix && u_top.prev_len == s.mf_len {
+                cur_shard_state = u_top.prev_state
+                cur_shard_ahead = false
+                u_top = u_prev
+                u_prev = AbstractUndoSlot.empty()
+            } else {
+                shard_ok = false
+            }
+        }
+    } else if mf_ok && shard_ok && u_top.valid && u_top.prev_prefix == s.mf_prefix && u_top.prev_len == s.mf_len {
+        // Crash occurred right after Step 2 before Step 3: drop pending undo slot.
+        u_top = u_prev
+        u_prev = AbstractUndoSlot.empty()
+    }
+
+    if mf_ok && shard_ok {
+        // Case A: Exact match with `E_eff`.
+        let case_a_match = if m.fault is StoreProtoFault.SkipPrefixCheckOnRecovery {
+            s.mf_len == target_len
+        } else {
+            s.mf_len == target_len && s.mf_prefix == target_prefix
+        }
+        if case_a_match {
+            return StoreProtoState {
+                phase: ProtoPhase.Idle,
+                pending_ev: 0,
+                mf_valid: true,
+                shard_valid: true,
+                shard_ahead: cur_shard_ahead,
+                shard_state: cur_shard_state,
+                u_top,
+                u_prev,
+                ..s
+            }
+        }
+        // Case B: Strict prefix of `E_eff`; replay only `(mf_len..target_len]`.
+        let is_strict_prefix = if m.fault is StoreProtoFault.SkipPrefixCheckOnRecovery {
+            s.mf_len < target_len
+        } else {
+            s.mf_len < target_len && s.mf_prefix == seq_prefix_hash(s.eff, s.mf_len)
+        }
+        if is_strict_prefix {
+            let st = cur_shard_state
+            let pref = s.mf_prefix
+            let i = s.mf_len
+            let top_slot = u_top
+            let prev_slot = u_prev
+            while i < target_len {
+                let ev = EventSeq.at(s.eff, i)
+                let next_pref = step_prefix_hash(pref, ev)
+                let next_st = step_state(st, ev)
+                let entry = AbstractUndoSlot {
+                    valid: true,
+                    prev_len: i,
+                    prev_prefix: pref,
+                    post_prefix: next_pref,
+                    prev_state: st,
+                    post_epoch: s.slot_epoch,
+                }
+                prev_slot = top_slot
+                top_slot = entry
+                st = next_st
+                pref = next_pref
+                i = i + 1u8
+            }
+            return StoreProtoState {
+                phase: ProtoPhase.Idle,
+                pending_ev: 0,
+                mf_valid: true,
+                mf_len: target_len,
+                mf_prefix: target_prefix,
+                shard_valid: true,
+                shard_ahead: false,
+                shard_state: st,
+                u_top: top_slot,
+                u_prev: prev_slot,
+                ..s
+            }
+        }
+    }
+
+    // Case C: Recover from valid checkpoint matching a prefix of `E_eff`, else genesis (0).
+    let start_len: u8 = 0
+    let st: u16 = 0u16
+    let pref: u16 = seq_prefix_hash(EventSeq.empty(), 0)
+    if s.cp_valid && s.cp_len <= target_len && s.cp_prefix == seq_prefix_hash(s.eff, s.cp_len) {
+        start_len = s.cp_len
+        st = s.cp_state
+        pref = s.cp_prefix
+    }
+    let top_slot = AbstractUndoSlot.empty()
+    let prev_slot = AbstractUndoSlot.empty()
+    let i = start_len
+    while i < target_len {
+        let ev = EventSeq.at(s.eff, i)
+        let next_pref = step_prefix_hash(pref, ev)
+        let next_st = step_state(st, ev)
+        let entry = AbstractUndoSlot {
+            valid: true,
+            prev_len: i,
+            prev_prefix: pref,
+            post_prefix: next_pref,
+            prev_state: st,
+            post_epoch: s.slot_epoch,
+        }
+        prev_slot = top_slot
+        top_slot = entry
+        st = next_st
+        pref = next_pref
+        i = i + 1u8
+    }
+    StoreProtoState {
+        phase: ProtoPhase.Idle,
+        pending_ev: 0,
+        mf_valid: true,
+        mf_len: target_len,
+        mf_prefix: target_prefix,
+        shard_valid: true,
+        shard_ahead: false,
+        shard_state: st,
+        u_top: top_slot,
+        u_prev: prev_slot,
+        ..s
+    }
+}
+
+impl verify.Model<StoreProtoState, StoreProtoAct> for StoreProtoModel {
+    fn init(_m: Self, mut out: Vec<StoreProtoState>) {
+        out.push(StoreProtoState {
+            phase: ProtoPhase.Idle,
+            eff: EventSeq.empty(),
+            pending_ev: 0,
+            mf_valid: true,
+            mf_len: 0,
+            mf_prefix: seq_prefix_hash(EventSeq.empty(), 0),
+            shard_valid: true,
+            shard_ahead: false,
+            shard_state: 0u16,
+            slot_epoch: 0u8,
+            u_top: AbstractUndoSlot.empty(),
+            u_prev: AbstractUndoSlot.empty(),
+            cp_valid: false,
+            cp_len: 0,
+            cp_prefix: 0,
+            cp_state: 0,
+            crashes_left: 1,
+            compacts_left: 1,
+            manifest_published_early: false,
+            stale_undo_applied: false,
+        })
+    }
+
+    fn actions(m: Self, s: StoreProtoState, mut out: Vec<StoreProtoAct>) {
+        match s.phase {
+            ProtoPhase.Idle => {
+                if s.eff.len < m.max_len {
+                    out.push(StoreProtoAct.Step1CommitSql { ev: 1 })
+                    out.push(StoreProtoAct.Step1CommitSql { ev: 2 })
+                }
+                if s.eff.len > 0u8 && (!s.cp_valid || s.cp_len != s.mf_len || s.cp_prefix != s.mf_prefix) {
+                    out.push(StoreProtoAct.CreateCheckpoint)
+                }
+                if s.eff.len > 0u8 && s.compacts_left > 0u8 {
+                    out.push(StoreProtoAct.CompactOrTombstone)
+                }
+                if s.eff.len > 0u8 {
+                    out.push(StoreProtoAct.UndoTail)
+                }
+                if s.eff.len >= 2u8 {
+                    out.push(StoreProtoAct.RetractMiddle)
+                }
+                if s.eff.len >= 1u8 && s.eff.len < m.max_len {
+                    out.push(StoreProtoAct.RemoteInsertEarlier { ev: 2 })
+                }
+                if s.crashes_left > 0u8 {
+                    out.push(StoreProtoAct.CrashCorruptManifest)
+                    out.push(StoreProtoAct.CrashCorruptShard)
+                }
+            }
+            ProtoPhase.Step1SqlCommitted => {
+                out.push(StoreProtoAct.Step2WriteUndo)
+                if s.crashes_left > 0u8 {
+                    out.push(StoreProtoAct.CrashClean)
+                }
+            }
+            ProtoPhase.Step2UndoWritten => {
+                out.push(StoreProtoAct.Step3WriteShards)
+                if s.crashes_left > 0u8 {
+                    out.push(StoreProtoAct.CrashClean)
+                }
+            }
+            ProtoPhase.Step3ShardsWritten => {
+                out.push(StoreProtoAct.Step4PublishManifest)
+                if s.crashes_left > 0u8 {
+                    out.push(StoreProtoAct.CrashClean)
+                }
+            }
+            ProtoPhase.Crashed => {
+                out.push(StoreProtoAct.Recover)
+            }
+        }
+    }
+
+    fn step(m: Self, s: StoreProtoState, a: StoreProtoAct) -> Option<StoreProtoState> {
+        match a {
+            StoreProtoAct.Step1CommitSql { ev } => {
+                if !(s.phase is ProtoPhase.Idle) || s.eff.len >= m.max_len {
+                    return .None
+                }
+                let next_eff = EventSeq.push(s.eff, ev)
+                .Some(StoreProtoState {
+                    phase: ProtoPhase.Step1SqlCommitted,
+                    eff: next_eff,
+                    pending_ev: ev,
+                    ..s
+                })
+            }
+            StoreProtoAct.Step2WriteUndo => {
+                if !(s.phase is ProtoPhase.Step1SqlCommitted) {
+                    return .None
+                }
+                let post_pref = step_prefix_hash(s.mf_prefix, s.pending_ev)
+                let entry = AbstractUndoSlot {
+                    valid: true,
+                    prev_len: s.mf_len,
+                    prev_prefix: s.mf_prefix,
+                    post_prefix: post_pref,
+                    prev_state: s.shard_state,
+                    post_epoch: s.slot_epoch,
+                }
+                let (top_s, prev_s) = push_undo_ring(s, entry)
+                .Some(StoreProtoState {
+                    phase: ProtoPhase.Step2UndoWritten,
+                    u_top: top_s,
+                    u_prev: prev_s,
+                    ..s
+                })
+            }
+            StoreProtoAct.Step3WriteShards => {
+                if !(s.phase is ProtoPhase.Step2UndoWritten) {
+                    return .None
+                }
+                if m.fault is StoreProtoFault.AdvanceManifestBeforeShards {
+                    // Deliberate bug: advance `manifest` BEFORE shards are updated!
+                    let post_pref = step_prefix_hash(s.mf_prefix, s.pending_ev)
+                    return .Some(StoreProtoState {
+                        phase: ProtoPhase.Step3ShardsWritten,
+                        mf_len: s.mf_len + 1u8,
+                        mf_prefix: post_pref,
+                        manifest_published_early: true,
+                        ..s
+                    })
+                }
+                let next_st = step_state(s.shard_state, s.pending_ev)
+                .Some(StoreProtoState {
+                    phase: ProtoPhase.Step3ShardsWritten,
+                    shard_ahead: true,
+                    shard_state: next_st,
+                    ..s
+                })
+            }
+            StoreProtoAct.Step4PublishManifest => {
+                if !(s.phase is ProtoPhase.Step3ShardsWritten) {
+                    return .None
+                }
+                if m.fault is StoreProtoFault.AdvanceManifestBeforeShards {
+                    // Under this mutant, shards are written only at Step 4.
+                    let next_st = step_state(s.shard_state, s.pending_ev)
+                    return .Some(StoreProtoState {
+                        phase: ProtoPhase.Idle,
+                        pending_ev: 0,
+                        shard_ahead: false,
+                        shard_state: next_st,
+                        ..s
+                    })
+                }
+                let post_pref = step_prefix_hash(s.mf_prefix, s.pending_ev)
+                .Some(StoreProtoState {
+                    phase: ProtoPhase.Idle,
+                    pending_ev: 0,
+                    mf_len: s.mf_len + 1u8,
+                    mf_prefix: post_pref,
+                    shard_ahead: false,
+                    ..s
+                })
+            }
+            StoreProtoAct.CreateCheckpoint => {
+                if !(s.phase is ProtoPhase.Idle) || !s.mf_valid || !s.shard_valid {
+                    return .None
+                }
+                .Some(StoreProtoState {
+                    cp_valid: true,
+                    cp_len: s.mf_len,
+                    cp_prefix: s.mf_prefix,
+                    cp_state: s.shard_state,
+                    ..s
+                })
+            }
+            StoreProtoAct.CompactOrTombstone => {
+                if !(s.phase is ProtoPhase.Idle) || s.eff.len == 0u8 || s.compacts_left == 0u8 {
+                    return .None
+                }
+                let next_epoch = s.slot_epoch + 1u8
+                if m.fault is StoreProtoFault.SkipUndoClearOnCompactOrTombstone {
+                    // Deliberate P0-1 bug: advances physical layout/revision epoch without clearing `tail_undo_ring`!
+                    return .Some(StoreProtoState {
+                        slot_epoch: next_epoch,
+                        compacts_left: s.compacts_left - 1u8,
+                        ..s
+                    })
+                }
+                // Sound protocol (P0-1): clear `tail_undo_ring` BEFORE publishing new `manifest.bin`
+                // while advancing `state_revision` / physical slot layout epoch.
+                .Some(StoreProtoState {
+                    slot_epoch: next_epoch,
+                    u_top: AbstractUndoSlot.empty(),
+                    u_prev: AbstractUndoSlot.empty(),
+                    compacts_left: s.compacts_left - 1u8,
+                    ..s
+                })
+            }
+            StoreProtoAct.UndoTail => {
+                if !(s.phase is ProtoPhase.Idle) || s.eff.len == 0u8 {
+                    return .None
+                }
+                let next_eff = EventSeq.pop_tail(s.eff)
+                if m.fault is StoreProtoFault.SkipUndoClearOnCompactOrTombstone {
+                    // Deliberate P0-1 bug: skips `post_state_revision`/`post_epoch` guard on `TailFastPath`!
+                    if s.u_top.valid && s.u_top.post_prefix == s.mf_prefix && s.u_top.prev_len + 1u8 == s.mf_len {
+                        let (next_top, next_prev) = pop_undo_ring(s)
+                        if s.u_top.post_epoch != s.slot_epoch {
+                            return .Some(StoreProtoState {
+                                eff: next_eff,
+                                mf_len: s.u_top.prev_len,
+                                mf_prefix: s.u_top.prev_prefix,
+                                shard_valid: false,
+                                shard_state: 8888u16,
+                                shard_ahead: false,
+                                u_top: next_top,
+                                u_prev: next_prev,
+                                stale_undo_applied: true,
+                                ..s
+                            })
+                        }
+                        return .Some(StoreProtoState {
+                            eff: next_eff,
+                            mf_len: s.u_top.prev_len,
+                            mf_prefix: s.u_top.prev_prefix,
+                            shard_state: s.u_top.prev_state,
+                            shard_ahead: false,
+                            u_top: next_top,
+                            u_prev: next_prev,
+                            ..s
+                        })
+                    }
+                }
+                // Strict O(1) tail fast path guard (RFC v2 §3.4 + P0-1):
+                // ring top must be valid, its `post_prefix` must match current `manifest`,
+                // AND its `post_epoch` (`post_state_revision`) must match current `slot_epoch`!
+                if s.u_top.valid
+                    && s.u_top.post_prefix == s.mf_prefix
+                    && s.u_top.post_epoch == s.slot_epoch
+                    && s.u_top.prev_len + 1u8 == s.mf_len
+                {
+                    let (next_top, next_prev) = pop_undo_ring(s)
+                    return .Some(StoreProtoState {
+                        eff: next_eff,
+                        mf_len: s.u_top.prev_len,
+                        mf_prefix: s.u_top.prev_prefix,
+                        shard_state: s.u_top.prev_state,
+                        shard_ahead: false,
+                        u_top: next_top,
+                        u_prev: next_prev,
+                        ..s
+                    })
+                }
+                // Ring exhausted or invalidated by compaction/tombstone: fall back to checkpoint/zero reconciliation!
+                let retracted = StoreProtoState { eff: next_eff, ..s }
+                .Some(reconcile_abstract(m, retracted))
+            }
+            StoreProtoAct.RetractMiddle => {
+                if !(s.phase is ProtoPhase.Idle) || s.eff.len < 2u8 {
+                    return .None
+                }
+                let next_eff = EventSeq.retract_first(s.eff)
+                if m.fault is StoreProtoFault.AllowMidTailUndo {
+                    // Deliberate bug: illegally apply O(1) tail undo on a middle-event retraction!
+                    if s.u_top.valid {
+                        let (next_top, next_prev) = pop_undo_ring(s)
+                        return .Some(StoreProtoState {
+                            eff: next_eff,
+                            mf_len: s.u_top.prev_len,
+                            mf_prefix: s.u_top.prev_prefix,
+                            shard_state: s.u_top.prev_state,
+                            shard_ahead: false,
+                            u_top: next_top,
+                            u_prev: next_prev,
+                            ..s
+                        })
+                    }
+                }
+                // Sound protocol: SQLite appends `event_retractions`; StateStore detects prefix
+                // divergence and reconciles from highest prefix-matching checkpoint or genesis.
+                let retracted = StoreProtoState { eff: next_eff, ..s }
+                .Some(reconcile_abstract(m, retracted))
+            }
+            StoreProtoAct.RemoteInsertEarlier { ev } => {
+                if !(s.phase is ProtoPhase.Idle) || s.eff.len == 0u8 || s.eff.len >= m.max_len {
+                    return .None
+                }
+                // Remote device inserts an event with earlier HLC -> prefix diverges from `manifest`!
+                let next_eff = EventSeq.prepend(s.eff, ev)
+                let merged = StoreProtoState { eff: next_eff, ..s }
+                // Reconcile immediately (or under SkipPrefixCheckOnRecovery, Case B / Case A mis-detects).
+                .Some(reconcile_abstract(m, merged))
+            }
+            StoreProtoAct.CrashClean => {
+                if (s.phase is ProtoPhase.Idle) || (s.phase is ProtoPhase.Crashed) || s.crashes_left == 0u8 {
+                    return .None
+                }
+                .Some(StoreProtoState {
+                    phase: ProtoPhase.Crashed,
+                    pending_ev: 0,
+                    crashes_left: s.crashes_left - 1u8,
+                    ..s
+                })
+            }
+            StoreProtoAct.CrashCorruptManifest => {
+                if !(s.phase is ProtoPhase.Idle) || s.crashes_left == 0u8 {
+                    return .None
+                }
+                .Some(StoreProtoState {
+                    phase: ProtoPhase.Crashed,
+                    pending_ev: 0,
+                    mf_valid: false,
+                    crashes_left: s.crashes_left - 1u8,
+                    ..s
+                })
+            }
+            StoreProtoAct.CrashCorruptShard => {
+                if !(s.phase is ProtoPhase.Idle) || s.crashes_left == 0u8 {
+                    return .None
+                }
+                .Some(StoreProtoState {
+                    phase: ProtoPhase.Crashed,
+                    pending_ev: 0,
+                    shard_valid: false,
+                    shard_state: 9999u16,
+                    crashes_left: s.crashes_left - 1u8,
+                    ..s
+                })
+            }
+            StoreProtoAct.Recover => {
+                if !(s.phase is ProtoPhase.Crashed) {
+                    return .None
+                }
+                .Some(reconcile_abstract(m, s))
+            }
+        }
+    }
+
+    fn check(_m: Self, s: StoreProtoState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1 (Commit-order safety): manifest MUST NEVER advance ahead of shards.
+        if s.manifest_published_early {
+            broken.push(verify.FailureId.invariant("manifest", verify.FailureKind.Custom("no_early_manifest")))
+        }
+        // Invariant 1b (P0-1): `TailFastPath` undo MUST NEVER apply a stale pre-compaction/tombstone undo slot.
+        if s.stale_undo_applied {
+            broken.push(verify.FailureId.invariant("undo_ring", verify.FailureKind.Custom("no_stale_undo_after_compact")))
+        }
+        // Invariant 2 (Prefix monotonicity during in-flight 4-step commit):
+        // During Steps 1..3, `manifest` must remain strictly behind `E_eff` and match its prefix.
+        if s.phase is ProtoPhase.Step1SqlCommitted | ProtoPhase.Step2UndoWritten | ProtoPhase.Step3ShardsWritten {
+            if !s.mf_valid || s.mf_len >= s.eff.len || s.mf_prefix != seq_prefix_hash(s.eff, s.mf_len) {
+                broken.push(verify.FailureId.invariant("manifest", verify.FailureKind.Custom("strict_prefix_during_commit")))
+            }
+        }
+        // Invariant 3 (Idle consistency, rollback equivalence & crash-recovery equivalence):
+        // Whenever `Idle`, `StateStore` MUST have valid manifest & shards, zero uncommitted Step 3
+        // dirtiness, exact `effective_prefix_sha256` match, AND hidden state bit-equal to pure
+        // from-zero replay of SQLite `E_eff`.
+        if s.phase is ProtoPhase.Idle {
+            let want_prefix = seq_prefix_hash(s.eff, s.eff.len)
+            let want_state = seq_eval_state(s.eff, s.eff.len)
+            if !s.mf_valid || !s.shard_valid || s.shard_ahead {
+                broken.push(verify.FailureId.invariant("store", verify.FailureKind.Custom("idle_clean")))
+            }
+            if s.mf_len != s.eff.len || s.mf_prefix != want_prefix {
+                broken.push(verify.FailureId.invariant("prefix", verify.FailureKind.Custom("prefix_exact_match")))
+            }
+            if s.shard_state != want_state {
+                broken.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("replay_equivalence")))
+            }
+        }
+    }
+}
+
+impl verify.Named<StoreProtoAct> for StoreProtoModel {
+    fn action_name(_m: Self, a: StoreProtoAct) -> str {
+        match a {
+            StoreProtoAct.Step1CommitSql { ev } => "step1_sql(${ev})",
+            StoreProtoAct.Step2WriteUndo => "step2_undo",
+            StoreProtoAct.Step3WriteShards => "step3_shards",
+            StoreProtoAct.Step4PublishManifest => "step4_manifest",
+            StoreProtoAct.CreateCheckpoint => "create_checkpoint",
+            StoreProtoAct.CompactOrTombstone => "compact_or_tombstone",
+            StoreProtoAct.UndoTail => "undo_tail",
+            StoreProtoAct.RetractMiddle => "retract_middle",
+            StoreProtoAct.RemoteInsertEarlier { ev } => "remote_insert(${ev})",
+            StoreProtoAct.CrashClean => "crash_clean",
+            StoreProtoAct.CrashCorruptManifest => "crash_corrupt_manifest",
+            StoreProtoAct.CrashCorruptShard => "crash_corrupt_shard",
+            StoreProtoAct.Recover => "recover",
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum StoreProtoPred {
+    IsCrashed,
+    IsInCommit,
+    IsIdleConsistent,
+}
+
+@derive(Copy, Eq, Show)
+priv enum StoreProtoLaw {
+    RecoverProgress,
+    CommitStepProgress,
+}
+
+impl verify.Temporal<StoreProtoState, StoreProtoAct, StoreProtoPred, StoreProtoLaw> for StoreProtoModel {
+    fn holds(_m: Self, p: StoreProtoPred, s: StoreProtoState) -> bool {
+        match p {
+            StoreProtoPred.IsCrashed => s.phase is ProtoPhase.Crashed,
+            StoreProtoPred.IsInCommit => {
+                s.phase is ProtoPhase.Step1SqlCommitted | ProtoPhase.Step2UndoWritten | ProtoPhase.Step3ShardsWritten
+            }
+            StoreProtoPred.IsIdleConsistent => {
+                (s.phase is ProtoPhase.Idle)
+                    && s.mf_valid
+                    && s.shard_valid
+                    && !s.shard_ahead
+                    && s.mf_prefix == seq_prefix_hash(s.eff, s.eff.len)
+                    && s.shard_state == seq_eval_state(s.eff, s.eff.len)
+            }
+        }
+    }
+
+    fn law(_m: Self, a: StoreProtoAct) -> Option<StoreProtoLaw> {
+        match a {
+            StoreProtoAct.Recover => .Some(StoreProtoLaw.RecoverProgress),
+            StoreProtoAct.Step2WriteUndo
+            | StoreProtoAct.Step3WriteShards
+            | StoreProtoAct.Step4PublishManifest => .Some(StoreProtoLaw.CommitStepProgress),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: StoreProtoLaw) -> u8 {
+        match law {
+            StoreProtoLaw.RecoverProgress => 0u8,
+            StoreProtoLaw.CommitStepProgress => 1u8,
+        }
+    }
+
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<StoreProtoPred>>,
+        mut fair: Vec<verify.Fairness<StoreProtoLaw>>,
+    ) {
+        props.push(verify.Property.LeadsTo {
+            trigger: StoreProtoPred.IsCrashed,
+            response: StoreProtoPred.IsIdleConsistent,
+        })
+        props.push(verify.Property.LeadsTo {
+            trigger: StoreProtoPred.IsInCommit,
+            response: StoreProtoPred.IsIdleConsistent,
+        })
+        fair.push(verify.Fairness.Weak { law: StoreProtoLaw.RecoverProgress })
+        fair.push(verify.Fairness.Weak { law: StoreProtoLaw.CommitStepProgress })
+    }
+}
+
+/// Layer A Gate 1: Exhaustive BFS safety + LTL liveness proof (MUST be `Proof.Proved`).
+/// Any `Bounded`, `Sampled`, `Unknown`, `BudgetExceeded`, or `IncompleteSpace` fails the test.
+test "Layer A [PROVED]: StateStore 4-step commit, crash recovery, prefix monotonicity, and tail undo safety + liveness" {
+    let model = StoreProtoModel { max_len: 3, fault: StoreProtoFault.None }
+    let sp = verify.spec<StoreProtoModel, StoreProtoState, StoreProtoAct>(model)
+
+    let explored = sp.try_explore(.{
+        name: "recolo_state_store_protocol",
+        deadlock: true,
+        max_states: .Some(100_000),
+    })
+    // Hard anti-fake-green gate: ONLY `Proof.Proved` is accepted.
+    verify.Proof.assert_proved(explored.verdict)
+    assert match explored.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => {
+            states >= 50u64 && edges >= 100u64 && depth >= 4u32
+        }
+        _ => false,
+    }
+
+    // Hard liveness proof under weak fairness: every crash and every in-flight 4-step commit
+    // inevitably reaches a consistent `Idle` state (`Crashed ~> IdleConsistent`, `InCommit ~> IdleConsistent`).
+    let live = sp.try_liveness(explored.space, .{ name: "recolo_state_store_liveness" })
+    verify.Proof.assert_proved(live)
+}
+
+/// Layer A Gate 2: Fail-first mutation gates (`verify.breaks` + `verify.assert_all_break`).
+/// Proves that none of the Layer A safety invariants pass vacuously by injecting 5 real RFC v2 bugs
+/// (including P0-1 stale undo after compaction/tombstone) and requiring `pkg/verify` to catch every
+/// single mutant with its exact `FailureId`.
+test "Layer A [BREAKS]: fail-first mutation gates catch manifest-ahead, illegal mid-tail undo, skipped prefix check, skipped Step 3 rollback, and stale undo after compact/tombstone" {
+    let m1 = verify.spec<StoreProtoModel, StoreProtoState, StoreProtoAct>(
+        StoreProtoModel { max_len: 3, fault: StoreProtoFault.AdvanceManifestBeforeShards },
+    ).try_explore(.{ name: "mutant_early_manifest", deadlock: true, max_states: .Some(100_000) }).verdict
+
+    let m2 = verify.spec<StoreProtoModel, StoreProtoState, StoreProtoAct>(
+        StoreProtoModel { max_len: 3, fault: StoreProtoFault.AllowMidTailUndo },
+    ).try_explore(.{ name: "mutant_mid_tail_undo", deadlock: true, max_states: .Some(100_000) }).verdict
+
+    let m3 = verify.spec<StoreProtoModel, StoreProtoState, StoreProtoAct>(
+        StoreProtoModel { max_len: 3, fault: StoreProtoFault.SkipPrefixCheckOnRecovery },
+    ).try_explore(.{ name: "mutant_skip_prefix", deadlock: true, max_states: .Some(100_000) }).verdict
+
+    let m4 = verify.spec<StoreProtoModel, StoreProtoState, StoreProtoAct>(
+        StoreProtoModel { max_len: 3, fault: StoreProtoFault.SkipStep3RollbackOnCrash },
+    ).try_explore(.{ name: "mutant_skip_step3_rollback", deadlock: true, max_states: .Some(100_000) }).verdict
+
+    let m5 = verify.spec<StoreProtoModel, StoreProtoState, StoreProtoAct>(
+        StoreProtoModel { max_len: 3, fault: StoreProtoFault.SkipUndoClearOnCompactOrTombstone },
+    ).try_explore(.{ name: "mutant_stale_undo_after_compact", deadlock: true, max_states: .Some(100_000) }).verdict
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "advance_manifest_before_shards",
+            m1,
+            op: Option.Some("manifest"),
+            kind: Option.Some(verify.FailureKind.Custom("no_early_manifest")),
+        ),
+        verify.breaks(
+            "allow_mid_tail_undo",
+            m2,
+            op: Option.Some("prefix"),
+            kind: Option.Some(verify.FailureKind.Custom("prefix_exact_match")),
+        ),
+        verify.breaks(
+            "skip_prefix_check_on_recovery",
+            m3,
+            op: Option.Some("state"),
+            kind: Option.Some(verify.FailureKind.Custom("replay_equivalence")),
+        ),
+        verify.breaks(
+            "skip_step3_rollback_on_crash",
+            m4,
+            op: Option.Some("state"),
+            kind: Option.Some(verify.FailureKind.Custom("replay_equivalence")),
+        ),
+        verify.breaks(
+            "skip_undo_clear_on_compact_or_tombstone",
+            m5,
+            op: Option.Some("undo_ring"),
+            kind: Option.Some(verify.FailureKind.Custom("no_stale_undo_after_compact")),
+        ),
+    ]
+    verify.assert_all_break(checks)
+}

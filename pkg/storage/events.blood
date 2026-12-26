@@ -8,6 +8,11 @@ pub struct CommitReviewRequest {
     pub reviewed_at_ms: i64,
     pub tz_offset_s: i64 = 0,
     pub event_uid: Option<str> = .None,
+    pub scheduler_kind: str = "fsrs7",
+    pub model_sha256: Option<str> = .None,
+    pub feature_schema_hash: Option<str> = .None,
+    pub rwkv_state_revision: Option<i64> = .None,
+    pub rwkv_curve_blob: Option<Vec<u8>> = .None,
 }
 
 /// Output of a committed review transaction (event row + updated FSRS-7 card projection + daily counter).
@@ -146,6 +151,7 @@ priv fn project_card_with_fsrs7(
     )
     let next_st_enum = next_card_state(prev_state_enum, rating)
     let lapse_inc: i64 = if prev_state_enum == .Review && rating == .Again { 1 } else { 0 }
+    let new_inc: i64 = if is_first { 1 } else { 0 }
     let next_first_day: Option<i64> = if is_first { .Some(ev.day_offset) } else { card.first_review_day }
 
     let updated = CardRecord {
@@ -161,8 +167,8 @@ priv fn project_card_with_fsrs7(
         last_review_day: .Some(ev.day_offset),
         cum_elapsed_days: card.cum_elapsed_days + elapsed_d_f64,
         cum_elapsed_seconds: card.cum_elapsed_seconds + elapsed_s_f64,
-        last_global_new_seen: global_new_before,
-        last_global_rev_seen: global_rev_before,
+        last_global_new_seen: global_new_before + new_inc,
+        last_global_rev_seen: global_rev_before + 1,
         review_count: card.review_count + 1,
         lapses: card.lapses + lapse_inc,
         suspended: card.suspended,
@@ -489,11 +495,36 @@ pub fn commit_review(mut db: bsqlite.Database, req: CommitReviewRequest) -> Comm
             is_first_review: is_first,
             elapsed_seconds: elapsed_s_opt,
             elapsed_days: elapsed_d_opt,
-            scheduler_kind: "fsrs7",
-            model_sha256: .None,
+            scheduler_kind: req.scheduler_kind.clone(),
+            model_sha256: req.model_sha256.clone(),
             feature_schema_ver: 1,
         }
         let event_seq = insert_review_event_returning_seq(mut tx, ev)?
+
+        // Optionally persist versioned RWKV-Curve blob in the same Step 1 transaction (RFC v2 §3.2 / §3.4).
+        if req.rwkv_curve_blob is .Some(blob) {
+            if blob.len() != 1024u64 {
+                fail Error.InvalidArgument {
+                    msg: "rwkv_curve_blob must be exactly 1024 bytes, got ${blob.len()}",
+                }
+            }
+            match (req.model_sha256.clone(), req.feature_schema_hash.clone(), req.rwkv_state_revision) {
+                (.Some(msha), .Some(fsha), .Some(srev)) => {
+                    upsert_card_rwkv_curve_raw(
+                        mut tx,
+                        card.uid,
+                        msha,
+                        fsha,
+                        srev,
+                        blob,
+                        req.reviewed_at_ms,
+                    )?
+                }
+                _ => fail Error.InvalidArgument {
+                    msg: "rwkv_curve_blob requires model_sha256, feature_schema_hash, and rwkv_state_revision",
+                },
+            }
+        }
 
         // Sum existing daily counters for global totals prior to this review.
         let sum_rows = tx.query(
@@ -565,9 +596,98 @@ pub fn commit_review(mut db: bsqlite.Database, req: CommitReviewRequest) -> Comm
     })?
 }
 
-/// Rebuilds all card FSRS-7 projections and `daily_counters` from scratch inside an active transaction
-/// by replaying the effective total-order event stream `E_eff`.
-pub fn rebuild_projections_in_tx(mut tx: bsqlite.Database, tz_offset_s: i64) -> u64
+priv fn cell_opt_blob(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<Vec<u8>> {
+    match rows.cell(row, col) {
+        .Some(bsqlite.OwnedVal.Blob(b)) => .Some(b.clone()),
+        _ => .None,
+    }
+}
+
+priv fn upsert_card_rwkv_curve_raw(
+    mut db: bsqlite.Database,
+    card_uid: str,
+    model_sha256: str,
+    feature_schema_hash: str,
+    state_revision: i64,
+    curve_blob: Vec<u8>,
+    updated_at_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cparams: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(card_uid),
+        bsqlite.OwnedVal.text(model_sha256),
+        bsqlite.OwnedVal.text(feature_schema_hash),
+        bsqlite.OwnedVal.Int(state_revision),
+        bsqlite.OwnedVal.Blob(curve_blob.clone()),
+        bsqlite.OwnedVal.Int(updated_at_ms),
+    ]
+    let _ = db.exec_params(
+        r#"INSERT INTO card_rwkv_curve (
+            card_uid, model_sha256, feature_schema_hash,
+            state_revision, curve_blob, updated_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(card_uid) DO UPDATE SET
+               model_sha256 = excluded.model_sha256,
+               feature_schema_hash = excluded.feature_schema_hash,
+               state_revision = excluded.state_revision,
+               curve_blob = excluded.curve_blob,
+               updated_at_ms = excluded.updated_at_ms"#,
+        cparams.view_of(),
+    )?
+}
+
+priv fn delete_card_rwkv_curve_in_tx(mut db: bsqlite.Database, card_uid: str)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(card_uid)]
+    let _ = db.exec_params("DELETE FROM card_rwkv_curve WHERE card_uid = ?", p.view_of())?
+}
+
+priv fn read_card_rwkv_curve_pre_image(
+    mut db: bsqlite.Database,
+    card_uid: str,
+    model_sha256: str,
+    feature_schema_hash: str,
+) -> TailUndoCurvePreImage
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(card_uid),
+        bsqlite.OwnedVal.text(model_sha256),
+        bsqlite.OwnedVal.text(feature_schema_hash),
+    ]
+    let rows = db.query_params(
+        r#"SELECT state_revision, updated_at_ms, curve_blob
+           FROM card_rwkv_curve
+           WHERE card_uid = ? AND model_sha256 = ? AND feature_schema_hash = ?"#,
+        p.view_of(),
+    )?
+    if rows.is_empty() {
+        return TailUndoCurvePreImage.none()
+    }
+    match cell_opt_blob(rows, 0, 2) {
+        .Some(blob) => {
+            if blob.len() == 1024u64 {
+                TailUndoCurvePreImage {
+                    existed: true,
+                    state_revision: cell_i64(rows, 0, 0),
+                    updated_at_ms: cell_i64(rows, 0, 1),
+                    curve_blob: blob,
+                }
+            } else {
+                TailUndoCurvePreImage.none()
+            }
+        }
+        .None => TailUndoCurvePreImage.none(),
+    }
+}
+
+priv fn rebuild_projections_in_tx_opts(
+    mut tx: bsqlite.Database,
+    tz_offset_s: i64,
+    clear_rwkv_curves: bool,
+) -> u64
     needs { std.sys.Fs }
     fails { bsqlite.Error, Error, std.json.Bad, recolo.sched.Error }
 {
@@ -596,6 +716,9 @@ pub fn rebuild_projections_in_tx(mut tx: bsqlite.Database, tz_offset_s: i64) -> 
             rwkv_due_at_ms = NULL"#,
     )?
     let _ = tx.exec("DELETE FROM daily_counters")?
+    if clear_rwkv_curves {
+        let _ = tx.exec("DELETE FROM card_rwkv_curve")?
+    }
 
     // Preload presets and compiled FSRS-7 models.
     let all_presets = list_presets(mut tx, true)?
@@ -698,6 +821,15 @@ pub fn rebuild_projections_in_tx(mut tx: bsqlite.Database, tz_offset_s: i64) -> 
     events.len()
 }
 
+/// Rebuilds all card FSRS-7 projections and `daily_counters` from scratch inside an active transaction
+/// by replaying the effective total-order event stream `E_eff`, clearing stale `card_rwkv_curve` rows.
+pub fn rebuild_projections_in_tx(mut tx: bsqlite.Database, tz_offset_s: i64) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error, std.json.Bad, recolo.sched.Error }
+{
+    rebuild_projections_in_tx_opts(mut tx, tz_offset_s, true)?
+}
+
 /// Deterministically rebuilds all card FSRS-7 projections and `daily_counters` from `E_eff` in one transaction.
 pub fn rebuild_projections(mut db: bsqlite.Database, tz_offset_s: i64) -> u64
     needs { std.sys.Fs }
@@ -749,6 +881,75 @@ pub fn retract_review_event(
         }
         let _ = insert_retraction_returning_seq(mut tx, ret)?
         let _ = rebuild_projections_in_tx(mut tx, tz_offset_s)?
+        ret
+    })?
+}
+
+/// Appends an immutable `event_retractions` row for an O(1) RWKV `TailFastPath` undo,
+/// rebuilding FSRS-7 projections while preserving other cards' valid `card_rwkv_curve` rows
+/// and synchronously rolling back or deleting ONLY `card_uid`'s `card_rwkv_curve` row.
+priv fn retract_review_event_for_rwkv_tail_undo(
+    mut db: bsqlite.Database,
+    target_event_uid: str,
+    reason: str,
+    created_at_ms: i64,
+    tz_offset_s: i64,
+    retraction_uid: Option<str>,
+    card_uid: str,
+    model_sha256: str,
+    feature_schema_hash: str,
+    prev_curve: TailUndoCurvePreImage,
+) -> EventRetractionRecord
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error, std.json.Bad, recolo.sched.Error, recolo.domain.HlcError }
+{
+    if reason != "undo" && reason != "user_delete" {
+        fail Error.InvalidArgument { msg: "retraction reason must be 'undo' or 'user_delete'" }
+    }
+    let ret_uid = match retraction_uid {
+        .Some(u) => u.clone(),
+        .None => generate_uuid_v7(created_at_ms)?,
+    }
+    db.set_clock_wall_ns(created_at_ms * 1_000_000)
+    db.set_zone_offset_s(tz_offset_s)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> EventRetractionRecord {
+        let meta = read_vault_meta(mut tx)?
+        let next_hlc = recolo.domain.hlc_advance_local(
+            recolo.domain.HlcTimestamp { ms: meta.hlc_last_ms, counter: meta.hlc_last_counter },
+            created_at_ms,
+        )?
+        set_meta(mut tx, "hlc_last_ms", "${next_hlc.ms}")?
+        set_meta(mut tx, "hlc_last_counter", "${next_hlc.counter}")?
+
+        let ret = EventRetractionRecord {
+            retraction_uid: ret_uid.clone(),
+            target_event_uid: target_event_uid.clone(),
+            device_uid: meta.device_uid.clone(),
+            hlc_ms: next_hlc.ms,
+            hlc_counter: next_hlc.counter,
+            reason: reason.clone(),
+            created_at_ms,
+        }
+        let _ = insert_retraction_returning_seq(mut tx, ret)?
+        let _ = rebuild_projections_in_tx_opts(mut tx, tz_offset_s, false)?
+
+        let remaining_reviews: i64 = match get_card(mut tx, card_uid.clone())? {
+            .Some(c) => c.review_count,
+            .None => 0,
+        }
+        if prev_curve.existed && prev_curve.curve_blob.len() == 1024u64 && remaining_reviews > 0 {
+            upsert_card_rwkv_curve_raw(
+                mut tx,
+                card_uid.clone(),
+                model_sha256.clone(),
+                feature_schema_hash.clone(),
+                prev_curve.state_revision,
+                prev_curve.curve_blob.clone(),
+                prev_curve.updated_at_ms,
+            )?
+        } else {
+            delete_card_rwkv_curve_in_tx(mut tx, card_uid.clone())?
+        }
         ret
     })?
 }

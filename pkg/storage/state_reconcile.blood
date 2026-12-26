@@ -1,0 +1,1314 @@
+namespace recolo.storage
+
+// Strict 4-step commit protocol, deterministic `E_eff` RWKV-7 feature replay,
+// startup self-healing reconciliation (Cases A / B / C), and 32-step session tail O(1) Undo
+// (RFC v2 §3.3–3.4).
+
+/// Fault-injection hook for deterministic Layer B crash tests across the 4-step commit sequence.
+@derive(Copy, Eq, Show)
+pub enum CommitCrashPoint {
+    None,
+    AfterStep1Sqlite,
+    AfterStep2UndoRing,
+    AfterStep3ShardsBeforeManifest,
+}
+
+/// Outcome of committing a review across SQLite (Step 1) and `StateStore` (Steps 2–4).
+pub struct CommitRwkvOutcome {
+    pub sqlite: CommitReviewOutcome,
+    pub step_output: recolo.sched.RwkvStepOutput,
+    pub state_revision: u64,
+    pub effective_prefix_sha256: [u8; 32],
+    pub completed_all_steps: bool,
+}
+
+/// Strategy taken by startup reconciliation (`reconcile_state_store_with_db`).
+@derive(Eq, Show)
+pub enum ReconcileAction {
+    /// Case A: manifest, identity, shards, and `effective_prefix_sha256` match `E_eff` exactly.
+    Ready,
+    /// Case B: manifest was valid and a strict prefix of `E_eff`; replayed only missing tail.
+    CatchUpTail {
+        replayed_events: u64,
+        rolled_back_partial_step3: bool,
+    },
+    /// Case C (checkpoint): recovered from highest valid prefix-matching checkpoint + incremental replay.
+    RebuiltFromCheckpoint {
+        checkpoint_revision: u64,
+        checkpoint_events: u64,
+        replayed_events: u64,
+        reason: str,
+    },
+    /// Case C (genesis): no matching valid checkpoint; rebuilt from zero over `E_eff`.
+    RebuiltFromZero {
+        replayed_events: u64,
+        reason: str,
+    },
+}
+
+/// Result of `undo_review_rwkv`, distinguishing 32-step O(1) tail fast path vs checkpoint replay.
+@derive(Eq, Show)
+pub enum UndoRwkvOutcome {
+    TailFastPath {
+        retraction: EventRetractionRecord,
+        state_revision: u64,
+        effective_prefix_sha256: [u8; 32],
+    },
+    CheckpointReplay {
+        retraction: EventRetractionRecord,
+        reconcile: ReconcileAction,
+        state_revision: u64,
+        effective_prefix_sha256: [u8; 32],
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic `E_eff` Feature Counter Tracker (guarantees live == replay)
+// ---------------------------------------------------------------------------
+
+priv struct CardReplayCounters {
+    pub review_count: u64,
+    pub state: i64,
+    pub first_review_day: i64,
+    pub has_first_day: bool,
+    pub last_review_ms: i64,
+    pub has_last_ms: bool,
+    pub cum_elapsed_days: f64,
+    pub cum_elapsed_seconds: f64,
+    pub last_global_new_seen: u64,
+    pub last_global_rev_seen: u64,
+}
+
+priv fn CardReplayCounters.fresh() -> CardReplayCounters {
+    CardReplayCounters {
+        review_count: 0,
+        state: 0,
+        first_review_day: 0,
+        has_first_day: false,
+        last_review_ms: 0,
+        has_last_ms: false,
+        cum_elapsed_days: 0.0,
+        cum_elapsed_seconds: 0.0,
+        last_global_new_seen: 0,
+        last_global_rev_seen: 0,
+    }
+}
+
+priv fn next_card_state_i64(prev_state: i64, rating_i64: i64) -> i64 {
+    let prev = recolo.domain.CardState.from_i64(prev_state) ?? recolo.domain.CardState.New
+    let rating = recolo.domain.Rating.from_i64(rating_i64) ?? recolo.domain.Rating.Good
+    let nxt: recolo.domain.CardState = match prev {
+        .New => if rating == .Again { recolo.domain.CardState.Learning } else { recolo.domain.CardState.Review },
+        .Learning => if rating == .Again { recolo.domain.CardState.Learning } else { recolo.domain.CardState.Review },
+        .Review => if rating == .Again { recolo.domain.CardState.Relearning } else { recolo.domain.CardState.Review },
+        .Relearning => if rating == .Again { recolo.domain.CardState.Relearning } else { recolo.domain.CardState.Review },
+    }
+    nxt.to_i64()
+}
+
+/// Tracks lightweight per-card and daily/global counters across `E_eff` so that every event's
+/// 92-dimensional SrsRWKV feature vector is 100% deterministic from `E_eff` alone (even after
+/// mid-history retractions or out-of-order multi-device merges).
+priv struct ReplayFeatureTracker {
+    pub cards: Map<str, CardReplayCounters>,
+    pub day_new: Map<i64, u64>,
+    pub day_rev: Map<i64, u64>,
+    pub global_new: u64,
+    pub global_rev: u64,
+    pub has_last_global_day: bool,
+    pub last_global_day: i64,
+}
+
+priv fn ReplayFeatureTracker.new() -> ReplayFeatureTracker {
+    ReplayFeatureTracker {
+        cards: Map.new(),
+        day_new: Map.new(),
+        day_rev: Map.new(),
+        global_new: 0,
+        global_rev: 0,
+        has_last_global_day: false,
+        last_global_day: 0,
+    }
+}
+
+/// Computes the exact 92-dim feature vector for `ev` AND advances the tracker's counters.
+priv fn ReplayFeatureTracker.advance_and_build_features(
+    mut tr: ReplayFeatureTracker,
+    ev: ReviewEventRecord,
+) -> [f32; 92] fails { StateStoreError } {
+    let card_c = tr.cards.lookup(ev.card_uid) ?? CardReplayCounters.fresh()
+    let is_first = card_c.review_count == 0u64
+
+    let elapsed_s: f64 = if is_first || !card_c.has_last_ms {
+        0.0
+    } else if ev.reviewed_at_ms > card_c.last_review_ms {
+        (ev.reviewed_at_ms - card_c.last_review_ms).to_f64() / 1000.0
+    } else {
+        0.0
+    }
+    let elapsed_d: f64 = elapsed_s / 86_400.0
+    let cum_s = if is_first { 0.0 } else { card_c.cum_elapsed_seconds + elapsed_s }
+    let cum_d = if is_first { 0.0 } else { card_c.cum_elapsed_days + elapsed_d }
+
+    let elapsed = if is_first {
+        recolo.sched.ElapsedKind.FirstReview
+    } else {
+        try { recolo.sched.ElapsedKind.subsequent_seconds(elapsed_s.to_f32())? } catch {
+            e => fail StateStoreError.Scheduler { err: e }
+        }
+    }
+    let rating = match recolo.domain.Rating.from_i64(ev.rating) {
+        .Some(r) => r,
+        .None => fail StateStoreError.InvalidArgument { msg: "invalid rating in review_event" },
+    }
+    let dur_u32: u32 = if ev.duration_ms < 0 {
+        0u32
+    } else if ev.duration_ms > 4_294_967_295 {
+        4_294_967_295u32
+    } else {
+        ev.duration_ms.to_u32()
+    }
+    let state_before = recolo.domain.CardState.from_i64(card_c.state) ?? .New
+
+    let day_diff: i64 = if tr.has_last_global_day && ev.day_offset > tr.last_global_day {
+        ev.day_offset - tr.last_global_day
+    } else {
+        0
+    }
+    let diff_new: u64 = if !is_first && tr.global_new > card_c.last_global_new_seen {
+        tr.global_new - card_c.last_global_new_seen
+    } else {
+        0u64
+    }
+    let diff_rev: u64 = if !is_first && tr.global_rev > card_c.last_global_rev_seen {
+        tr.global_rev - card_c.last_global_rev_seen
+    } else {
+        0u64
+    }
+    let prev_day_new = tr.day_new.lookup(ev.day_offset) ?? 0u64
+    let prev_day_rev = tr.day_rev.lookup(ev.day_offset) ?? 0u64
+    let new_inc: u64 = if is_first { 1u64 } else { 0u64 }
+
+    let first_day_opt: Option<i64> = if card_c.has_first_day {
+        .Some(card_c.first_review_day)
+    } else {
+        .None
+    }
+
+    let review_input = recolo.sched.ReviewInput {
+        card_uid: ev.card_uid.clone(),
+        note_uid: ev.note_uid.clone(),
+        deck_uid: ev.deck_uid.clone(),
+        preset_uid: ev.preset_uid.clone(),
+        state_before,
+        elapsed,
+        mode: recolo.sched.EvalMode.CommittedReview {
+            rating,
+            duration: recolo.sched.DurationPolicy.ActualMs { ms: dur_u32 },
+        },
+    }
+    let ctx = recolo.sched.RwkvFeatureContext {
+        elapsed_days_cumulative: cum_d,
+        elapsed_seconds_cumulative: cum_s,
+        day_offset: ev.day_offset,
+        day_offset_diff: day_diff,
+        first_review_day: first_day_opt,
+        diff_new_cards: diff_new,
+        diff_reviews: diff_rev,
+        cum_new_cards_today: prev_day_new + new_inc,
+        cum_reviews_today: prev_day_rev,
+        note_id_is_nan: ev.note_uid.len() == 0u64,
+        deck_id_is_nan: ev.deck_uid.len() == 0u64,
+        preset_id_is_nan: ev.preset_uid.len() == 0u64,
+    }
+    let feats = try { recolo.sched.build_rwkv_features(review_input, ctx)? } catch {
+        e => fail StateStoreError.Scheduler { err: e }
+    }
+
+    // Advance card & global/daily counters after capturing this event's features.
+    // Record post-increment global counters so subsequent reviews on the same card do not
+    // double-count this review in `diff_new_cards` / `diff_reviews` (P0-3).
+    let next_global_new = tr.global_new + new_inc
+    let next_global_rev = tr.global_rev + 1u64
+    let updated_card = CardReplayCounters {
+        review_count: card_c.review_count + 1u64,
+        state: next_card_state_i64(card_c.state, ev.rating),
+        first_review_day: if card_c.has_first_day { card_c.first_review_day } else { ev.day_offset },
+        has_first_day: true,
+        last_review_ms: ev.reviewed_at_ms,
+        has_last_ms: true,
+        cum_elapsed_days: cum_d,
+        cum_elapsed_seconds: cum_s,
+        last_global_new_seen: next_global_new,
+        last_global_rev_seen: next_global_rev,
+    }
+    tr.cards.insert(ev.card_uid.clone(), updated_card)
+    tr.day_new.insert(ev.day_offset, prev_day_new + new_inc)
+    tr.day_rev.insert(ev.day_offset, prev_day_rev + 1u64)
+    tr.global_new = next_global_new
+    tr.global_rev = next_global_rev
+    tr.has_last_global_day = true
+    tr.last_global_day = ev.day_offset
+
+    feats
+}
+
+/// Advances tracker counters through `events[0..count]` without running RWKV inference
+/// (used before incremental commits or checkpoint tail replays).
+priv fn ReplayFeatureTracker.fast_forward_prefix(
+    mut tr: ReplayFeatureTracker,
+    events: [ReviewEventRecord],
+    count: u64,
+) fails { StateStoreError } {
+    for i in 0u64..count {
+        let _ = ReplayFeatureTracker.advance_and_build_features(mut tr, events[i])?
+    }
+}
+
+/// Deterministically builds the 92-dimensional SrsRWKV feature vector for every event in `events`
+/// using `ReplayFeatureTracker` (shared by both live commits and offline replay).
+pub fn build_replay_features_for_events(events: [ReviewEventRecord]) -> Vec<[f32; 92]> fails { StateStoreError } {
+    let tr = ReplayFeatureTracker.new()
+    let out: Vec<[f32; 92]> = Vec.with_capacity(events.len())
+    for i in 0u64..events.len() {
+        out.push(ReplayFeatureTracker.advance_and_build_features(mut tr, events[i])?)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure In-Memory From-Zero Oracle Replay (for bit-exact verification)
+// ---------------------------------------------------------------------------
+
+/// Result of a pure in-memory from-zero RWKV-7 replay over `E_eff`.
+pub struct InMemoryRwkvReplay {
+    pub cards: Map<str, recolo.sched.RwkvEntityState>,
+    pub notes: Map<str, recolo.sched.RwkvEntityState>,
+    pub decks: Map<str, recolo.sched.RwkvEntityState>,
+    pub presets: Map<str, recolo.sched.RwkvEntityState>,
+    pub user: recolo.sched.RwkvEntityState,
+    pub card_curves: Map<str, (Vec<u8>, i64)>,
+    pub effective_prefix_sha256: [u8; 32],
+    pub applied_count: u64,
+}
+
+priv fn get_or_fresh_map(
+    m: Map<str, recolo.sched.RwkvEntityState>,
+    uid: str,
+    mod_idx: u8,
+) -> recolo.sched.RwkvEntityState fails { StateStoreError } {
+    match m.lookup(uid) {
+        .Some(st) => recolo.sched.RwkvEntityState.clone_state(st),
+        .None => try { recolo.sched.RwkvEntityState.fresh(mod_idx)? } catch {
+            e => fail StateStoreError.RwkvEngine { err: e }
+        },
+    }
+}
+
+/// Runs pure in-memory from-zero RWKV-7 replay over `events` (zero disk I/O).
+pub fn replay_rwkv_from_zero_in_memory(
+    events: [ReviewEventRecord],
+    model: recolo.sched.RwkvModel,
+    backend: recolo.sched.RwkvBackend,
+) -> InMemoryRwkvReplay needs { blas.Blas } fails { StateStoreError } {
+    let cards: Map<str, recolo.sched.RwkvEntityState> = Map.new()
+    let notes: Map<str, recolo.sched.RwkvEntityState> = Map.new()
+    let decks: Map<str, recolo.sched.RwkvEntityState> = Map.new()
+    let presets: Map<str, recolo.sched.RwkvEntityState> = Map.new()
+    let user = try { recolo.sched.RwkvEntityState.fresh(recolo.sched.RWKV_MOD_USER)? } catch {
+        e => fail StateStoreError.RwkvEngine { err: e }
+    }
+    let card_curves: Map<str, (Vec<u8>, i64)> = Map.new()
+    let tracker = ReplayFeatureTracker.new()
+    let prefix = effective_prefix_genesis()
+
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        let feats = ReplayFeatureTracker.advance_and_build_features(mut tracker, ev)?
+        let five = recolo.sched.RwkvFiveState {
+            card: get_or_fresh_map(cards, ev.card_uid, recolo.sched.RWKV_MOD_CARD)?,
+            deck: get_or_fresh_map(decks, ev.deck_uid, recolo.sched.RWKV_MOD_DECK)?,
+            note: get_or_fresh_map(notes, ev.note_uid, recolo.sched.RWKV_MOD_NOTE)?,
+            preset: get_or_fresh_map(presets, ev.preset_uid, recolo.sched.RWKV_MOD_PRESET)?,
+            user: recolo.sched.RwkvEntityState.clone_state(user),
+        }
+        let step_out = try { recolo.sched.rwkv_step(model, backend, feats, mut five, false)? } catch {
+            e => fail StateStoreError.RwkvEngine { err: e }
+        }
+        cards.insert(ev.card_uid.clone(), five.card)
+        decks.insert(ev.deck_uid.clone(), five.deck)
+        notes.insert(ev.note_uid.clone(), five.note)
+        presets.insert(ev.preset_uid.clone(), five.preset)
+        user = five.user
+        card_curves.insert(ev.card_uid.clone(), (encode_rwkv_curve_blob(step_out), ev.reviewed_at_ms))
+        prefix = effective_prefix_step(prefix, ev)
+    }
+
+    InMemoryRwkvReplay {
+        cards,
+        notes,
+        decks,
+        presets,
+        user,
+        card_curves,
+        effective_prefix_sha256: prefix,
+        applied_count: events.len(),
+    }
+}
+
+/// Helper to load one entity from `InMemoryRwkvReplay` (returning `fresh` if never touched).
+pub fn InMemoryRwkvReplay.get_entity(
+    rep: InMemoryRwkvReplay,
+    kind: EntityKind,
+    uid: str,
+) -> recolo.sched.RwkvEntityState fails { StateStoreError } {
+    match kind {
+        EntityKind.Card => get_or_fresh_map(rep.cards, uid, recolo.sched.RWKV_MOD_CARD)?,
+        EntityKind.Note => get_or_fresh_map(rep.notes, uid, recolo.sched.RWKV_MOD_NOTE)?,
+        EntityKind.Deck => get_or_fresh_map(rep.decks, uid, recolo.sched.RWKV_MOD_DECK)?,
+        EntityKind.Preset => get_or_fresh_map(rep.presets, uid, recolo.sched.RWKV_MOD_PRESET)?,
+        EntityKind.User => recolo.sched.RwkvEntityState.clone_state(rep.user),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict 4-Step Commit Protocol (Steps 2 -> 3 -> 4) & Fault Injection
+// ---------------------------------------------------------------------------
+
+priv fn persist_one_entity_step3(
+    store_dir: str,
+    mut staged_idx: SlotIndex,
+    kind: EntityKind,
+    uid: str,
+    state: recolo.sched.RwkvEntityState,
+    state_revision: u64,
+) needs { std.sys.Fs } fails { StateStoreError } {
+    let entry = SlotIndex.allocate_or_get(mut staged_idx, kind, uid)
+    let payload = recolo.sched.RwkvEntityState.to_le_bytes(state)
+    let pcrc = crc32c(payload.view_of())
+    let hdr = SlotHeader.new(
+        SLOT_FLAG_LIVE,
+        uid_hash64(uid),
+        entry.slot_generation,
+        state_revision,
+        pcrc,
+    )
+    let sp = std.path.join(store_dir, EntityKind.shard_filename(kind))
+    write_slot_to_shard(
+        sp,
+        kind,
+        entry.slot_id,
+        hdr,
+        payload.view_of(),
+    )?
+}
+
+/// Applies Steps 2, 3, and 4 of RFC v2 §3.4 for one already-committed SQLite event `ev`:
+/// - Step 2: Append 5-entity pre-image + `prev_curve` + `event_uid` + `prev_cursor` + `prev/post_prefix`
+///   to `tail_undo_ring.bin` and `Fs.sync(.Stable)`.
+/// - Step 3: Stage index mutations on a cloned `SlotIndex`, update all 5 affected shard slots
+///   (with `SlotHeader` CRC32C and `state_revision = next_rev`), and sync every modified shard
+///   and `slot_index.bin`. In-memory `store.slot_index` and `store.lru` are NEVER mutated yet (P1-1).
+/// - Step 4: Write `manifest.bin.tmp` -> `Fs.sync(.Stable)` -> atomic `Fs.rename` -> `Fs.sync_dir_os`,
+///   and ONLY AFTER Step 4 succeeds swap `store.slot_index`, `store.manifest`, and update `store.lru`.
+pub fn StateStore.apply_event_steps_2_to_4(
+    mut store: StateStore,
+    ev: ReviewEventRecord,
+    next_states: recolo.sched.RwkvFiveState,
+    prev_curve: TailUndoCurvePreImage,
+    crash_at: CommitCrashPoint,
+) -> bool needs { std.sys.Fs } fails { StateStoreError } {
+    let prev_rev = store.manifest.state_revision
+    let next_rev = prev_rev + 1u64
+    let prev_prefix = store.manifest.effective_prefix_sha256
+    let post_prefix = effective_prefix_step(prev_prefix, ev)
+    let prev_cursor: Option<EventCursor> = match store.manifest.applied_cursor {
+        .Some(c) => .Some(EventCursor.clone_cursor(c)),
+        .None => .None,
+    }
+    let prev_applied = store.manifest.applied_event_count
+
+    // Step 2: Capture exact 5-entity pre-images and persist to `tail_undo_ring.bin`.
+    let (pre_c, pre_n, pre_d, pre_p, pre_u) = StateStore.capture_five_pre_images(
+        store,
+        recolo.sched.ReviewTarget {
+            card_uid: ev.card_uid.clone(),
+            note_uid: ev.note_uid.clone(),
+            deck_uid: ev.deck_uid.clone(),
+            preset_uid: ev.preset_uid.clone(),
+        },
+    )?
+    let undo_entry = TailUndoEntry {
+        ring_seq: 0,
+        event_uid: ev.event_uid.clone(),
+        prev_cursor,
+        prev_prefix_sha256: prev_prefix,
+        post_prefix_sha256: post_prefix,
+        prev_state_revision: prev_rev,
+        post_state_revision: next_rev,
+        prev_applied_count: prev_applied,
+        card: pre_c,
+        note: pre_n,
+        deck: pre_d,
+        preset: pre_p,
+        user: pre_u,
+        prev_curve: TailUndoCurvePreImage.clone_curve(prev_curve),
+    }
+    let _ = StateStore.push_tail_undo_entry(store, undo_entry)?
+    if crash_at == .AfterStep2UndoRing {
+        return false
+    }
+
+    // Step 3: Stage index changes on a clone and update all 5 affected shard slots + `slot_index.bin`.
+    let staged_idx = SlotIndex.clone_index(store.slot_index)
+    persist_one_entity_step3(store.store_dir, mut staged_idx, EntityKind.Card, ev.card_uid, next_states.card, next_rev)?
+    persist_one_entity_step3(store.store_dir, mut staged_idx, EntityKind.Note, ev.note_uid, next_states.note, next_rev)?
+    persist_one_entity_step3(store.store_dir, mut staged_idx, EntityKind.Deck, ev.deck_uid, next_states.deck, next_rev)?
+    persist_one_entity_step3(store.store_dir, mut staged_idx, EntityKind.Preset, ev.preset_uid, next_states.preset, next_rev)?
+    persist_one_entity_step3(store.store_dir, mut staged_idx, EntityKind.User, USER_ENTITY_UID, next_states.user, next_rev)?
+
+    let idx_bytes = SlotIndex.encode(staged_idx)
+    let idx_crc = crc32c(idx_bytes.view_of())
+    atomic_write_synced(StateStore.slot_index_path(store), idx_bytes.view_of())?
+    if crash_at == .AfterStep3ShardsBeforeManifest {
+        return false
+    }
+
+    // Step 4: Write `manifest.bin.tmp` -> sync -> atomic rename -> parent dir sync.
+    let kinds = all_entity_kinds()
+    let shards = store.manifest.shards
+    for k in 0u64..5u64 {
+        let kind = kinds[k]
+        let total = staged_idx.next_slot_id[k].to_u64()
+        let (live, _tomb) = SlotIndex.counts_for_kind(staged_idx, kind)
+        shards[k] = ShardManifestEntry {
+            file_len: total * EntityKind.slot_bytes(kind),
+            generation: shards[k].generation,
+            live_slots: live,
+            total_slots: total,
+        }
+    }
+    let next_manifest = StateManifest {
+        state_revision: next_rev,
+        applied_event_count: prev_applied + 1u64,
+        applied_cursor: .Some(EventCursor.from_event(ev)),
+        effective_prefix_sha256: post_prefix,
+        shards,
+        slot_index_len: idx_bytes.len(),
+        slot_index_crc32c: idx_crc,
+        ..StateManifest.clone_manifest(store.manifest)
+    }
+    let mf_bytes = StateManifest.encode(next_manifest)
+    atomic_write_synced(StateStore.manifest_path(store), mf_bytes.view_of())?
+
+    // Commit staged in-memory index, manifest, and LRU cache ONLY after `manifest.bin` is durable (P1-1).
+    store.slot_index = staged_idx
+    store.manifest = next_manifest
+    StateLruCache.put(mut store.lru, EntityKind.Card, ev.card_uid, next_states.card)
+    StateLruCache.put(mut store.lru, EntityKind.Note, ev.note_uid, next_states.note)
+    StateLruCache.put(mut store.lru, EntityKind.Deck, ev.deck_uid, next_states.deck)
+    StateLruCache.put(mut store.lru, EntityKind.Preset, ev.preset_uid, next_states.preset)
+    StateLruCache.put(mut store.lru, EntityKind.User, USER_ENTITY_UID, next_states.user)
+    true
+}
+
+/// Full 4-step RWKV review commit (RFC v2 §3.4):
+/// 1. Computes deterministic 92-dim features + RWKV-7 forward step in memory (pure).
+/// 2. Step 1: Single SQLite transaction (`review_events` + `cards`/`daily_counters` + `card_rwkv_curve`).
+/// 3. Step 2: Append 5-entity pre-image to `tail_undo_ring.bin` + `Fs.sync(.Stable)`.
+/// 4. Step 3: Update 5 shard slots + `slot_index.bin` + `Fs.sync(.Stable)`.
+/// 5. Step 4: Atomic `manifest.bin.tmp` -> sync -> rename -> dir sync.
+pub fn commit_review_rwkv(
+    mut db: bsqlite.Database,
+    mut store: StateStore,
+    model: recolo.sched.RwkvModel,
+    backend: recolo.sched.RwkvBackend,
+    req: CommitReviewRequest,
+    crash_at: CommitCrashPoint,
+) -> CommitRwkvOutcome
+    needs { std.sys.Fs, std.sys.Random, blas.Blas }
+    fails { bsqlite.Error, std.os.Errno, Error, std.json.Bad, recolo.sched.Error, recolo.domain.HlcError, StateStoreError }
+{
+    if model.identity != store.identity {
+        fail StateStoreError.IdentityMismatch
+    }
+    // Load existing effective stream to build deterministic feature tracker identical to full replay.
+    let prev_events = list_effective_events(mut db)?
+    let prev_prefix = compute_effective_prefix(prev_events.view_of())
+    if store.manifest.applied_event_count != prev_events.len()
+        || store.manifest.effective_prefix_sha256 != prev_prefix
+    {
+        fail StateStoreError.CorruptManifest {
+            msg: "StateStore manifest prefix is out of sync with SQLite E_eff; reconcile before committing",
+        }
+    }
+    let card = match get_card(mut db, req.card_uid)? {
+        .Some(c) => {
+            if c.deleted_at_ms is .Some(_) {
+                fail Error.NotFound { entity: "card", uid: req.card_uid.clone() }
+            }
+            c
+        }
+        .None => fail Error.NotFound { entity: "card", uid: req.card_uid.clone() },
+    }
+    let deck = match get_deck(mut db, card.deck_uid)? {
+        .Some(d) => d,
+        .None => fail Error.NotFound { entity: "deck", uid: card.deck_uid.clone() },
+    }
+    let meta = read_vault_meta(mut db)?
+    let day_offset = recolo.domain.day_offset_since_epoch(
+        req.reviewed_at_ms,
+        meta.epoch_day_utc,
+        req.tz_offset_s,
+        meta.day_rollover_hour,
+    )
+    let event_uid = match req.event_uid {
+        .Some(u) => u.clone(),
+        .None => generate_uuid_v7(req.reviewed_at_ms)?,
+    }
+    let next_hlc = recolo.domain.hlc_advance_local(
+        recolo.domain.HlcTimestamp { ms: meta.hlc_last_ms, counter: meta.hlc_last_counter },
+        req.reviewed_at_ms,
+    )?
+    let model_sha_hex = recolo.domain.sha256_to_hex(model.identity.model_sha256)
+    let schema_sha_hex = recolo.domain.sha256_to_hex(model.identity.feature_schema_sha256)
+    let sched_kind = if req.scheduler_kind == "rwkv_hybrid" { "rwkv_hybrid" } else { "rwkv_curve" }
+
+    // Synthesize the upcoming event record to compute exact 92-dim features & RWKV step before Step 1.
+    let preview_ev = ReviewEventRecord {
+        event_uid: event_uid.clone(),
+        device_uid: meta.device_uid.clone(),
+        hlc_ms: next_hlc.ms,
+        hlc_counter: next_hlc.counter,
+        card_uid: card.uid.clone(),
+        note_uid: card.note_uid.clone(),
+        deck_uid: card.deck_uid.clone(),
+        preset_uid: deck.preset_uid.clone(),
+        reviewed_at_ms: req.reviewed_at_ms,
+        day_offset,
+        duration_ms: req.duration_ms.to_i64(),
+        rating: req.rating.to_i64(),
+        state_before: card.state,
+        is_first_review: card.review_count == 0,
+        elapsed_seconds: .None,
+        elapsed_days: .None,
+        scheduler_kind: sched_kind.clone(),
+        model_sha256: .Some(model_sha_hex.clone()),
+        feature_schema_ver: 1,
+    }
+    let tracker = ReplayFeatureTracker.new()
+    ReplayFeatureTracker.fast_forward_prefix(mut tracker, prev_events.view_of(), prev_events.len())?
+    let feats = ReplayFeatureTracker.advance_and_build_features(mut tracker, preview_ev)?
+
+    let five = StateStore.load_five_state(
+        mut store,
+        recolo.sched.ReviewTarget {
+            card_uid: card.uid.clone(),
+            note_uid: card.note_uid.clone(),
+            deck_uid: card.deck_uid.clone(),
+            preset_uid: deck.preset_uid.clone(),
+        },
+    )?
+    let step_out = try { recolo.sched.rwkv_step(model, backend, feats, mut five, false)? } catch {
+        e => fail StateStoreError.RwkvEngine { err: e }
+    }
+    let curve_blob = encode_rwkv_curve_blob(step_out)
+    let target_rev = store.manifest.state_revision + 1u64
+    let prev_curve = read_card_rwkv_curve_pre_image(mut db, card.uid, model_sha_hex, schema_sha_hex)?
+
+    // Step 1: Single SQLite transaction (`review_events` + projections + `card_rwkv_curve`).
+    let step1_req = CommitReviewRequest {
+        card_uid: req.card_uid.clone(),
+        rating: req.rating,
+        duration_ms: req.duration_ms,
+        reviewed_at_ms: req.reviewed_at_ms,
+        tz_offset_s: req.tz_offset_s,
+        event_uid: .Some(event_uid),
+        scheduler_kind: sched_kind,
+        model_sha256: .Some(model_sha_hex),
+        feature_schema_hash: .Some(schema_sha_hex),
+        rwkv_state_revision: .Some(target_rev.to_i64()),
+        rwkv_curve_blob: .Some(curve_blob),
+    }
+    let sqlite_out = commit_review(mut db, step1_req)?
+    if crash_at == .AfterStep1Sqlite {
+        return CommitRwkvOutcome {
+            sqlite: sqlite_out,
+            step_output: step_out,
+            state_revision: store.manifest.state_revision,
+            effective_prefix_sha256: store.manifest.effective_prefix_sha256,
+            completed_all_steps: false,
+        }
+    }
+
+    // Steps 2 -> 3 -> 4 on `StateStore`.
+    let completed = StateStore.apply_event_steps_2_to_4(mut store, sqlite_out.event, five, prev_curve, crash_at)?
+    CommitRwkvOutcome {
+        sqlite: sqlite_out,
+        step_output: step_out,
+        state_revision: store.manifest.state_revision,
+        effective_prefix_sha256: store.manifest.effective_prefix_sha256,
+        completed_all_steps: completed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-Image Rollback Helpers (Uncommitted Step 3 Recovery & O(1) Tail Undo)
+// ---------------------------------------------------------------------------
+
+priv fn restore_entity_pre_image_for_tail_undo(
+    store_dir: str,
+    mut staged_idx: SlotIndex,
+    pre: TailUndoEntityPreImage,
+    undo_rev: u64,
+) -> Option<recolo.sched.RwkvEntityState> needs { std.sys.Fs } fails { StateStoreError } {
+    let sp = std.path.join(store_dir, EntityKind.shard_filename(pre.kind))
+    if pre.prev_existed && !pre.prev_tombstone {
+        // `TailFastPath` is a forward write advancing `state_revision` to `undo_rev`, so
+        // `slot_generation` MUST strictly increase (P1-2, RFC v2 §3.4).
+        let next_gen = match SlotIndex.find_pos(staged_idx, pre.kind, pre.uid) {
+            .Some(pos) => staged_idx.entries[pos].slot_generation + 1u64,
+            .None => pre.prev_slot_generation + 1u64,
+        }
+        let pcrc = crc32c(pre.prev_payload.view_of())
+        let hdr = SlotHeader.new(
+            SLOT_FLAG_LIVE,
+            uid_hash64(pre.uid),
+            next_gen,
+            undo_rev,
+            pcrc,
+        )
+        write_slot_to_shard(sp, pre.kind, pre.prev_slot_id, hdr, pre.prev_payload.view_of())?
+        match SlotIndex.find_pos(staged_idx, pre.kind, pre.uid) {
+            .Some(pos) => {
+                staged_idx.entries[pos] = SlotIndexEntry {
+                    kind: pre.kind,
+                    uid: pre.uid.clone(),
+                    slot_id: pre.prev_slot_id,
+                    slot_generation: next_gen,
+                    tombstone: false,
+                }
+            }
+            .None => {
+                staged_idx.entries.push(SlotIndexEntry {
+                    kind: pre.kind,
+                    uid: pre.uid.clone(),
+                    slot_id: pre.prev_slot_id,
+                    slot_generation: next_gen,
+                    tombstone: false,
+                })
+            }
+        }
+        let mod_idx = EntityKind.to_module_idx(pre.kind)
+        let restored_st = try {
+            recolo.sched.RwkvEntityState.from_le_bytes(mod_idx, pre.prev_payload.view_of())?
+        } catch {
+            e => fail StateStoreError.RwkvEngine { err: e }
+        }
+        .Some(restored_st)
+    } else {
+        // Entity was either newly created or previously tombstoned: mark slot tombstone with
+        // strictly increasing `slot_generation` and `undo_rev` so `load_entity` returns fresh
+        // and `slot_generation` never rewinds (P1-2).
+        match SlotIndex.find_pos(staged_idx, pre.kind, pre.uid) {
+            .Some(pos) => {
+                let cur = staged_idx.entries[pos]
+                let tomb_gen = cur.slot_generation + 1u64
+                let zero_payload: Vec<u8> = Vec.filled(EntityKind.payload_bytes(pre.kind), 0u8)
+                let tomb_hdr = SlotHeader.new(
+                    SLOT_FLAG_TOMBSTONE,
+                    uid_hash64(pre.uid),
+                    tomb_gen,
+                    undo_rev,
+                    crc32c(zero_payload.view_of()),
+                )
+                write_slot_to_shard(sp, pre.kind, cur.slot_id, tomb_hdr, zero_payload.view_of())?
+                staged_idx.entries[pos] = SlotIndexEntry {
+                    kind: cur.kind,
+                    uid: cur.uid.clone(),
+                    slot_id: cur.slot_id,
+                    slot_generation: tomb_gen,
+                    tombstone: true,
+                }
+            }
+            .None => ()
+        }
+        .None
+    }
+}
+
+priv fn apply_lru_restored_entity(
+    mut lru: StateLruCache,
+    kind: EntityKind,
+    uid: str,
+    restored: Option<recolo.sched.RwkvEntityState>,
+) {
+    match restored {
+        .Some(st) => StateLruCache.put(mut lru, kind, uid, st),
+        .None => StateLruCache.evict(mut lru, kind, uid),
+    }
+}
+
+priv fn restore_entity_pre_image_exact_to_manifest(
+    store_dir: str,
+    mut idx: SlotIndex,
+    pre: TailUndoEntityPreImage,
+) needs { std.sys.Fs } fails { StateStoreError } {
+    let sp = std.path.join(store_dir, EntityKind.shard_filename(pre.kind))
+    if pre.prev_existed {
+        let flags = if pre.prev_tombstone { SLOT_FLAG_TOMBSTONE } else { SLOT_FLAG_LIVE }
+        let hdr = SlotHeader.new(
+            flags,
+            uid_hash64(pre.uid),
+            pre.prev_slot_generation,
+            pre.prev_state_revision,
+            crc32c(pre.prev_payload.view_of()),
+        )
+        write_slot_to_shard(sp, pre.kind, pre.prev_slot_id, hdr, pre.prev_payload.view_of())?
+        if SlotIndex.find_pos(idx, pre.kind, pre.uid) is .Some(pos) {
+            idx.entries[pos] = SlotIndexEntry {
+                kind: pre.kind,
+                uid: pre.uid.clone(),
+                slot_id: pre.prev_slot_id,
+                slot_generation: pre.prev_slot_generation,
+                tombstone: pre.prev_tombstone,
+            }
+        }
+    } else {
+        // Remove the uncommitted newly-allocated entry from `slot_index` so `slot_index` matches
+        // the pre-Step-3 manifest exactly (shard will be truncated back to `manifest.shards[k].file_len`).
+        let kept: Vec<SlotIndexEntry> = Vec.with_capacity(idx.entries.len())
+        for i in 0u64..idx.entries.len() {
+            let e = idx.entries[i]
+            if !(e.kind == pre.kind && e.uid == pre.uid) {
+                kept.push(SlotIndexEntry {
+                    kind: e.kind,
+                    uid: e.uid.clone(),
+                    slot_id: e.slot_id,
+                    slot_generation: e.slot_generation,
+                    tombstone: e.tombstone,
+                })
+            }
+        }
+        idx.entries = kept
+    }
+}
+
+/// Attempts to roll back an uncommitted Step 2 / Step 3 write (crash before Step 4) using the
+/// verified CRC32C pre-image in `tail_undo_ring.bin`, restoring shards and `slot_index.bin` to
+/// the exact state described by `mf`. Returns `true` iff rollback succeeded and the resulting
+/// store directory passes full `verify_store_directory`.
+priv fn try_rollback_pending_step3(
+    store_dir: str,
+    id: recolo.sched.ModelIdentity,
+    mf: StateManifest,
+    idx_disk: SlotIndex,
+    pending: TailUndoEntry,
+) -> Option<SlotIndex> needs { std.sys.Fs } {
+    if pending.prev_prefix_sha256 != mf.effective_prefix_sha256
+        || pending.prev_state_revision != mf.state_revision
+        || pending.prev_applied_count != mf.applied_event_count
+    {
+        return .None
+    }
+    let res: Result<SlotIndex, StateStoreError> = try {
+        let idx = SlotIndex.clone_index(idx_disk)
+        restore_entity_pre_image_exact_to_manifest(store_dir, mut idx, pending.card)?
+        restore_entity_pre_image_exact_to_manifest(store_dir, mut idx, pending.note)?
+        restore_entity_pre_image_exact_to_manifest(store_dir, mut idx, pending.deck)?
+        restore_entity_pre_image_exact_to_manifest(store_dir, mut idx, pending.preset)?
+        restore_entity_pre_image_exact_to_manifest(store_dir, mut idx, pending.user)?
+
+        let kinds = all_entity_kinds()
+        for k in 0u64..5u64 {
+            idx.next_slot_id[k] = mf.shards[k].total_slots.to_u32()
+            let sp = std.path.join(store_dir, EntityKind.shard_filename(kinds[k]))
+            let cur_len = fs_size(sp)?
+            if cur_len > mf.shards[k].file_len {
+                truncate_shard_synced(sp, mf.shards[k].file_len)?
+            }
+        }
+        let idx_bytes = SlotIndex.encode(idx)
+        atomic_write_synced(std.path.join(store_dir, "slot_index.bin"), idx_bytes.view_of())?
+
+        // Verify the rolled-back store matches `manifest.bin` completely (CRCs, lengths, revisions).
+        let (_vmf, vidx) = verify_store_directory(store_dir, id)?
+        vidx
+    }
+    match res {
+        .Ok(vidx) => .Some(vidx),
+        .Err(_) => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup Reconciliation & Self-Healing (Cases A, B, C — RFC v2 §3.4)
+// ---------------------------------------------------------------------------
+
+priv fn replay_tail_into_store(
+    mut db: bsqlite.Database,
+    mut store: StateStore,
+    events: [ReviewEventRecord],
+    start_idx: u64,
+    model: recolo.sched.RwkvModel,
+    backend: recolo.sched.RwkvBackend,
+) -> u64 needs { std.sys.Fs, blas.Blas } fails { bsqlite.Error, StateStoreError } {
+    let model_sha_hex = recolo.domain.sha256_to_hex(model.identity.model_sha256)
+    let schema_sha_hex = recolo.domain.sha256_to_hex(model.identity.feature_schema_sha256)
+    let tracker = ReplayFeatureTracker.new()
+    ReplayFeatureTracker.fast_forward_prefix(mut tracker, events, start_idx)?
+    let replayed: u64 = 0
+    for i in start_idx..events.len() {
+        let ev = events[i]
+        let prev_curve = read_card_rwkv_curve_pre_image(mut db, ev.card_uid, model_sha_hex, schema_sha_hex)?
+        let feats = ReplayFeatureTracker.advance_and_build_features(mut tracker, ev)?
+        let five = StateStore.load_five_state(
+            mut store,
+            recolo.sched.ReviewTarget {
+                card_uid: ev.card_uid.clone(),
+                note_uid: ev.note_uid.clone(),
+                deck_uid: ev.deck_uid.clone(),
+                preset_uid: ev.preset_uid.clone(),
+            },
+        )?
+        let step_out = try { recolo.sched.rwkv_step(model, backend, feats, mut five, false)? } catch {
+            e => fail StateStoreError.RwkvEngine { err: e }
+        }
+        let _ = StateStore.apply_event_steps_2_to_4(mut store, ev, five, prev_curve, CommitCrashPoint.None)?
+        let curve_blob = encode_rwkv_curve_blob(step_out)
+        upsert_card_rwkv_curve_raw(
+            mut db,
+            ev.card_uid,
+            model_sha_hex,
+            schema_sha_hex,
+            store.manifest.state_revision.to_i64(),
+            curve_blob,
+            ev.reviewed_at_ms,
+        )?
+        replayed = replayed + 1u64
+    }
+    replayed
+}
+
+/// Ensures SQLite `card_rwkv_curve` is strictly synchronized with `E_eff` and `model.identity`:
+/// - Deletes any curve rows from other models/schemas, from uncommitted revisions ahead of
+///   `store.manifest.state_revision`, or for cards with 0 effective reviews.
+/// - Backfills any active cards in `E_eff` whose curve row was cleared (e.g., after
+///   `rebuild_projections_in_tx` + `RebuiltFromCheckpoint` or switching back to an earlier model).
+priv fn sync_card_rwkv_curves_after_reconcile(
+    mut db: bsqlite.Database,
+    store: StateStore,
+    events: [ReviewEventRecord],
+    model: recolo.sched.RwkvModel,
+    backend: recolo.sched.RwkvBackend,
+) needs { std.sys.Fs, blas.Blas } fails { bsqlite.Error, StateStoreError } {
+    let model_sha_hex = recolo.domain.sha256_to_hex(model.identity.model_sha256)
+    let schema_sha_hex = recolo.domain.sha256_to_hex(model.identity.feature_schema_sha256)
+    let active_cards: Map<str, bool> = Map.new()
+    let active_list: Vec<str> = Vec.new()
+    for i in 0u64..events.len() {
+        let cuid = events[i].card_uid
+        if !active_cards.contains(cuid) {
+            active_cards.insert(cuid.clone(), true)
+            active_list.push(cuid.clone())
+        }
+    }
+
+    let existing = db.query(
+        "SELECT card_uid, model_sha256, feature_schema_hash, state_revision FROM card_rwkv_curve",
+    )?
+    let max_rev = store.manifest.state_revision.to_i64()
+    let stale_uids: Vec<str> = Vec.new()
+    let valid_present: Map<str, bool> = Map.new()
+    let r: u64 = 0
+    while r < existing.len() {
+        let cuid = cell_str(existing, r, 0)
+        let msha = cell_str(existing, r, 1)
+        let fsha = cell_str(existing, r, 2)
+        let srev = cell_i64(existing, r, 3)
+        if msha != model_sha_hex
+            || fsha != schema_sha_hex
+            || srev > max_rev
+            || !active_cards.contains(cuid)
+        {
+            stale_uids.push(cuid)
+        } else {
+            valid_present.insert(cuid, true)
+        }
+        r = r + 1u64
+    }
+
+    if !stale_uids.is_empty() {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+            for i in 0u64..stale_uids.len() {
+                delete_card_rwkv_curve_in_tx(mut tx, stale_uids[i].clone())?
+            }
+        })?
+    }
+
+    let missing_uids: Vec<str> = Vec.new()
+    for i in 0u64..active_list.len() {
+        let cuid = active_list[i]
+        if !valid_present.contains(cuid) {
+            missing_uids.push(cuid.clone())
+        }
+    }
+    if !missing_uids.is_empty() {
+        let oracle = replay_rwkv_from_zero_in_memory(events, model, backend)?
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+            for i in 0u64..missing_uids.len() {
+                let cuid = missing_uids[i]
+                if oracle.card_curves.lookup(cuid) is .Some((blob, updated_at_ms)) {
+                    upsert_card_rwkv_curve_raw(
+                        mut tx,
+                        cuid,
+                        model_sha_hex,
+                        schema_sha_hex,
+                        max_rev,
+                        blob,
+                        updated_at_ms,
+                    )?
+                }
+            }
+        })?
+    }
+}
+
+/// Reconciles `store` (or heals a damaged store directory) against SQLite's immutable `E_eff`:
+/// - **Case A (`Ready`)**: `manifest.bin`, `ModelIdentity`, `slot_index.bin`, all 5 shards, and
+///   `effective_prefix_sha256` match `E_eff` exactly -> ready immediately.
+/// - **Case B (`CatchUpTail`)**: `manifest.bin` is valid and a strict prefix of `E_eff` (including
+///   cleanly rolling back an uncommitted Step 2/3 write via `tail_undo_ring.bin` if a crash occurred
+///   between Step 2 and Step 4) -> replays ONLY `(manifest.cursor, E_eff.tail]`.
+/// - **Case C (`RebuiltFromCheckpoint` / `RebuiltFromZero`)**: manifest corrupt, shard/header CRC
+///   or `uid_hash64` failure, identity mismatch, or prefix divergence (mid-history retraction /
+///   out-of-order merge) -> selects the highest valid checkpoint matching `E_eff[..k].prefix_sha256`
+///   (or resets to genesis if none) and deterministically replays `E_eff[k..N]`.
+pub fn reconcile_state_store_with_db(
+    mut db: bsqlite.Database,
+    mut store: StateStore,
+    model: recolo.sched.RwkvModel,
+    backend: recolo.sched.RwkvBackend,
+) -> ReconcileAction
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error, StateStoreError }
+{
+    if model.identity != store.identity {
+        fail StateStoreError.IdentityMismatch
+    }
+    let events = list_effective_events(mut db)?
+    let prefixes = compute_effective_prefix_chain(events.view_of())
+    let total_events = events.len()
+    let target_prefix = prefixes[total_events]
+
+    // Step 1: Validate on-disk directory against `store.identity`.
+    let rolled_back_partial = false
+    let disk_valid = false
+    let failure_reason = ""
+
+    let verify_res = try verify_store_directory(store.store_dir, store.identity)
+    match verify_res {
+        .Ok((mf, idx)) => {
+            store.manifest = mf
+            store.slot_index = idx
+            StateLruCache.clear(mut store.lru)
+            // Check if a pending Step 2 undo entry exists (crash right after Step 2 before Step 3):
+            // pop it so `tail_undo_ring` never stays ahead of `manifest`.
+            let peek_res = try StateStore.peek_tail_undo_entry(store)
+            if peek_res is .Ok(.Some(pending)) {
+                if pending.prev_prefix_sha256 == store.manifest.effective_prefix_sha256
+                    && pending.prev_state_revision == store.manifest.state_revision
+                {
+                    let _ = StateStore.pop_tail_undo_header(store)?
+                    rolled_back_partial = true
+                }
+            }
+            disk_valid = true
+        }
+        .Err(verr) => {
+            failure_reason = "${verr}"
+            // Check whether manifest itself is intact and `tail_undo_ring` holds a valid pre-image
+            // for an uncommitted Step 3 write (crash between Step 3 and Step 4).
+            let mf_try: Result<(StateManifest, SlotIndex, Option<TailUndoEntry>), StateStoreError> = try {
+                let mf_raw = fs_read_all(StateStore.manifest_path(store))?
+                let mf = StateManifest.decode(mf_raw.view_of())?
+                if StateManifest.identity(mf) != store.identity {
+                    fail StateStoreError.IdentityMismatch
+                }
+                let idx_raw = fs_read_all(StateStore.slot_index_path(store))?
+                let idx = SlotIndex.decode(idx_raw.view_of())?
+                let pending = StateStore.peek_tail_undo_entry(store)?
+                (mf, idx, pending)
+            }
+            if mf_try is .Ok((mf, idx_disk, .Some(pending))) {
+                if try_rollback_pending_step3(store.store_dir, store.identity, mf, idx_disk, pending) is .Some(vidx) {
+                    let _ = StateStore.pop_tail_undo_header(store)?
+                    store.manifest = mf
+                    store.slot_index = vidx
+                    StateLruCache.clear(mut store.lru)
+                    rolled_back_partial = true
+                    disk_valid = true
+                }
+            }
+        }
+    }
+
+    if disk_valid {
+        let applied = store.manifest.applied_event_count
+        if applied == total_events && store.manifest.effective_prefix_sha256 == target_prefix {
+            // Case A: Exact match with `E_eff`. Ensure `card_rwkv_curve` matches `model.identity`.
+            sync_card_rwkv_curves_after_reconcile(mut db, store, events.view_of(), model, backend)?
+            return ReconcileAction.Ready
+        }
+        if applied < total_events && store.manifest.effective_prefix_sha256 == prefixes[applied] {
+            // Case B: Strict prefix of `E_eff`; replay only missing tail `(manifest.cursor, E_eff.tail]`.
+            let replayed = replay_tail_into_store(mut db, mut store, events.view_of(), applied, model, backend)?
+            sync_card_rwkv_curves_after_reconcile(mut db, store, events.view_of(), model, backend)?
+            return ReconcileAction.CatchUpTail {
+                replayed_events: replayed,
+                rolled_back_partial_step3: rolled_back_partial,
+            }
+        }
+        failure_reason = "effective_prefix_sha256 diverged from SQLite E_eff"
+    }
+
+    // Case C: Recover from the highest valid checkpoint matching `E_eff[..k].prefix_sha256`, or zero.
+    let valid_cps = StateStore.list_valid_checkpoints(store)?
+    let best_cp: Option<CheckpointInfo> = .None
+    for i in 0u64..valid_cps.len() {
+        let cp = valid_cps[i]
+        if cp.applied_event_count <= total_events
+            && cp.effective_prefix_sha256 == prefixes[cp.applied_event_count]
+        {
+            best_cp = .Some(CheckpointInfo {
+                state_revision: cp.state_revision,
+                applied_event_count: cp.applied_event_count,
+                applied_cursor: match cp.applied_cursor {
+                    .Some(c) => .Some(EventCursor.clone_cursor(c)),
+                    .None => .None,
+                },
+                effective_prefix_sha256: cp.effective_prefix_sha256,
+                dir_path: cp.dir_path.clone(),
+            })
+        }
+    }
+
+    match best_cp {
+        .Some(cp) => {
+            let _ = StateStore.restore_checkpoint(mut store, cp.state_revision)?
+            let replayed = replay_tail_into_store(
+                mut db,
+                mut store,
+                events.view_of(),
+                cp.applied_event_count,
+                model,
+                backend,
+            )?
+            sync_card_rwkv_curves_after_reconcile(mut db, store, events.view_of(), model, backend)?
+            ReconcileAction.RebuiltFromCheckpoint {
+                checkpoint_revision: cp.state_revision,
+                checkpoint_events: cp.applied_event_count,
+                replayed_events: replayed,
+                reason: failure_reason,
+            }
+        }
+        .None => {
+            StateStore.reset_to_genesis(mut store)?
+            let replayed = replay_tail_into_store(mut db, mut store, events.view_of(), 0u64, model, backend)?
+            sync_card_rwkv_curves_after_reconcile(mut db, store, events.view_of(), model, backend)?
+            ReconcileAction.RebuiltFromZero {
+                replayed_events: replayed,
+                reason: failure_reason,
+            }
+        }
+    }
+}
+
+/// Opens (or repairs from scratch when `manifest.bin` / `slot_index.bin` is corrupted) a `StateStore`
+/// for `model.identity` and runs full startup reconciliation against `db`.
+pub fn open_and_reconcile_state_store(
+    mut db: bsqlite.Database,
+    vault_dir: str,
+    model: recolo.sched.RwkvModel,
+    backend: recolo.sched.RwkvBackend,
+    lru_config: StateLruConfig,
+) -> (StateStore, ReconcileAction)
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error, StateStoreError }
+{
+    let store_dir = state_store_dir_for_identity(vault_dir, model.identity)
+    let store = match try StateStore.open_or_create(vault_dir, model.identity, lru_config) {
+        .Ok(s) => s,
+        .Err(_) => {
+            // Corrupt manifest/slot_index on disk: construct a placeholder handle pointing at
+            // `store_dir` so `reconcile_state_store_with_db` can salvage `checkpoints/` first
+            // before resetting to genesis!
+            let empty_idx = SlotIndex.empty()
+            let empty_mf = StateManifest.genesis(model.identity, 0, 0)
+            StateStore {
+                vault_dir: vault_dir.clone(),
+                store_dir,
+                identity: clone_model_identity(model.identity),
+                manifest: empty_mf,
+                slot_index: empty_idx,
+                lru: StateLruCache.new(lru_config),
+            }
+        }
+    }
+    let action = reconcile_state_store_with_db(mut db, mut store, model, backend)?
+    (store, action)
+}
+
+// ---------------------------------------------------------------------------
+// 32-Step Session Tail O(1) Undo + Automatic Checkpoint Replay Fallback
+// ---------------------------------------------------------------------------
+
+/// Retracts `target_event_uid` (appending to immutable `event_retractions`, never modifying
+/// `review_events`) and synchronizes `StateStore`:
+/// - **O(1) Tail Fast Path** (RFC v2 §3.4): taken ONLY when `target_event_uid` is the exact last
+///   event of `E_eff`, `store.manifest.effective_prefix_sha256` matches `E_eff`'s prefix, AND
+///   `tail_undo_ring.bin`'s top slot matches both `event_uid` and `post_prefix_sha256`.
+/// - **Fallback Path** (>32 consecutive undos, mid-history retraction, empty/corrupt ring, or
+///   divergent manifest): falls back to `reconcile_state_store_with_db` (checkpoint/zero replay).
+pub fn undo_review_rwkv(
+    mut db: bsqlite.Database,
+    mut store: StateStore,
+    model: recolo.sched.RwkvModel,
+    backend: recolo.sched.RwkvBackend,
+    target_event_uid: str,
+    reason: str,
+    created_at_ms: i64,
+    tz_offset_s: i64,
+    retraction_uid: Option<str>,
+) -> UndoRwkvOutcome
+    needs { std.sys.Fs, std.sys.Random, blas.Blas }
+    fails { bsqlite.Error, std.os.Errno, Error, std.json.Bad, recolo.sched.Error, recolo.domain.HlcError, StateStoreError }
+{
+    if model.identity != store.identity {
+        fail StateStoreError.IdentityMismatch
+    }
+    // Inspect pre-retraction `E_eff` and top of `tail_undo_ring.bin` to decide O(1) eligibility.
+    let pre_events = list_effective_events(mut db)?
+    let pre_count = pre_events.len()
+    let pre_prefix = compute_effective_prefix(pre_events.view_of())
+
+    let fast_entry: Option<TailUndoEntry> = if pre_count > 0u64
+        && pre_events[pre_count - 1u64].event_uid == target_event_uid
+        && store.manifest.applied_event_count == pre_count
+        && store.manifest.effective_prefix_sha256 == pre_prefix
+    {
+        match try StateStore.peek_tail_undo_entry(store) {
+            .Ok(.Some(top)) => {
+                if top.event_uid == target_event_uid
+                    && top.post_prefix_sha256 == store.manifest.effective_prefix_sha256
+                    && top.post_state_revision == store.manifest.state_revision
+                    && top.prev_applied_count + 1u64 == pre_count
+                {
+                    .Some(top)
+                } else {
+                    .None
+                }
+            }
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+
+    let model_sha_hex = recolo.domain.sha256_to_hex(model.identity.model_sha256)
+    let schema_sha_hex = recolo.domain.sha256_to_hex(model.identity.feature_schema_sha256)
+
+    match fast_entry {
+        .Some(top) => {
+            // Step 1 (SQLite): Append immutable `event_retractions`, rebuild FSRS-7 projections,
+            // and synchronously restore or delete ONLY `top.card.uid`'s `card_rwkv_curve` row (P0-2).
+            let retraction = retract_review_event_for_rwkv_tail_undo(
+                mut db,
+                target_event_uid,
+                reason,
+                created_at_ms,
+                tz_offset_s,
+                retraction_uid,
+                top.card.uid.clone(),
+                model_sha_hex,
+                schema_sha_hex,
+                top.prev_curve,
+            )?
+
+            let next_rev = store.manifest.state_revision + 1u64
+            // Stage all index mutations on a clone; only swap in-memory index/manifest/LRU
+            // AFTER `manifest.bin` is durably published (P1-1, P1-2).
+            let staged_idx = SlotIndex.clone_index(store.slot_index)
+            let rest_c = restore_entity_pre_image_for_tail_undo(store.store_dir, mut staged_idx, top.card, next_rev)?
+            let rest_n = restore_entity_pre_image_for_tail_undo(store.store_dir, mut staged_idx, top.note, next_rev)?
+            let rest_d = restore_entity_pre_image_for_tail_undo(store.store_dir, mut staged_idx, top.deck, next_rev)?
+            let rest_p = restore_entity_pre_image_for_tail_undo(store.store_dir, mut staged_idx, top.preset, next_rev)?
+            let rest_u = restore_entity_pre_image_for_tail_undo(store.store_dir, mut staged_idx, top.user, next_rev)?
+
+            let idx_bytes = SlotIndex.encode(staged_idx)
+            let idx_crc = crc32c(idx_bytes.view_of())
+            atomic_write_synced(StateStore.slot_index_path(store), idx_bytes.view_of())?
+
+            let _ = StateStore.pop_tail_undo_and_rebase_top_revision(store, next_rev)?
+
+            let kinds = all_entity_kinds()
+            let shards = store.manifest.shards
+            for k in 0u64..5u64 {
+                let kind = kinds[k]
+                let total = staged_idx.next_slot_id[k].to_u64()
+                let (live, _tomb) = SlotIndex.counts_for_kind(staged_idx, kind)
+                shards[k] = ShardManifestEntry {
+                    file_len: total * EntityKind.slot_bytes(kind),
+                    generation: shards[k].generation,
+                    live_slots: live,
+                    total_slots: total,
+                }
+            }
+            let next_manifest = StateManifest {
+                state_revision: next_rev,
+                applied_event_count: top.prev_applied_count,
+                applied_cursor: top.prev_cursor,
+                effective_prefix_sha256: top.prev_prefix_sha256,
+                shards,
+                slot_index_len: idx_bytes.len(),
+                slot_index_crc32c: idx_crc,
+                ..StateManifest.clone_manifest(store.manifest)
+            }
+            let mf_bytes = StateManifest.encode(next_manifest)
+            atomic_write_synced(StateStore.manifest_path(store), mf_bytes.view_of())?
+
+            store.slot_index = staged_idx
+            store.manifest = next_manifest
+            apply_lru_restored_entity(mut store.lru, EntityKind.Card, top.card.uid, rest_c)
+            apply_lru_restored_entity(mut store.lru, EntityKind.Note, top.note.uid, rest_n)
+            apply_lru_restored_entity(mut store.lru, EntityKind.Deck, top.deck.uid, rest_d)
+            apply_lru_restored_entity(mut store.lru, EntityKind.Preset, top.preset.uid, rest_p)
+            apply_lru_restored_entity(mut store.lru, EntityKind.User, top.user.uid, rest_u)
+
+            UndoRwkvOutcome.TailFastPath {
+                retraction,
+                state_revision: next_rev,
+                effective_prefix_sha256: top.prev_prefix_sha256,
+            }
+        }
+        .None => {
+            // Step 1 (SQLite): Append immutable `event_retractions`, rebuild FSRS-7 projections,
+            // and clear stale `card_rwkv_curve` before `reconcile_state_store_with_db` rebuilds it.
+            let retraction = retract_review_event(
+                mut db,
+                target_event_uid,
+                reason,
+                created_at_ms,
+                tz_offset_s,
+                retraction_uid,
+            )?
+            let rec = reconcile_state_store_with_db(mut db, mut store, model, backend)?
+            UndoRwkvOutcome.CheckpointReplay {
+                retraction,
+                reconcile: rec,
+                state_revision: store.manifest.state_revision,
+                effective_prefix_sha256: store.manifest.effective_prefix_sha256,
+            }
+        }
+    }
+}

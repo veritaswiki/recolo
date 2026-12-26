@@ -1,0 +1,1466 @@
+namespace recolo.sched
+
+// Clean-room pure-Blood 5-level 16-layer RWKV-7 inference engine (`caps: []`, zero IO, zero FFI).
+// Supports dual compute backends: `RwkvBackend.Blas` (`blas.Blas`) and `RwkvBackend.SimdF32x4`
+// (`std.simd.f32x4` hand-written microkernel, thread-shareable with zero BLAS dependency).
+
+pub const RWKV_D_MODEL: u64 = 128
+pub const RWKV_N_HEADS: u64 = 4
+pub const RWKV_HEAD_DIM: u64 = 32
+pub const RWKV_NUM_MODULES: u64 = 5
+pub const RWKV_TOTAL_LAYERS: u64 = 16
+pub const RWKV_CURVE_POINTS: u64 = 128
+
+/// Per-layer fp32 hidden state layout: `tm_x_shift[128] + tm_state[4*32*32] + cm_x_shift[128]`.
+pub const RWKV_LAYER_STATE_FLOATS: u64 = 4_352
+pub const RWKV_LAYER_STATE_BYTES: u64 = 17_408
+
+/// Execution-order entity indices matching `RWKV_EXEC_MODULE_ORDER = ["card", "deck", "note", "preset", "user"]`.
+pub const RWKV_MOD_CARD: u8 = 0
+pub const RWKV_MOD_DECK: u8 = 1
+pub const RWKV_MOD_NOTE: u8 = 2
+pub const RWKV_MOD_PRESET: u8 = 3
+pub const RWKV_MOD_USER: u8 = 4
+
+/// Exact fp32 byte sizes per entity slice (matching RFC v2 §3.4 `StateStore` payload sizes).
+pub const RWKV_CARD_STATE_BYTES: u64 = 52_224
+pub const RWKV_DECK_STATE_BYTES: u64 = 69_632
+pub const RWKV_NOTE_STATE_BYTES: u64 = 34_816
+pub const RWKV_PRESET_STATE_BYTES: u64 = 52_224
+pub const RWKV_USER_STATE_BYTES: u64 = 69_632
+
+/// Model normalization & numerical guard constants (RFC v2 §4.3 / §4.5).
+pub const RWKV_LN_EPS: f32 = 1e-5
+pub const RWKV_GN_EPS: f32 = 64e-5
+pub const RWKV_L2_EPS: f32 = 1e-12
+pub const RWKV_PROB_CLAMP_EPS: f32 = 1e-5
+pub const RWKV_STATE_FORMAT_VERSION: u16 = 1
+
+/// Compute backend selector for RWKV-7 linear projections and WKV state updates.
+@derive(Copy, Eq, Show)
+pub enum RwkvBackend {
+    Blas,
+    SimdF32x4,
+}
+
+/// Errors returned during RWKV-7 state decoding, inference, or curve evaluation.
+@derive(Copy, Eq, Show)
+pub enum RwkvError {
+    InvalidModuleIndex,
+    InvalidStateLength,
+    NonFiniteState,
+    NonFiniteInput,
+    NonFiniteOutput,
+    InvalidWeightBuffer,
+    InvalidElapsed,
+    BlasFailure { err: blas.Error },
+}
+
+/// Gate 3 sentinel self-check outcome recorded at GGUF import time.
+@derive(Copy, Eq, Show)
+pub enum SentinelCheckStatus {
+    PassedBasic,
+    PassedWithDigest,
+}
+
+/// Validated, immutable RWKV-7 model weights laid out in canonical `EXPECTED_TENSORS[0..504]` order.
+pub struct RwkvModel {
+    pub weights: Vec<f32>,
+    pub identity: ModelIdentity,
+    pub manifest_sha256: [u8; 32],
+    pub converter_version: str,
+    pub sentinel_status: SentinelCheckStatus,
+}
+
+/// Per-entity full-fp32 RWKV-7 hidden state ready for Wave 2B `StateStore` persistence.
+/// When `initialized == false`, the entity has no prior committed review (first step sets `x_shift = x`, `S = 0`).
+pub struct RwkvEntityState {
+    pub module_idx: u8,
+    pub n_layers: u8,
+    pub initialized: bool,
+    pub data: Vec<f32>,
+}
+
+/// Combined 5-entity hidden state bundle traversed in exact execution order:
+/// `M0: card(3L) -> M1: deck(4L) -> M2: note(2L) -> M3: preset(3L) -> M4: user(4L)`.
+pub struct RwkvFiveState {
+    pub card: RwkvEntityState,
+    pub deck: RwkvEntityState,
+    pub note: RwkvEntityState,
+    pub preset: RwkvEntityState,
+    pub user: RwkvEntityState,
+}
+
+/// Three-head output produced by a single RWKV-7 forward step.
+pub struct RwkvStepOutput {
+    pub out_ahead_logits: [f32; 128],
+    pub out_w: [f32; 128],
+    pub out_p: [f32; 4],
+    pub p_imm: f32,
+}
+
+/// Session and card counter context combined with a validated `ReviewInput` to construct 92-dim features.
+pub struct RwkvFeatureContext {
+    pub elapsed_days_cumulative: f64,
+    pub elapsed_seconds_cumulative: f64,
+    pub day_offset: i64,
+    pub day_offset_diff: i64,
+    pub first_review_day: Option<i64>,
+    pub diff_new_cards: u64,
+    pub diff_reviews: u64,
+    pub cum_new_cards_today: u64,
+    pub cum_reviews_today: u64,
+    pub note_id_is_nan: bool,
+    pub deck_id_is_nan: bool,
+    pub preset_id_is_nan: bool,
+}
+
+/// Validates `ReviewInput` and builds the exact 92-dimensional SrsRWKV feature vector,
+/// enforcing `EvalMode` (`InstantQuery` vs `CounterfactualPreview` vs `CommittedReview`) rules.
+pub fn build_rwkv_features(input: ReviewInput, ctx: RwkvFeatureContext) -> [f32; 92] fails { Error } {
+    ReviewInput.validate(input)?
+    let (is_first, ed, es) = match input.elapsed {
+        ElapsedKind.FirstReview => (true, 0.0f64, 0.0f64),
+        ElapsedKind.Subsequent { seconds, days } => (false, days.to_f64(), seconds.to_f64()),
+    }
+    let is_query = input.mode is .InstantQuery
+    let rating_opt: Option<recolo.domain.Rating> = match input.mode {
+        EvalMode.CommittedReview { rating, .. } => .Some(rating),
+        EvalMode.CounterfactualPreview { rating, .. } => .Some(rating),
+        EvalMode.InstantQuery => .None,
+    }
+    let dur_ms = match input.mode {
+        EvalMode.CommittedReview { duration, .. } => DurationPolicy.feature_ms(duration),
+        EvalMode.CounterfactualPreview { duration, .. } => DurationPolicy.feature_ms(duration),
+        EvalMode.InstantQuery => 0u32,
+    }
+    let note_opt: Option<str> = if ctx.note_id_is_nan || input.note_uid.len() == 0 {
+        .None
+    } else {
+        .Some(input.note_uid.clone())
+    }
+    let deck_opt: Option<str> = if ctx.deck_id_is_nan || input.deck_uid.len() == 0 {
+        .None
+    } else {
+        .Some(input.deck_uid.clone())
+    }
+    let preset_opt: Option<str> = if ctx.preset_id_is_nan || input.preset_uid.len() == 0 {
+        .None
+    } else {
+        .Some(input.preset_uid.clone())
+    }
+
+    let fi = recolo.domain.RwkvFeatureInput {
+        card_uid: input.card_uid.clone(),
+        note_uid: note_opt,
+        deck_uid: deck_opt,
+        preset_uid: preset_opt,
+        is_first_review: is_first,
+        elapsed_days: ed,
+        elapsed_days_cumulative: ctx.elapsed_days_cumulative,
+        elapsed_seconds: es,
+        elapsed_seconds_cumulative: ctx.elapsed_seconds_cumulative,
+        duration_ms: dur_ms,
+        rating: rating_opt,
+        state_before: input.state_before,
+        is_query,
+        day_offset: ctx.day_offset,
+        day_offset_diff: ctx.day_offset_diff,
+        first_review_day: ctx.first_review_day,
+        diff_new_cards: ctx.diff_new_cards,
+        diff_reviews: ctx.diff_reviews,
+        cum_new_cards_today: ctx.cum_new_cards_today,
+        cum_reviews_today: ctx.cum_reviews_today,
+    }
+    try { recolo.domain.build_rwkv_feature_vector(fi)? } catch {
+        recolo.domain.FeatureError.NegativeElapsed | recolo.domain.FeatureError.NonFiniteValue => fail Error.InvalidElapsed,
+        _ => fail Error.InvalidInput,
+    }
+}
+
+/// Returns the number of RWKV-7 layers for `module_idx` (`0..=4`).
+pub fn rwkv_module_layer_count(module_idx: u8) -> u8 fails { RwkvError } {
+    match module_idx {
+        0 => 3,
+        1 => 4,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        _ => fail RwkvError.InvalidModuleIndex,
+    }
+}
+
+/// Returns the ChannelMixer hidden width `k_dim` for `module_idx` (`0..=4`).
+pub fn rwkv_module_k_dim(module_idx: u8) -> u64 fails { RwkvError } {
+    match module_idx {
+        0 => 192,
+        1 => 256,
+        2 => 192,
+        3 => 256,
+        4 => 256,
+        _ => fail RwkvError.InvalidModuleIndex,
+    }
+}
+
+/// Returns the exact fp32 payload size in bytes for one entity state slice.
+pub fn rwkv_module_state_bytes(module_idx: u8) -> u64 fails { RwkvError } {
+    let layers = rwkv_module_layer_count(module_idx)?
+    layers.to_u64() * RWKV_LAYER_STATE_BYTES
+}
+
+/// Creates a fresh (uninitialized, zero-filled) full-fp32 entity state for `module_idx`.
+pub fn RwkvEntityState.fresh(module_idx: u8) -> RwkvEntityState fails { RwkvError } {
+    let n_layers = rwkv_module_layer_count(module_idx)?
+    let n_floats = n_layers.to_u64() * RWKV_LAYER_STATE_FLOATS
+    RwkvEntityState {
+        module_idx,
+        n_layers,
+        initialized: false,
+        data: std.Vec.filled(n_floats, 0.0f32),
+    }
+}
+
+/// Deep-clones an `RwkvEntityState`.
+pub fn RwkvEntityState.clone_state(s: RwkvEntityState) -> RwkvEntityState {
+    let copy_data: Vec<f32> = std.Vec.with_capacity(s.data.len())
+    for i in 0u64..s.data.len() {
+        copy_data.push(s.data[i])
+    }
+    RwkvEntityState {
+        module_idx: s.module_idx,
+        n_layers: s.n_layers,
+        initialized: s.initialized,
+        data: copy_data,
+    }
+}
+
+/// Bitwise equality check across metadata and every IEEE-754 `f32` bit pattern.
+pub fn RwkvEntityState.equals_bitwise(a: RwkvEntityState, b: RwkvEntityState) -> bool {
+    if a.module_idx != b.module_idx || a.n_layers != b.n_layers || a.initialized != b.initialized {
+        return false
+    }
+    if a.data.len() != b.data.len() {
+        return false
+    }
+    for i in 0u64..a.data.len() {
+        if a.data[i].to_bits() != b.data[i].to_bits() {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff every `f32` entry in `s` is finite (zero NaN/Inf).
+pub fn RwkvEntityState.all_finite(s: RwkvEntityState) -> bool {
+    for i in 0u64..s.data.len() {
+        if !std.f32.is_finite(s.data[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Serializes an `RwkvEntityState` to exact little-endian IEEE-754 `f32` bytes (`n_layers * 17,408 B`).
+pub fn RwkvEntityState.to_le_bytes(s: RwkvEntityState) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.data.len() * 4)
+    for i in 0u64..s.data.len() {
+        out.push_u32_le(s.data[i].to_bits())
+    }
+    out.into_vec()
+}
+
+/// Deserializes little-endian IEEE-754 `f32` bytes into an initialized `RwkvEntityState`,
+/// rejecting wrong lengths or non-finite values.
+pub fn RwkvEntityState.from_le_bytes(module_idx: u8, raw: [u8]) -> RwkvEntityState fails { RwkvError } {
+    let n_layers = rwkv_module_layer_count(module_idx)?
+    let expected_bytes = n_layers.to_u64() * RWKV_LAYER_STATE_BYTES
+    if raw.len() != expected_bytes {
+        fail RwkvError.InvalidStateLength
+    }
+    let n_floats = n_layers.to_u64() * RWKV_LAYER_STATE_FLOATS
+    let data: Vec<f32> = std.Vec.with_capacity(n_floats)
+    for i in 0u64..n_floats {
+        let bits = std.bytes.load_u32_le(raw, i * 4)
+        let v = std.f32.from_bits(bits)
+        if !std.f32.is_finite(v) {
+            fail RwkvError.NonFiniteState
+        }
+        data.push(v)
+    }
+    RwkvEntityState {
+        module_idx,
+        n_layers,
+        initialized: true,
+        data,
+    }
+}
+
+/// Creates a fresh 5-entity state bundle (all uninitialized).
+pub fn RwkvFiveState.fresh() -> RwkvFiveState {
+    RwkvFiveState {
+        card: RwkvEntityState {
+            module_idx: 0,
+            n_layers: 3,
+            initialized: false,
+            data: std.Vec.filled(3 * RWKV_LAYER_STATE_FLOATS, 0.0f32),
+        },
+        deck: RwkvEntityState {
+            module_idx: 1,
+            n_layers: 4,
+            initialized: false,
+            data: std.Vec.filled(4 * RWKV_LAYER_STATE_FLOATS, 0.0f32),
+        },
+        note: RwkvEntityState {
+            module_idx: 2,
+            n_layers: 2,
+            initialized: false,
+            data: std.Vec.filled(2 * RWKV_LAYER_STATE_FLOATS, 0.0f32),
+        },
+        preset: RwkvEntityState {
+            module_idx: 3,
+            n_layers: 3,
+            initialized: false,
+            data: std.Vec.filled(3 * RWKV_LAYER_STATE_FLOATS, 0.0f32),
+        },
+        user: RwkvEntityState {
+            module_idx: 4,
+            n_layers: 4,
+            initialized: false,
+            data: std.Vec.filled(4 * RWKV_LAYER_STATE_FLOATS, 0.0f32),
+        },
+    }
+}
+
+/// Deep-clones all 5 entity states.
+pub fn RwkvFiveState.clone_state(s: RwkvFiveState) -> RwkvFiveState {
+    RwkvFiveState {
+        card: RwkvEntityState.clone_state(s.card),
+        deck: RwkvEntityState.clone_state(s.deck),
+        note: RwkvEntityState.clone_state(s.note),
+        preset: RwkvEntityState.clone_state(s.preset),
+        user: RwkvEntityState.clone_state(s.user),
+    }
+}
+
+/// Bitwise equality across all 5 entity states.
+pub fn RwkvFiveState.equals_bitwise(a: RwkvFiveState, b: RwkvFiveState) -> bool {
+    RwkvEntityState.equals_bitwise(a.card, b.card)
+        && RwkvEntityState.equals_bitwise(a.deck, b.deck)
+        && RwkvEntityState.equals_bitwise(a.note, b.note)
+        && RwkvEntityState.equals_bitwise(a.preset, b.preset)
+        && RwkvEntityState.equals_bitwise(a.user, b.user)
+}
+
+/// Returns true iff every float across all 5 entity states is finite.
+pub fn RwkvFiveState.all_finite(s: RwkvFiveState) -> bool {
+    RwkvEntityState.all_finite(s.card)
+        && RwkvEntityState.all_finite(s.deck)
+        && RwkvEntityState.all_finite(s.note)
+        && RwkvEntityState.all_finite(s.preset)
+        && RwkvEntityState.all_finite(s.user)
+}
+
+// ---------------------------------------------------------------------------
+// Hand-written zero-FFI `std.simd.f32x4` microkernels (GEMV + 4x32x32 WKV)
+// ---------------------------------------------------------------------------
+
+/// Row-major `y = A * x` (`m x n`) accelerated with 4-wide `std.simd.f32x4` FMA lanes.
+/// Unrolls 4 independent accumulators (`16` floats/iter) for `n >= 16` (`92, 128, 192, 256, 512`).
+pub fn simd_gemv_f32x4(m: u64, n: u64, a: [f32], x: [f32], mut y: [f32]) {
+    let n16 = n & (~15u64)
+    let n4 = n & (~3u64)
+    let row: u64 = 0
+    while row < m {
+        let base = row * n
+        let acc0 = std.simd.f32x4.splat(0.0f32)
+        let acc1 = std.simd.f32x4.splat(0.0f32)
+        let acc2 = std.simd.f32x4.splat(0.0f32)
+        let acc3 = std.simd.f32x4.splat(0.0f32)
+        let col: u64 = 0
+        while col < n16 {
+            acc0 = std.simd.f32x4.fma(
+                std.simd.f32x4.load_slice(a, base + col),
+                std.simd.f32x4.load_slice(x, col),
+                acc0,
+            )
+            acc1 = std.simd.f32x4.fma(
+                std.simd.f32x4.load_slice(a, base + col + 4),
+                std.simd.f32x4.load_slice(x, col + 4),
+                acc1,
+            )
+            acc2 = std.simd.f32x4.fma(
+                std.simd.f32x4.load_slice(a, base + col + 8),
+                std.simd.f32x4.load_slice(x, col + 8),
+                acc2,
+            )
+            acc3 = std.simd.f32x4.fma(
+                std.simd.f32x4.load_slice(a, base + col + 12),
+                std.simd.f32x4.load_slice(x, col + 12),
+                acc3,
+            )
+            col = col + 16
+        }
+        let acc = std.simd.f32x4.add(
+            std.simd.f32x4.add(acc0, acc1),
+            std.simd.f32x4.add(acc2, acc3),
+        )
+        while col < n4 {
+            acc = std.simd.f32x4.fma(
+                std.simd.f32x4.load_slice(a, base + col),
+                std.simd.f32x4.load_slice(x, col),
+                acc,
+            )
+            col = col + 4
+        }
+        let sum = std.simd.f32x4.reduce_add(acc)
+        while col < n {
+            sum = sum + a[base + col] * x[col]
+            col = col + 1
+        }
+        y[row] = sum
+        row = row + 1
+    }
+}
+
+/// Row-major `y = A * x + bias` using `simd_gemv_f32x4`.
+priv fn simd_linear_bias(m: u64, n: u64, a: [f32], x: [f32], bias: [f32], mut y: [f32]) {
+    simd_gemv_f32x4(m, n, a, x, mut y)
+    let i: u64 = 0
+    while i < m {
+        y[i] = y[i] + bias[i]
+        i = i + 1
+    }
+}
+
+/// Single-timestep 4x32x32 WKV state transition and readout accelerated with `std.simd.f32x4`.
+/// Exact recurrence:
+///   `sk = S_old @ k_def`
+///   `S_new[i, j] = S_old[i, j] * w[j] + (v[i] - sk[i]) * k_eff[j]`
+///   `out[i] = S_new[i, :] @ r`
+/// When `skip == true`, `state` is never written (bitwise preserved).
+priv fn simd_wkv_step_f32x4(
+    r: [f32],
+    k_def: [f32],
+    k_eff: [f32],
+    v: [f32],
+    w: [f32],
+    initialized: bool,
+    skip: bool,
+    mut state: [f32],
+    state_offset: u64,
+    mut out: [f32],
+) {
+    let h: u64 = 0
+    while h < RWKV_N_HEADS {
+        let h_vec = h * RWKV_HEAD_DIM
+        let h_mat = state_offset + h * 1024
+
+        // Preload 8 f32x4 vectors (32 floats) for r, k_def, k_eff, w of this head.
+        let r0 = std.simd.f32x4.load_slice(r, h_vec + 0)
+        let r1 = std.simd.f32x4.load_slice(r, h_vec + 4)
+        let r2 = std.simd.f32x4.load_slice(r, h_vec + 8)
+        let r3 = std.simd.f32x4.load_slice(r, h_vec + 12)
+        let r4 = std.simd.f32x4.load_slice(r, h_vec + 16)
+        let r5 = std.simd.f32x4.load_slice(r, h_vec + 20)
+        let r6 = std.simd.f32x4.load_slice(r, h_vec + 24)
+        let r7 = std.simd.f32x4.load_slice(r, h_vec + 28)
+
+        let kd0 = std.simd.f32x4.load_slice(k_def, h_vec + 0)
+        let kd1 = std.simd.f32x4.load_slice(k_def, h_vec + 4)
+        let kd2 = std.simd.f32x4.load_slice(k_def, h_vec + 8)
+        let kd3 = std.simd.f32x4.load_slice(k_def, h_vec + 12)
+        let kd4 = std.simd.f32x4.load_slice(k_def, h_vec + 16)
+        let kd5 = std.simd.f32x4.load_slice(k_def, h_vec + 20)
+        let kd6 = std.simd.f32x4.load_slice(k_def, h_vec + 24)
+        let kd7 = std.simd.f32x4.load_slice(k_def, h_vec + 28)
+
+        let ke0 = std.simd.f32x4.load_slice(k_eff, h_vec + 0)
+        let ke1 = std.simd.f32x4.load_slice(k_eff, h_vec + 4)
+        let ke2 = std.simd.f32x4.load_slice(k_eff, h_vec + 8)
+        let ke3 = std.simd.f32x4.load_slice(k_eff, h_vec + 12)
+        let ke4 = std.simd.f32x4.load_slice(k_eff, h_vec + 16)
+        let ke5 = std.simd.f32x4.load_slice(k_eff, h_vec + 20)
+        let ke6 = std.simd.f32x4.load_slice(k_eff, h_vec + 24)
+        let ke7 = std.simd.f32x4.load_slice(k_eff, h_vec + 28)
+
+        let w0 = std.simd.f32x4.load_slice(w, h_vec + 0)
+        let w1 = std.simd.f32x4.load_slice(w, h_vec + 4)
+        let w2 = std.simd.f32x4.load_slice(w, h_vec + 8)
+        let w3 = std.simd.f32x4.load_slice(w, h_vec + 12)
+        let w4 = std.simd.f32x4.load_slice(w, h_vec + 16)
+        let w5 = std.simd.f32x4.load_slice(w, h_vec + 20)
+        let w6 = std.simd.f32x4.load_slice(w, h_vec + 24)
+        let w7 = std.simd.f32x4.load_slice(w, h_vec + 28)
+
+        let row: u64 = 0
+        while row < RWKV_HEAD_DIM {
+            let row_off = h_mat + row * RWKV_HEAD_DIM
+            let vi = v[h_vec + row]
+
+            let n0 = std.simd.f32x4.splat(0.0f32)
+            let n1 = std.simd.f32x4.splat(0.0f32)
+            let n2 = std.simd.f32x4.splat(0.0f32)
+            let n3 = std.simd.f32x4.splat(0.0f32)
+            let n4 = std.simd.f32x4.splat(0.0f32)
+            let n5 = std.simd.f32x4.splat(0.0f32)
+            let n6 = std.simd.f32x4.splat(0.0f32)
+            let n7 = std.simd.f32x4.splat(0.0f32)
+
+            if initialized {
+                let s0 = std.simd.f32x4.load_slice(state, row_off + 0)
+                let s1 = std.simd.f32x4.load_slice(state, row_off + 4)
+                let s2 = std.simd.f32x4.load_slice(state, row_off + 8)
+                let s3 = std.simd.f32x4.load_slice(state, row_off + 12)
+                let s4 = std.simd.f32x4.load_slice(state, row_off + 16)
+                let s5 = std.simd.f32x4.load_slice(state, row_off + 20)
+                let s6 = std.simd.f32x4.load_slice(state, row_off + 24)
+                let s7 = std.simd.f32x4.load_slice(state, row_off + 28)
+
+                let d0 = std.simd.f32x4.fma(s0, kd0, std.simd.f32x4.mul(s1, kd1))
+                let d1 = std.simd.f32x4.fma(s2, kd2, std.simd.f32x4.mul(s3, kd3))
+                let d2 = std.simd.f32x4.fma(s4, kd4, std.simd.f32x4.mul(s5, kd5))
+                let d3 = std.simd.f32x4.fma(s6, kd6, std.simd.f32x4.mul(s7, kd7))
+                let sk = std.simd.f32x4.reduce_add(
+                    std.simd.f32x4.add(std.simd.f32x4.add(d0, d1), std.simd.f32x4.add(d2, d3)),
+                )
+                let coeff = std.simd.f32x4.splat(vi - sk)
+
+                n0 = std.simd.f32x4.fma(coeff, ke0, std.simd.f32x4.mul(s0, w0))
+                n1 = std.simd.f32x4.fma(coeff, ke1, std.simd.f32x4.mul(s1, w1))
+                n2 = std.simd.f32x4.fma(coeff, ke2, std.simd.f32x4.mul(s2, w2))
+                n3 = std.simd.f32x4.fma(coeff, ke3, std.simd.f32x4.mul(s3, w3))
+                n4 = std.simd.f32x4.fma(coeff, ke4, std.simd.f32x4.mul(s4, w4))
+                n5 = std.simd.f32x4.fma(coeff, ke5, std.simd.f32x4.mul(s5, w5))
+                n6 = std.simd.f32x4.fma(coeff, ke6, std.simd.f32x4.mul(s6, w6))
+                n7 = std.simd.f32x4.fma(coeff, ke7, std.simd.f32x4.mul(s7, w7))
+            } else {
+                let coeff = std.simd.f32x4.splat(vi)
+                n0 = std.simd.f32x4.mul(coeff, ke0)
+                n1 = std.simd.f32x4.mul(coeff, ke1)
+                n2 = std.simd.f32x4.mul(coeff, ke2)
+                n3 = std.simd.f32x4.mul(coeff, ke3)
+                n4 = std.simd.f32x4.mul(coeff, ke4)
+                n5 = std.simd.f32x4.mul(coeff, ke5)
+                n6 = std.simd.f32x4.mul(coeff, ke6)
+                n7 = std.simd.f32x4.mul(coeff, ke7)
+            }
+
+            if !skip {
+                std.simd.f32x4.store_slice(n0, mut state, row_off + 0)
+                std.simd.f32x4.store_slice(n1, mut state, row_off + 4)
+                std.simd.f32x4.store_slice(n2, mut state, row_off + 8)
+                std.simd.f32x4.store_slice(n3, mut state, row_off + 12)
+                std.simd.f32x4.store_slice(n4, mut state, row_off + 16)
+                std.simd.f32x4.store_slice(n5, mut state, row_off + 20)
+                std.simd.f32x4.store_slice(n6, mut state, row_off + 24)
+                std.simd.f32x4.store_slice(n7, mut state, row_off + 28)
+            }
+
+            let o0 = std.simd.f32x4.fma(n0, r0, std.simd.f32x4.mul(n1, r1))
+            let o1 = std.simd.f32x4.fma(n2, r2, std.simd.f32x4.mul(n3, r3))
+            let o2 = std.simd.f32x4.fma(n4, r4, std.simd.f32x4.mul(n5, r5))
+            let o3 = std.simd.f32x4.fma(n6, r6, std.simd.f32x4.mul(n7, r7))
+            out[h_vec + row] = std.simd.f32x4.reduce_add(
+                std.simd.f32x4.add(std.simd.f32x4.add(o0, o1), std.simd.f32x4.add(o2, o3)),
+            )
+
+            row = row + 1
+        }
+        h = h + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BLAS backend helpers (`blas.Blas`: `blas.Ref` or `blas.cblas.Live`)
+// ---------------------------------------------------------------------------
+
+priv fn blas_gemv(m: u64, n: u64, a: [f32], x: [f32], mut y: [f32]) needs { blas.Blas } fails { RwkvError } {
+    try {
+        blas.Blas.sgemv(.NoTrans, m, n, 1.0f32, a, n, x, 1, 0.0f32, mut y, 1)?
+    } catch {
+        err => fail RwkvError.BlasFailure { err },
+    }
+}
+
+priv fn blas_linear_bias(
+    m: u64,
+    n: u64,
+    a: [f32],
+    x: [f32],
+    bias: [f32],
+    mut y: [f32],
+) needs { blas.Blas } fails { RwkvError } {
+    blas_gemv(m, n, a, x, mut y)?
+    let i: u64 = 0
+    while i < m {
+        y[i] = y[i] + bias[i]
+        i = i + 1
+    }
+}
+
+priv fn blas_wkv_step(
+    r: [f32],
+    k_def: [f32],
+    k_eff: [f32],
+    v: [f32],
+    w: [f32],
+    initialized: bool,
+    skip: bool,
+    mut state: [f32],
+    state_offset: u64,
+    mut out: [f32],
+) needs { blas.Blas } fails { RwkvError } {
+    let row_buf: [f32; 32] = [0.0f32; 32]
+    let h: u64 = 0
+    while h < RWKV_N_HEADS {
+        let h_vec = h * RWKV_HEAD_DIM
+        let h_mat = state_offset + h * 1024
+        let r_h = r[h_vec..h_vec + RWKV_HEAD_DIM]
+        let kd_h = k_def[h_vec..h_vec + RWKV_HEAD_DIM]
+        let row: u64 = 0
+        while row < RWKV_HEAD_DIM {
+            let row_off = h_mat + row * RWKV_HEAD_DIM
+            let vi = v[h_vec + row]
+            if initialized {
+                let s_row = state[row_off..row_off + RWKV_HEAD_DIM]
+                let sk = try {
+                    blas.Blas.sdot(RWKV_HEAD_DIM, s_row, 1, kd_h, 1)?
+                } catch {
+                    err => fail RwkvError.BlasFailure { err },
+                }
+                let coeff = vi - sk
+                for j in 0u64..RWKV_HEAD_DIM {
+                    row_buf[j] = s_row[j] * w[h_vec + j] + coeff * k_eff[h_vec + j]
+                }
+            } else {
+                for j in 0u64..RWKV_HEAD_DIM {
+                    row_buf[j] = vi * k_eff[h_vec + j]
+                }
+            }
+            if !skip {
+                for j in 0u64..RWKV_HEAD_DIM {
+                    state[row_off + j] = row_buf[j]
+                }
+            }
+            out[h_vec + row] = try {
+                blas.Blas.sdot(RWKV_HEAD_DIM, row_buf, 1, r_h, 1)?
+            } catch {
+                err => fail RwkvError.BlasFailure { err },
+            }
+            row = row + 1
+        }
+        h = h + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Elementwise primitives (LayerNorm, GroupNorm, activations, Softmax)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn sigmoid_f32(x: f32) -> f32 {
+    if x >= 0.0f32 {
+        1.0f32 / (1.0f32 + std.f32.exp(-x))
+    } else {
+        let e = std.f32.exp(x)
+        e / (1.0f32 + e)
+    }
+}
+
+@inline
+priv fn silu_f32(x: f32) -> f32 {
+    x * sigmoid_f32(x)
+}
+
+@inline
+priv fn softplus_f32(x: f32) -> f32 {
+    // Matches PyTorch `F.softplus(x, beta=1, threshold=20)`.
+    if x > 20.0f32 {
+        x
+    } else if x < -20.0f32 {
+        std.f32.exp(x)
+    } else {
+        std.f32.ln(1.0f32 + std.f32.exp(x))
+    }
+}
+
+priv fn layer_norm_f32(x: [f32], w: [f32], b: [f32], eps: f32, mut out: [f32]) {
+    let n = x.len()
+    let sum: f32 = 0.0f32
+    for i in 0u64..n {
+        sum = sum + x[i]
+    }
+    let mean = sum / n.to_f32()
+    let var_sum: f32 = 0.0f32
+    for i in 0u64..n {
+        let d = x[i] - mean
+        var_sum = var_sum + d * d
+    }
+    let inv_std = 1.0f32 / std.f32.sqrt(var_sum / n.to_f32() + eps)
+    for i in 0u64..n {
+        out[i] = (x[i] - mean) * inv_std * w[i] + b[i]
+    }
+}
+
+priv fn group_norm_4x32_f32(x: [f32], w: [f32], b: [f32], eps: f32, mut out: [f32]) {
+    for g in 0u64..RWKV_N_HEADS {
+        let off = g * RWKV_HEAD_DIM
+        let sum: f32 = 0.0f32
+        for j in 0u64..RWKV_HEAD_DIM {
+            sum = sum + x[off + j]
+        }
+        let mean = sum / 32.0f32
+        let var_sum: f32 = 0.0f32
+        for j in 0u64..RWKV_HEAD_DIM {
+            let d = x[off + j] - mean
+            var_sum = var_sum + d * d
+        }
+        let inv_std = 1.0f32 / std.f32.sqrt(var_sum / 32.0f32 + eps)
+        for j in 0u64..RWKV_HEAD_DIM {
+            let idx = off + j
+            out[idx] = (x[idx] - mean) * inv_std * w[idx] + b[idx]
+        }
+    }
+}
+
+priv fn softmax_f32(logits: [f32], mut probs: [f32]) {
+    let n = logits.len()
+    let max_v = logits[0]
+    for i in 1u64..n {
+        if logits[i] > max_v {
+            max_v = logits[i]
+        }
+    }
+    let sum: f32 = 0.0f32
+    for i in 0u64..n {
+        let e = std.f32.exp(logits[i] - max_v)
+        probs[i] = e
+        sum = sum + e
+    }
+    let inv_sum = 1.0f32 / sum
+    for i in 0u64..n {
+        probs[i] = probs[i] * inv_sum
+    }
+}
+
+priv fn tensor_at(weights: [f32], tensor_idx: u64) -> [f32] {
+    let spec = EXPECTED_TENSORS[tensor_idx]
+    weights[spec.weight_offset..spec.weight_offset + spec.elem_count]
+}
+
+// ---------------------------------------------------------------------------
+// Core 5-level 16-layer forward pass: zero-FFI SIMD path (`rwkv_step_simd`)
+// ---------------------------------------------------------------------------
+
+priv fn run_module_simd(
+    weights: [f32],
+    first_global_layer: u64,
+    n_layers: u64,
+    k_dim: u64,
+    skip: bool,
+    mut entity: RwkvEntityState,
+    mut h: [f32; 128],
+) {
+    // `v0` is initialized at `layer_id == 0` of this submodule and reset upon entering the next submodule.
+    let v0: [f32; 128] = [0.0f32; 128]
+
+    let x_ln: [f32; 128] = [0.0f32; 128]
+    let x_shift: [f32; 128] = [0.0f32; 128]
+    let r_in: [f32; 128] = [0.0f32; 128]
+    let k_in: [f32; 128] = [0.0f32; 128]
+    let v_in: [f32; 128] = [0.0f32; 128]
+    let d_in: [f32; 128] = [0.0f32; 128]
+    let a_in: [f32; 128] = [0.0f32; 128]
+    let g_in: [f32; 128] = [0.0f32; 128]
+    let ks_in: [f32; 128] = [0.0f32; 128]
+    let vs_in: [f32; 128] = [0.0f32; 128]
+
+    let r: [f32; 128] = [0.0f32; 128]
+    let k: [f32; 128] = [0.0f32; 128]
+    let v: [f32; 128] = [0.0f32; 128]
+    let ks: [f32; 4] = [0.0f32; 4]
+    let vs: [f32; 4] = [0.0f32; 4]
+    let v_lora_h: [f32; 8] = [0.0f32; 8]
+    let v_lerp: [f32; 128] = [0.0f32; 128]
+    let a_lora_h: [f32; 16] = [0.0f32; 16]
+    let a_vec: [f32; 128] = [0.0f32; 128]
+    let g_lora_h: [f32; 16] = [0.0f32; 16]
+    let g_vec: [f32; 128] = [0.0f32; 128]
+    let d_lora_h: [f32; 16] = [0.0f32; 16]
+    let d_vec: [f32; 128] = [0.0f32; 128]
+    let w_vec: [f32; 128] = [0.0f32; 128]
+    let k_def: [f32; 128] = [0.0f32; 128]
+    let k_eff: [f32; 128] = [0.0f32; 128]
+    let v_hk: [f32; 128] = [0.0f32; 128]
+    let wkv_out: [f32; 128] = [0.0f32; 128]
+    let gn_out: [f32; 128] = [0.0f32; 128]
+    let gated: [f32; 128] = [0.0f32; 128]
+    let tm_out: [f32; 128] = [0.0f32; 128]
+
+    let cm_x: [f32; 128] = [0.0f32; 128]
+    let cm_in: [f32; 128] = [0.0f32; 128]
+    let cm_k: [f32; 256] = [0.0f32; 256]
+    let cm_out: [f32; 128] = [0.0f32; 128]
+
+    let init = entity.initialized
+    for l in 0u64..n_layers {
+        let tb = 6 + (first_global_layer + l) * 30
+        let st_base = l * RWKV_LAYER_STATE_FLOATS
+
+        // --- RWKV7TimeMixer ---
+        layer_norm_f32(h, tensor_at(weights, tb + 0), tensor_at(weights, tb + 1), RWKV_LN_EPS, mut x_ln)
+        if init {
+            for i in 0u64..128 {
+                x_shift[i] = entity.data[st_base + i]
+            }
+        } else {
+            for i in 0u64..128 {
+                x_shift[i] = x_ln[i]
+            }
+        }
+
+        let lerp = tensor_at(weights, tb + 2)
+        for i in 0u64..128 {
+            let xi = x_ln[i]
+            let dx = x_shift[i] - xi
+            r_in[i] = xi + lerp[0 * 128 + i] * dx
+            k_in[i] = xi + lerp[1 * 128 + i] * dx
+            v_in[i] = xi + lerp[2 * 128 + i] * dx
+            d_in[i] = xi + lerp[3 * 128 + i] * dx
+            a_in[i] = xi + lerp[4 * 128 + i] * dx
+            g_in[i] = xi + lerp[5 * 128 + i] * dx
+            ks_in[i] = xi + lerp[6 * 128 + i] * dx
+            vs_in[i] = xi + lerp[7 * 128 + i] * dx
+        }
+
+        simd_gemv_f32x4(128, 128, tensor_at(weights, tb + 4), r_in, mut r)
+        simd_gemv_f32x4(128, 128, tensor_at(weights, tb + 5), k_in, mut k)
+        simd_linear_bias(4, 128, tensor_at(weights, tb + 8), ks_in, tensor_at(weights, tb + 9), mut ks)
+        simd_linear_bias(4, 128, tensor_at(weights, tb + 10), vs_in, tensor_at(weights, tb + 11), mut vs)
+        for j in 0u64..4 {
+            ks[j] = sigmoid_f32(ks[j])
+            vs[j] = sigmoid_f32(vs[j])
+        }
+
+        simd_gemv_f32x4(128, 128, tensor_at(weights, tb + 6), v_in, mut v)
+        if l == 0 {
+            // Explicit `l0_v_lora_bypass`: skip `tm.v.{a,b,bias}` at layer 0 of each submodule.
+            for i in 0u64..128 {
+                v0[i] = v[i]
+            }
+        } else {
+            simd_gemv_f32x4(8, 128, tensor_at(weights, tb + 12), v_in, mut v_lora_h)
+            simd_linear_bias(128, 8, tensor_at(weights, tb + 13), v_lora_h, tensor_at(weights, tb + 14), mut v_lerp)
+            for i in 0u64..128 {
+                let amt = sigmoid_f32(v_lerp[i])
+                v[i] = v[i] + amt * (v0[i] - v[i])
+            }
+        }
+
+        // a = sigmoid(a_lora_simple(a_in))
+        simd_gemv_f32x4(16, 128, tensor_at(weights, tb + 15), a_in, mut a_lora_h)
+        simd_linear_bias(128, 16, tensor_at(weights, tb + 16), a_lora_h, tensor_at(weights, tb + 17), mut a_vec)
+        for i in 0u64..128 {
+            a_vec[i] = sigmoid_f32(a_vec[i])
+        }
+
+        // g = lora_B_g(sigmoid(lora_A_g(g_in))) (no bias on either)
+        simd_gemv_f32x4(16, 128, tensor_at(weights, tb + 21), g_in, mut g_lora_h)
+        for i in 0u64..16 {
+            g_lora_h[i] = sigmoid_f32(g_lora_h[i])
+        }
+        simd_gemv_f32x4(128, 16, tensor_at(weights, tb + 22), g_lora_h, mut g_vec)
+
+        // d_lora_mlp (tanh) -> w = exp(-exp(-0.5 - softplus(-d_out)))
+        simd_gemv_f32x4(16, 128, tensor_at(weights, tb + 18), d_in, mut d_lora_h)
+        for i in 0u64..16 {
+            d_lora_h[i] = std.f32.tanh(d_lora_h[i])
+        }
+        simd_linear_bias(128, 16, tensor_at(weights, tb + 19), d_lora_h, tensor_at(weights, tb + 20), mut d_vec)
+        for i in 0u64..128 {
+            let neg_half_minus_sp = -0.5f32 - softplus_f32(-d_vec[i])
+            w_vec[i] = std.f32.exp(-std.f32.exp(neg_half_minus_sp))
+        }
+
+        // Per-head L2 normalize (H=4, K=32, eps=1e-12)
+        for head in 0u64..RWKV_N_HEADS {
+            let off = head * RWKV_HEAD_DIM
+            let k_ss: f32 = 0.0f32
+            let v_ss: f32 = 0.0f32
+            for j in 0u64..RWKV_HEAD_DIM {
+                let kv = k[off + j]
+                let vv = v[off + j]
+                k_ss = k_ss + kv * kv
+                v_ss = v_ss + vv * vv
+            }
+            let k_norm = std.f32.max(std.f32.sqrt(k_ss), RWKV_L2_EPS)
+            let v_norm = std.f32.max(std.f32.sqrt(v_ss), RWKV_L2_EPS)
+            let k_sc = ks[head] / k_norm
+            let v_sc = vs[head] / v_norm
+            for j in 0u64..RWKV_HEAD_DIM {
+                let idx = off + j
+                let kd = k[idx] * k_sc
+                k_def[idx] = kd
+                k_eff[idx] = kd * a_vec[idx]
+                v_hk[idx] = v[idx] * v_sc
+            }
+        }
+
+        // WKV single-timestep recurrence on `entity.data[st_base + 128 .. st_base + 4224]`
+        simd_wkv_step_f32x4(r, k_def, k_eff, v_hk, w_vec, init, skip, mut entity.data, st_base + 128, mut wkv_out)
+        if !skip {
+            for i in 0u64..128 {
+                entity.data[st_base + i] = x_ln[i]
+            }
+        }
+
+        // GroupNorm(4, 128, eps=64e-5) + bonus + gate + W_o + residual
+        group_norm_4x32_f32(wkv_out, tensor_at(weights, tb + 23), tensor_at(weights, tb + 24), RWKV_GN_EPS, mut gn_out)
+        let bonus = tensor_at(weights, tb + 3)
+        for head in 0u64..RWKV_N_HEADS {
+            let off = head * RWKV_HEAD_DIM
+            let dot_h: f32 = 0.0f32
+            for j in 0u64..RWKV_HEAD_DIM {
+                let idx = off + j
+                dot_h = dot_h + r[idx] * bonus[idx] * k_eff[idx]
+            }
+            for j in 0u64..RWKV_HEAD_DIM {
+                let idx = off + j
+                gated[idx] = g_vec[idx] * (gn_out[idx] + dot_h * v_hk[idx])
+            }
+        }
+        simd_gemv_f32x4(128, 128, tensor_at(weights, tb + 7), gated, mut tm_out)
+        for i in 0u64..128 {
+            h[i] = h[i] + tm_out[i]
+        }
+
+        // --- RWKV7ChannelMixer ---
+        layer_norm_f32(h, tensor_at(weights, tb + 25), tensor_at(weights, tb + 26), RWKV_LN_EPS, mut cm_x)
+        let cm_lerp = tensor_at(weights, tb + 27)
+        let cm_st_off = st_base + 4224
+        for i in 0u64..128 {
+            let cx = cm_x[i]
+            let prev = if init { entity.data[cm_st_off + i] } else { cx }
+            cm_in[i] = cx + cm_lerp[i] * (prev - cx)
+        }
+        if !skip {
+            for i in 0u64..128 {
+                entity.data[cm_st_off + i] = cm_x[i]
+            }
+        }
+        simd_gemv_f32x4(k_dim, 128, tensor_at(weights, tb + 28), cm_in, mut cm_k)
+        for j in 0u64..k_dim {
+            let t = if cm_k[j] > 0.0f32 { cm_k[j] } else { 0.0f32 }
+            cm_k[j] = t * t
+        }
+        simd_gemv_f32x4(128, k_dim, tensor_at(weights, tb + 29), cm_k[0..k_dim], mut cm_out)
+        for i in 0u64..128 {
+            h[i] = h[i] + cm_out[i]
+        }
+    }
+
+    if !skip {
+        entity.initialized = true
+    }
+}
+
+priv fn validate_step_inputs(weights: [f32], features: [f32; 92], states: RwkvFiveState) fails { RwkvError } {
+    if weights.len() != RWKV_TOTAL_PARAMS {
+        fail RwkvError.InvalidWeightBuffer
+    }
+    if states.card.data.len() != 3 * RWKV_LAYER_STATE_FLOATS
+        || states.deck.data.len() != 4 * RWKV_LAYER_STATE_FLOATS
+        || states.note.data.len() != 2 * RWKV_LAYER_STATE_FLOATS
+        || states.preset.data.len() != 3 * RWKV_LAYER_STATE_FLOATS
+        || states.user.data.len() != 4 * RWKV_LAYER_STATE_FLOATS
+    {
+        fail RwkvError.InvalidStateLength
+    }
+    for i in 0u64..92 {
+        if !std.f32.is_finite(features[i]) {
+            fail RwkvError.NonFiniteInput
+        }
+    }
+}
+
+priv fn finalize_step_output(
+    out_ahead_logits: [f32; 128],
+    out_w: [f32; 128],
+    out_p: [f32; 4],
+) -> RwkvStepOutput fails { RwkvError } {
+    for i in 0u64..128 {
+        if !std.f32.is_finite(out_ahead_logits[i]) || !std.f32.is_finite(out_w[i]) {
+            fail RwkvError.NonFiniteOutput
+        }
+    }
+    for i in 0u64..4 {
+        if !std.f32.is_finite(out_p[i]) {
+            fail RwkvError.NonFiniteOutput
+        }
+    }
+    let raw_p = 1.0f32 - out_p[0]
+    let p_imm = std.f32.clamp(raw_p, RWKV_PROB_CLAMP_EPS, 1.0f32 - RWKV_PROB_CLAMP_EPS)
+    RwkvStepOutput {
+        out_ahead_logits,
+        out_w,
+        out_p,
+        p_imm,
+    }
+}
+
+/// Executes one full 5-level 16-layer RWKV-7 step using raw canonical weight slice (`SimdF32x4` backend).
+pub fn rwkv_step_weights_simd(
+    weights: [f32],
+    features: [f32; 92],
+    mut states: RwkvFiveState,
+    skip: bool,
+) -> RwkvStepOutput fails { RwkvError } {
+    validate_step_inputs(weights, features, states)?
+
+    // 1. features2card: 92 -> 512 -> SiLU -> LN(1e-5) -> 128 -> SiLU
+    let fc0_out: [f32; 512] = [0.0f32; 512]
+    let fc0_ln: [f32; 512] = [0.0f32; 512]
+    let h: [f32; 128] = [0.0f32; 128]
+    simd_linear_bias(512, 92, tensor_at(weights, 0), features, tensor_at(weights, 1), mut fc0_out)
+    for i in 0u64..512 {
+        fc0_out[i] = silu_f32(fc0_out[i])
+    }
+    layer_norm_f32(fc0_out, tensor_at(weights, 2), tensor_at(weights, 3), RWKV_LN_EPS, mut fc0_ln)
+    simd_linear_bias(128, 512, tensor_at(weights, 4), fc0_ln, tensor_at(weights, 5), mut h)
+    for i in 0u64..128 {
+        h[i] = silu_f32(h[i])
+    }
+
+    // 2. 5-level serial RWKV-7 stack in EXACT execution order:
+    // M0: card(3L, 192) -> M1: deck(4L, 256) -> M2: note(2L, 192) -> M3: preset(3L, 256) -> M4: user(4L, 256).
+    run_module_simd(weights, 0, 3, 192, skip, mut states.card, mut h)
+    run_module_simd(weights, 3, 4, 256, skip, mut states.deck, mut h)
+    run_module_simd(weights, 7, 2, 192, skip, mut states.note, mut h)
+    run_module_simd(weights, 9, 3, 256, skip, mut states.preset, mut h)
+    run_module_simd(weights, 12, 4, 256, skip, mut states.user, mut h)
+
+    // 3. prehead_norm + 3 output heads
+    let pre: [f32; 128] = [0.0f32; 128]
+    layer_norm_f32(h, tensor_at(weights, 486), tensor_at(weights, 487), RWKV_LN_EPS, mut pre)
+
+    // head_ahead: 128 -> 512 -> ReLU -> 128
+    let ah0: [f32; 512] = [0.0f32; 512]
+    let out_ahead_logits: [f32; 128] = [0.0f32; 128]
+    simd_linear_bias(512, 128, tensor_at(weights, 488), pre, tensor_at(weights, 489), mut ah0)
+    for i in 0u64..512 {
+        if ah0[i] < 0.0f32 { ah0[i] = 0.0f32 }
+    }
+    simd_linear_bias(128, 512, tensor_at(weights, 490), ah0, tensor_at(weights, 491), mut out_ahead_logits)
+
+    // head_w: 128 -> 128 -> ReLU -> LN(1e-5) -> 512 -> 128 -> Softmax
+    let w0: [f32; 128] = [0.0f32; 128]
+    let w0_ln: [f32; 128] = [0.0f32; 128]
+    let w1: [f32; 512] = [0.0f32; 512]
+    let w_logits: [f32; 128] = [0.0f32; 128]
+    let out_w: [f32; 128] = [0.0f32; 128]
+    simd_linear_bias(128, 128, tensor_at(weights, 492), pre, tensor_at(weights, 493), mut w0)
+    for i in 0u64..128 {
+        if w0[i] < 0.0f32 { w0[i] = 0.0f32 }
+    }
+    layer_norm_f32(w0, tensor_at(weights, 494), tensor_at(weights, 495), RWKV_LN_EPS, mut w0_ln)
+    simd_linear_bias(512, 128, tensor_at(weights, 496), w0_ln, tensor_at(weights, 497), mut w1)
+    simd_linear_bias(128, 512, tensor_at(weights, 498), w1, tensor_at(weights, 499), mut w_logits)
+    softmax_f32(w_logits, mut out_w)
+
+    // head_p: 128 -> 512 -> ReLU -> 4 -> Softmax
+    let p0: [f32; 512] = [0.0f32; 512]
+    let p_logits: [f32; 4] = [0.0f32; 4]
+    let out_p: [f32; 4] = [0.0f32; 4]
+    simd_linear_bias(512, 128, tensor_at(weights, 500), pre, tensor_at(weights, 501), mut p0)
+    for i in 0u64..512 {
+        if p0[i] < 0.0f32 { p0[i] = 0.0f32 }
+    }
+    simd_linear_bias(4, 512, tensor_at(weights, 502), p0, tensor_at(weights, 503), mut p_logits)
+    softmax_f32(p_logits, mut out_p)
+
+    finalize_step_output(out_ahead_logits, out_w, out_p)?
+}
+
+/// Executes one full 5-level 16-layer RWKV-7 step via the zero-FFI `std.simd.f32x4` microkernel.
+pub fn rwkv_step_simd(
+    model: RwkvModel,
+    features: [f32; 92],
+    mut states: RwkvFiveState,
+    skip: bool,
+) -> RwkvStepOutput fails { RwkvError } {
+    rwkv_step_weights_simd(model.weights, features, mut states, skip)?
+}
+
+// ---------------------------------------------------------------------------
+// Core 5-level 16-layer forward pass: `blas.Blas` reference/CBLAS path
+// ---------------------------------------------------------------------------
+
+priv fn run_module_blas(
+    weights: [f32],
+    first_global_layer: u64,
+    n_layers: u64,
+    k_dim: u64,
+    skip: bool,
+    mut entity: RwkvEntityState,
+    mut h: [f32; 128],
+) needs { blas.Blas } fails { RwkvError } {
+    let v0: [f32; 128] = [0.0f32; 128]
+
+    let x_ln: [f32; 128] = [0.0f32; 128]
+    let x_shift: [f32; 128] = [0.0f32; 128]
+    let r_in: [f32; 128] = [0.0f32; 128]
+    let k_in: [f32; 128] = [0.0f32; 128]
+    let v_in: [f32; 128] = [0.0f32; 128]
+    let d_in: [f32; 128] = [0.0f32; 128]
+    let a_in: [f32; 128] = [0.0f32; 128]
+    let g_in: [f32; 128] = [0.0f32; 128]
+    let ks_in: [f32; 128] = [0.0f32; 128]
+    let vs_in: [f32; 128] = [0.0f32; 128]
+
+    let r: [f32; 128] = [0.0f32; 128]
+    let k: [f32; 128] = [0.0f32; 128]
+    let v: [f32; 128] = [0.0f32; 128]
+    let ks: [f32; 4] = [0.0f32; 4]
+    let vs: [f32; 4] = [0.0f32; 4]
+    let v_lora_h: [f32; 8] = [0.0f32; 8]
+    let v_lerp: [f32; 128] = [0.0f32; 128]
+    let a_lora_h: [f32; 16] = [0.0f32; 16]
+    let a_vec: [f32; 128] = [0.0f32; 128]
+    let g_lora_h: [f32; 16] = [0.0f32; 16]
+    let g_vec: [f32; 128] = [0.0f32; 128]
+    let d_lora_h: [f32; 16] = [0.0f32; 16]
+    let d_vec: [f32; 128] = [0.0f32; 128]
+    let w_vec: [f32; 128] = [0.0f32; 128]
+    let k_def: [f32; 128] = [0.0f32; 128]
+    let k_eff: [f32; 128] = [0.0f32; 128]
+    let v_hk: [f32; 128] = [0.0f32; 128]
+    let wkv_out: [f32; 128] = [0.0f32; 128]
+    let gn_out: [f32; 128] = [0.0f32; 128]
+    let gated: [f32; 128] = [0.0f32; 128]
+    let tm_out: [f32; 128] = [0.0f32; 128]
+
+    let cm_x: [f32; 128] = [0.0f32; 128]
+    let cm_in: [f32; 128] = [0.0f32; 128]
+    let cm_k: [f32; 256] = [0.0f32; 256]
+    let cm_out: [f32; 128] = [0.0f32; 128]
+
+    let init = entity.initialized
+    for l in 0u64..n_layers {
+        let tb = 6 + (first_global_layer + l) * 30
+        let st_base = l * RWKV_LAYER_STATE_FLOATS
+
+        layer_norm_f32(h, tensor_at(weights, tb + 0), tensor_at(weights, tb + 1), RWKV_LN_EPS, mut x_ln)
+        if init {
+            for i in 0u64..128 {
+                x_shift[i] = entity.data[st_base + i]
+            }
+        } else {
+            for i in 0u64..128 {
+                x_shift[i] = x_ln[i]
+            }
+        }
+
+        let lerp = tensor_at(weights, tb + 2)
+        for i in 0u64..128 {
+            let xi = x_ln[i]
+            let dx = x_shift[i] - xi
+            r_in[i] = xi + lerp[0 * 128 + i] * dx
+            k_in[i] = xi + lerp[1 * 128 + i] * dx
+            v_in[i] = xi + lerp[2 * 128 + i] * dx
+            d_in[i] = xi + lerp[3 * 128 + i] * dx
+            a_in[i] = xi + lerp[4 * 128 + i] * dx
+            g_in[i] = xi + lerp[5 * 128 + i] * dx
+            ks_in[i] = xi + lerp[6 * 128 + i] * dx
+            vs_in[i] = xi + lerp[7 * 128 + i] * dx
+        }
+
+        blas_gemv(128, 128, tensor_at(weights, tb + 4), r_in, mut r)?
+        blas_gemv(128, 128, tensor_at(weights, tb + 5), k_in, mut k)?
+        blas_linear_bias(4, 128, tensor_at(weights, tb + 8), ks_in, tensor_at(weights, tb + 9), mut ks)?
+        blas_linear_bias(4, 128, tensor_at(weights, tb + 10), vs_in, tensor_at(weights, tb + 11), mut vs)?
+        for j in 0u64..4 {
+            ks[j] = sigmoid_f32(ks[j])
+            vs[j] = sigmoid_f32(vs[j])
+        }
+
+        blas_gemv(128, 128, tensor_at(weights, tb + 6), v_in, mut v)?
+        if l == 0 {
+            for i in 0u64..128 {
+                v0[i] = v[i]
+            }
+        } else {
+            blas_gemv(8, 128, tensor_at(weights, tb + 12), v_in, mut v_lora_h)?
+            blas_linear_bias(128, 8, tensor_at(weights, tb + 13), v_lora_h, tensor_at(weights, tb + 14), mut v_lerp)?
+            for i in 0u64..128 {
+                let amt = sigmoid_f32(v_lerp[i])
+                v[i] = v[i] + amt * (v0[i] - v[i])
+            }
+        }
+
+        blas_gemv(16, 128, tensor_at(weights, tb + 15), a_in, mut a_lora_h)?
+        blas_linear_bias(128, 16, tensor_at(weights, tb + 16), a_lora_h, tensor_at(weights, tb + 17), mut a_vec)?
+        for i in 0u64..128 {
+            a_vec[i] = sigmoid_f32(a_vec[i])
+        }
+
+        blas_gemv(16, 128, tensor_at(weights, tb + 21), g_in, mut g_lora_h)?
+        for i in 0u64..16 {
+            g_lora_h[i] = sigmoid_f32(g_lora_h[i])
+        }
+        blas_gemv(128, 16, tensor_at(weights, tb + 22), g_lora_h, mut g_vec)?
+
+        blas_gemv(16, 128, tensor_at(weights, tb + 18), d_in, mut d_lora_h)?
+        for i in 0u64..16 {
+            d_lora_h[i] = std.f32.tanh(d_lora_h[i])
+        }
+        blas_linear_bias(128, 16, tensor_at(weights, tb + 19), d_lora_h, tensor_at(weights, tb + 20), mut d_vec)?
+        for i in 0u64..128 {
+            let neg_half_minus_sp = -0.5f32 - softplus_f32(-d_vec[i])
+            w_vec[i] = std.f32.exp(-std.f32.exp(neg_half_minus_sp))
+        }
+
+        for head in 0u64..RWKV_N_HEADS {
+            let off = head * RWKV_HEAD_DIM
+            let k_ss: f32 = 0.0f32
+            let v_ss: f32 = 0.0f32
+            for j in 0u64..RWKV_HEAD_DIM {
+                let kv = k[off + j]
+                let vv = v[off + j]
+                k_ss = k_ss + kv * kv
+                v_ss = v_ss + vv * vv
+            }
+            let k_norm = std.f32.max(std.f32.sqrt(k_ss), RWKV_L2_EPS)
+            let v_norm = std.f32.max(std.f32.sqrt(v_ss), RWKV_L2_EPS)
+            let k_sc = ks[head] / k_norm
+            let v_sc = vs[head] / v_norm
+            for j in 0u64..RWKV_HEAD_DIM {
+                let idx = off + j
+                let kd = k[idx] * k_sc
+                k_def[idx] = kd
+                k_eff[idx] = kd * a_vec[idx]
+                v_hk[idx] = v[idx] * v_sc
+            }
+        }
+
+        blas_wkv_step(r, k_def, k_eff, v_hk, w_vec, init, skip, mut entity.data, st_base + 128, mut wkv_out)?
+        if !skip {
+            for i in 0u64..128 {
+                entity.data[st_base + i] = x_ln[i]
+            }
+        }
+
+        group_norm_4x32_f32(wkv_out, tensor_at(weights, tb + 23), tensor_at(weights, tb + 24), RWKV_GN_EPS, mut gn_out)
+        let bonus = tensor_at(weights, tb + 3)
+        for head in 0u64..RWKV_N_HEADS {
+            let off = head * RWKV_HEAD_DIM
+            let dot_h: f32 = 0.0f32
+            for j in 0u64..RWKV_HEAD_DIM {
+                let idx = off + j
+                dot_h = dot_h + r[idx] * bonus[idx] * k_eff[idx]
+            }
+            for j in 0u64..RWKV_HEAD_DIM {
+                let idx = off + j
+                gated[idx] = g_vec[idx] * (gn_out[idx] + dot_h * v_hk[idx])
+            }
+        }
+        blas_gemv(128, 128, tensor_at(weights, tb + 7), gated, mut tm_out)?
+        for i in 0u64..128 {
+            h[i] = h[i] + tm_out[i]
+        }
+
+        layer_norm_f32(h, tensor_at(weights, tb + 25), tensor_at(weights, tb + 26), RWKV_LN_EPS, mut cm_x)
+        let cm_lerp = tensor_at(weights, tb + 27)
+        let cm_st_off = st_base + 4224
+        for i in 0u64..128 {
+            let cx = cm_x[i]
+            let prev = if init { entity.data[cm_st_off + i] } else { cx }
+            cm_in[i] = cx + cm_lerp[i] * (prev - cx)
+        }
+        if !skip {
+            for i in 0u64..128 {
+                entity.data[cm_st_off + i] = cm_x[i]
+            }
+        }
+        blas_gemv(k_dim, 128, tensor_at(weights, tb + 28), cm_in, mut cm_k)?
+        for j in 0u64..k_dim {
+            let t = if cm_k[j] > 0.0f32 { cm_k[j] } else { 0.0f32 }
+            cm_k[j] = t * t
+        }
+        blas_gemv(128, k_dim, tensor_at(weights, tb + 29), cm_k[0..k_dim], mut cm_out)?
+        for i in 0u64..128 {
+            h[i] = h[i] + cm_out[i]
+        }
+    }
+
+    if !skip {
+        entity.initialized = true
+    }
+}
+
+/// Executes one full 5-level 16-layer RWKV-7 step via the `blas.Blas` service contract (`blas.Ref` / CBLAS).
+pub fn rwkv_step_blas(
+    model: RwkvModel,
+    features: [f32; 92],
+    mut states: RwkvFiveState,
+    skip: bool,
+) -> RwkvStepOutput needs { blas.Blas } fails { RwkvError } {
+    let weights = model.weights
+    validate_step_inputs(weights, features, states)?
+
+    let fc0_out: [f32; 512] = [0.0f32; 512]
+    let fc0_ln: [f32; 512] = [0.0f32; 512]
+    let h: [f32; 128] = [0.0f32; 128]
+    blas_linear_bias(512, 92, tensor_at(weights, 0), features, tensor_at(weights, 1), mut fc0_out)?
+    for i in 0u64..512 {
+        fc0_out[i] = silu_f32(fc0_out[i])
+    }
+    layer_norm_f32(fc0_out, tensor_at(weights, 2), tensor_at(weights, 3), RWKV_LN_EPS, mut fc0_ln)
+    blas_linear_bias(128, 512, tensor_at(weights, 4), fc0_ln, tensor_at(weights, 5), mut h)?
+    for i in 0u64..128 {
+        h[i] = silu_f32(h[i])
+    }
+
+    run_module_blas(weights, 0, 3, 192, skip, mut states.card, mut h)?
+    run_module_blas(weights, 3, 4, 256, skip, mut states.deck, mut h)?
+    run_module_blas(weights, 7, 2, 192, skip, mut states.note, mut h)?
+    run_module_blas(weights, 9, 3, 256, skip, mut states.preset, mut h)?
+    run_module_blas(weights, 12, 4, 256, skip, mut states.user, mut h)?
+
+    let pre: [f32; 128] = [0.0f32; 128]
+    layer_norm_f32(h, tensor_at(weights, 486), tensor_at(weights, 487), RWKV_LN_EPS, mut pre)
+
+    let ah0: [f32; 512] = [0.0f32; 512]
+    let out_ahead_logits: [f32; 128] = [0.0f32; 128]
+    blas_linear_bias(512, 128, tensor_at(weights, 488), pre, tensor_at(weights, 489), mut ah0)?
+    for i in 0u64..512 {
+        if ah0[i] < 0.0f32 { ah0[i] = 0.0f32 }
+    }
+    blas_linear_bias(128, 512, tensor_at(weights, 490), ah0, tensor_at(weights, 491), mut out_ahead_logits)?
+
+    let w0: [f32; 128] = [0.0f32; 128]
+    let w0_ln: [f32; 128] = [0.0f32; 128]
+    let w1: [f32; 512] = [0.0f32; 512]
+    let w_logits: [f32; 128] = [0.0f32; 128]
+    let out_w: [f32; 128] = [0.0f32; 128]
+    blas_linear_bias(128, 128, tensor_at(weights, 492), pre, tensor_at(weights, 493), mut w0)?
+    for i in 0u64..128 {
+        if w0[i] < 0.0f32 { w0[i] = 0.0f32 }
+    }
+    layer_norm_f32(w0, tensor_at(weights, 494), tensor_at(weights, 495), RWKV_LN_EPS, mut w0_ln)
+    blas_linear_bias(512, 128, tensor_at(weights, 496), w0_ln, tensor_at(weights, 497), mut w1)?
+    blas_linear_bias(128, 512, tensor_at(weights, 498), w1, tensor_at(weights, 499), mut w_logits)?
+    softmax_f32(w_logits, mut out_w)
+
+    let p0: [f32; 512] = [0.0f32; 512]
+    let p_logits: [f32; 4] = [0.0f32; 4]
+    let out_p: [f32; 4] = [0.0f32; 4]
+    blas_linear_bias(512, 128, tensor_at(weights, 500), pre, tensor_at(weights, 501), mut p0)?
+    for i in 0u64..512 {
+        if p0[i] < 0.0f32 { p0[i] = 0.0f32 }
+    }
+    blas_linear_bias(4, 512, tensor_at(weights, 502), p0, tensor_at(weights, 503), mut p_logits)?
+    softmax_f32(p_logits, mut out_p)
+
+    finalize_step_output(out_ahead_logits, out_w, out_p)?
+}
+
+/// Dispatches one RWKV-7 step to the selected compute backend (`Blas` or `SimdF32x4`).
+pub fn rwkv_step(
+    model: RwkvModel,
+    backend: RwkvBackend,
+    features: [f32; 92],
+    mut states: RwkvFiveState,
+    skip: bool,
+) -> RwkvStepOutput needs { blas.Blas } fails { RwkvError } {
+    match backend {
+        RwkvBackend.Blas => rwkv_step_blas(model, features, mut states, skip)?,
+        RwkvBackend.SimdF32x4 => rwkv_step_simd(model, features, mut states, skip)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-step RWKV-Curve evaluation `R_curve(dt)`
+// ---------------------------------------------------------------------------
+
+/// Computes the 128-point exponential-basis stability grid:
+/// `s_j = 0.1 + (exp(18.5 * j / 127) - 1) * exp(3.5)`.
+pub fn rwkv_stability_grid() -> [f64; 128] {
+    let grid: [f64; 128] = [0.0; 128]
+    let scale = std.f64.exp(3.5)
+    for j in 0u64..128 {
+        let raw = std.f64.exp(18.5 * j.to_f64() / 127.0)
+        grid[j] = 0.1 + (raw - 1.0) * scale
+    }
+    grid
+}
+
+/// Computes the 128-point piecewise-linear residual anchor grid:
+/// `p_j = 0.5 + (exp(18.5 * j / 127) - 1) * exp(2.5)`.
+pub fn rwkv_anchor_grid() -> [f64; 128] {
+    let grid: [f64; 128] = [0.0; 128]
+    let scale = std.f64.exp(2.5)
+    for j in 0u64..128 {
+        let raw = std.f64.exp(18.5 * j.to_f64() / 127.0)
+        grid[j] = 0.5 + (raw - 1.0) * scale
+    }
+    grid
+}
+
+/// Evaluates `R_curve(elapsed_seconds)` from `out_w[128]` and `out_ahead_logits[128]`
+/// matching upstream `srs_model_rnn.py` (`forgetting_curve` + `interp` + `sigmoid`).
+pub fn rwkv_eval_curve(
+    out_w: [f32; 128],
+    out_ahead_logits: [f32; 128],
+    elapsed_seconds: f32,
+) -> f32 fails { RwkvError } {
+    if !std.f32.is_finite(elapsed_seconds) || elapsed_seconds < 0.0f32 {
+        fail RwkvError.InvalidElapsed
+    }
+    let dt = if elapsed_seconds < 1.0f32 { 1.0f64 } else { elapsed_seconds.to_f64() }
+    let s_grid = rwkv_stability_grid()
+    let p_grid = rwkv_anchor_grid()
+
+    let mix: f64 = 0.0
+    for j in 0u64..128 {
+        let wj = out_w[j].to_f64()
+        if !std.f64.is_finite(wj) {
+            fail RwkvError.NonFiniteOutput
+        }
+        mix = mix + wj * std.f64.pow(0.9, dt / s_grid[j])
+    }
+    let eps: f64 = 1e-5
+    let r_raw = eps + (1.0 - 2.0 * eps) * mix
+    if !std.f64.is_finite(r_raw) || r_raw <= 0.0 || r_raw >= 1.0 {
+        fail RwkvError.NonFiniteOutput
+    }
+
+    // Clamp interpolation coordinate to grid upper bound so `searchsorted` never overflows `127`.
+    let dt_clamped = if dt > p_grid[127] { p_grid[127] } else { dt }
+    let right_idx: u64 = 1
+    while right_idx < 127 && p_grid[right_idx] < dt_clamped {
+        right_idx = right_idx + 1
+    }
+    let left_idx = right_idx - 1
+    let xl = p_grid[left_idx]
+    let xr = p_grid[right_idx]
+    let yl = out_ahead_logits[left_idx].to_f64()
+    let yr = out_ahead_logits[right_idx].to_f64()
+    if !std.f64.is_finite(yl) || !std.f64.is_finite(yr) {
+        fail RwkvError.NonFiniteOutput
+    }
+    let interp_val = yl + (yr - yl) * (dt_clamped - xl) / (xr - xl)
+    let delta = eps + (1.0 - 2.0 * eps) * interp_val
+    let logit_raw = std.f64.ln(r_raw / (1.0 - r_raw))
+    let total_logit = logit_raw + delta
+    let r_final = if total_logit >= 0.0 {
+        1.0 / (1.0 + std.f64.exp(-total_logit))
+    } else {
+        let e = std.f64.exp(total_logit)
+        e / (1.0 + e)
+    }
+    let out = r_final.to_f32()
+    if !std.f32.is_finite(out) {
+        fail RwkvError.NonFiniteOutput
+    }
+    out
+}

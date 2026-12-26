@@ -1,0 +1,1314 @@
+namespace recolo.storage
+
+// Pure binary codecs, CRC32C integrity checks, and canonical event prefix hashing
+// for Recolo's full-fp32 dense-slot `StateStore` (RFC v2 §3.4).
+// Zero FFI, zero filesystem IO.
+
+/// 64-byte little-endian `SlotHeader` constants (RFC v2 §3.4).
+pub const SLOT_HEADER_MAGIC: u32 = 0x314C_5352u32 // "RSL1" LE
+pub const SLOT_HEADER_BYTES: u64 = 64
+pub const SLOT_HEADER_CRC_PREFIX_BYTES: u64 = 36
+pub const SLOT_FORMAT_VERSION_FP32: u16 = 1
+
+/// `SlotHeader.flags` bitmask values.
+pub const SLOT_FLAG_LIVE: u16 = 1u16
+pub const SLOT_FLAG_TOMBSTONE: u16 = 2u16
+
+/// Exact per-slot sizes (64 B `SlotHeader` + full-fp32 RWKV-7 entity payload).
+pub const CARD_SLOT_BYTES: u64 = 52_288   // 64 + 52,224 (3 layers)
+pub const NOTE_SLOT_BYTES: u64 = 34_880   // 64 + 34,816 (2 layers)
+pub const DECK_SLOT_BYTES: u64 = 69_696   // 64 + 69,632 (4 layers)
+pub const PRESET_SLOT_BYTES: u64 = 52_288 // 64 + 52,224 (3 layers)
+pub const USER_SLOT_BYTES: u64 = 69_696   // 64 + 69,632 (4 layers)
+
+/// Binary format magics & versions for `slot_index.bin`, `manifest.bin`, `tail_undo_ring.bin`.
+pub const SLOT_INDEX_MAGIC: u32 = 0x3149_5352u32   // "RSI1" LE
+pub const SLOT_INDEX_VERSION: u16 = 1
+pub const MANIFEST_MAGIC: u32 = 0x3146_4D52u32     // "RMF1" LE
+pub const MANIFEST_VERSION: u32 = 1
+pub const TAIL_UNDO_RING_MAGIC: u32 = 0x3155_5452u32 // "RTU1" LE
+pub const TAIL_UNDO_RING_VERSION: u16 = 1
+pub const TAIL_UNDO_RING_SLOTS: u64 = 32
+pub const TAIL_UNDO_HEADER_BYTES: u64 = 32
+/// Fixed per-slot stride in `tail_undo_ring.bin`:
+/// 5 full-fp32 payloads (278,528 B) + metadata + CRC32C padded to 282,624 B (276 KiB).
+/// 32 slots total ~9.04 MiB when full.
+pub const TAIL_UNDO_SLOT_BYTES: u64 = 282_624
+pub const TAIL_UNDO_MAX_UID_BYTES: u64 = 128
+
+/// Canonical `user.state` singleton entity UID used for `SlotHeader.uid_hash64`.
+pub const USER_ENTITY_UID: str = "recolo.user.global"
+
+/// Typed errors produced by `StateStore`, checkpoints, compaction, and RWKV reconciliation.
+@derive(Eq, Show)
+pub enum StateStoreError {
+    Io { msg: str },
+    CorruptHeader { msg: str },
+    CorruptPayload { msg: str },
+    UidHashMismatch { expected: u64, actual: u64 },
+    CorruptSlotIndex { msg: str },
+    CorruptManifest { msg: str },
+    CorruptUndoRing { msg: str },
+    IdentityMismatch,
+    CheckpointNotFound { revision: u64 },
+    CorruptCheckpoint { revision: u64, msg: str },
+    SlotOutOfRange { slot_id: u32, total_slots: u64 },
+    InvalidArgument { msg: str },
+    RwkvEngine { err: recolo.sched.RwkvError },
+    Scheduler { err: recolo.sched.Error },
+}
+
+/// Five RWKV-7 entity classes persisted in separate dense shard files.
+/// Note: `to_module_idx()` maps strictly to `recolo.sched.RWKV_MOD_*` execution order
+/// (`card=0, deck=1, note=2, preset=3, user=4`), keeping shard indexing and module execution
+/// order cleanly separated.
+@derive(Copy, Eq, Hash, Show)
+pub enum EntityKind {
+    Card,
+    Note,
+    Deck,
+    Preset,
+    User,
+}
+
+pub fn EntityKind.to_u8(k: EntityKind) -> u8 {
+    match k {
+        EntityKind.Card => 0u8,
+        EntityKind.Note => 1u8,
+        EntityKind.Deck => 2u8,
+        EntityKind.Preset => 3u8,
+        EntityKind.User => 4u8,
+    }
+}
+
+pub fn EntityKind.from_u8(v: u8) -> Option<EntityKind> {
+    match v {
+        0u8 => .Some(EntityKind.Card),
+        1u8 => .Some(EntityKind.Note),
+        2u8 => .Some(EntityKind.Deck),
+        3u8 => .Some(EntityKind.Preset),
+        4u8 => .Some(EntityKind.User),
+        _ => .None,
+    }
+}
+
+/// Maps `EntityKind` to `recolo.sched` execution-order module index (`RWKV_MOD_*`).
+pub fn EntityKind.to_module_idx(k: EntityKind) -> u8 {
+    match k {
+        EntityKind.Card => recolo.sched.RWKV_MOD_CARD,
+        EntityKind.Note => recolo.sched.RWKV_MOD_NOTE,
+        EntityKind.Deck => recolo.sched.RWKV_MOD_DECK,
+        EntityKind.Preset => recolo.sched.RWKV_MOD_PRESET,
+        EntityKind.User => recolo.sched.RWKV_MOD_USER,
+    }
+}
+
+/// Exact full-fp32 payload byte size for one entity of kind `k`.
+pub fn EntityKind.payload_bytes(k: EntityKind) -> u64 {
+    match k {
+        EntityKind.Card => recolo.sched.RWKV_CARD_STATE_BYTES,
+        EntityKind.Note => recolo.sched.RWKV_NOTE_STATE_BYTES,
+        EntityKind.Deck => recolo.sched.RWKV_DECK_STATE_BYTES,
+        EntityKind.Preset => recolo.sched.RWKV_PRESET_STATE_BYTES,
+        EntityKind.User => recolo.sched.RWKV_USER_STATE_BYTES,
+    }
+}
+
+/// Exact total slot byte size (64 B `SlotHeader` + full-fp32 payload) for kind `k`.
+pub fn EntityKind.slot_bytes(k: EntityKind) -> u64 {
+    match k {
+        EntityKind.Card => CARD_SLOT_BYTES,
+        EntityKind.Note => NOTE_SLOT_BYTES,
+        EntityKind.Deck => DECK_SLOT_BYTES,
+        EntityKind.Preset => PRESET_SLOT_BYTES,
+        EntityKind.User => USER_SLOT_BYTES,
+    }
+}
+
+/// Canonical shard filename inside `<vault>/rwkv_state/<identity_hash_16>/`.
+pub fn EntityKind.shard_filename(k: EntityKind) -> str {
+    match k {
+        EntityKind.Card => "cards.shard",
+        EntityKind.Note => "notes.shard",
+        EntityKind.Deck => "decks.shard",
+        EntityKind.Preset => "presets.shard",
+        EntityKind.User => "user.state",
+    }
+}
+
+/// Returns all 5 entity kinds in fixed shard-index order (`0..5`).
+pub fn all_entity_kinds() -> [EntityKind; 5] {
+    [
+        EntityKind.Card,
+        EntityKind.Note,
+        EntityKind.Deck,
+        EntityKind.Preset,
+        EntityKind.User,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Pure Castagnoli CRC32C (polynomial 0x82F63B78) & SHA-256 identity helpers
+// ---------------------------------------------------------------------------
+
+/// Computes IEEE/Castagnoli CRC32C (`0x82F63B78`, standard IETF check value
+/// `crc32c("123456789") == 0xE3069283`).
+pub fn crc32c_update(crc_init: u32, data: [u8]) -> u32 {
+    let crc: u32 = ~crc_init
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0u64..8u64 {
+            let mask: u32 = 0u32.wrapping_sub(crc & 1u32)
+            crc = (crc >> 1u32) ^ (0x82F6_3B78u32 & mask)
+        }
+    }
+    ~crc
+}
+
+/// Computes Castagnoli CRC32C over `data`.
+pub fn crc32c(data: [u8]) -> u32 {
+    crc32c_update(0u32, data)
+}
+
+/// Computes `uid_hash64`: first 8 bytes of `SHA-256(entity_uid)` as little-endian `u64`.
+/// Guards against cross-slot misreads on every shard load (RFC v2 §3.4).
+pub fn uid_hash64(entity_uid: str) -> u64 {
+    let digest = std.crypto.sha256(entity_uid)
+    std.bytes.load_u64_le(digest, 0)
+}
+
+/// Computes the 16-character lowercase hex isolation directory key for `ModelIdentity`:
+/// first 8 bytes of `SHA-256("recolo.model_identity.v1" || model_sha256 || feature_schema_sha256 || u16_le(state_format_version))`.
+pub fn model_identity_hash_16(id: recolo.sched.ModelIdentity) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update("recolo.model_identity.v1")
+    h.update(id.model_sha256)
+    h.update(id.feature_schema_sha256)
+    let ver_bytes: [u8; 2] = [
+        (id.state_format_version & 0xFFu16).to_u8(),
+        ((id.state_format_version >> 8u16) & 0xFFu16).to_u8(),
+    ]
+    h.update(ver_bytes)
+    let digest = h.finish()
+    let hex_full = recolo.domain.sha256_to_hex(digest)
+    let out = std.text.with_capacity(16)
+    for i in 0u64..16u64 {
+        let ch = std.text.byte(hex_full, i)
+        if ch < 128u8 {
+            out.push_byte(ch)
+        }
+    }
+    out
+}
+
+/// Returns `<vault_dir>/rwkv_state/<identity_hash_16>`.
+pub fn state_store_dir_for_identity(vault_dir: str, id: recolo.sched.ModelIdentity) -> str {
+    let base = std.path.join(vault_dir, "rwkv_state")
+    std.path.join(base, model_identity_hash_16(id))
+}
+
+// ---------------------------------------------------------------------------
+// 64-byte little-endian `SlotHeader` (RFC v2 §3.4)
+// ---------------------------------------------------------------------------
+
+/// 64-byte fixed little-endian header prefixed to every shard slot.
+///
+/// Layout:
+/// - `0..4`   `magic: u32` (`"RSL1"`)
+/// - `4..6`   `format_version: u16` (`1`)
+/// - `6..8`   `flags: u16` (`bit 0 = live`, `bit 1 = tombstone`)
+/// - `8..16`  `uid_hash64: u64`
+/// - `16..24` `slot_generation: u64`
+/// - `24..32` `state_revision: u64`
+/// - `32..36` `payload_crc32c: u32`
+/// - `36..40` `header_crc32c: u32` (CRC32C of bytes `0..36`)
+/// - `40..64` `reserved: [u8; 24]`
+@derive(Copy, Eq, Show)
+pub struct SlotHeader {
+    pub magic: u32,
+    pub format_version: u16,
+    pub flags: u16,
+    pub uid_hash64: u64,
+    pub slot_generation: u64,
+    pub state_revision: u64,
+    pub payload_crc32c: u32,
+    pub header_crc32c: u32,
+}
+
+/// Constructs a valid `SlotHeader` with computed `header_crc32c`.
+pub fn SlotHeader.new(
+    flags: u16,
+    uid_hash: u64,
+    slot_generation: u64,
+    state_revision: u64,
+    payload_crc32c: u32,
+) -> SlotHeader {
+    let hdr = SlotHeader {
+        magic: SLOT_HEADER_MAGIC,
+        format_version: SLOT_FORMAT_VERSION_FP32,
+        flags,
+        uid_hash64: uid_hash,
+        slot_generation,
+        state_revision,
+        payload_crc32c,
+        header_crc32c: 0u32,
+    }
+    let raw = SlotHeader.encode_prefix_36(hdr)
+    let hcrc = crc32c(raw)
+    SlotHeader { header_crc32c: hcrc, ..hdr }
+}
+
+pub fn SlotHeader.is_live(h: SlotHeader) -> bool {
+    (h.flags & SLOT_FLAG_LIVE) != 0u16 && (h.flags & SLOT_FLAG_TOMBSTONE) == 0u16
+}
+
+pub fn SlotHeader.is_tombstone(h: SlotHeader) -> bool {
+    (h.flags & SLOT_FLAG_TOMBSTONE) != 0u16
+}
+
+priv fn SlotHeader.encode_prefix_36(h: SlotHeader) -> [u8; 36] {
+    let b = std.bytes.Bytes.with_capacity(36)
+    b.push_u32_le(h.magic)
+    b.push_u16_le(h.format_version)
+    b.push_u16_le(h.flags)
+    b.push_u64_le(h.uid_hash64)
+    b.push_u64_le(h.slot_generation)
+    b.push_u64_le(h.state_revision)
+    b.push_u32_le(h.payload_crc32c)
+    let out: [u8; 36] = [0u8; 36]
+    let v = b.view_of()
+    for i in 0u64..36u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+/// Encodes `SlotHeader` into exact 64 little-endian bytes, recomputing `header_crc32c`.
+pub fn SlotHeader.encode(h: SlotHeader) -> [u8; 64] {
+    let prefix = SlotHeader.encode_prefix_36(h)
+    let hcrc = crc32c(prefix)
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_bytes(prefix)
+    b.push_u32_le(hcrc)
+    for _ in 0u64..24u64 {
+        b.push_byte(0u8)
+    }
+    let out: [u8; 64] = [0u8; 64]
+    let v = b.view_of()
+    for i in 0u64..64u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+/// Decodes and validates a 64-byte `SlotHeader` (magic, version, reserved bytes, `header_crc32c`).
+pub fn SlotHeader.decode(raw: [u8]) -> SlotHeader fails { StateStoreError } {
+    if raw.len() < SLOT_HEADER_BYTES {
+        fail StateStoreError.CorruptHeader { msg: "slot header shorter than 64 bytes" }
+    }
+    let magic = std.bytes.load_u32_le(raw, 0)
+    if magic != SLOT_HEADER_MAGIC {
+        fail StateStoreError.CorruptHeader { msg: "invalid slot header magic" }
+    }
+    let format_version = std.bytes.load_u16_le(raw, 4)
+    if format_version != SLOT_FORMAT_VERSION_FP32 {
+        fail StateStoreError.CorruptHeader { msg: "unsupported slot header format_version" }
+    }
+    let flags = std.bytes.load_u16_le(raw, 6)
+    if flags != SLOT_FLAG_LIVE && flags != SLOT_FLAG_TOMBSTONE {
+        fail StateStoreError.CorruptHeader { msg: "slot header flags must be exclusively LIVE or TOMBSTONE" }
+    }
+    let uid_hash = std.bytes.load_u64_le(raw, 8)
+    let slot_gen = std.bytes.load_u64_le(raw, 16)
+    let state_rev = std.bytes.load_u64_le(raw, 24)
+    let payload_crc = std.bytes.load_u32_le(raw, 32)
+    let stored_hcrc = std.bytes.load_u32_le(raw, 36)
+    let computed_hcrc = crc32c(raw[0..36])
+    if stored_hcrc != computed_hcrc {
+        fail StateStoreError.CorruptHeader { msg: "slot header CRC32C mismatch" }
+    }
+    for i in 40u64..64u64 {
+        if raw[i] != 0u8 {
+            fail StateStoreError.CorruptHeader { msg: "non-zero byte in slot header reserved area" }
+        }
+    }
+    SlotHeader {
+        magic,
+        format_version,
+        flags,
+        uid_hash64: uid_hash,
+        slot_generation: slot_gen,
+        state_revision: state_rev,
+        payload_crc32c: payload_crc,
+        header_crc32c: stored_hcrc,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dense `slot_index.bin` codec (`(entity_kind, entity_uid) -> dense slot_id`)
+// ---------------------------------------------------------------------------
+
+/// Dense slot assignment entry in `slot_index.bin`.
+@derive(Eq, Show)
+pub struct SlotIndexEntry {
+    pub kind: EntityKind,
+    pub uid: str,
+    pub slot_id: u32,
+    pub slot_generation: u64,
+    pub tombstone: bool,
+}
+
+/// In-memory representation of `slot_index.bin` backed by dense per-shard slot counters.
+pub struct SlotIndex {
+    pub entries: Vec<SlotIndexEntry>,
+    pub next_slot_id: [u32; 5],
+}
+
+pub fn SlotIndex.empty() -> SlotIndex {
+    SlotIndex {
+        entries: Vec.new(),
+        next_slot_id: [0u32, 0u32, 0u32, 0u32, 0u32],
+    }
+}
+
+pub fn SlotIndex.clone_index(idx: SlotIndex) -> SlotIndex {
+    let out: Vec<SlotIndexEntry> = Vec.with_capacity(idx.entries.len())
+    for i in 0u64..idx.entries.len() {
+        let e = idx.entries[i]
+        out.push(SlotIndexEntry {
+            kind: e.kind,
+            uid: e.uid.clone(),
+            slot_id: e.slot_id,
+            slot_generation: e.slot_generation,
+            tombstone: e.tombstone,
+        })
+    }
+    SlotIndex {
+        entries: out,
+        next_slot_id: idx.next_slot_id,
+    }
+}
+
+/// Finds the entry index in `idx.entries` for `(kind, uid)`.
+pub fn SlotIndex.find_pos(idx: SlotIndex, kind: EntityKind, uid: str) -> Option<u64> {
+    for i in 0u64..idx.entries.len() {
+        let e = idx.entries[i]
+        if e.kind == kind && e.uid == uid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Looks up the entry for `(kind, uid)`.
+pub fn SlotIndex.lookup(idx: SlotIndex, kind: EntityKind, uid: str) -> Option<SlotIndexEntry> {
+    match SlotIndex.find_pos(idx, kind, uid) {
+        .Some(pos) => {
+            let e = idx.entries[pos]
+            .Some(SlotIndexEntry {
+                kind: e.kind,
+                uid: e.uid.clone(),
+                slot_id: e.slot_id,
+                slot_generation: e.slot_generation,
+                tombstone: e.tombstone,
+            })
+        }
+        .None => .None,
+    }
+}
+
+/// Looks up the live (non-tombstone) entry for `(kind, uid)`.
+pub fn SlotIndex.lookup_live(idx: SlotIndex, kind: EntityKind, uid: str) -> Option<SlotIndexEntry> {
+    match SlotIndex.lookup(idx, kind, uid) {
+        .Some(e) => if e.tombstone { .None } else { .Some(e) },
+        .None => .None,
+    }
+}
+
+/// Allocates or reactivates a dense slot for `(kind, uid)`.
+/// For `EntityKind.User`, always uses singleton slot `0`.
+pub fn SlotIndex.allocate_or_get(mut idx: SlotIndex, kind: EntityKind, uid: str) -> SlotIndexEntry {
+    match SlotIndex.find_pos(idx, kind, uid) {
+        .Some(pos) => {
+            let cur = idx.entries[pos]
+            let next_gen = cur.slot_generation + 1u64
+            let updated = SlotIndexEntry {
+                kind: cur.kind,
+                uid: cur.uid.clone(),
+                slot_id: cur.slot_id,
+                slot_generation: next_gen,
+                tombstone: false,
+            }
+            idx.entries[pos] = SlotIndexEntry {
+                kind: updated.kind,
+                uid: updated.uid.clone(),
+                slot_id: updated.slot_id,
+                slot_generation: updated.slot_generation,
+                tombstone: updated.tombstone,
+            }
+            updated
+        }
+        .None => {
+            let k_idx = EntityKind.to_u8(kind).to_u64()
+            let slot_id: u32 = if kind == .User {
+                if idx.next_slot_id[k_idx] == 0u32 {
+                    idx.next_slot_id[k_idx] = 1u32
+                }
+                0u32
+            } else {
+                let s = idx.next_slot_id[k_idx]
+                idx.next_slot_id[k_idx] = s + 1u32
+                s
+            }
+            let created = SlotIndexEntry {
+                kind,
+                uid: uid.clone(),
+                slot_id,
+                slot_generation: 1u64,
+                tombstone: false,
+            }
+            idx.entries.push(SlotIndexEntry {
+                kind: created.kind,
+                uid: created.uid.clone(),
+                slot_id: created.slot_id,
+                slot_generation: created.slot_generation,
+                tombstone: created.tombstone,
+            })
+            created
+        }
+    }
+}
+
+/// Counts live and tombstone slots for `kind`.
+pub fn SlotIndex.counts_for_kind(idx: SlotIndex, kind: EntityKind) -> (u64, u64) {
+    let live: u64 = 0
+    let tomb: u64 = 0
+    for i in 0u64..idx.entries.len() {
+        let e = idx.entries[i]
+        if e.kind == kind {
+            if e.tombstone {
+                tomb = tomb + 1u64
+            } else {
+                live = live + 1u64
+            }
+        }
+    }
+    (live, tomb)
+}
+
+/// Encodes `SlotIndex` into canonical little-endian bytes with trailing CRC32C.
+pub fn SlotIndex.encode(idx: SlotIndex) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64 + idx.entries.len() * 48)
+    b.push_u32_le(SLOT_INDEX_MAGIC)
+    b.push_u16_le(SLOT_INDEX_VERSION)
+    b.push_u16_le(0u16)
+    for k in 0u64..5u64 {
+        b.push_u32_le(idx.next_slot_id[k])
+    }
+    b.push_u32_le(idx.entries.len().to_u32())
+    for i in 0u64..idx.entries.len() {
+        let e = idx.entries[i]
+        b.push_byte(EntityKind.to_u8(e.kind))
+        b.push_byte(if e.tombstone { 2u8 } else { 1u8 })
+        b.push_u16_le(0u16)
+        b.push_u32_le(e.slot_id)
+        b.push_u64_le(e.slot_generation)
+        b.push_u32_le(e.uid.len().to_u32())
+        b.push_str(e.uid)
+    }
+    let crc = crc32c(b.view_of())
+    b.push_u32_le(crc)
+    b.into_vec()
+}
+
+/// Decodes and validates `slot_index.bin` (magic, version, CRC32C, bounds, UTF-8 UIDs, no duplicate slots).
+pub fn SlotIndex.decode(raw: [u8]) -> SlotIndex fails { StateStoreError } {
+    // Minimum header: 4 + 2 + 2 + 20 + 4 + 4 (crc) = 36 bytes
+    if raw.len() < 36u64 {
+        fail StateStoreError.CorruptSlotIndex { msg: "slot_index.bin truncated" }
+    }
+    let payload_len = raw.len() - 4u64
+    let stored_crc = std.bytes.load_u32_le(raw, payload_len)
+    if stored_crc != crc32c(raw[0..payload_len]) {
+        fail StateStoreError.CorruptSlotIndex { msg: "slot_index.bin CRC32C mismatch" }
+    }
+    let magic = std.bytes.load_u32_le(raw, 0)
+    if magic != SLOT_INDEX_MAGIC {
+        fail StateStoreError.CorruptSlotIndex { msg: "slot_index.bin invalid magic" }
+    }
+    let ver = std.bytes.load_u16_le(raw, 4)
+    if ver != SLOT_INDEX_VERSION {
+        fail StateStoreError.CorruptSlotIndex { msg: "slot_index.bin unsupported version" }
+    }
+    let next_slots: [u32; 5] = [0u32; 5]
+    for k in 0u64..5u64 {
+        next_slots[k] = std.bytes.load_u32_le(raw, 8u64 + k * 4u64)
+    }
+    let count = std.bytes.load_u32_le(raw, 28).to_u64()
+    let max_entries = (payload_len - 32u64) / 20u64
+    if count > max_entries {
+        fail StateStoreError.CorruptSlotIndex { msg: "slot_index.bin entry count exceeds payload capacity" }
+    }
+    let pos: u64 = 32
+    let entries: Vec<SlotIndexEntry> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        if pos + 20u64 > payload_len {
+            fail StateStoreError.CorruptSlotIndex { msg: "slot_index.bin entry header truncated" }
+        }
+        let kind = match EntityKind.from_u8(raw[pos]) {
+            .Some(k) => k,
+            .None => fail StateStoreError.CorruptSlotIndex { msg: "invalid entity kind in slot_index" },
+        }
+        let state_tag = raw[pos + 1u64]
+        if state_tag != 1u8 && state_tag != 2u8 {
+            fail StateStoreError.CorruptSlotIndex { msg: "invalid slot state tag in slot_index" }
+        }
+        let tombstone = state_tag == 2u8
+        let slot_id = std.bytes.load_u32_le(raw, pos + 4u64)
+        let slot_gen = std.bytes.load_u64_le(raw, pos + 8u64)
+        let uid_len = std.bytes.load_u32_le(raw, pos + 16u64).to_u64()
+        pos = pos + 20u64
+        if pos + uid_len > payload_len {
+            fail StateStoreError.CorruptSlotIndex { msg: "slot_index.bin uid bytes truncated" }
+        }
+        let uid = try {
+            std.text.from_utf8_slice(raw[pos..(pos + uid_len)])?
+        } catch {
+            _ => fail StateStoreError.CorruptSlotIndex { msg: "invalid UTF-8 uid in slot_index" },
+        }
+        pos = pos + uid_len
+        let k_idx = EntityKind.to_u8(kind).to_u64()
+        if slot_id >= next_slots[k_idx] {
+            fail StateStoreError.CorruptSlotIndex { msg: "slot_id exceeds shard next_slot_id" }
+        }
+        entries.push(SlotIndexEntry {
+            kind,
+            uid,
+            slot_id,
+            slot_generation: slot_gen,
+            tombstone,
+        })
+    }
+    if pos != payload_len {
+        fail StateStoreError.CorruptSlotIndex { msg: "trailing garbage in slot_index.bin" }
+    }
+    SlotIndex {
+        entries,
+        next_slot_id: next_slots,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Total-Order `EventCursor` & Chained `effective_prefix_sha256`
+// ---------------------------------------------------------------------------
+
+/// Global total-order cursor `(hlc_ms, hlc_counter, device_uid, event_uid)` (RFC v2 §3.3).
+@derive(Eq, Show)
+pub struct EventCursor {
+    pub hlc_ms: i64,
+    pub hlc_counter: i64,
+    pub device_uid: str,
+    pub event_uid: str,
+}
+
+pub fn EventCursor.from_event(ev: ReviewEventRecord) -> EventCursor {
+    EventCursor {
+        hlc_ms: ev.hlc_ms,
+        hlc_counter: ev.hlc_counter,
+        device_uid: ev.device_uid.clone(),
+        event_uid: ev.event_uid.clone(),
+    }
+}
+
+pub fn EventCursor.clone_cursor(c: EventCursor) -> EventCursor {
+    EventCursor {
+        hlc_ms: c.hlc_ms,
+        hlc_counter: c.hlc_counter,
+        device_uid: c.device_uid.clone(),
+        event_uid: c.event_uid.clone(),
+    }
+}
+
+priv fn push_len_prefixed_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+priv fn push_opt_f64_le(mut b: std.bytes.Bytes, v: Option<f64>) {
+    match v {
+        .Some(x) => {
+            b.push_byte(1u8)
+            b.push_u64_le(x.to_bits())
+        }
+        .None => b.push_byte(0u8),
+    }
+}
+
+priv fn push_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => {
+            b.push_byte(1u8)
+            push_len_prefixed_str(mut b, s)
+        }
+        .None => b.push_byte(0u8),
+    }
+}
+
+/// Deterministic canonical serialization of an immutable `ReviewEventRecord`
+/// used as input to chained `effective_prefix_sha256` (`H_k = SHA256(H_{k-1} || canonical_event_bytes(e_k))`).
+pub fn canonical_event_bytes(ev: ReviewEventRecord) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_bytes("REV1")
+    push_len_prefixed_str(mut b, ev.event_uid)
+    push_len_prefixed_str(mut b, ev.device_uid)
+    b.push_u64_le(ev.hlc_ms.to_u64())
+    b.push_u64_le(ev.hlc_counter.to_u64())
+    push_len_prefixed_str(mut b, ev.card_uid)
+    push_len_prefixed_str(mut b, ev.note_uid)
+    push_len_prefixed_str(mut b, ev.deck_uid)
+    push_len_prefixed_str(mut b, ev.preset_uid)
+    b.push_u64_le(ev.reviewed_at_ms.to_u64())
+    b.push_u64_le(ev.day_offset.to_u64())
+    b.push_u64_le(ev.duration_ms.to_u64())
+    b.push_u64_le(ev.rating.to_u64())
+    b.push_u64_le(ev.state_before.to_u64())
+    b.push_byte(if ev.is_first_review { 1u8 } else { 0u8 })
+    push_opt_f64_le(mut b, ev.elapsed_seconds)
+    push_opt_f64_le(mut b, ev.elapsed_days)
+    push_len_prefixed_str(mut b, ev.scheduler_kind)
+    push_opt_str(mut b, ev.model_sha256)
+    b.push_u64_le(ev.feature_schema_ver.to_u64())
+    b.into_vec()
+}
+
+/// Genesis hash `H_0` for an empty effective event stream `E_eff = []`.
+pub fn effective_prefix_genesis() -> [u8; 32] {
+    std.crypto.sha256("recolo.effective_prefix.v1.genesis")
+}
+
+/// Advances chained prefix digest by one event: `H_k = SHA256(H_{k-1} || canonical_event_bytes(ev))`.
+pub fn effective_prefix_step(prev: [u8; 32], ev: ReviewEventRecord) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(prev)
+    let canon = canonical_event_bytes(ev)
+    h.update(canon.view_of())
+    h.finish()
+}
+
+/// Computes chained `effective_prefix_sha256` across `events` (`H_0` if empty).
+pub fn compute_effective_prefix(events: [ReviewEventRecord]) -> [u8; 32] {
+    let cur = effective_prefix_genesis()
+    for i in 0u64..events.len() {
+        cur = effective_prefix_step(cur, events[i])
+    }
+    cur
+}
+
+/// Computes all prefix digests `[H_0, H_1, ..., H_N]` for `events` (length `N + 1`).
+pub fn compute_effective_prefix_chain(events: [ReviewEventRecord]) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = Vec.with_capacity(events.len() + 1u64)
+    let cur = effective_prefix_genesis()
+    out.push(cur)
+    for i in 0u64..events.len() {
+        cur = effective_prefix_step(cur, events[i])
+        out.push(cur)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Versioned `manifest.bin` codec (RFC v2 §3.4)
+// ---------------------------------------------------------------------------
+
+/// Per-shard structural metadata tracked in `manifest.bin`.
+@derive(Copy, Eq, Show)
+pub struct ShardManifestEntry {
+    pub file_len: u64,
+    pub generation: u64,
+    pub live_slots: u64,
+    pub total_slots: u64,
+}
+
+/// Atomic versioned manifest persisted at `<store_dir>/manifest.bin`.
+@derive(Eq, Show)
+pub struct StateManifest {
+    pub manifest_version: u32,
+    pub model_sha256: [u8; 32],
+    pub feature_schema_hash: [u8; 32],
+    pub state_format_version: u16,
+    pub state_revision: u64,
+    pub applied_event_count: u64,
+    pub applied_cursor: Option<EventCursor>,
+    pub effective_prefix_sha256: [u8; 32],
+    pub shards: [ShardManifestEntry; 5],
+    pub slot_index_len: u64,
+    pub slot_index_crc32c: u32,
+}
+
+pub fn StateManifest.genesis(
+    id: recolo.sched.ModelIdentity,
+    slot_index_len: u64,
+    slot_index_crc32c: u32,
+) -> StateManifest {
+    let empty_shard = ShardManifestEntry {
+        file_len: 0,
+        generation: 1,
+        live_slots: 0,
+        total_slots: 0,
+    }
+    StateManifest {
+        manifest_version: MANIFEST_VERSION,
+        model_sha256: id.model_sha256,
+        feature_schema_hash: id.feature_schema_sha256,
+        state_format_version: id.state_format_version,
+        state_revision: 0,
+        applied_event_count: 0,
+        applied_cursor: .None,
+        effective_prefix_sha256: effective_prefix_genesis(),
+        shards: [empty_shard, empty_shard, empty_shard, empty_shard, empty_shard],
+        slot_index_len,
+        slot_index_crc32c,
+    }
+}
+
+pub fn StateManifest.identity(m: StateManifest) -> recolo.sched.ModelIdentity {
+    recolo.sched.ModelIdentity {
+        model_sha256: m.model_sha256,
+        feature_schema_sha256: m.feature_schema_hash,
+        state_format_version: m.state_format_version,
+    }
+}
+
+pub fn clone_model_identity(id: recolo.sched.ModelIdentity) -> recolo.sched.ModelIdentity {
+    recolo.sched.ModelIdentity {
+        model_sha256: id.model_sha256,
+        feature_schema_sha256: id.feature_schema_sha256,
+        state_format_version: id.state_format_version,
+    }
+}
+
+pub fn StateManifest.clone_manifest(m: StateManifest) -> StateManifest {
+    let cur: Option<EventCursor> = match m.applied_cursor {
+        .Some(c) => .Some(EventCursor.clone_cursor(c)),
+        .None => .None,
+    }
+    StateManifest {
+        manifest_version: m.manifest_version,
+        model_sha256: m.model_sha256,
+        feature_schema_hash: m.feature_schema_hash,
+        state_format_version: m.state_format_version,
+        state_revision: m.state_revision,
+        applied_event_count: m.applied_event_count,
+        applied_cursor: cur,
+        effective_prefix_sha256: m.effective_prefix_sha256,
+        shards: m.shards,
+        slot_index_len: m.slot_index_len,
+        slot_index_crc32c: m.slot_index_crc32c,
+    }
+}
+
+/// Encodes `StateManifest` into canonical little-endian bytes with trailing `manifest_crc32c`.
+pub fn StateManifest.encode(m: StateManifest) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_u32_le(MANIFEST_MAGIC)
+    b.push_u32_le(m.manifest_version)
+    b.push_bytes(m.model_sha256)
+    b.push_bytes(m.feature_schema_hash)
+    b.push_u16_le(m.state_format_version)
+    b.push_u16_le(0u16)
+    b.push_u64_le(m.state_revision)
+    b.push_u64_le(m.applied_event_count)
+    match m.applied_cursor {
+        .Some(c) => {
+            b.push_byte(1u8)
+            b.push_u64_le(c.hlc_ms.to_u64())
+            b.push_u64_le(c.hlc_counter.to_u64())
+            push_len_prefixed_str(mut b, c.device_uid)
+            push_len_prefixed_str(mut b, c.event_uid)
+        }
+        .None => b.push_byte(0u8),
+    }
+    b.push_bytes(m.effective_prefix_sha256)
+    for k in 0u64..5u64 {
+        let s = m.shards[k]
+        b.push_u64_le(s.file_len)
+        b.push_u64_le(s.generation)
+        b.push_u64_le(s.live_slots)
+        b.push_u64_le(s.total_slots)
+    }
+    b.push_u64_le(m.slot_index_len)
+    b.push_u32_le(m.slot_index_crc32c)
+    let crc = crc32c(b.view_of())
+    b.push_u32_le(crc)
+    b.into_vec()
+}
+
+priv fn load_hash32(raw: [u8], off: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = raw[off + i]
+    }
+    out
+}
+
+priv fn read_len_prefixed_str(raw: [u8], pos: u64, limit: u64) -> (str, u64) fails { StateStoreError } {
+    if pos + 4u64 > limit {
+        fail StateStoreError.CorruptManifest { msg: "truncated string length" }
+    }
+    let slen = std.bytes.load_u32_le(raw, pos).to_u64()
+    let start = pos + 4u64
+    if start + slen > limit {
+        fail StateStoreError.CorruptManifest { msg: "truncated string bytes" }
+    }
+    let s = try {
+        std.text.from_utf8_slice(raw[start..(start + slen)])?
+    } catch {
+        _ => fail StateStoreError.CorruptManifest { msg: "invalid UTF-8 string" },
+    }
+    (s, start + slen)
+}
+
+/// Decodes and validates `manifest.bin` (magic, version, `manifest_crc32c`, exact length).
+pub fn StateManifest.decode(raw: [u8]) -> StateManifest fails { StateStoreError } {
+    // Fixed header before cursor: 4+4+32+32+2+2+8+8+1 = 93 bytes; after cursor: 32 + 5*32 + 8 + 4 + 4 = 208 bytes
+    if raw.len() < 301u64 {
+        fail StateStoreError.CorruptManifest { msg: "manifest.bin too short" }
+    }
+    let payload_len = raw.len() - 4u64
+    let stored_crc = std.bytes.load_u32_le(raw, payload_len)
+    if stored_crc != crc32c(raw[0..payload_len]) {
+        fail StateStoreError.CorruptManifest { msg: "manifest.bin CRC32C mismatch" }
+    }
+    let magic = std.bytes.load_u32_le(raw, 0)
+    if magic != MANIFEST_MAGIC {
+        fail StateStoreError.CorruptManifest { msg: "manifest.bin invalid magic" }
+    }
+    let manifest_version = std.bytes.load_u32_le(raw, 4)
+    if manifest_version != MANIFEST_VERSION {
+        fail StateStoreError.CorruptManifest { msg: "manifest.bin unsupported version" }
+    }
+    let model_sha256 = load_hash32(raw, 8)
+    let feature_schema_hash = load_hash32(raw, 40)
+    let state_format_version = std.bytes.load_u16_le(raw, 72)
+    let state_revision = std.bytes.load_u64_le(raw, 76)
+    let applied_event_count = std.bytes.load_u64_le(raw, 84)
+    let has_cursor = raw[92]
+    let pos: u64 = 93
+    let applied_cursor: Option<EventCursor> = if has_cursor == 0u8 {
+        .None
+    } else if has_cursor == 1u8 {
+        if pos + 16u64 > payload_len {
+            fail StateStoreError.CorruptManifest { msg: "manifest.bin truncated cursor" }
+        }
+        let hlc_ms = std.bytes.load_u64_le(raw, pos).to_i64()
+        let hlc_counter = std.bytes.load_u64_le(raw, pos + 8u64).to_i64()
+        pos = pos + 16u64
+        let (device_uid, p1) = read_len_prefixed_str(raw, pos, payload_len)?
+        let (event_uid, p2) = read_len_prefixed_str(raw, p1, payload_len)?
+        pos = p2
+        .Some(EventCursor { hlc_ms, hlc_counter, device_uid, event_uid })
+    } else {
+        fail StateStoreError.CorruptManifest { msg: "manifest.bin invalid cursor flag" }
+    }
+
+    if pos + 32u64 + 160u64 + 12u64 != payload_len {
+        fail StateStoreError.CorruptManifest { msg: "manifest.bin trailing length mismatch" }
+    }
+    let effective_prefix_sha256 = load_hash32(raw, pos)
+    pos = pos + 32u64
+    let empty_shard = ShardManifestEntry { file_len: 0, generation: 0, live_slots: 0, total_slots: 0 }
+    let shards: [ShardManifestEntry; 5] = [empty_shard, empty_shard, empty_shard, empty_shard, empty_shard]
+    for k in 0u64..5u64 {
+        shards[k] = ShardManifestEntry {
+            file_len: std.bytes.load_u64_le(raw, pos),
+            generation: std.bytes.load_u64_le(raw, pos + 8u64),
+            live_slots: std.bytes.load_u64_le(raw, pos + 16u64),
+            total_slots: std.bytes.load_u64_le(raw, pos + 24u64),
+        }
+        pos = pos + 32u64
+    }
+    let slot_index_len = std.bytes.load_u64_le(raw, pos)
+    let slot_index_crc32c = std.bytes.load_u32_le(raw, pos + 8u64)
+    StateManifest {
+        manifest_version,
+        model_sha256,
+        feature_schema_hash,
+        state_format_version,
+        state_revision,
+        applied_event_count,
+        applied_cursor,
+        effective_prefix_sha256,
+        shards,
+        slot_index_len,
+        slot_index_crc32c,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 32-slot `tail_undo_ring.bin` codec (RFC v2 §3.4)
+// ---------------------------------------------------------------------------
+
+/// Ring header persisted at bytes `0..32` of `tail_undo_ring.bin`.
+@derive(Copy, Eq, Show)
+pub struct TailUndoRingHeader {
+    pub head_seq: u64,
+    pub count: u32,
+}
+
+pub fn TailUndoRingHeader.encode(h: TailUndoRingHeader) -> [u8; 32] {
+    let b = std.bytes.Bytes.with_capacity(32)
+    b.push_u32_le(TAIL_UNDO_RING_MAGIC)
+    b.push_u16_le(TAIL_UNDO_RING_VERSION)
+    b.push_u16_le(TAIL_UNDO_RING_SLOTS.to_u16())
+    b.push_u64_le(h.head_seq)
+    b.push_u32_le(h.count)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    let crc = crc32c(b.view_of())
+    b.push_u32_le(crc)
+    let out: [u8; 32] = [0u8; 32]
+    let v = b.view_of()
+    for i in 0u64..32u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn TailUndoRingHeader.decode(raw: [u8]) -> TailUndoRingHeader fails { StateStoreError } {
+    if raw.len() < TAIL_UNDO_HEADER_BYTES {
+        fail StateStoreError.CorruptUndoRing { msg: "tail_undo_ring header truncated" }
+    }
+    let stored_crc = std.bytes.load_u32_le(raw, 28)
+    if stored_crc != crc32c(raw[0..28]) {
+        fail StateStoreError.CorruptUndoRing { msg: "tail_undo_ring header CRC32C mismatch" }
+    }
+    if std.bytes.load_u32_le(raw, 0) != TAIL_UNDO_RING_MAGIC {
+        fail StateStoreError.CorruptUndoRing { msg: "tail_undo_ring invalid magic" }
+    }
+    if std.bytes.load_u16_le(raw, 4) != TAIL_UNDO_RING_VERSION {
+        fail StateStoreError.CorruptUndoRing { msg: "tail_undo_ring unsupported version" }
+    }
+    let cap = std.bytes.load_u16_le(raw, 6).to_u64()
+    if cap != TAIL_UNDO_RING_SLOTS {
+        fail StateStoreError.CorruptUndoRing { msg: "tail_undo_ring slot capacity mismatch" }
+    }
+    let head_seq = std.bytes.load_u64_le(raw, 8)
+    let count = std.bytes.load_u32_le(raw, 16)
+    if count.to_u64() > TAIL_UNDO_RING_SLOTS {
+        fail StateStoreError.CorruptUndoRing { msg: "tail_undo_ring count exceeds 32" }
+    }
+    TailUndoRingHeader { head_seq, count }
+}
+
+/// Exact pre-image for one of the 5 entities modified by a committed review.
+pub struct TailUndoEntityPreImage {
+    pub kind: EntityKind,
+    pub uid: str,
+    pub prev_existed: bool,
+    pub prev_tombstone: bool,
+    pub prev_slot_id: u32,
+    pub prev_slot_generation: u64,
+    pub prev_state_revision: u64,
+    /// Full-fp32 little-endian payload bytes (`EntityKind.payload_bytes(kind)`).
+    /// Zero-filled when `!prev_existed || prev_tombstone`.
+    pub prev_payload: Vec<u8>,
+}
+
+/// Exact pre-image of a card's `card_rwkv_curve` row prior to a committed review
+/// so O(1) `TailFastPath` undo can synchronously restore or delete SQLite `card_rwkv_curve`.
+pub struct TailUndoCurvePreImage {
+    pub existed: bool,
+    pub state_revision: i64,
+    pub updated_at_ms: i64,
+    /// 1024-byte curve blob when `existed == true`; empty when `existed == false`.
+    pub curve_blob: Vec<u8>,
+}
+
+pub fn TailUndoCurvePreImage.none() -> TailUndoCurvePreImage {
+    TailUndoCurvePreImage {
+        existed: false,
+        state_revision: 0,
+        updated_at_ms: 0,
+        curve_blob: Vec.new(),
+    }
+}
+
+pub fn TailUndoCurvePreImage.clone_curve(c: TailUndoCurvePreImage) -> TailUndoCurvePreImage {
+    TailUndoCurvePreImage {
+        existed: c.existed,
+        state_revision: c.state_revision,
+        updated_at_ms: c.updated_at_ms,
+        curve_blob: c.curve_blob.clone(),
+    }
+}
+
+/// Complete single-slot record stored in `tail_undo_ring.bin` (Step 2 of commit sequence).
+pub struct TailUndoEntry {
+    pub ring_seq: u64,
+    pub event_uid: str,
+    pub prev_cursor: Option<EventCursor>,
+    pub prev_prefix_sha256: [u8; 32],
+    pub post_prefix_sha256: [u8; 32],
+    pub prev_state_revision: u64,
+    pub post_state_revision: u64,
+    pub prev_applied_count: u64,
+    pub card: TailUndoEntityPreImage,
+    pub note: TailUndoEntityPreImage,
+    pub deck: TailUndoEntityPreImage,
+    pub preset: TailUndoEntityPreImage,
+    pub user: TailUndoEntityPreImage,
+    pub prev_curve: TailUndoCurvePreImage,
+}
+
+priv fn push_bounded_str(mut b: std.bytes.Bytes, s: str) fails { StateStoreError } {
+    if s.len() > TAIL_UNDO_MAX_UID_BYTES {
+        fail StateStoreError.InvalidArgument { msg: "UID exceeds tail_undo_ring maximum length (128 bytes)" }
+    }
+    b.push_u16_le(s.len().to_u16())
+    b.push_str(s)
+}
+
+priv fn read_bounded_str(raw: [u8], pos: u64, limit: u64) -> (str, u64) fails { StateStoreError } {
+    if pos + 2u64 > limit {
+        fail StateStoreError.CorruptUndoRing { msg: "truncated string length in undo slot" }
+    }
+    let slen = std.bytes.load_u16_le(raw, pos).to_u64()
+    let start = pos + 2u64
+    if slen > TAIL_UNDO_MAX_UID_BYTES || start + slen > limit {
+        fail StateStoreError.CorruptUndoRing { msg: "invalid string length in undo slot" }
+    }
+    let s = try {
+        std.text.from_utf8_slice(raw[start..(start + slen)])?
+    } catch {
+        _ => fail StateStoreError.CorruptUndoRing { msg: "invalid UTF-8 string in undo slot" },
+    }
+    (s, start + slen)
+}
+
+priv fn push_entity_pre_image(mut b: std.bytes.Bytes, p: TailUndoEntityPreImage) fails { StateStoreError } {
+    let want_len = EntityKind.payload_bytes(p.kind)
+    if p.prev_payload.len() != want_len {
+        fail StateStoreError.InvalidArgument { msg: "undo pre-image payload size mismatch" }
+    }
+    b.push_byte(EntityKind.to_u8(p.kind))
+    let flags: u8 = (if p.prev_existed { 1u8 } else { 0u8 }) | (if p.prev_tombstone { 2u8 } else { 0u8 })
+    b.push_byte(flags)
+    b.push_u32_le(p.prev_slot_id)
+    b.push_u64_le(p.prev_slot_generation)
+    b.push_u64_le(p.prev_state_revision)
+    push_bounded_str(mut b, p.uid)?
+    b.push_bytes(p.prev_payload.view_of())
+}
+
+priv fn read_entity_pre_image(
+    raw: [u8],
+    pos: u64,
+    limit: u64,
+    expected_kind: EntityKind,
+) -> (TailUndoEntityPreImage, u64) fails { StateStoreError } {
+    if pos + 22u64 > limit {
+        fail StateStoreError.CorruptUndoRing { msg: "truncated entity pre-image header" }
+    }
+    let kind = match EntityKind.from_u8(raw[pos]) {
+        .Some(k) => k,
+        .None => fail StateStoreError.CorruptUndoRing { msg: "invalid entity kind in undo slot" },
+    }
+    if kind != expected_kind {
+        fail StateStoreError.CorruptUndoRing { msg: "unexpected entity kind order in undo slot" }
+    }
+    let flags = raw[pos + 1u64]
+    let prev_existed = (flags & 1u8) != 0u8
+    let prev_tombstone = (flags & 2u8) != 0u8
+    let prev_slot_id = std.bytes.load_u32_le(raw, pos + 2u64)
+    let prev_slot_gen = std.bytes.load_u64_le(raw, pos + 6u64)
+    let prev_state_rev = std.bytes.load_u64_le(raw, pos + 14u64)
+    let (uid, p1) = read_bounded_str(raw, pos + 22u64, limit)?
+    let plen = EntityKind.payload_bytes(kind)
+    if p1 + plen > limit {
+        fail StateStoreError.CorruptUndoRing { msg: "truncated entity pre-image payload" }
+    }
+    let payload: Vec<u8> = Vec.with_capacity(plen)
+    for i in 0u64..plen {
+        payload.push(raw[p1 + i])
+    }
+    (
+        TailUndoEntityPreImage {
+            kind,
+            uid,
+            prev_existed,
+            prev_tombstone,
+            prev_slot_id,
+            prev_slot_generation: prev_slot_gen,
+            prev_state_revision: prev_state_rev,
+            prev_payload: payload,
+        },
+        p1 + plen,
+    )
+}
+
+/// Encodes one `TailUndoEntry` into a fixed `TAIL_UNDO_SLOT_BYTES` frame with CRC32C,
+/// stamping `ring_seq_override` as the ring sequence header field.
+pub fn TailUndoEntry.encode_fixed_slot_with_seq(e: TailUndoEntry, ring_seq_override: u64) -> Vec<u8> fails { StateStoreError } {
+    let body = std.bytes.Bytes.with_capacity(TAIL_UNDO_SLOT_BYTES)
+    body.push_u32_le(TAIL_UNDO_RING_MAGIC)
+    body.push_u64_le(ring_seq_override)
+    body.push_u64_le(e.prev_state_revision)
+    body.push_u64_le(e.post_state_revision)
+    body.push_u64_le(e.prev_applied_count)
+    body.push_bytes(e.prev_prefix_sha256)
+    body.push_bytes(e.post_prefix_sha256)
+    push_bounded_str(mut body, e.event_uid)?
+    match e.prev_cursor {
+        .Some(c) => {
+            body.push_byte(1u8)
+            body.push_u64_le(c.hlc_ms.to_u64())
+            body.push_u64_le(c.hlc_counter.to_u64())
+            push_bounded_str(mut body, c.device_uid)?
+            push_bounded_str(mut body, c.event_uid)?
+        }
+        .None => body.push_byte(0u8),
+    }
+    push_entity_pre_image(mut body, e.card)?
+    push_entity_pre_image(mut body, e.note)?
+    push_entity_pre_image(mut body, e.deck)?
+    push_entity_pre_image(mut body, e.preset)?
+    push_entity_pre_image(mut body, e.user)?
+    if e.prev_curve.existed {
+        if e.prev_curve.curve_blob.len() != 1024u64 {
+            fail StateStoreError.InvalidArgument { msg: "undo pre-image curve blob must be 1024 bytes" }
+        }
+        body.push_byte(1u8)
+        body.push_u64_le(e.prev_curve.state_revision.to_u64())
+        body.push_u64_le(e.prev_curve.updated_at_ms.to_u64())
+        body.push_bytes(e.prev_curve.curve_blob.view_of())
+    } else {
+        body.push_byte(0u8)
+    }
+
+    let body_len = body.len()
+    if body_len + 8u64 > TAIL_UNDO_SLOT_BYTES {
+        fail StateStoreError.InvalidArgument { msg: "undo slot payload exceeded fixed stride" }
+    }
+    let out = std.bytes.Bytes.with_capacity(TAIL_UNDO_SLOT_BYTES)
+    out.push_u32_le(body_len.to_u32())
+    out.push_bytes(body.view_of())
+    let crc = crc32c(out.view_of())
+    out.push_u32_le(crc)
+    while out.len() < TAIL_UNDO_SLOT_BYTES {
+        out.push_byte(0u8)
+    }
+    out.into_vec()
+}
+
+/// Decodes and validates a fixed `TAIL_UNDO_SLOT_BYTES` frame from `tail_undo_ring.bin`.
+pub fn TailUndoEntry.decode_fixed_slot(raw: [u8]) -> TailUndoEntry fails { StateStoreError } {
+    if raw.len() < TAIL_UNDO_SLOT_BYTES {
+        fail StateStoreError.CorruptUndoRing { msg: "undo slot shorter than fixed stride" }
+    }
+    let body_len = std.bytes.load_u32_le(raw, 0).to_u64()
+    if body_len < 100u64 || body_len + 8u64 > TAIL_UNDO_SLOT_BYTES {
+        fail StateStoreError.CorruptUndoRing { msg: "undo slot invalid body length" }
+    }
+    let crc_off = 4u64 + body_len
+    let stored_crc = std.bytes.load_u32_le(raw, crc_off)
+    if stored_crc != crc32c(raw[0..crc_off]) {
+        fail StateStoreError.CorruptUndoRing { msg: "undo slot CRC32C mismatch" }
+    }
+    let limit = crc_off
+    let pos: u64 = 4
+    if std.bytes.load_u32_le(raw, pos) != TAIL_UNDO_RING_MAGIC {
+        fail StateStoreError.CorruptUndoRing { msg: "undo slot invalid magic" }
+    }
+    let ring_seq = std.bytes.load_u64_le(raw, pos + 4u64)
+    let prev_state_revision = std.bytes.load_u64_le(raw, pos + 12u64)
+    let post_state_revision = std.bytes.load_u64_le(raw, pos + 20u64)
+    let prev_applied_count = std.bytes.load_u64_le(raw, pos + 28u64)
+    let prev_prefix_sha256 = load_hash32(raw, pos + 36u64)
+    let post_prefix_sha256 = load_hash32(raw, pos + 68u64)
+    let (event_uid, p1) = read_bounded_str(raw, pos + 100u64, limit)?
+    if p1 >= limit {
+        fail StateStoreError.CorruptUndoRing { msg: "undo slot missing prev_cursor flag" }
+    }
+    let has_cur = raw[p1]
+    let p_ent = p1 + 1u64
+    let prev_cursor: Option<EventCursor> = if has_cur == 0u8 {
+        .None
+    } else if has_cur == 1u8 {
+        if p_ent + 16u64 > limit {
+            fail StateStoreError.CorruptUndoRing { msg: "undo slot truncated prev_cursor" }
+        }
+        let hlc_ms = std.bytes.load_u64_le(raw, p_ent).to_i64()
+        let hlc_counter = std.bytes.load_u64_le(raw, p_ent + 8u64).to_i64()
+        let (dev, p2) = read_bounded_str(raw, p_ent + 16u64, limit)?
+        let (evu, p3) = read_bounded_str(raw, p2, limit)?
+        p_ent = p3
+        .Some(EventCursor { hlc_ms, hlc_counter, device_uid: dev, event_uid: evu })
+    } else {
+        fail StateStoreError.CorruptUndoRing { msg: "undo slot invalid prev_cursor flag" }
+    }
+    let (card, p_n) = read_entity_pre_image(raw, p_ent, limit, EntityKind.Card)?
+    let (note, p_d) = read_entity_pre_image(raw, p_n, limit, EntityKind.Note)?
+    let (deck, p_p) = read_entity_pre_image(raw, p_d, limit, EntityKind.Deck)?
+    let (preset, p_u) = read_entity_pre_image(raw, p_p, limit, EntityKind.Preset)?
+    let (user, p_c) = read_entity_pre_image(raw, p_u, limit, EntityKind.User)?
+    if p_c >= limit {
+        fail StateStoreError.CorruptUndoRing { msg: "undo slot missing prev_curve flag" }
+    }
+    let has_curve = raw[p_c]
+    let p_end = p_c + 1u64
+    let prev_curve = if has_curve == 0u8 {
+        TailUndoCurvePreImage.none()
+    } else if has_curve == 1u8 {
+        if p_end + 16u64 + 1024u64 > limit {
+            fail StateStoreError.CorruptUndoRing { msg: "undo slot truncated prev_curve payload" }
+        }
+        let c_rev = std.bytes.load_u64_le(raw, p_end).to_i64()
+        let c_upd = std.bytes.load_u64_le(raw, p_end + 8u64).to_i64()
+        let blob_start = p_end + 16u64
+        let c_blob: Vec<u8> = Vec.with_capacity(1024)
+        for i in 0u64..1024u64 {
+            c_blob.push(raw[blob_start + i])
+        }
+        p_end = blob_start + 1024u64
+        TailUndoCurvePreImage {
+            existed: true,
+            state_revision: c_rev,
+            updated_at_ms: c_upd,
+            curve_blob: c_blob,
+        }
+    } else {
+        fail StateStoreError.CorruptUndoRing { msg: "undo slot invalid prev_curve flag" }
+    }
+    if p_end != limit {
+        fail StateStoreError.CorruptUndoRing { msg: "undo slot body trailing length mismatch" }
+    }
+    TailUndoEntry {
+        ring_seq,
+        event_uid,
+        prev_cursor,
+        prev_prefix_sha256,
+        post_prefix_sha256,
+        prev_state_revision,
+        post_state_revision,
+        prev_applied_count,
+        card,
+        note,
+        deck,
+        preset,
+        user,
+        prev_curve,
+    }
+}
+
+/// Encodes `RwkvStepOutput`'s `out_w[128]` + `out_ahead_logits[128]` into the 1024-byte
+/// little-endian BLOB persisted in `card_rwkv_curve.curve_blob` (RFC v2 §3.2).
+pub fn encode_rwkv_curve_blob(out: recolo.sched.RwkvStepOutput) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    for i in 0u64..128u64 {
+        b.push_u32_le(out.out_w[i].to_bits())
+    }
+    for i in 0u64..128u64 {
+        b.push_u32_le(out.out_ahead_logits[i].to_bits())
+    }
+    b.into_vec()
+}

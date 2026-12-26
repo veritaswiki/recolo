@@ -1,0 +1,856 @@
+namespace recolo.sched
+
+// Layer B deterministic tests for pure-Blood 5-level 16-layer RWKV-7 engine,
+// dual compute backends (`blas.Ref` vs `std.simd.f32x4`), and 3-layer BYO GGUF v3 hard gates.
+// Zero external weight files: all test models are synthesized deterministically in memory.
+
+// ---------------------------------------------------------------------------
+// Deterministic synthetic weight & GGUF v3 builder (mirrors /tmp reference PRNG)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct TestRng {
+    pub s: u32,
+}
+
+priv fn TestRng.next_u32(mut r: TestRng) -> u32 {
+    let x = r.s
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    r.s = x
+    x
+}
+
+priv fn TestRng.next_sym(mut r: TestRng, scale: f32) -> f32 {
+    let u = (r.next_u32() & 0xFFFFu32).to_f32() / 32768.0f32 - 1.0f32
+    u * scale
+}
+
+priv fn str_ends_with(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if std.text.byte(s, off + i) != std.text.byte(suffix, i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn gen_synthetic_weights(seed: u32) -> Vec<f32> {
+    let rng = TestRng { s: seed }
+    let weights: Vec<f32> = std.Vec.with_capacity(RWKV_TOTAL_PARAMS)
+    for ti in 0u64..RWKV_EXPECTED_TENSOR_COUNT {
+        let spec = EXPECTED_TENSORS[ti]
+        let is_ln_w = str_ends_with(spec.name, ".ln.w") || str_ends_with(spec.name, ".gn.w")
+        let is_lerp = str_ends_with(spec.name, ".lerp")
+        let is_d_bias = str_ends_with(spec.name, ".d.bias")
+        let is_bias = str_ends_with(spec.name, ".b") || str_ends_with(spec.name, ".bias")
+        if is_ln_w {
+            for _ in 0u64..spec.elem_count {
+                weights.push(1.0f32 + rng.next_sym(0.1f32))
+            }
+        } else if is_lerp {
+            for _ in 0u64..spec.elem_count {
+                weights.push(0.5f32 + rng.next_sym(0.4f32))
+            }
+        } else if is_d_bias {
+            for _ in 0u64..spec.elem_count {
+                weights.push(-1.5f32 + rng.next_sym(1.0f32))
+            }
+        } else if is_bias {
+            for _ in 0u64..spec.elem_count {
+                weights.push(rng.next_sym(0.08f32))
+            }
+        } else {
+            let in_dim = if spec.n_dims == 2 { spec.ne0 } else { 1u64 }
+            let sc = 0.35f32 / std.f32.sqrt(in_dim.to_f32())
+            for _ in 0u64..spec.elem_count {
+                weights.push(rng.next_sym(sc))
+            }
+        }
+    }
+    weights
+}
+
+priv fn gguf_push_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn gguf_push_kv_str(mut b: std.bytes.Bytes, k: str, v: str) {
+    gguf_push_str(mut b, k)
+    b.push_u32_le(gguf.ValueType.to_u32(.String))
+    gguf_push_str(mut b, v)
+}
+
+priv fn gguf_push_kv_u32(mut b: std.bytes.Bytes, k: str, v: u32) {
+    gguf_push_str(mut b, k)
+    b.push_u32_le(gguf.ValueType.to_u32(.Uint32))
+    b.push_u32_le(v)
+}
+
+priv fn gguf_push_kv_f32(mut b: std.bytes.Bytes, k: str, v: f32) {
+    gguf_push_str(mut b, k)
+    b.push_u32_le(gguf.ValueType.to_u32(.Float32))
+    b.push_u32_le(v.to_bits())
+}
+
+priv fn gguf_push_kv_bool(mut b: std.bytes.Bytes, k: str, v: bool) {
+    gguf_push_str(mut b, k)
+    b.push_u32_le(gguf.ValueType.to_u32(.Bool))
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn gguf_push_kv_str_arr(mut b: std.bytes.Bytes, k: str, xs: [str]) {
+    gguf_push_str(mut b, k)
+    b.push_u32_le(gguf.ValueType.to_u32(.Array))
+    b.push_u32_le(gguf.ValueType.to_u32(.String))
+    b.push_u64_le(xs.len())
+    for i in 0u64..xs.len() {
+        gguf_push_str(mut b, xs[i])
+    }
+}
+
+priv fn gguf_push_kv_u32_arr(mut b: std.bytes.Bytes, k: str, xs: [u32]) {
+    gguf_push_str(mut b, k)
+    b.push_u32_le(gguf.ValueType.to_u32(.Array))
+    b.push_u32_le(gguf.ValueType.to_u32(.Uint32))
+    b.push_u64_le(xs.len())
+    for i in 0u64..xs.len() {
+        b.push_u32_le(xs[i])
+    }
+}
+
+priv fn gguf_push_kv_f32_arr(mut b: std.bytes.Bytes, k: str, xs: [f32]) {
+    gguf_push_str(mut b, k)
+    b.push_u32_le(gguf.ValueType.to_u32(.Array))
+    b.push_u32_le(gguf.ValueType.to_u32(.Float32))
+    b.push_u64_le(xs.len())
+    for i in 0u64..xs.len() {
+        b.push_u32_le(xs[i].to_bits())
+    }
+}
+
+priv fn gguf_pad_align32(mut b: std.bytes.Bytes) {
+    let rem = b.len() & 31u64
+    if rem != 0 {
+        let pad = 32u64 - rem
+        for _ in 0u64..pad {
+            b.push_byte(0u8)
+        }
+    }
+}
+
+priv fn align_up_32(v: u64) -> u64 {
+    (v + 31u64) & (~31u64)
+}
+
+@derive(Copy, Eq)
+priv enum GgufMutation {
+    None,
+    Version2,
+    MissingKvSpecVersion,
+    BadFeatureSchema,
+    BadManifestSha,
+    SwappedExecOrder,
+    SwappedFeatureOrder,
+    BadModuleLayers,
+    BypassFalse,
+    DropLastTensor503,
+    DropL0Bypass489,
+    ExtraTensor505,
+    RenameFirstTensor,
+    TransposeFc0Shape,
+    WrongDtypeF16,
+    InjectNaNWeight,
+    InjectInfWeight,
+    BadSentinelDigestVal,
+    BadSentinelDigestLen,
+}
+
+priv fn build_synthetic_gguf(
+    weights: [f32],
+    with_sentinel_ref: Option<[f32; 260]>,
+    mutation: GgufMutation,
+) -> Vec<u8> {
+    let converter_ver = "recolo-test-synth-0.1.0"
+    let manifest_hex = recolo.domain.sha256_to_hex(compute_expected_manifest_sha256(converter_ver))
+
+    let version: u32 = if mutation == .Version2 { 2u32 } else { 3u32 }
+    let tensor_count: u64 = match mutation {
+        .DropLastTensor503 => 503u64,
+        .DropL0Bypass489 => 489u64,
+        .ExtraTensor505 => 505u64,
+        _ => 504u64,
+    }
+
+    let has_s4 = (with_sentinel_ref is .Some(_))
+        || mutation == .BadSentinelDigestVal
+        || mutation == .BadSentinelDigestLen
+    let base_kv: u64 = if mutation == .MissingKvSpecVersion { 13u64 } else { 14u64 }
+    let kv_count: u64 = if has_s4 { base_kv + 1u64 } else { base_kv }
+
+    let out = std.bytes.Bytes.with_capacity(11_200_000)
+    // Header: magic "GGUF" (0x46554747 LE), version, tensor_count, kv_count
+    out.push_bytes("GGUF")
+    out.push_u32_le(version)
+    out.push_u64_le(tensor_count)
+    out.push_u64_le(kv_count)
+
+    // Required 14 KV entries
+    gguf_push_kv_str(mut out, "general.architecture", RWKV_GGUF_ARCH)
+    if mutation != .MissingKvSpecVersion {
+        gguf_push_kv_u32(mut out, "recolo.spec_version", 1u32)
+    }
+    gguf_push_kv_str(mut out, "recolo.converter_version", converter_ver)
+    let schema_val = if mutation == .BadFeatureSchema {
+        "0000000000000000000000000000000000000000000000000000000000000000"
+    } else {
+        recolo.domain.FEATURE_SCHEMA_SHA256_HEX
+    }
+    gguf_push_kv_str(mut out, "recolo.feature_schema_sha256", schema_val)
+    gguf_push_kv_u32(mut out, "recolo.d_model", 128u32)
+    gguf_push_kv_u32(mut out, "recolo.n_heads", 4u32)
+    gguf_push_kv_f32(mut out, "recolo.ln_eps", RWKV_LN_EPS)
+    gguf_push_kv_f32(mut out, "recolo.gn_eps", RWKV_GN_EPS)
+
+    let fid_order: [str; 4] = if mutation == .SwappedFeatureOrder {
+        ["card", "deck", "note", "preset"]
+    } else {
+        recolo.domain.RWKV_FEATURE_ID_ORDER
+    }
+    gguf_push_kv_str_arr(mut out, "recolo.feature_id_order", fid_order)
+
+    let exec_order: [str; 5] = if mutation == .SwappedExecOrder {
+        ["card", "note", "deck", "preset", "user"]
+    } else {
+        recolo.domain.RWKV_EXEC_MODULE_ORDER
+    }
+    gguf_push_kv_str_arr(mut out, "recolo.exec_module_order", exec_order)
+
+    let mod_layers: [u32; 5] = if mutation == .BadModuleLayers {
+        [3u32, 3u32, 3u32, 3u32, 4u32]
+    } else {
+        recolo.domain.RWKV_EXEC_MODULE_LAYERS
+    }
+    gguf_push_kv_u32_arr(mut out, "recolo.module_layers", mod_layers)
+    gguf_push_kv_u32_arr(mut out, "recolo.module_k_dims", recolo.domain.RWKV_EXEC_MODULE_K_DIMS)
+    gguf_push_kv_bool(mut out, "recolo.l0_v_lora_bypass", mutation != .BypassFalse)
+
+    let man_val = if mutation == .BadManifestSha {
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    } else {
+        manifest_hex
+    }
+    gguf_push_kv_str(mut out, "recolo.manifest_sha256", man_val)
+
+    if mutation == .BadSentinelDigestLen {
+        let short_ref: [f32; 4] = [0.1f32, 0.2f32, 0.3f32, 0.4f32]
+        gguf_push_kv_f32_arr(mut out, "recolo.sentinel_digest", short_ref)
+    } else if with_sentinel_ref is .Some(ref_arr) {
+        let arr = ref_arr
+        if mutation == .BadSentinelDigestVal {
+            arr[0] = arr[0] + 0.01f32
+        }
+        gguf_push_kv_f32_arr(mut out, "recolo.sentinel_digest", arr)
+    } else if mutation == .BadSentinelDigestVal {
+        let bad_ref: [f32; 260] = [0.5f32; 260]
+        gguf_push_kv_f32_arr(mut out, "recolo.sentinel_digest", bad_ref)
+    }
+
+    // Tensor descriptors
+    let next_off: u64 = 0
+    for ti in 0u64..RWKV_EXPECTED_TENSOR_COUNT {
+        let spec = EXPECTED_TENSORS[ti]
+        if mutation == .DropLastTensor503 && ti == 503 {
+            continue
+        }
+        if mutation == .DropL0Bypass489 && spec.unused_at_l0 {
+            continue
+        }
+        let t_name = if mutation == .RenameFirstTensor && ti == 0 {
+            "in.fc0.alias"
+        } else {
+            spec.name
+        }
+        gguf_push_str(mut out, t_name)
+        out.push_u32_le(spec.n_dims)
+        if spec.n_dims == 1 {
+            out.push_u64_le(spec.ne0)
+        } else if mutation == .TransposeFc0Shape && ti == 0 {
+            // Transpose [512, 92] -> ne0=512, ne1=92 (wrong!)
+            out.push_u64_le(spec.ne1)
+            out.push_u64_le(spec.ne0)
+        } else {
+            out.push_u64_le(spec.ne0)
+            out.push_u64_le(spec.ne1)
+        }
+        let dtype: u32 = if mutation == .WrongDtypeF16 && ti == 1 { 1u32 } else { RWKV_GGML_TYPE_F32 }
+        out.push_u32_le(dtype)
+        out.push_u64_le(next_off)
+        let bytes_len = if dtype == 1u32 { spec.elem_count * 2u64 } else { spec.elem_count * 4u64 }
+        next_off = align_up_32(next_off + bytes_len)
+    }
+    if mutation == .ExtraTensor505 {
+        gguf_push_str(mut out, "extra.bogus")
+        out.push_u32_le(1u32)
+        out.push_u64_le(4u64)
+        out.push_u32_le(RWKV_GGML_TYPE_F32)
+        out.push_u64_le(next_off)
+        next_off = align_up_32(next_off + 16u64)
+    }
+
+    // Pad header to 32-byte alignment
+    gguf_pad_align32(mut out)
+
+    // Tensor data section (aligned per tensor to 32 bytes)
+    for ti in 0u64..RWKV_EXPECTED_TENSOR_COUNT {
+        let spec = EXPECTED_TENSORS[ti]
+        if mutation == .DropLastTensor503 && ti == 503 {
+            continue
+        }
+        if mutation == .DropL0Bypass489 && spec.unused_at_l0 {
+            continue
+        }
+        if mutation == .WrongDtypeF16 && ti == 1 {
+            for _ in 0u64..spec.elem_count {
+                out.push_u16_le(0u16)
+            }
+        } else {
+            for k in 0u64..spec.elem_count {
+                let v = weights[spec.weight_offset + k]
+                if mutation == .InjectNaNWeight && ti == 5 && k == 3 {
+                    v = std.f32.NAN
+                } else if mutation == .InjectInfWeight && ti == 5 && k == 3 {
+                    v = std.f32.INFINITY
+                }
+                out.push_u32_le(v.to_bits())
+            }
+        }
+        gguf_pad_align32(mut out)
+    }
+    if mutation == .ExtraTensor505 {
+        for _ in 0u64..4 {
+            out.push_u32_le(0u32)
+        }
+        gguf_pad_align32(mut out)
+    }
+
+    out.into_vec()
+}
+
+priv fn max_diff_slice(a: [f32], b: [f32]) -> f32 {
+    let mx: f32 = 0.0f32
+    for i in 0u64..a.len() {
+        let d = std.f32.abs(a[i] - b[i])
+        if d > mx {
+            mx = d
+        }
+    }
+    mx
+}
+
+priv fn max_diff_five_state(a: RwkvFiveState, b: RwkvFiveState) -> f32 {
+    let m0 = max_diff_slice(a.card.data, b.card.data)
+    let m1 = max_diff_slice(a.deck.data, b.deck.data)
+    let m2 = max_diff_slice(a.note.data, b.note.data)
+    let m3 = max_diff_slice(a.preset.data, b.preset.data)
+    let m4 = max_diff_slice(a.user.data, b.user.data)
+    std.f32.max(m0, std.f32.max(m1, std.f32.max(m2, std.f32.max(m3, m4))))
+}
+
+priv fn l2_norm_f64(xs: [f32]) -> f64 {
+    let s: f64 = 0.0
+    for i in 0u64..xs.len() {
+        let v = xs[i].to_f64()
+        s = s + v * v
+    }
+    std.f64.sqrt(s)
+}
+
+priv fn sum_f64(xs: [f32]) -> f64 {
+    let s: f64 = 0.0
+    for i in 0u64..xs.len() {
+        s = s + xs[i].to_f64()
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// 1. Static 504-tensor table invariants
+// ---------------------------------------------------------------------------
+
+test "rwkv EXPECTED_TENSORS matches RFC v2 exact 504 tensors, 2,762,884 params, and 15 l0 bypass slots" {
+    assert EXPECTED_TENSORS.len() == RWKV_EXPECTED_TENSOR_COUNT
+    let total_elems: u64 = 0
+    let l0_bypass_count: u64 = 0
+    for i in 0u64..RWKV_EXPECTED_TENSOR_COUNT {
+        let spec = EXPECTED_TENSORS[i]
+        assert spec.name.len() > 0 && spec.name.len() <= RWKV_MAX_TENSOR_NAME_LEN
+        assert spec.weight_offset == total_elems
+        assert spec.ne0 * spec.ne1 == spec.elem_count
+        total_elems = total_elems + spec.elem_count
+        if spec.unused_at_l0 {
+            l0_bypass_count = l0_bypass_count + 1
+        }
+    }
+    assert total_elems == RWKV_TOTAL_PARAMS
+    assert total_elems * 4u64 == RWKV_TOTAL_PAYLOAD_BYTES
+    assert l0_bypass_count == RWKV_L0_BYPASS_TENSOR_COUNT
+}
+
+// ---------------------------------------------------------------------------
+// 2. Full-fp32 entity state serialization round-trip and validation
+// ---------------------------------------------------------------------------
+
+test "rwkv 5-entity full-fp32 state serialization round-trips bitwise and rejects invalid buffers" {
+    assert rwkv_module_state_bytes(RWKV_MOD_CARD)? == RWKV_CARD_STATE_BYTES
+    assert rwkv_module_state_bytes(RWKV_MOD_DECK)? == RWKV_DECK_STATE_BYTES
+    assert rwkv_module_state_bytes(RWKV_MOD_NOTE)? == RWKV_NOTE_STATE_BYTES
+    assert rwkv_module_state_bytes(RWKV_MOD_PRESET)? == RWKV_PRESET_STATE_BYTES
+    assert rwkv_module_state_bytes(RWKV_MOD_USER)? == RWKV_USER_STATE_BYTES
+    assert RWKV_CARD_STATE_BYTES + RWKV_DECK_STATE_BYTES + RWKV_NOTE_STATE_BYTES
+        + RWKV_PRESET_STATE_BYTES + RWKV_USER_STATE_BYTES == 278_528u64
+
+    let st = RwkvEntityState.fresh(RWKV_MOD_NOTE)?
+    st.initialized = true
+    st.data[0] = 1.25f32
+    st.data[128] = -0.375f32
+    st.data[4224] = 42.5f32
+    st.data[st.data.len() - 1] = -3.1415925f32
+
+    let raw = RwkvEntityState.to_le_bytes(st)
+    assert raw.len() == RWKV_NOTE_STATE_BYTES
+    let decoded = RwkvEntityState.from_le_bytes(RWKV_MOD_NOTE, raw)?
+    assert RwkvEntityState.equals_bitwise(st, decoded)
+
+    // Reject wrong byte length
+    let wrong_len = try {
+        let _ = RwkvEntityState.from_le_bytes(RWKV_MOD_CARD, raw)?
+        false
+    } catch {
+        RwkvError.InvalidStateLength => true,
+        e => fail e,
+    }
+    assert wrong_len
+
+    // Reject NaN payload
+    let nan_bits = std.f32.NAN.to_bits()
+    raw[0] = (nan_bits & 0xFFu32).to_u8()
+    raw[1] = ((nan_bits >> 8) & 0xFFu32).to_u8()
+    raw[2] = ((nan_bits >> 16) & 0xFFu32).to_u8()
+    raw[3] = ((nan_bits >> 24) & 0xFFu32).to_u8()
+    let non_finite = try {
+        let _ = RwkvEntityState.from_le_bytes(RWKV_MOD_NOTE, raw)?
+        false
+    } catch {
+        RwkvError.NonFiniteState => true,
+        e => fail e,
+    }
+    assert non_finite
+}
+
+// ---------------------------------------------------------------------------
+// 3. Valid GGUF v3 import (Gates 1-3 + S4 digest) & 50-step dual-backend alignment
+// ---------------------------------------------------------------------------
+
+test "rwkv 50-step 5-level evolution matches independent reference (<=1e-4) and dual backends agree (<=1e-5)" {
+    provide { blas.Ref } {
+        let weights = gen_synthetic_weights(0x5245434Fu32)
+
+        // First load without S4 digest (Gate 1 + Gate 2 + Gate 3 S1-S3)
+        let gguf_basic = build_synthetic_gguf(weights, .None, .None)
+        let res_basic = load_rwkv_gguf_strict(gguf_basic, gguf_basic.len())?
+        assert res_basic.diagnostics.sentinel_status == .PassedBasic
+        assert res_basic.diagnostics.tensor_count == 504u64
+        assert res_basic.diagnostics.param_count == 2_762_884u64
+        assert res_basic.diagnostics.converter_version == "recolo-test-synth-0.1.0"
+        assert res_basic.diagnostics.identity.feature_schema_sha256 == recolo.domain.FEATURE_SCHEMA_SHA256
+        assert res_basic.diagnostics.identity.state_format_version == 1u16
+
+        // Compute S1 output for S4 reference digest and reload with S4 verification active
+        let s1_feat = rwkv_sentinel_s1_features()?
+        let s1_st = RwkvFiveState.fresh()
+        let s1_out = rwkv_step_simd(res_basic.model, s1_feat, mut s1_st, false)?
+        let s1_ref = rwkv_pack_sentinel_reference(s1_out)
+
+        // Verify S1 matches independent Bun/JS reference within 1e-5
+        assert std.f32.abs(s1_out.out_w[0] - 0.008031209f32) < 1e-5f32
+        assert std.f32.abs(s1_out.out_w[63] - 0.0073285736f32) < 1e-5f32
+        assert std.f32.abs(s1_out.out_ahead_logits[0] - 0.012084649f32) < 1e-5f32
+        assert std.f32.abs(s1_out.out_ahead_logits[63] - (-0.09310875f32)) < 1e-5f32
+        assert std.f32.abs(s1_out.p_imm - 0.7435016f32) < 1e-5f32
+        let s1_r1d = rwkv_eval_curve(s1_out.out_w, s1_out.out_ahead_logits, 86_400.0f32)?
+        assert std.f32.abs(s1_r1d - 0.66792905f32) < 1e-5f32
+
+        let gguf_s4 = build_synthetic_gguf(weights, .Some(s1_ref), .None)
+        let res_s4 = load_rwkv_gguf_strict(gguf_s4, gguf_s4.len())?
+        assert res_s4.diagnostics.sentinel_status == .PassedWithDigest
+        let .Some(s4_err) = res_s4.diagnostics.s4_max_abs_err else { assert false }
+        assert s4_err <= 1e-6f32
+        let model = res_s4.model
+
+        // Run identical 50-step mixed trajectory on BOTH `SimdF32x4` and `Blas` (`blas.Ref`)
+        let st_simd = RwkvFiveState.fresh()
+        let st_blas = RwkvFiveState.fresh()
+        let ed_cum: f64 = 0.0
+        let es_cum: f64 = 0.0
+        let day: i64 = 100
+        let first_day: Option<i64> = .None
+        let max_backend_out_diff: f32 = 0.0f32
+
+        for step in 0u64..50u64 {
+            let is_first = step == 0u64
+            let is_query = (step % 7u64) == 3u64
+            let is_preview = (step % 11u64) == 5u64 && !is_query
+            let skip = is_query || is_preview
+
+            let dd: i64 = 0
+            let elapsed = ElapsedKind.FirstReview
+            let state_before = recolo.domain.CardState.New
+            let mode = EvalMode.CommittedReview {
+                rating: .Good,
+                duration: DurationPolicy.ActualMs { ms: 3500u32 },
+            }
+
+            if !is_first {
+                let dt_days = 0.25 * ((step % 5u64) + 1u64).to_f64()
+                let dt_secs = dt_days * 86_400.0 + ((step * 137u64) % 3600u64).to_f64()
+                dd = std.f64.floor(dt_days).to_i64()
+                if !skip {
+                    day = day + dd
+                    ed_cum = ed_cum + dt_days
+                    es_cum = es_cum + dt_secs
+                }
+                elapsed = ElapsedKind.Subsequent { seconds: dt_secs.to_f32(), days: dt_days.to_f32() }
+                state_before = if step == 1u64 {
+                    recolo.domain.CardState.Learning
+                } else if (step % 9u64) == 0u64 {
+                    recolo.domain.CardState.Relearning
+                } else {
+                    recolo.domain.CardState.Review
+                }
+                let rating = match (step % 4u64) {
+                    0 => recolo.domain.Rating.Again,
+                    1 => recolo.domain.Rating.Hard,
+                    2 => recolo.domain.Rating.Good,
+                    _ => recolo.domain.Rating.Easy,
+                }
+                let dur_ms = (1200u64 + step * 1800u64).to_u32()
+                if is_query {
+                    mode = EvalMode.InstantQuery
+                } else if is_preview {
+                    mode = EvalMode.CounterfactualPreview {
+                        rating,
+                        duration: DurationPolicy.EstimatedMs { ms: dur_ms },
+                    }
+                } else {
+                    mode = EvalMode.CommittedReview {
+                        rating,
+                        duration: DurationPolicy.ActualMs { ms: dur_ms },
+                    }
+                }
+            }
+
+            let rev_in = ReviewInput {
+                card_uid: "01900000-0000-7000-8000-0000000000aa",
+                note_uid: "01900000-0000-7000-8000-0000000000bb",
+                deck_uid: "01900000-0000-7000-8000-0000000000cc",
+                preset_uid: "01900000-0000-7000-8000-0000000000dd",
+                state_before,
+                elapsed,
+                mode,
+            }
+            let ctx = RwkvFeatureContext {
+                elapsed_days_cumulative: ed_cum,
+                elapsed_seconds_cumulative: es_cum,
+                day_offset: day,
+                day_offset_diff: dd,
+                first_review_day: first_day,
+                diff_new_cards: step % 6u64,
+                diff_reviews: step * 2u64,
+                cum_new_cards_today: (step % 4u64) + 1u64,
+                cum_reviews_today: step,
+                note_id_is_nan: false,
+                deck_id_is_nan: false,
+                preset_id_is_nan: false,
+            }
+            let feat = build_rwkv_features(rev_in, ctx)?
+            if is_first && !skip {
+                first_day = .Some(day)
+            }
+
+            let snap_simd: Option<RwkvFiveState> = if skip { .Some(RwkvFiveState.clone_state(st_simd)) } else { .None }
+            let snap_blas: Option<RwkvFiveState> = if skip { .Some(RwkvFiveState.clone_state(st_blas)) } else { .None }
+
+            let out_simd = rwkv_step(model, .SimdF32x4, feat, mut st_simd, skip)?
+            let out_blas = rwkv_step(model, .Blas, feat, mut st_blas, skip)?
+
+            // Verify `skip=true` produces zero bitwise modification on BOTH backends
+            if snap_simd is .Some(prev_s) {
+                assert RwkvFiveState.equals_bitwise(prev_s, st_simd)
+            }
+            if snap_blas is .Some(prev_b) {
+                assert RwkvFiveState.equals_bitwise(prev_b, st_blas)
+            }
+
+            // Dual-backend numerical parity check (<= 1e-5)
+            let d_ah = max_diff_slice(out_simd.out_ahead_logits, out_blas.out_ahead_logits)
+            let d_w = max_diff_slice(out_simd.out_w, out_blas.out_w)
+            let d_p = max_diff_slice(out_simd.out_p, out_blas.out_p)
+            let d_step = std.f32.max(d_ah, std.f32.max(d_w, d_p))
+            if d_step > max_backend_out_diff {
+                max_backend_out_diff = d_step
+            }
+
+            // Check independent reference checkpoints across the 50-step evolution (<= 1e-4)
+            let r1d = rwkv_eval_curve(out_simd.out_w, out_simd.out_ahead_logits, 86_400.0f32)?
+            let r30d = rwkv_eval_curve(out_simd.out_w, out_simd.out_ahead_logits, 30.0f32 * 86_400.0f32)?
+            if step == 0u64 {
+                assert std.f32.abs(out_simd.out_w[0] - 0.008251417f32) < 1e-4f32
+                assert std.f32.abs(out_simd.out_ahead_logits[64] - (-0.051412597f32)) < 1e-4f32
+                assert std.f32.abs(out_simd.p_imm - 0.7512268f32) < 1e-4f32
+                assert std.f32.abs(r1d - 0.66726625f32) < 1e-4f32
+                assert std.f32.abs(r30d - 0.49120593f32) < 1e-4f32
+            } else if step == 1u64 {
+                assert std.f32.abs(out_simd.out_w[0] - 0.008490914f32) < 1e-4f32
+                assert std.f32.abs(out_simd.out_ahead_logits[0] - 0.01289873f32) < 1e-4f32
+                assert std.f32.abs(out_simd.p_imm - 0.7520071f32) < 1e-4f32
+                assert std.f32.abs(r1d - 0.6639277f32) < 1e-4f32
+            } else if step == 3u64 {
+                assert std.f32.abs(out_simd.out_ahead_logits[0] - 0.030818421f32) < 1e-4f32
+                assert std.f32.abs(out_simd.out_ahead_logits[127] - 0.046358667f32) < 1e-4f32
+                assert std.f32.abs(out_simd.p_imm - 0.75071245f32) < 1e-4f32
+            } else if step == 24u64 {
+                assert std.f32.abs(out_simd.out_w[0] - 0.008639041f32) < 1e-4f32
+                assert std.f32.abs(out_simd.out_ahead_logits[64] - (-0.08258175f32)) < 1e-4f32
+                assert std.f32.abs(out_simd.p_imm - 0.750543f32) < 1e-4f32
+                assert std.f32.abs(r1d - 0.662331f32) < 1e-4f32
+            } else if step == 49u64 {
+                assert std.f32.abs(out_simd.out_w[0] - 0.008550447f32) < 1e-4f32
+                assert std.f32.abs(out_simd.out_w[64] - 0.00889884f32) < 1e-4f32
+                assert std.f32.abs(out_simd.out_w[127] - 0.0077948f32) < 1e-4f32
+                assert std.f32.abs(out_simd.out_ahead_logits[0] - (-0.0023317356f32)) < 1e-4f32
+                assert std.f32.abs(out_simd.out_ahead_logits[64] - (-0.07734256f32)) < 1e-4f32
+                assert std.f32.abs(out_simd.out_ahead_logits[127] - 0.05234522f32) < 1e-4f32
+                assert std.f32.abs(out_simd.out_p[0] - 0.2466731f32) < 1e-4f32
+                assert std.f32.abs(out_simd.out_p[1] - 0.23422572f32) < 1e-4f32
+                assert std.f32.abs(out_simd.out_p[2] - 0.26850954f32) < 1e-4f32
+                assert std.f32.abs(out_simd.out_p[3] - 0.25059164f32) < 1e-4f32
+                assert std.f32.abs(out_simd.p_imm - 0.7533269f32) < 1e-4f32
+                assert std.f32.abs(r1d - 0.66055304f32) < 1e-4f32
+                assert std.f32.abs(r30d - 0.49200192f32) < 1e-4f32
+            }
+        }
+
+        // Verify dual backends agree across all 50 steps and final 5-entity hidden states (<= 1e-5)
+        assert max_backend_out_diff <= 1e-5f32
+        let max_state_diff = max_diff_five_state(st_simd, st_blas)
+        assert max_state_diff <= 1e-5f32
+
+        // Verify final 5-entity hidden state norms and spot values against independent reference
+        assert std.f64.abs(l2_norm_f64(st_simd.card.data) - 27.886312) < 1e-4
+        assert std.f64.abs(l2_norm_f64(st_simd.deck.data) - 32.049952) < 1e-4
+        assert std.f64.abs(l2_norm_f64(st_simd.note.data) - 22.690089) < 1e-4
+        assert std.f64.abs(l2_norm_f64(st_simd.preset.data) - 27.772563) < 1e-4
+        assert std.f64.abs(l2_norm_f64(st_simd.user.data) - 32.244628) < 1e-4
+        assert std.f64.abs(sum_f64(st_simd.card.data) - (-2.229515)) < 1e-3
+        assert std.f64.abs(sum_f64(st_simd.user.data) - (-0.817123)) < 1e-3
+        assert std.f32.abs(st_simd.card.data[0] - 0.2019305f32) < 1e-4f32
+        assert std.f32.abs(st_simd.card.data[128] - (-0.009935679f32)) < 1e-4f32
+        assert std.f32.abs(st_simd.deck.data[4224] - 0.14635772f32) < 1e-4f32
+        assert std.f32.abs(st_simd.note.data[8703] - 0.09230797f32) < 1e-4f32
+        assert std.f32.abs(st_simd.preset.data[0] - 0.53872645f32) < 1e-4f32
+        assert std.f32.abs(st_simd.user.data[17407] - (-0.15339884f32)) < 1e-4f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live `l0_v_lora_bypass` proof (perturbing l0.v.* -> bitwise identical; l1.v.* -> changes!)
+// ---------------------------------------------------------------------------
+
+test "rwkv l0.v.* bypass keeps output bitwise identical while l1.v.* perturbation changes output" {
+    provide { blas.Ref } {
+        let base_weights = gen_synthetic_weights(0x5245434Fu32)
+        let gguf_base = build_synthetic_gguf(base_weights, .None, .None)
+        let m_base = load_rwkv_gguf_strict(gguf_base, gguf_base.len())?.model
+
+        // Perturb all 15 `m{0..4}.l0.tm.v.{a,b,bias}` tensors dramatically
+        let pert_l0 = gen_synthetic_weights(0x5245434Fu32)
+        for ti in 0u64..RWKV_EXPECTED_TENSOR_COUNT {
+            let spec = EXPECTED_TENSORS[ti]
+            if spec.unused_at_l0 {
+                for k in 0u64..spec.elem_count {
+                    pert_l0[spec.weight_offset + k] = pert_l0[spec.weight_offset + k] + 123.456f32
+                }
+            }
+        }
+        let gguf_l0 = build_synthetic_gguf(pert_l0, .None, .None)
+        let m_l0 = load_rwkv_gguf_strict(gguf_l0, gguf_l0.len())?.model
+
+        // Perturb `m0.l1.tm.v.bias` (layer 1 IS active) to confirm non-vacuous test
+        let pert_l1 = gen_synthetic_weights(0x5245434Fu32)
+        // `m0.l1` starts at tensor index 6 + 30 = 36; `tm.v.bias` is +14 -> index 50
+        let l1_spec = EXPECTED_TENSORS[50]
+        assert l1_spec.name == "m0.l1.tm.v.bias"
+        assert !l1_spec.unused_at_l0
+        for k in 0u64..l1_spec.elem_count {
+            pert_l1[l1_spec.weight_offset + k] = pert_l1[l1_spec.weight_offset + k] + 2.5f32
+        }
+        let gguf_l1 = build_synthetic_gguf(pert_l1, .None, .None)
+        let m_l1 = load_rwkv_gguf_strict(gguf_l1, gguf_l1.len())?.model
+
+        let feat1 = rwkv_sentinel_s1_features()?
+        let feat2 = rwkv_sentinel_s3_features()?
+
+        // Run 2 steps on SIMD backend
+        let st_a = RwkvFiveState.fresh()
+        let _ = rwkv_step_simd(m_base, feat1, mut st_a, false)?
+        let out_a = rwkv_step_simd(m_base, feat2, mut st_a, false)?
+
+        let st_b = RwkvFiveState.fresh()
+        let _ = rwkv_step_simd(m_l0, feat1, mut st_b, false)?
+        let out_b = rwkv_step_simd(m_l0, feat2, mut st_b, false)?
+
+        assert RwkvFiveState.equals_bitwise(st_a, st_b)
+        assert out_a.p_imm.to_bits() == out_b.p_imm.to_bits()
+        for i in 0u64..128 {
+            assert out_a.out_w[i].to_bits() == out_b.out_w[i].to_bits()
+            assert out_a.out_ahead_logits[i].to_bits() == out_b.out_ahead_logits[i].to_bits()
+        }
+
+        // Also check BLAS backend bitwise equality under l0.v.* perturbation
+        let st_ba = RwkvFiveState.fresh()
+        let out_ba = rwkv_step_blas(m_base, feat1, mut st_ba, false)?
+        let st_bb = RwkvFiveState.fresh()
+        let out_bb = rwkv_step_blas(m_l0, feat1, mut st_bb, false)?
+        assert RwkvFiveState.equals_bitwise(st_ba, st_bb)
+        assert out_ba.p_imm.to_bits() == out_bb.p_imm.to_bits()
+
+        // Active layer 1 perturbation MUST change output
+        let st_c = RwkvFiveState.fresh()
+        let _ = rwkv_step_simd(m_l1, feat1, mut st_c, false)?
+        let out_c = rwkv_step_simd(m_l1, feat2, mut st_c, false)?
+        assert max_diff_slice(out_a.out_ahead_logits, out_c.out_ahead_logits) > 1e-4f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Exhaustive malicious / malformed GGUF rejection matrix (Gates 1, 2, 3)
+// ---------------------------------------------------------------------------
+
+priv fn expect_load_err(buf: [u8], file_size: u64, expected: RwkvLoadError) {
+    let matched = try {
+        let _ = load_rwkv_gguf_strict(buf, file_size)?
+        false
+    } catch {
+        err => err == expected,
+    }
+    assert matched
+}
+
+test "rwkv GGUF Gate 1 rejects oversized (>64 MiB), truncated, and v2 files" {
+    let tiny: [u8; 8] = [0x47, 0x47, 0x55, 0x46, 3, 0, 0, 0]
+    let over_limit = RWKV_GGUF_MAX_FILE_BYTES + 1u64
+    expect_load_err(
+        tiny,
+        over_limit,
+        RwkvLoadError.FileTooLarge { size: over_limit, limit: RWKV_GGUF_MAX_FILE_BYTES },
+    )
+    expect_load_err(
+        tiny,
+        1024u64,
+        RwkvLoadError.SizeMismatch { buf_len: 8u64, file_size: 1024u64 },
+    )
+    expect_load_err(
+        tiny,
+        8u64,
+        RwkvLoadError.ContainerInvalid { status: .NeedMoreBytes },
+    )
+
+    let weights = gen_synthetic_weights(0x5245434Fu32)
+    let v2 = build_synthetic_gguf(weights, .None, .Version2)
+    expect_load_err(v2, v2.len(), RwkvLoadError.UnsupportedVersion { version: 2u32 })
+
+    // Truncate valid v3 file by 64 bytes -> ContainerInvalid(TruncatedFile)
+    let valid = build_synthetic_gguf(weights, .None, .None)
+    let trunc = valid[0..valid.len() - 64]
+    expect_load_err(trunc, trunc.len(), RwkvLoadError.ContainerInvalid { status: .TruncatedFile })
+}
+
+test "rwkv GGUF Gate 2 rejects missing/extra/aliased/transposed/wrong-dtype/non-finite tensors and bad manifest KV" {
+    let weights = gen_synthetic_weights(0x5245434Fu32)
+
+    // Missing KV key
+    let m_kv = build_synthetic_gguf(weights, .None, .MissingKvSpecVersion)
+    expect_load_err(m_kv, m_kv.len(), RwkvLoadError.MissingKv)
+
+    // Wrong feature_schema_sha256
+    let m_schema = build_synthetic_gguf(weights, .None, .BadFeatureSchema)
+    expect_load_err(m_schema, m_schema.len(), RwkvLoadError.FeatureSchemaMismatch)
+
+    // Wrong manifest_sha256
+    let m_man = build_synthetic_gguf(weights, .None, .BadManifestSha)
+    expect_load_err(m_man, m_man.len(), RwkvLoadError.ManifestDigestMismatch)
+
+    // Swapped exec_module_order (`deck` and `note` swapped)
+    let m_exec = build_synthetic_gguf(weights, .None, .SwappedExecOrder)
+    expect_load_err(m_exec, m_exec.len(), RwkvLoadError.InvalidEntityOrder)
+
+    // Swapped feature_id_order
+    let m_fid = build_synthetic_gguf(weights, .None, .SwappedFeatureOrder)
+    expect_load_err(m_fid, m_fid.len(), RwkvLoadError.InvalidEntityOrder)
+
+    // Wrong module_layers
+    let m_layers = build_synthetic_gguf(weights, .None, .BadModuleLayers)
+    expect_load_err(m_layers, m_layers.len(), RwkvLoadError.InvalidModuleLayout)
+
+    // l0_v_lora_bypass == false
+    let m_byp = build_synthetic_gguf(weights, .None, .BypassFalse)
+    expect_load_err(m_byp, m_byp.len(), RwkvLoadError.BypassFlagDisabled)
+
+    // 503 tensors (missing 1)
+    let m_503 = build_synthetic_gguf(weights, .None, .DropLastTensor503)
+    expect_load_err(m_503, m_503.len(), RwkvLoadError.WrongTensorCount { expected: 504u64, actual: 503u64 })
+
+    // 489 tensors (dropped 15 l0.v.* tensors)
+    let m_489 = build_synthetic_gguf(weights, .None, .DropL0Bypass489)
+    expect_load_err(m_489, m_489.len(), RwkvLoadError.WrongTensorCount { expected: 504u64, actual: 489u64 })
+
+    // 505 tensors (extra 1)
+    let m_505 = build_synthetic_gguf(weights, .None, .ExtraTensor505)
+    expect_load_err(m_505, m_505.len(), RwkvLoadError.WrongTensorCount { expected: 504u64, actual: 505u64 })
+
+    // Unknown / aliased tensor name at count 504
+    let m_alias = build_synthetic_gguf(weights, .None, .RenameFirstTensor)
+    expect_load_err(m_alias, m_alias.len(), RwkvLoadError.UnknownTensor)
+
+    // Transposed 2D shape on `in.fc0.w`
+    let m_trans = build_synthetic_gguf(weights, .None, .TransposeFc0Shape)
+    expect_load_err(m_trans, m_trans.len(), RwkvLoadError.WrongTensorShape)
+
+    // Wrong dtype (F16 instead of F32)
+    let m_f16 = build_synthetic_gguf(weights, .None, .WrongDtypeF16)
+    expect_load_err(m_f16, m_f16.len(), RwkvLoadError.WrongTensorDtype { expected: 0u32, actual: 1u32 })
+
+    // NaN and Inf weights
+    let m_nan = build_synthetic_gguf(weights, .None, .InjectNaNWeight)
+    expect_load_err(m_nan, m_nan.len(), RwkvLoadError.NonFiniteWeight)
+
+    let m_inf = build_synthetic_gguf(weights, .None, .InjectInfWeight)
+    expect_load_err(m_inf, m_inf.len(), RwkvLoadError.NonFiniteWeight)
+}
+
+test "rwkv GGUF Gate 3 rejects mismatched or malformed sentinel_digest" {
+    let weights = gen_synthetic_weights(0x5245434Fu32)
+
+    let m_bad_len = build_synthetic_gguf(weights, .None, .BadSentinelDigestLen)
+    expect_load_err(m_bad_len, m_bad_len.len(), RwkvLoadError.SentinelS4DigestInvalid)
+
+    let m_bad_val = build_synthetic_gguf(weights, .None, .BadSentinelDigestVal)
+    expect_load_err(m_bad_val, m_bad_val.len(), RwkvLoadError.SentinelS4Mismatch)
+}

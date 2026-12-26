@@ -1,0 +1,1429 @@
+namespace recolo.storage
+
+// Layer B: Deterministic Implementation Evidence (`MemFs` + `SimClock` + `blas.Ref`)
+// for Wave 2B full-fp32 dense-slot `StateStore`, 4-step commit crash self-healing,
+// 32-step session tail O(1) Undo, portable checkpoints, multi-device out-of-order replay,
+// and atomic tombstone compaction — integrated end-to-end with Wave 2A's pure-Blood RWKV-7 engine.
+//
+// Zero external or restricted weights: synthetic RWKV-7 GGUF v3 weights are generated in memory.
+
+// ---------------------------------------------------------------------------
+// Deterministic synthetic RWKV-7 GGUF v3 builder for Wave 2A + 2B integration
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct StateTestRng {
+    pub s: u32,
+}
+
+priv fn StateTestRng.next_u32(mut r: StateTestRng) -> u32 {
+    let x = r.s
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    r.s = x
+    x
+}
+
+priv fn StateTestRng.next_sym(mut r: StateTestRng, scale: f32) -> f32 {
+    let u = (r.next_u32() & 0xFFFFu32).to_f32() / 32768.0f32 - 1.0f32
+    u * scale
+}
+
+priv fn str_ends_with_st(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if std.text.byte(s, off + i) != std.text.byte(suffix, i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn gen_test_rwkv_weights(seed: u32) -> Vec<f32> {
+    let rng = StateTestRng { s: seed }
+    let weights: Vec<f32> = Vec.with_capacity(recolo.sched.RWKV_TOTAL_PARAMS)
+    for ti in 0u64..recolo.sched.RWKV_EXPECTED_TENSOR_COUNT {
+        let spec = recolo.sched.EXPECTED_TENSORS[ti]
+        let is_ln_w = str_ends_with_st(spec.name, ".ln.w") || str_ends_with_st(spec.name, ".gn.w")
+        let is_lerp = str_ends_with_st(spec.name, ".lerp")
+        let is_d_bias = str_ends_with_st(spec.name, ".d.bias")
+        let is_bias = str_ends_with_st(spec.name, ".b") || str_ends_with_st(spec.name, ".bias")
+        if is_ln_w {
+            for _ in 0u64..spec.elem_count {
+                weights.push(1.0f32 + rng.next_sym(0.1f32))
+            }
+        } else if is_lerp {
+            for _ in 0u64..spec.elem_count {
+                weights.push(0.5f32 + rng.next_sym(0.3f32))
+            }
+        } else if is_d_bias {
+            for _ in 0u64..spec.elem_count {
+                weights.push(-1.5f32 + rng.next_sym(0.8f32))
+            }
+        } else if is_bias {
+            for _ in 0u64..spec.elem_count {
+                weights.push(rng.next_sym(0.05f32))
+            }
+        } else {
+            let in_dim = if spec.n_dims == 2u32 { spec.ne0 } else { 1u64 }
+            let sc = 0.30f32 / std.f32.sqrt(in_dim.to_f32())
+            for _ in 0u64..spec.elem_count {
+                weights.push(rng.next_sym(sc))
+            }
+        }
+    }
+    weights
+}
+
+priv fn test_gguf_push_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn test_gguf_kv_str(mut b: std.bytes.Bytes, k: str, v: str) {
+    test_gguf_push_str(mut b, k)
+    b.push_u32_le(8u32) // GGUF_TYPE_STRING
+    test_gguf_push_str(mut b, v)
+}
+
+priv fn test_gguf_kv_u32(mut b: std.bytes.Bytes, k: str, v: u32) {
+    test_gguf_push_str(mut b, k)
+    b.push_u32_le(4u32) // GGUF_TYPE_UINT32
+    b.push_u32_le(v)
+}
+
+priv fn test_gguf_kv_f32(mut b: std.bytes.Bytes, k: str, v: f32) {
+    test_gguf_push_str(mut b, k)
+    b.push_u32_le(6u32) // GGUF_TYPE_FLOAT32
+    b.push_u32_le(v.to_bits())
+}
+
+priv fn test_gguf_kv_bool(mut b: std.bytes.Bytes, k: str, v: bool) {
+    test_gguf_push_str(mut b, k)
+    b.push_u32_le(7u32) // GGUF_TYPE_BOOL
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn test_gguf_kv_str_arr(mut b: std.bytes.Bytes, k: str, xs: [str]) {
+    test_gguf_push_str(mut b, k)
+    b.push_u32_le(9u32) // GGUF_TYPE_ARRAY
+    b.push_u32_le(8u32) // GGUF_TYPE_STRING
+    b.push_u64_le(xs.len())
+    for i in 0u64..xs.len() {
+        test_gguf_push_str(mut b, xs[i])
+    }
+}
+
+priv fn test_gguf_kv_u32_arr(mut b: std.bytes.Bytes, k: str, xs: [u32]) {
+    test_gguf_push_str(mut b, k)
+    b.push_u32_le(9u32) // GGUF_TYPE_ARRAY
+    b.push_u32_le(4u32) // GGUF_TYPE_UINT32
+    b.push_u64_le(xs.len())
+    for i in 0u64..xs.len() {
+        b.push_u32_le(xs[i])
+    }
+}
+
+priv fn test_gguf_pad32(mut b: std.bytes.Bytes) {
+    let rem = b.len() & 31u64
+    if rem != 0u64 {
+        let pad = 32u64 - rem
+        for _ in 0u64..pad {
+            b.push_byte(0u8)
+        }
+    }
+}
+
+priv fn test_align_up_32(v: u64) -> u64 {
+    (v + 31u64) & (~31u64)
+}
+
+/// Builds a valid synthetic GGUF v3 buffer in memory and loads it through Wave 2A's strict 3-layer gate.
+priv fn build_and_load_synthetic_rwkv_model(seed: u32) -> recolo.sched.RwkvModel
+    fails { recolo.sched.RwkvLoadError }
+{
+    let weights = gen_test_rwkv_weights(seed)
+    let conv_ver = "recolo-w2b-synth-0.1"
+    let manifest_hex = recolo.domain.sha256_to_hex(recolo.sched.compute_expected_manifest_sha256(conv_ver))
+
+    let out = std.bytes.Bytes.with_capacity(11_200_000)
+    out.push_bytes("GGUF")
+    out.push_u32_le(3u32)
+    out.push_u64_le(504u64)
+    out.push_u64_le(14u64)
+
+    test_gguf_kv_str(mut out, "general.architecture", recolo.sched.RWKV_GGUF_ARCH)
+    test_gguf_kv_u32(mut out, "recolo.spec_version", 1u32)
+    test_gguf_kv_str(mut out, "recolo.converter_version", conv_ver)
+    test_gguf_kv_str(mut out, "recolo.feature_schema_sha256", recolo.domain.FEATURE_SCHEMA_SHA256_HEX)
+    test_gguf_kv_u32(mut out, "recolo.d_model", 128u32)
+    test_gguf_kv_u32(mut out, "recolo.n_heads", 4u32)
+    test_gguf_kv_f32(mut out, "recolo.ln_eps", recolo.sched.RWKV_LN_EPS)
+    test_gguf_kv_f32(mut out, "recolo.gn_eps", recolo.sched.RWKV_GN_EPS)
+    test_gguf_kv_str_arr(mut out, "recolo.feature_id_order", recolo.domain.RWKV_FEATURE_ID_ORDER)
+    test_gguf_kv_str_arr(mut out, "recolo.exec_module_order", recolo.domain.RWKV_EXEC_MODULE_ORDER)
+    test_gguf_kv_u32_arr(mut out, "recolo.module_layers", recolo.domain.RWKV_EXEC_MODULE_LAYERS)
+    test_gguf_kv_u32_arr(mut out, "recolo.module_k_dims", recolo.domain.RWKV_EXEC_MODULE_K_DIMS)
+    test_gguf_kv_bool(mut out, "recolo.l0_v_lora_bypass", true)
+    test_gguf_kv_str(mut out, "recolo.manifest_sha256", manifest_hex)
+
+    let next_off: u64 = 0
+    for ti in 0u64..recolo.sched.RWKV_EXPECTED_TENSOR_COUNT {
+        let spec = recolo.sched.EXPECTED_TENSORS[ti]
+        test_gguf_push_str(mut out, spec.name)
+        out.push_u32_le(spec.n_dims)
+        if spec.n_dims == 1u32 {
+            out.push_u64_le(spec.ne0)
+        } else {
+            out.push_u64_le(spec.ne0)
+            out.push_u64_le(spec.ne1)
+        }
+        out.push_u32_le(recolo.sched.RWKV_GGML_TYPE_F32)
+        out.push_u64_le(next_off)
+        next_off = test_align_up_32(next_off + spec.elem_count * 4u64)
+    }
+    test_gguf_pad32(mut out)
+
+    let w_off: u64 = 0
+    for ti in 0u64..recolo.sched.RWKV_EXPECTED_TENSOR_COUNT {
+        let spec = recolo.sched.EXPECTED_TENSORS[ti]
+        let start_b = out.len()
+        for k in 0u64..spec.elem_count {
+            out.push_u32_le(weights[w_off + k].to_bits())
+        }
+        w_off = w_off + spec.elem_count
+        let written = out.len() - start_b
+        let padded = test_align_up_32(written)
+        while out.len() - start_b < padded {
+            out.push_byte(0u8)
+        }
+    }
+
+    let raw = out.into_vec()
+    let loaded = recolo.sched.load_rwkv_gguf_strict(raw.view_of(), raw.len())?
+    loaded.model
+}
+
+/// Fast deterministic synthetic `RwkvModel` constructor (same weights as `gen_test_rwkv_weights`)
+/// for multi-step fault-injection tests after GGUF gate integration has been verified.
+priv fn make_fast_synthetic_model(seed: u32) -> recolo.sched.RwkvModel {
+    let weights = gen_test_rwkv_weights(seed)
+    let tag = "recolo-synth-model-seed-${seed}"
+    let msha = std.crypto.sha256(tag)
+    let id = recolo.sched.ModelIdentity {
+        model_sha256: msha,
+        feature_schema_sha256: recolo.domain.FEATURE_SCHEMA_SHA256,
+        state_format_version: recolo.sched.RWKV_STATE_FORMAT_VERSION,
+    }
+    recolo.sched.RwkvModel {
+        weights,
+        identity: id,
+        manifest_sha256: recolo.sched.compute_expected_manifest_sha256("recolo-w2b-fast"),
+        converter_version: "recolo-w2b-fast",
+        sentinel_status: recolo.sched.SentinelCheckStatus.PassedBasic,
+    }
+}
+
+/// Seeds a multi-entity vault (2 presets, 2 decks, 3 notes, 4 cards) for StateStore tests.
+priv fn seed_state_test_vault(mut db: bsqlite.Database)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error, std.json.Bad, recolo.sched.Error }
+{
+    let t0: i64 = 1_700_000_000_000
+    let _ = create_preset(mut db, NewPreset { uid: .Some("preset-a"), name: "Preset A", updated_at_ms: t0 })?
+    let _ = create_preset(mut db, NewPreset { uid: .Some("preset-b"), name: "Preset B", updated_at_ms: t0 })?
+    let _ = create_deck(mut db, NewDeck { uid: .Some("deck-a"), name: "DeckA", preset_uid: "preset-a", updated_at_ms: t0 })?
+    let _ = create_deck(mut db, NewDeck { uid: .Some("deck-b"), name: "DeckB", preset_uid: "preset-b", updated_at_ms: t0 })?
+    let _ = create_note(mut db, NewNote { uid: .Some("note-1"), deck_uid: "deck-a", note_kind: "basic", front_md: "Q1", back_md: "A1", created_at_ms: t0 })?
+    let _ = create_note(mut db, NewNote { uid: .Some("note-2"), deck_uid: "deck-a", note_kind: "cloze", front_md: "{{c1::x}} {{c2::y}}", back_md: "B2", created_at_ms: t0 })?
+    let _ = create_note(mut db, NewNote { uid: .Some("note-3"), deck_uid: "deck-b", note_kind: "basic", front_md: "Q3", back_md: "A3", created_at_ms: t0 })?
+    let _ = create_card(mut db, NewCard { uid: .Some("card-1"), note_uid: "note-1", deck_uid: "deck-a", ordinal: 0, updated_at_ms: t0 })?
+    let _ = create_card(mut db, NewCard { uid: .Some("card-2"), note_uid: "note-2", deck_uid: "deck-a", ordinal: 1, updated_at_ms: t0 })?
+    let _ = create_card(mut db, NewCard { uid: .Some("card-3"), note_uid: "note-2", deck_uid: "deck-a", ordinal: 2, updated_at_ms: t0 })?
+    let _ = create_card(mut db, NewCard { uid: .Some("card-4"), note_uid: "note-3", deck_uid: "deck-b", ordinal: 0, updated_at_ms: t0 })?
+}
+
+/// Asserts that `StateStore`'s on-disk 5-entity hidden states for all seeded entities are
+/// 100% bit-for-bit identical to a pure in-memory from-zero RWKV-7 replay over SQLite `E_eff`.
+priv fn assert_store_matches_from_zero_oracle(
+    mut db: bsqlite.Database,
+    mut store: StateStore,
+    model: recolo.sched.RwkvModel,
+) needs { std.sys.Fs, blas.Blas, std.test.Asserts } fails { bsqlite.Error, StateStoreError } {
+    let events = list_effective_events(mut db)?
+    let oracle = replay_rwkv_from_zero_in_memory(events.view_of(), model, recolo.sched.RwkvBackend.SimdF32x4)?
+    assert store.manifest.applied_event_count == oracle.applied_count
+    assert store.manifest.effective_prefix_sha256 == oracle.effective_prefix_sha256
+
+    // Bypass LRU so we verify actual on-disk dense shard slots + headers + CRC32C + uid_hash64.
+    StateLruCache.clear(mut store.lru)
+
+    let cards: [str; 4] = ["card-1", "card-2", "card-3", "card-4"]
+    for i in 0u64..4u64 {
+        let got = StateStore.load_entity(mut store, EntityKind.Card, cards[i])?
+        let want = InMemoryRwkvReplay.get_entity(oracle, EntityKind.Card, cards[i])?
+        assert recolo.sched.RwkvEntityState.equals_bitwise(got, want)
+    }
+    let notes: [str; 3] = ["note-1", "note-2", "note-3"]
+    for i in 0u64..3u64 {
+        let got = StateStore.load_entity(mut store, EntityKind.Note, notes[i])?
+        let want = InMemoryRwkvReplay.get_entity(oracle, EntityKind.Note, notes[i])?
+        assert recolo.sched.RwkvEntityState.equals_bitwise(got, want)
+    }
+    let decks: [str; 2] = ["deck-a", "deck-b"]
+    for i in 0u64..2u64 {
+        let got = StateStore.load_entity(mut store, EntityKind.Deck, decks[i])?
+        let want = InMemoryRwkvReplay.get_entity(oracle, EntityKind.Deck, decks[i])?
+        assert recolo.sched.RwkvEntityState.equals_bitwise(got, want)
+    }
+    let presets: [str; 2] = ["preset-a", "preset-b"]
+    for i in 0u64..2u64 {
+        let got = StateStore.load_entity(mut store, EntityKind.Preset, presets[i])?
+        let want = InMemoryRwkvReplay.get_entity(oracle, EntityKind.Preset, presets[i])?
+        assert recolo.sched.RwkvEntityState.equals_bitwise(got, want)
+    }
+    let got_u = StateStore.load_entity(mut store, EntityKind.User, USER_ENTITY_UID)?
+    let want_u = InMemoryRwkvReplay.get_entity(oracle, EntityKind.User, USER_ENTITY_UID)?
+    assert recolo.sched.RwkvEntityState.equals_bitwise(got_u, want_u)
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Binary format, CRC32C check value, SlotHeader 64B, ModelIdentity, LRU
+// ---------------------------------------------------------------------------
+
+test "Layer B: CRC32C standard vector, 64B SlotHeader layout/validation, ModelIdentity isolation, and StateLruCache" {
+    // Standard IETF Castagnoli CRC32C check value for ASCII "123456789".
+    assert crc32c("123456789") == 0xE306_9283u32
+
+    // Exact RFC v2 §3.4 full-fp32 slot strides (64 B header + entity fp32 payload).
+    assert SLOT_HEADER_BYTES == 64u64
+    assert EntityKind.slot_bytes(EntityKind.Card) == 52_288u64
+    assert EntityKind.slot_bytes(EntityKind.Note) == 34_880u64
+    assert EntityKind.slot_bytes(EntityKind.Deck) == 69_696u64
+    assert EntityKind.slot_bytes(EntityKind.Preset) == 52_288u64
+    assert EntityKind.slot_bytes(EntityKind.User) == 69_696u64
+
+    // SlotHeader encode/decode round-trip and corruption detection.
+    let hdr = SlotHeader.new(SLOT_FLAG_LIVE, uid_hash64("card-1"), 7u64, 42u64, 0x1234_5678u32)
+    let raw = SlotHeader.encode(hdr)
+    assert raw.len() == 64u64
+    let dec = SlotHeader.decode(raw)?
+    assert dec == hdr
+    assert SlotHeader.is_live(dec) && !SlotHeader.is_tombstone(dec)
+
+    // Flipping any byte in prefix [0..36], header_crc [36..40], or reserved [40..64] MUST fail.
+    let bad_prefix = raw
+    bad_prefix[12] = bad_prefix[12] ^ 0x01u8
+    assert (try SlotHeader.decode(bad_prefix)) is .Err(StateStoreError.CorruptHeader { .. })
+
+    let bad_reserved = raw
+    bad_reserved[55] = 0xFFu8
+    assert (try SlotHeader.decode(bad_reserved)) is .Err(StateStoreError.CorruptHeader { .. })
+
+    // ModelIdentity isolation directory hashing separates weights, schemas, and format versions.
+    let id1 = recolo.sched.ModelIdentity {
+        model_sha256: std.crypto.sha256("model-A"),
+        feature_schema_sha256: recolo.domain.FEATURE_SCHEMA_SHA256,
+        state_format_version: 1u16,
+    }
+    let id2 = recolo.sched.ModelIdentity {
+        model_sha256: std.crypto.sha256("model-B"),
+        feature_schema_sha256: recolo.domain.FEATURE_SCHEMA_SHA256,
+        state_format_version: 1u16,
+    }
+    let id3 = recolo.sched.ModelIdentity {
+        model_sha256: id1.model_sha256,
+        feature_schema_sha256: id1.feature_schema_sha256,
+        state_format_version: 2u16,
+    }
+    assert model_identity_hash_16(id1).len() == 16u64
+    assert model_identity_hash_16(id1) != model_identity_hash_16(id2)
+    assert model_identity_hash_16(id1) != model_identity_hash_16(id3)
+
+    // Bounded LRU cache eviction check.
+    let lru = StateLruCache.new(StateLruConfig { card_cap: 2, note_cap: 1, deck_cap: 1, preset_cap: 1, user_cap: 1 })
+    let s1 = recolo.sched.RwkvEntityState.fresh(recolo.sched.RWKV_MOD_CARD)?
+    let s2 = recolo.sched.RwkvEntityState.fresh(recolo.sched.RWKV_MOD_CARD)?
+    let s3 = recolo.sched.RwkvEntityState.fresh(recolo.sched.RWKV_MOD_CARD)?
+    s1.data[0] = 1.0f32
+    s2.data[0] = 2.0f32
+    s3.data[0] = 3.0f32
+    StateLruCache.put(mut lru, EntityKind.Card, "c1", s1)
+    StateLruCache.put(mut lru, EntityKind.Card, "c2", s2)
+    // Touch c1 so c2 becomes LRU.
+    let g1 = StateLruCache.get(mut lru, EntityKind.Card, "c1")
+    assert g1 is .Some(_) && lru.hits == 1u64
+    StateLruCache.put(mut lru, EntityKind.Card, "c3", s3)
+    assert StateLruCache.get(mut lru, EntityKind.Card, "c2") is .None
+    assert StateLruCache.get(mut lru, EntityKind.Card, "c1") is .Some(_)
+    assert StateLruCache.get(mut lru, EntityKind.Card, "c3") is .Some(_)
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: End-to-End Wave 2A Synthetic GGUF RWKV-7 + StateStore Bit-Exact Parity
+// ---------------------------------------------------------------------------
+
+test "Layer B: Wave 2A synthetic GGUF RWKV-7 + StateStore multi-review commits match pure from-zero replay bit-for-bit" {
+    let model = build_and_load_synthetic_rwkv_model(0x2B01_1337u32)?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let db = open_vault_db("/vault/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        let store = StateStore.open_or_create_default("/vault", model.identity)?
+        let base_ms: i64 = 1_700_000_010_000
+        let plan_cards: [str; 6] = ["card-1", "card-2", "card-4", "card-1", "card-3", "card-2"]
+        let plan_ratings: [recolo.domain.Rating; 6] = [.Good, .Hard, .Easy, .Again, .Good, .Good]
+
+        for i in 0u64..6u64 {
+            let out = commit_review_rwkv(
+                mut db,
+                mut store,
+                model,
+                recolo.sched.RwkvBackend.SimdF32x4,
+                CommitReviewRequest {
+                    card_uid: plan_cards[i].clone(),
+                    rating: plan_ratings[i],
+                    duration_ms: 1500u32 + (i.to_u32() * 400u32),
+                    reviewed_at_ms: base_ms + (i.to_i64() * 3_600_000),
+                },
+                CommitCrashPoint.None,
+            )?
+            assert out.completed_all_steps
+            assert out.state_revision == i + 1u64
+        }
+
+        // Verify `card_rwkv_curve` was persisted alongside Step 1 review commits.
+        let curve_cnt = db.query("SELECT COUNT(*) FROM card_rwkv_curve WHERE length(curve_blob) = 1024;")?
+        assert cell_i64(curve_cnt, 0, 0) == 4
+
+        // Reopen from disk: Case A (`Ready`) must trigger immediately without replay.
+        let (reopened, action) = open_and_reconcile_state_store(
+            mut db,
+            "/vault",
+            model,
+            recolo.sched.RwkvBackend.SimdF32x4,
+            StateLruConfig {},
+        )?
+        assert action == ReconcileAction.Ready
+        assert_store_matches_from_zero_oracle(mut db, mut reopened, model)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Full Breakpoint Crash Injection (Steps 1, 2, 3 before Step 4) -> Case B Self-Heal
+// ---------------------------------------------------------------------------
+
+test "Layer B: crash injection after Step 1, Step 2, and Step 3 before manifest converges bit-exact via Case B tail catch-up" {
+    let model = make_fast_synthetic_model(0x2B02_0002u32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let db = open_vault_db("/vault/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        let store = StateStore.open_or_create_default("/vault", model.identity)?
+        let t: i64 = 1_700_000_010_000
+
+        // Baseline: 2 clean reviews on card-1 and card-2.
+        let _ = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t,
+        }, CommitCrashPoint.None)?
+        let _ = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-2", rating: .Hard, duration_ms: 2500, reviewed_at_ms: t + 10_000,
+        }, CommitCrashPoint.None)?
+
+        // Crash 1: AfterStep1Sqlite (SQLite has 3 events; StateStore still at 2).
+        let c1 = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Easy, duration_ms: 1800, reviewed_at_ms: t + 20_000,
+        }, CommitCrashPoint.AfterStep1Sqlite)?
+        assert !c1.completed_all_steps
+        assert store.manifest.applied_event_count == 2u64
+        let (store1, act1) = open_and_reconcile_state_store(mut db, "/vault", model, .SimdF32x4, StateLruConfig {})?
+        assert act1 == ReconcileAction.CatchUpTail { replayed_events: 1, rolled_back_partial_step3: false }
+        assert_store_matches_from_zero_oracle(mut db, mut store1, model)?
+
+        // Crash 2: AfterStep2UndoRing (SQLite has 4 events, tail_undo_ring has pending pre-image, shards & manifest still at 3).
+        let c2 = commit_review_rwkv(mut db, mut store1, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-2", rating: .Again, duration_ms: 4100, reviewed_at_ms: t + 30_000,
+        }, CommitCrashPoint.AfterStep2UndoRing)?
+        assert !c2.completed_all_steps
+        let (store2, act2) = open_and_reconcile_state_store(mut db, "/vault", model, .SimdF32x4, StateLruConfig {})?
+        assert act2 == ReconcileAction.CatchUpTail { replayed_events: 1, rolled_back_partial_step3: true }
+        assert_store_matches_from_zero_oracle(mut db, mut store2, model)?
+
+        // Crash 3a: AfterStep3ShardsBeforeManifest updating EXISTING card-1 (shards have rev ahead of manifest).
+        let c3 = commit_review_rwkv(mut db, mut store2, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 1900, reviewed_at_ms: t + 40_000,
+        }, CommitCrashPoint.AfterStep3ShardsBeforeManifest)?
+        assert !c3.completed_all_steps
+        // Before recovery, direct directory verification MUST reject the dirty uncommitted Step 3 write!
+        assert (try verify_store_directory(store2.store_dir, model.identity)) is .Err(_)
+        let (store3, act3) = open_and_reconcile_state_store(mut db, "/vault", model, .SimdF32x4, StateLruConfig {})?
+        assert act3 == ReconcileAction.CatchUpTail { replayed_events: 1, rolled_back_partial_step3: true }
+        assert_store_matches_from_zero_oracle(mut db, mut store3, model)?
+
+        // Crash 3b: AfterStep3ShardsBeforeManifest allocating BRAND-NEW card-4 / note-3 / deck-b / preset-b!
+        let c4 = commit_review_rwkv(mut db, mut store3, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-4", rating: .Good, duration_ms: 2200, reviewed_at_ms: t + 50_000,
+        }, CommitCrashPoint.AfterStep3ShardsBeforeManifest)?
+        assert !c4.completed_all_steps
+        assert (try verify_store_directory(store3.store_dir, model.identity)) is .Err(_)
+        let (store4, act4) = open_and_reconcile_state_store(mut db, "/vault", model, .SimdF32x4, StateLruConfig {})?
+        assert act4 == ReconcileAction.CatchUpTail { replayed_events: 1, rolled_back_partial_step3: true }
+        assert_store_matches_from_zero_oracle(mut db, mut store4, model)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Case C Corruption Self-Healing (Manifest, Payload CRC, Header CRC, uid_hash64, Identity Switch)
+// ---------------------------------------------------------------------------
+
+test "Layer B: Case C self-healing recovers from corrupt manifest, flipped payload/header CRC, tampered uid_hash64, and model switch" {
+    let model = make_fast_synthetic_model(0x2B03_0003u32)
+    let model_b = make_fast_synthetic_model(0x2B03_9999u32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let db = open_vault_db("/vault/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        let store = StateStore.open_or_create_default("/vault", model.identity)?
+        let t: i64 = 1_700_000_010_000
+        let seq_cards: [str; 5] = ["card-1", "card-2", "card-4", "card-1", "card-3"]
+
+        // Commit first 3 reviews, create portable checkpoint at rev 3, then commit 2 more.
+        for i in 0u64..3u64 {
+            let _ = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+                card_uid: seq_cards[i].clone(), rating: .Good, duration_ms: 2000, reviewed_at_ms: t + i.to_i64() * 60_000,
+            }, CommitCrashPoint.None)?
+        }
+        let cp3 = StateStore.create_checkpoint(store)?
+        assert cp3.state_revision == 3u64 && cp3.applied_event_count == 3u64
+
+        for i in 3u64..5u64 {
+            let _ = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+                card_uid: seq_cards[i].clone(), rating: .Hard, duration_ms: 2600, reviewed_at_ms: t + i.to_i64() * 60_000,
+            }, CommitCrashPoint.None)?
+        }
+
+        // Fault 1: Corrupt `manifest.bin` -> Case C restores checkpoint 3 + replays 2 tail events.
+        let mf_path = StateStore.manifest_path(store)
+        let mf_bytes = std.sys.Fs.read(mf_path)?
+        mf_bytes[12] = mf_bytes[12] ^ 0xFFu8
+        std.sys.Fs.write(mf_path, mf_bytes)?
+
+        let (s_mf, act_mf) = open_and_reconcile_state_store(mut db, "/vault", model, .SimdF32x4, StateLruConfig {})?
+        assert match act_mf {
+            ReconcileAction.RebuiltFromCheckpoint { checkpoint_revision, checkpoint_events, replayed_events, .. } => {
+                checkpoint_revision == 3u64 && checkpoint_events == 3u64 && replayed_events == 2u64
+            }
+            _ => false,
+        }
+        assert_store_matches_from_zero_oracle(mut db, mut s_mf, model)?
+
+        // Fault 2: Flip a bit inside `cards.shard` fp32 payload -> payload_crc32c failure -> Case C checkpoint heal.
+        let card_shard = StateStore.shard_path(s_mf, EntityKind.Card)
+        let c_raw = std.sys.Fs.read(card_shard)?
+        c_raw[SLOT_HEADER_BYTES + 128u64] = c_raw[SLOT_HEADER_BYTES + 128u64] ^ 0x40u8
+        std.sys.Fs.write(card_shard, c_raw)?
+        assert (try verify_store_directory(s_mf.store_dir, model.identity)) is .Err(StateStoreError.CorruptPayload { .. })
+
+        let (s_pl, act_pl) = open_and_reconcile_state_store(mut db, "/vault", model, .SimdF32x4, StateLruConfig {})?
+        assert act_pl is ReconcileAction.RebuiltFromCheckpoint { checkpoint_revision: 3, replayed_events: 2, .. }
+        assert_store_matches_from_zero_oracle(mut db, mut s_pl, model)?
+
+        // Fault 3: Flip a bit inside `notes.shard` 64-byte SlotHeader -> header_crc32c failure -> Case C heal.
+        let note_shard = StateStore.shard_path(s_pl, EntityKind.Note)
+        let n_raw = std.sys.Fs.read(note_shard)?
+        n_raw[10] = n_raw[10] ^ 0x04u8
+        std.sys.Fs.write(note_shard, n_raw)?
+        assert (try verify_store_directory(s_pl.store_dir, model.identity)) is .Err(StateStoreError.CorruptHeader { .. })
+
+        let (s_hd, act_hd) = open_and_reconcile_state_store(mut db, "/vault", model, .SimdF32x4, StateLruConfig {})?
+        assert act_hd is ReconcileAction.RebuiltFromCheckpoint { checkpoint_revision: 3, replayed_events: 2, .. }
+        assert_store_matches_from_zero_oracle(mut db, mut s_hd, model)?
+
+        // Fault 4: Tamper `uid_hash64` in `decks.shard` slot 0 WITH a freshly recomputed valid `header_crc32c`
+        // (proving `uid_hash64` cross-slot guard fires independently of CRC32C!).
+        let deck_shard = StateStore.shard_path(s_hd, EntityKind.Deck)
+        let d_raw = std.sys.Fs.read(deck_shard)?
+        let orig_hdr = SlotHeader.decode(d_raw.view_of()[0..SLOT_HEADER_BYTES])?
+        let forged_hdr = SlotHeader.new(
+            orig_hdr.flags,
+            uid_hash64("forged-wrong-deck-uid"),
+            orig_hdr.slot_generation,
+            orig_hdr.state_revision,
+            orig_hdr.payload_crc32c,
+        )
+        let forged_bytes = SlotHeader.encode(forged_hdr)
+        for i in 0u64..SLOT_HEADER_BYTES {
+            d_raw[i] = forged_bytes[i]
+        }
+        std.sys.Fs.write(deck_shard, d_raw)?
+        assert (try verify_store_directory(s_hd.store_dir, model.identity)) is .Err(StateStoreError.UidHashMismatch { .. })
+
+        let (s_uh, act_uh) = open_and_reconcile_state_store(mut db, "/vault", model, .SimdF32x4, StateLruConfig {})?
+        assert act_uh is ReconcileAction.RebuiltFromCheckpoint { checkpoint_revision: 3, replayed_events: 2, .. }
+        assert_store_matches_from_zero_oracle(mut db, mut s_uh, model)?
+
+        // Fault 5: Corrupt BOTH `manifest.bin` AND checkpoint 3 -> must fall back cleanly to RebuiltFromZero!
+        let mf_bad = std.sys.Fs.read(StateStore.manifest_path(s_uh))?
+        mf_bad[0] = 0u8
+        std.sys.Fs.write(StateStore.manifest_path(s_uh), mf_bad)?
+        let cp_card = std.path.join(cp3.dir_path, "cards.shard")
+        let cp_bad = std.sys.Fs.read(cp_card)?
+        cp_bad[0] = 0u8
+        std.sys.Fs.write(cp_card, cp_bad)?
+
+        let (s_zero, act_zero) = open_and_reconcile_state_store(mut db, "/vault", model, .SimdF32x4, StateLruConfig {})?
+        assert act_zero is ReconcileAction.RebuiltFromZero { replayed_events: 5, .. }
+        assert_store_matches_from_zero_oracle(mut db, mut s_zero, model)?
+
+        // Fault 6: Switching to a different `ModelIdentity` isolates its directory and replays cleanly
+        // without touching the original model's directory.
+        let (s_b, act_b) = open_and_reconcile_state_store(mut db, "/vault", model_b, .SimdF32x4, StateLruConfig {})?
+        assert s_b.store_dir != s_zero.store_dir
+        assert act_b is ReconcileAction.CatchUpTail { replayed_events: 5, .. }
+        assert_store_matches_from_zero_oracle(mut db, mut s_b, model_b)?
+        assert_store_matches_from_zero_oracle(mut db, mut s_zero, model)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: 32-Step Consecutive Tail O(1) Undo + 33rd Cross-Ring Undo + Mid-History Retraction
+// ---------------------------------------------------------------------------
+
+test "Layer B: 32 consecutive tail O(1) undos + 33rd cross-ring undo + mid-history retraction checkpoint replay" {
+    let model = make_fast_synthetic_model(0x2B04_0004u32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let db = open_vault_db("/vault/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        let store = StateStore.open_or_create_default("/vault", model.identity)?
+        let base_t: i64 = 1_700_000_010_000
+        let cards_cycle: [str; 4] = ["card-1", "card-2", "card-3", "card-4"]
+        let ratings_cycle: [recolo.domain.Rating; 4] = [.Good, .Hard, .Easy, .Again]
+        let committed_uids: Vec<str> = Vec.with_capacity(34)
+
+        // Commit 34 events (creating a checkpoint after event #1 so the 33rd undo recovers from cp #1).
+        for i in 0u64..34u64 {
+            let out = commit_review_rwkv(
+                mut db,
+                mut store,
+                model,
+                .SimdF32x4,
+                CommitReviewRequest {
+                    card_uid: cards_cycle[i % 4u64].clone(),
+                    rating: ratings_cycle[i % 4u64],
+                    duration_ms: 1200u32 + (i.to_u32() * 50u32),
+                    reviewed_at_ms: base_t + i.to_i64() * 120_000,
+                },
+                CommitCrashPoint.None,
+            )?
+            committed_uids.push(out.sqlite.event.event_uid.clone())
+            if i == 0u64 {
+                let cp1 = StateStore.create_checkpoint(store)?
+                assert cp1.applied_event_count == 1u64
+            }
+        }
+        assert store.manifest.applied_event_count == 34u64
+        let ring_hdr = StateStore.read_tail_undo_header(store)?
+        assert ring_hdr.count == 32u32 && ring_hdr.head_seq == 34u64
+
+        // Undo 32 consecutive tail events (#34 down to #3): EVERY ONE must take O(1) TailFastPath!
+        let undo_t: i64 = base_t + 10_000_000
+        for step in 0u64..32u64 {
+            let idx = 33u64 - step
+            let u_out = undo_review_rwkv(
+                mut db,
+                mut store,
+                model,
+                .SimdF32x4,
+                committed_uids[idx],
+                "undo",
+                undo_t + step.to_i64() * 1000,
+                0,
+                .None,
+            )?
+            assert u_out is UndoRwkvOutcome.TailFastPath { .. }
+            if step == 0u64 || step == 15u64 || step == 31u64 {
+                assert_store_matches_from_zero_oracle(mut db, mut store, model)?
+            }
+        }
+        assert store.manifest.applied_event_count == 2u64
+        let ring_after_32 = StateStore.read_tail_undo_header(store)?
+        assert ring_after_32.count == 0u32
+
+        // 33rd consecutive undo (event #2): ring exhausted -> MUST fall back to CheckpointReplay (cp #1, 0 tail replay)!
+        let u33 = undo_review_rwkv(
+            mut db,
+            mut store,
+            model,
+            .SimdF32x4,
+            committed_uids[1],
+            "undo",
+            undo_t + 40_000,
+            0,
+            .None,
+        )?
+        assert match u33 {
+            UndoRwkvOutcome.CheckpointReplay {
+                reconcile: ReconcileAction.RebuiltFromCheckpoint { checkpoint_events, replayed_events, .. },
+                ..
+            } => checkpoint_events == 1u64 && replayed_events == 0u64,
+            _ => false,
+        }
+        assert_store_matches_from_zero_oracle(mut db, mut store, model)?
+        assert_curves_match_oracle(mut db, model)?
+
+        // Now commit 3 more events (#35, #36, #37), checkpoint after #35 (2 effective events),
+        // then retract MIDDLE event #36 while #37 remains effective -> MUST NOT take tail fast path!
+        let e35 = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-2", rating: .Good, duration_ms: 2100, reviewed_at_ms: undo_t + 100_000,
+        }, CommitCrashPoint.None)?
+        let _ = e35
+        let cp_mid = StateStore.create_checkpoint(store)?
+        assert cp_mid.applied_event_count == 2u64
+
+        let e36 = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-3", rating: .Again, duration_ms: 3300, reviewed_at_ms: undo_t + 200_000,
+        }, CommitCrashPoint.None)?
+        let _ = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Easy, duration_ms: 1700, reviewed_at_ms: undo_t + 300_000,
+        }, CommitCrashPoint.None)?
+
+        let mid_undo = undo_review_rwkv(
+            mut db,
+            mut store,
+            model,
+            .SimdF32x4,
+            e36.sqlite.event.event_uid,
+            "user_delete",
+            undo_t + 400_000,
+            0,
+            .None,
+        )?
+        assert match mid_undo {
+            UndoRwkvOutcome.CheckpointReplay {
+                reconcile: ReconcileAction.RebuiltFromCheckpoint { checkpoint_events, replayed_events, .. },
+                ..
+            } => checkpoint_events == 2u64 && replayed_events == 1u64,
+            _ => false,
+        }
+        assert_store_matches_from_zero_oracle(mut db, mut store, model)?
+        assert_curves_match_oracle(mut db, model)?
+
+        // Verify SQLite append-only immutability: all 37 raw `review_events` rows remain untouched!
+        let raw_ev_cnt = db.query("SELECT COUNT(*) FROM review_events;")?
+        assert cell_i64(raw_ev_cnt, 0, 0) == 37
+        assert count_effective_events(mut db)? == 3
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Multi-Device Out-of-Order `review_events` & `event_retractions` Merge -> Checkpoint Replay
+// ---------------------------------------------------------------------------
+
+test "Layer B: multi-device out-of-order review_events and event_retractions trigger checkpoint replay with bit-exact parity" {
+    let model = make_fast_synthetic_model(0x2B05_0005u32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let db = open_vault_db("/vault/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        let store = StateStore.open_or_create_default("/vault", model.identity)?
+        let t1: i64 = 1_700_000_010_000
+        let t2_remote: i64 = 1_700_000_020_000
+        let t3: i64 = 1_700_000_030_000
+        let t4: i64 = 1_700_000_040_000
+
+        // Local event 1 at t1 + portable checkpoint at 1 event.
+        let _ = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t1,
+        }, CommitCrashPoint.None)?
+        let cp1 = StateStore.create_checkpoint(store)?
+        assert cp1.applied_event_count == 1u64
+
+        // Local events at t3 and t4.
+        let _ = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-2", rating: .Hard, duration_ms: 2500, reviewed_at_ms: t3,
+        }, CommitCrashPoint.None)?
+        let _ = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 1900, reviewed_at_ms: t4,
+        }, CommitCrashPoint.None)?
+
+        // Merge out-of-order remote review event from another device with earlier HLC `t2_remote`!
+        let meta = read_vault_meta(mut db)?
+        let remote_day = recolo.domain.day_offset_since_epoch(t2_remote, meta.epoch_day_utc, 0, meta.day_rollover_hour)
+        let remote_ev = ReviewEventRecord {
+            event_uid: "0194b000-0002-7000-8000-000000000099",
+            device_uid: "device-remote-ipad",
+            hlc_ms: t2_remote,
+            hlc_counter: 0,
+            card_uid: "card-4",
+            note_uid: "note-3",
+            deck_uid: "deck-b",
+            preset_uid: "preset-b",
+            reviewed_at_ms: t2_remote,
+            day_offset: remote_day,
+            duration_ms: 3100,
+            rating: recolo.domain.Rating.Again.to_i64(),
+            state_before: recolo.domain.CardState.New.to_i64(),
+            is_first_review: true,
+            elapsed_seconds: .None,
+            elapsed_days: .None,
+            scheduler_kind: "rwkv_curve",
+            model_sha256: .Some(recolo.domain.sha256_to_hex(model.identity.model_sha256)),
+            feature_schema_ver: 1,
+        }
+        assert merge_remote_review_event(mut db, remote_ev, t4 + 5000)?
+        let _ = rebuild_projections(mut db, 0)?
+
+        // Reconcile detects prefix divergence after event 1 -> restores cp1 and replays 3 events!
+        let act_ins = reconcile_state_store_with_db(mut db, mut store, model, .SimdF32x4)?
+        assert match act_ins {
+            ReconcileAction.RebuiltFromCheckpoint { checkpoint_events, replayed_events, .. } => {
+                checkpoint_events == 1u64 && replayed_events == 3u64
+            }
+            _ => false,
+        }
+        assert_store_matches_from_zero_oracle(mut db, mut store, model)?
+
+        // Now merge a remote retraction targeting `remote_ev` -> prefix diverges again -> heals from cp1!
+        let remote_ret = EventRetractionRecord {
+            retraction_uid: "0194b000-0003-7000-8000-000000000100",
+            target_event_uid: "0194b000-0002-7000-8000-000000000099",
+            device_uid: "device-remote-ipad",
+            hlc_ms: t4 + 10_000,
+            hlc_counter: 0,
+            reason: "undo",
+            created_at_ms: t4 + 10_000,
+        }
+        assert merge_remote_retraction(mut db, remote_ret, t4 + 10_000)?
+        let _ = rebuild_projections(mut db, 0)?
+
+        let act_ret = reconcile_state_store_with_db(mut db, mut store, model, .SimdF32x4)?
+        assert match act_ret {
+            ReconcileAction.RebuiltFromCheckpoint { checkpoint_events, replayed_events, .. } => {
+                checkpoint_events == 1u64 && replayed_events == 2u64
+            }
+            _ => false,
+        }
+        assert_store_matches_from_zero_oracle(mut db, mut store, model)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Tombstone Deletion & Atomic Compaction Switch
+// ---------------------------------------------------------------------------
+
+test "Layer B: entity tombstone marking and threshold-gated atomic compaction shrink shards without data loss" {
+    let model = make_fast_synthetic_model(0x2B06_0006u32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let db = open_vault_db("/vault/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        let store = StateStore.open_or_create_default("/vault", model.identity)?
+        let t: i64 = 1_700_000_010_000
+        let all_cards: [str; 4] = ["card-1", "card-2", "card-3", "card-4"]
+        for i in 0u64..4u64 {
+            let _ = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+                card_uid: all_cards[i].clone(), rating: .Good, duration_ms: 2000, reviewed_at_ms: t + i.to_i64() * 30_000,
+            }, CommitCrashPoint.None)?
+        }
+
+        // Snapshot live states of surviving cards (card-2 and card-4) before tombstoning card-1 and card-3.
+        StateLruCache.clear(mut store.lru)
+        let keep_c2 = StateStore.load_entity(mut store, EntityKind.Card, "card-2")?
+        let keep_c4 = StateStore.load_entity(mut store, EntityKind.Card, "card-4")?
+        let card_shard = StateStore.shard_path(store, EntityKind.Card)
+        assert std.sys.Fs.read(card_shard)?.len() == 4u64 * CARD_SLOT_BYTES
+
+        // Mark card-1 and card-3 as tombstones (50% tombstone ratio, 104,576 B dead bytes).
+        assert StateStore.mark_entity_tombstone(mut store, EntityKind.Card, "card-1")?
+        assert !StateStore.mark_entity_tombstone(mut store, EntityKind.Card, "card-1")? // idempotent
+        assert StateStore.mark_entity_tombstone(mut store, EntityKind.Card, "card-3")?
+        assert store.manifest.shards[0].live_slots == 2u64
+        assert store.manifest.shards[0].total_slots == 4u64
+
+        // Default RFC threshold (64 MiB dead bytes) must NOT compact yet.
+        let r_skip = StateStore.maybe_compact(mut store, CompactionConfig {})?
+        assert !r_skip.compacted
+
+        // Lowered test threshold (ratio > 0.25 && dead_bytes > 64 KiB) MUST compact atomically!
+        let r_do = StateStore.maybe_compact(
+            mut store,
+            CompactionConfig {
+                tombstone_ratio_threshold: 0.25,
+                dead_bytes_threshold: 65_536u64,
+            },
+        )?
+        assert r_do.compacted
+        assert r_do.reclaimed_slots == 2u64
+        assert r_do.reclaimed_bytes == 2u64 * CARD_SLOT_BYTES
+        assert store.manifest.shards[0].generation == 2u64
+        assert store.manifest.shards[0].live_slots == 2u64
+        assert store.manifest.shards[0].total_slots == 2u64
+        assert std.sys.Fs.read(card_shard)?.len() == 2u64 * CARD_SLOT_BYTES
+
+        // Full directory integrity check passes after compaction.
+        let (_mf, _idx) = verify_store_directory(store.store_dir, model.identity)?
+
+        // Reopen from disk and verify surviving cards are bit-exact while deleted cards load fresh.
+        let reopened = StateStore.open_or_create_default("/vault", model.identity)?
+        let got_c2 = StateStore.load_entity(mut reopened, EntityKind.Card, "card-2")?
+        let got_c4 = StateStore.load_entity(mut reopened, EntityKind.Card, "card-4")?
+        assert recolo.sched.RwkvEntityState.equals_bitwise(got_c2, keep_c2)
+        assert recolo.sched.RwkvEntityState.equals_bitwise(got_c4, keep_c4)
+
+        let got_c1 = StateStore.load_entity(mut reopened, EntityKind.Card, "card-1")?
+        let got_c3 = StateStore.load_entity(mut reopened, EntityKind.Card, "card-3")?
+        assert !got_c1.initialized && !got_c3.initialized
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 8 (P0-1): Tombstone & Compaction vs Tail Undo Ring Race Guards
+// ---------------------------------------------------------------------------
+
+test "Layer B [P0-1]: tombstone and compaction invalidate tail_undo_ring and enforce post_state_revision guard" {
+    let model = make_fast_synthetic_model(0x2B07_0007u32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        // Part A: Tombstone on single-review card followed by tail undo must NOT resurrect entity.
+        let db1 = open_vault_db("/vault_p01a/recolo.sqlite3")?
+        defer close_vault_db(move db1)
+        seed_state_test_vault(mut db1)?
+        let store1 = StateStore.open_or_create_default("/vault_p01a", model.identity)?
+        let t0: i64 = 1_700_000_010_000
+
+        let c1 = commit_review_rwkv(mut db1, mut store1, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0,
+        }, CommitCrashPoint.None)?
+        let saved_ring_a = std.sys.Fs.read(StateStore.tail_undo_path(store1))?
+
+        assert StateStore.mark_entity_tombstone(mut store1, EntityKind.Card, "card-1")?
+        assert StateStore.read_tail_undo_header(store1)?.count == 0u32
+
+        // Even if a stale pre-tombstone ring were restored on disk, `post_state_revision` guard
+        // MUST reject `TailFastPath` and keep `card-1` uninitialized (never resurrected).
+        write_file_synced(StateStore.tail_undo_path(store1), saved_ring_a.view_of())?
+        let u1 = undo_review_rwkv(
+            mut db1, mut store1, model, .SimdF32x4,
+            c1.sqlite.event.event_uid, "undo", t0 + 5_000, 0, .None,
+        )?
+        assert u1 is UndoRwkvOutcome.CheckpointReplay { .. }
+        assert SlotIndex.lookup_live(store1.slot_index, EntityKind.Card, "card-1") is .None
+        assert !StateStore.load_entity(mut store1, EntityKind.Card, "card-1")?.initialized
+
+        // Part B: 2 reviews on card-1 -> tombstone -> stale ring must NOT take TailFastPath.
+        let db2 = open_vault_db("/vault_p01b/recolo.sqlite3")?
+        defer close_vault_db(move db2)
+        seed_state_test_vault(mut db2)?
+        let store2 = StateStore.open_or_create_default("/vault_p01b", model.identity)?
+        let _ = commit_review_rwkv(mut db2, mut store2, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 1800, reviewed_at_ms: t0,
+        }, CommitCrashPoint.None)?
+        let r2 = commit_review_rwkv(mut db2, mut store2, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Easy, duration_ms: 1500, reviewed_at_ms: t0 + 60_000,
+        }, CommitCrashPoint.None)?
+        let saved_ring_b = std.sys.Fs.read(StateStore.tail_undo_path(store2))?
+        assert StateStore.mark_entity_tombstone(mut store2, EntityKind.Card, "card-1")?
+        assert StateStore.read_tail_undo_header(store2)?.count == 0u32
+        write_file_synced(StateStore.tail_undo_path(store2), saved_ring_b.view_of())?
+        let u2 = undo_review_rwkv(
+            mut db2, mut store2, model, .SimdF32x4,
+            r2.sqlite.event.event_uid, "undo", t0 + 120_000, 0, .None,
+        )?
+        assert u2 is UndoRwkvOutcome.CheckpointReplay { .. }
+        let (_mf2, _idx2) = verify_store_directory(store2.store_dir, model.identity)?
+        assert_store_matches_from_zero_oracle(mut db2, mut store2, model)?
+
+        // Part C: Compaction shrinks card.state from 4 slots to 1 slot (`card-4` moves 3 -> 0).
+        // Ring is cleared before manifest publish; even with a simulated stale pre-compaction ring
+        // after restart reconciliation, tail undo MUST fall back cleanly without out-of-bounds writes.
+        let db3 = open_vault_db("/vault_p01c/recolo.sqlite3")?
+        defer close_vault_db(move db3)
+        seed_state_test_vault(mut db3)?
+        let store3 = StateStore.open_or_create_default("/vault_p01c", model.identity)?
+        let all_cards: [str; 4] = ["card-1", "card-2", "card-3", "card-4"]
+        let last_uid = ""
+        for i in 0u64..4u64 {
+            let out = commit_review_rwkv(mut db3, mut store3, model, .SimdF32x4, CommitReviewRequest {
+                card_uid: all_cards[i].clone(), rating: .Good, duration_ms: 2000, reviewed_at_ms: t0 + i.to_i64() * 30_000,
+            }, CommitCrashPoint.None)?
+            last_uid = out.sqlite.event.event_uid
+        }
+        let saved_ring_c = std.sys.Fs.read(StateStore.tail_undo_path(store3))?
+        assert StateStore.mark_entity_tombstone(mut store3, EntityKind.Card, "card-1")?
+        assert StateStore.mark_entity_tombstone(mut store3, EntityKind.Card, "card-2")?
+        assert StateStore.mark_entity_tombstone(mut store3, EntityKind.Card, "card-3")?
+        let crep = StateStore.maybe_compact(mut store3, CompactionConfig {
+            tombstone_ratio_threshold: 0.25,
+            dead_bytes_threshold: 65_536u64,
+        })?
+        assert crep.compacted
+        assert std.sys.Fs.read(StateStore.shard_path(store3, EntityKind.Card))?.len() == CARD_SLOT_BYTES
+        assert StateStore.read_tail_undo_header(store3)?.count == 0u32
+
+        // Simulate a stale pre-compaction ring surviving a compaction crash, reconcile, then undo `card-4`.
+        write_file_synced(StateStore.tail_undo_path(store3), saved_ring_c.view_of())?
+        let (reopened3, act3) = open_and_reconcile_state_store(mut db3, "/vault_p01c", model, .SimdF32x4, StateLruConfig {})?
+        assert act3 is ReconcileAction.Ready
+        let u_comp = undo_review_rwkv(
+            mut db3, mut reopened3, model, .SimdF32x4,
+            last_uid, "undo", t0 + 300_000, 0, .None,
+        )?
+        assert u_comp is UndoRwkvOutcome.CheckpointReplay { .. }
+        let (_mf3, _idx3) = verify_store_directory(reopened3.store_dir, model.identity)?
+        assert_store_matches_from_zero_oracle(mut db3, mut reopened3, model)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 9 (P0-2): `card_rwkv_curve` Synchronization & Non-1024B Rejection
+// ---------------------------------------------------------------------------
+
+priv fn assert_curves_match_oracle(
+    mut db: bsqlite.Database,
+    model: recolo.sched.RwkvModel,
+) needs { std.sys.Fs, blas.Blas, std.test.Asserts } fails { bsqlite.Error, StateStoreError } {
+    let events = list_effective_events(mut db)?
+    let oracle = replay_rwkv_from_zero_in_memory(events.view_of(), model, recolo.sched.RwkvBackend.SimdF32x4)?
+    let want_msha = recolo.domain.sha256_to_hex(model.identity.model_sha256)
+    let want_fsha = recolo.domain.sha256_to_hex(model.identity.feature_schema_sha256)
+    let rows = db.query("SELECT card_uid, model_sha256, feature_schema_hash, curve_blob FROM card_rwkv_curve")?
+    assert rows.len() == oracle.card_curves.len()
+    let r: u64 = 0
+    while r < rows.len() {
+        let cuid = cell_str(rows, r, 0)
+        assert cell_str(rows, r, 1) == want_msha
+        assert cell_str(rows, r, 2) == want_fsha
+        let got_blob = match cell_opt_blob(rows, r, 3) {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        assert got_blob.len() == 1024u64
+        match oracle.card_curves.lookup(cuid) {
+            .Some((want_blob, _)) => assert got_blob == want_blob,
+            .None => assert false,
+        }
+        r = r + 1u64
+    }
+}
+
+test "Layer B [P0-2]: card_rwkv_curve stays consistent across undo, crash catch-up, rebuild, and model switch; rejects non-1024B blobs" {
+    let model_a = make_fast_synthetic_model(0x2B08_0008u32)
+    let model_b = make_fast_synthetic_model(0x2B08_9999u32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let db = open_vault_db("/vault_p02/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        let t0: i64 = 1_700_000_010_000
+        let msha_a = recolo.domain.sha256_to_hex(model_a.identity.model_sha256)
+        let fsha_a = recolo.domain.sha256_to_hex(model_a.identity.feature_schema_sha256)
+
+        // Non-1024B `rwkv_curve_blob` MUST fail with `Error.InvalidArgument` (never silently skipped).
+        let short_rejected = try {
+            let _ = commit_review(mut db, CommitReviewRequest {
+                card_uid: "card-1",
+                rating: .Good,
+                duration_ms: 1500,
+                reviewed_at_ms: t0,
+                scheduler_kind: "rwkv_curve",
+                model_sha256: .Some(msha_a.clone()),
+                feature_schema_hash: .Some(fsha_a.clone()),
+                rwkv_state_revision: .Some(1),
+                rwkv_curve_blob: .Some(Vec.filled(512, 0u8)),
+            })?
+            false
+        } catch {
+            Error.InvalidArgument { .. } => true,
+            _ => ?
+        }
+        assert short_rejected
+
+        let long_rejected = try {
+            let _ = commit_review(mut db, CommitReviewRequest {
+                card_uid: "card-1",
+                rating: .Good,
+                duration_ms: 1500,
+                reviewed_at_ms: t0,
+                scheduler_kind: "rwkv_curve",
+                model_sha256: .Some(msha_a.clone()),
+                feature_schema_hash: .Some(fsha_a.clone()),
+                rwkv_state_revision: .Some(1),
+                rwkv_curve_blob: .Some(Vec.filled(1025, 0u8)),
+            })?
+            false
+        } catch {
+            Error.InvalidArgument { .. } => true,
+            _ => ?
+        }
+        assert long_rejected
+        assert count_effective_events(mut db)? == 0
+
+        let store = StateStore.open_or_create_default("/vault_p02", model_a.identity)?
+        let e1 = commit_review_rwkv(mut db, mut store, model_a, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0,
+        }, CommitCrashPoint.None)?
+        let e2 = commit_review_rwkv(mut db, mut store, model_a, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-2", rating: .Hard, duration_ms: 2500, reviewed_at_ms: t0 + 30_000,
+        }, CommitCrashPoint.None)?
+        let e3 = commit_review_rwkv(mut db, mut store, model_a, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Easy, duration_ms: 1700, reviewed_at_ms: t0 + 60_000,
+        }, CommitCrashPoint.None)?
+        assert_curves_match_oracle(mut db, model_a)?
+
+        // Undo e3 (`TailFastPath`) -> card-1 rolls back to e1's exact curve; card-2 stays untouched!
+        let u3 = undo_review_rwkv(
+            mut db, mut store, model_a, .SimdF32x4,
+            e3.sqlite.event.event_uid, "undo", t0 + 90_000, 0, .None,
+        )?
+        assert u3 is UndoRwkvOutcome.TailFastPath { .. }
+        assert_curves_match_oracle(mut db, model_a)?
+
+        // Undo e2 (`TailFastPath`) -> card-2 drops to 0 reviews -> row DELETED; card-1 remains exact!
+        let u2 = undo_review_rwkv(
+            mut db, mut store, model_a, .SimdF32x4,
+            e2.sqlite.event.event_uid, "undo", t0 + 100_000, 0, .None,
+        )?
+        assert u2 is UndoRwkvOutcome.TailFastPath { .. }
+        assert_curves_match_oracle(mut db, model_a)?
+
+        // Undo e1 (`TailFastPath`) -> 0 effective reviews -> `card_rwkv_curve` is completely empty!
+        let u1 = undo_review_rwkv(
+            mut db, mut store, model_a, .SimdF32x4,
+            e1.sqlite.event.event_uid, "undo", t0 + 110_000, 0, .None,
+        )?
+        assert u1 is UndoRwkvOutcome.TailFastPath { .. }
+        assert_curves_match_oracle(mut db, model_a)?
+
+        // Crash catch-up replay (`AfterStep3ShardsBeforeManifest` -> `CatchUpTail`).
+        let _ = commit_review_rwkv(mut db, mut store, model_a, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 2100, reviewed_at_ms: t0 + 200_000,
+        }, CommitCrashPoint.None)?
+        let crashed = commit_review_rwkv(mut db, mut store, model_a, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-2", rating: .Again, duration_ms: 3000, reviewed_at_ms: t0 + 230_000,
+        }, CommitCrashPoint.AfterStep3ShardsBeforeManifest)?
+        assert !crashed.completed_all_steps
+
+        let (healed_a, act_a) = open_and_reconcile_state_store(mut db, "/vault_p02", model_a, .SimdF32x4, StateLruConfig {})?
+        assert act_a is ReconcileAction.CatchUpTail { replayed_events: 1, rolled_back_partial_step3: true }
+        assert_curves_match_oracle(mut db, model_a)?
+
+        // `rebuild_projections` MUST clear `card_rwkv_curve`, and reconciliation must restore it cleanly.
+        let _ = rebuild_projections(mut db, 0)?
+        assert cell_i64(db.query("SELECT COUNT(*) FROM card_rwkv_curve")?, 0, 0) == 0
+        let act_resync = reconcile_state_store_with_db(mut db, mut healed_a, model_a, .SimdF32x4)?
+        assert act_resync is ReconcileAction.Ready
+        assert_curves_match_oracle(mut db, model_a)?
+
+        // Model switch `model_a -> model_b -> model_a` keeps `card_rwkv_curve` bit-exact for the active model.
+        let (store_b, act_b) = open_and_reconcile_state_store(mut db, "/vault_p02", model_b, .SimdF32x4, StateLruConfig {})?
+        assert act_b is ReconcileAction.CatchUpTail { replayed_events: 2, .. }
+        assert_curves_match_oracle(mut db, model_b)?
+        let _ = store_b
+
+        let (_store_a2, act_back) = open_and_reconcile_state_store(mut db, "/vault_p02", model_a, .SimdF32x4, StateLruConfig {})?
+        assert act_back is ReconcileAction.Ready
+        assert_curves_match_oracle(mut db, model_a)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 10 (P0-3): Exact `diff_new_cards` & `diff_reviews` (Zero +1 Offset)
+// ---------------------------------------------------------------------------
+
+priv fn make_p03_test_event(uid: str, card: str, ts: i64, day: i64) -> ReviewEventRecord {
+    ReviewEventRecord {
+        event_uid: uid.clone(),
+        device_uid: "dev-1",
+        hlc_ms: ts,
+        hlc_counter: 0,
+        card_uid: card.clone(),
+        note_uid: "note-1",
+        deck_uid: "deck-a",
+        preset_uid: "preset-a",
+        reviewed_at_ms: ts,
+        day_offset: day,
+        duration_ms: 2000,
+        rating: recolo.domain.Rating.Good.to_i64(),
+        state_before: recolo.domain.CardState.New.to_i64(),
+        is_first_review: false,
+        elapsed_seconds: .None,
+        elapsed_days: .None,
+        scheduler_kind: "rwkv_curve",
+        model_sha256: .None,
+        feature_schema_ver: 1,
+    }
+}
+
+priv fn expected_p03_diff_dims(dn: u64, dr: u64) -> (f32, f32) fails { recolo.domain.FeatureError } {
+    let f = recolo.domain.build_rwkv_feature_vector(recolo.domain.RwkvFeatureInput {
+        card_uid: "card-1",
+        note_uid: .Some("note-1"),
+        deck_uid: .Some("deck-a"),
+        preset_uid: .Some("preset-a"),
+        is_first_review: false,
+        elapsed_days: 1.0,
+        elapsed_days_cumulative: 1.0,
+        elapsed_seconds: 86_400.0,
+        elapsed_seconds_cumulative: 86_400.0,
+        duration_ms: 2000,
+        rating: .Some(.Good),
+        state_before: .Review,
+        is_query: false,
+        day_offset: 1,
+        day_offset_diff: 0,
+        first_review_day: .Some(0),
+        diff_new_cards: dn,
+        diff_reviews: dr,
+        cum_new_cards_today: 0,
+        cum_reviews_today: 0,
+    })?
+    (f[18], f[19])
+}
+
+test "Layer B [P0-3]: consecutive same-card reviews yield diff_new_cards=0 and diff_reviews=0, and interleaved reviews yield exact deltas" {
+    let t0: i64 = 1_700_000_010_000
+    let (d_new_0, d_rev_0) = expected_p03_diff_dims(0u64, 0u64)?
+    let (d_new_1, d_rev_2) = expected_p03_diff_dims(1u64, 2u64)?
+
+    let evs: [ReviewEventRecord; 5] = [
+        make_p03_test_event("e1", "card-1", t0, 0),
+        make_p03_test_event("e2", "card-1", t0 + 60_000, 0),
+        make_p03_test_event("e3", "card-2", t0 + 120_000, 0),
+        make_p03_test_event("e4", "card-2", t0 + 180_000, 0),
+        make_p03_test_event("e5", "card-1", t0 + 240_000, 0),
+    ]
+    let feats = build_replay_features_for_events(evs)?
+    // Review 1: card-1 first review -> diff_new = 0, diff_rev = 0.
+    assert feats[0][18].to_bits() == d_new_0.to_bits() && feats[0][19].to_bits() == d_rev_0.to_bits()
+    // Review 2: card-1 consecutive 2nd review -> MUST be diff_new = 0, diff_rev = 0 (not +1!).
+    assert feats[1][18].to_bits() == d_new_0.to_bits() && feats[1][19].to_bits() == d_rev_0.to_bits()
+    // Review 3 & 4: card-2 reviewed twice (1 new card, 2 reviews interleaved).
+    assert feats[2][18].to_bits() == d_new_0.to_bits() && feats[2][19].to_bits() == d_rev_0.to_bits()
+    assert feats[3][18].to_bits() == d_new_0.to_bits() && feats[3][19].to_bits() == d_rev_0.to_bits()
+    // Review 5: card-1 reviewed again -> exact delta: diff_new = 1, diff_rev = 2!
+    assert feats[4][18].to_bits() == d_new_1.to_bits() && feats[4][19].to_bits() == d_rev_2.to_bits()
+
+    // Verify SQLite `commit_review` & `rebuild_projections` record identical post-increment global counters.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/vault_p03/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        let o1 = commit_review(mut db, CommitReviewRequest { card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0 })?
+        assert o1.card.last_global_new_seen == 1 && o1.card.last_global_rev_seen == 1
+        let o2 = commit_review(mut db, CommitReviewRequest { card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0 + 60_000 })?
+        assert o2.card.last_global_new_seen == 1 && o2.card.last_global_rev_seen == 2
+        let o3 = commit_review(mut db, CommitReviewRequest { card_uid: "card-2", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0 + 120_000 })?
+        assert o3.card.last_global_new_seen == 2 && o3.card.last_global_rev_seen == 3
+        let o4 = commit_review(mut db, CommitReviewRequest { card_uid: "card-2", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0 + 180_000 })?
+        assert o4.card.last_global_new_seen == 2 && o4.card.last_global_rev_seen == 4
+        let o5 = commit_review(mut db, CommitReviewRequest { card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0 + 240_000 })?
+        assert o5.card.last_global_new_seen == 2 && o5.card.last_global_rev_seen == 5
+
+        let _ = rebuild_projections(mut db, 0)?
+        let c1_reb = get_card(mut db, "card-1")?
+        let c2_reb = get_card(mut db, "card-2")?
+        assert match c1_reb { .Some(c) => c.last_global_new_seen == 2 && c.last_global_rev_seen == 5, .None => false }
+        assert match c2_reb { .Some(c) => c.last_global_new_seen == 2 && c.last_global_rev_seen == 4, .None => false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 11 (P1-1): Step 3/4 Failure Isolation on Live `StateStore` Handle
+// ---------------------------------------------------------------------------
+
+test "Layer B [P1-1]: Step 3 and Step 4 failures never contaminate in-memory slot_index or LRU on the same handle" {
+    let model = make_fast_synthetic_model(0x2B09_0009u32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let db = open_vault_db("/vault_p11/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        let store = StateStore.open_or_create_default("/vault_p11", model.identity)?
+        let t0: i64 = 1_700_000_010_000
+
+        // Commit review 1 on card-1 cleanly and keep card-1 warm in `store.lru`.
+        let _ = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0,
+        }, CommitCrashPoint.None)?
+        let st_c1_rev1 = StateStore.load_entity(mut store, EntityKind.Card, "card-1")?
+        assert store.manifest.state_revision == 1u64
+
+        // Inject Step 3 stop before manifest on a brand-new card (`card-2`):
+        // reading through the SAME `store` handle must NOT see uncommitted `card-2` or dirty `card-1`.
+        let fail_step3 = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-2", rating: .Easy, duration_ms: 1800, reviewed_at_ms: t0 + 30_000,
+        }, CommitCrashPoint.AfterStep3ShardsBeforeManifest)?
+        assert !fail_step3.completed_all_steps
+        assert store.manifest.state_revision == 1u64
+        assert SlotIndex.lookup_live(store.slot_index, EntityKind.Card, "card-2") is .None
+        assert !StateStore.load_entity(mut store, EntityKind.Card, "card-2")?.initialized
+        assert recolo.sched.RwkvEntityState.equals_bitwise(
+            StateStore.load_entity(mut store, EntityKind.Card, "card-1")?,
+            st_c1_rev1,
+        )
+
+        // Reconcile cleanly so card-1 and card-2 are both committed (`state_revision == 2`).
+        let _ = reconcile_state_store_with_db(mut db, mut store, model, .SimdF32x4)?
+        let st_c1_rev2 = StateStore.load_entity(mut store, EntityKind.Card, "card-1")?
+        let gen_c1_before = match SlotIndex.lookup_live(store.slot_index, EntityKind.Card, "card-1") {
+            .Some(e) => e.slot_generation,
+            .None => 0u64,
+        }
+        assert gen_c1_before >= 1u64
+
+        // Inject a real Step 4 `Io` failure by blocking `manifest.bin.tmp` with a directory in `MemFs`.
+        let mf_tmp_blocker = "${StateStore.manifest_path(store)}.tmp"
+        std.sys.Fs.make_dir_all(mf_tmp_blocker)?
+        let step4_failed_io = try {
+            let _ = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+                card_uid: "card-1", rating: .Again, duration_ms: 2500, reviewed_at_ms: t0 + 60_000,
+            }, CommitCrashPoint.None)?
+            false
+        } catch {
+            StateStoreError.Io { .. } => true,
+            _ => ?
+        }
+        assert step4_failed_io
+
+        // Same `store` handle MUST retain exact pre-failure `manifest`, `slot_index`, and `lru`.
+        assert store.manifest.state_revision == 2u64
+        assert match SlotIndex.lookup_live(store.slot_index, EntityKind.Card, "card-1") {
+            .Some(e) => e.slot_generation == gen_c1_before,
+            .None => false,
+        }
+        assert recolo.sched.RwkvEntityState.equals_bitwise(
+            StateStore.load_entity(mut store, EntityKind.Card, "card-1")?,
+            st_c1_rev2,
+        )
+
+        // Also inject Step 4 `Io` failure in `mark_entity_tombstone`: live handle must stay clean!
+        let fail_tomb = try StateStore.mark_entity_tombstone(mut store, EntityKind.Card, "card-1")
+        assert fail_tomb is .Err(StateStoreError.Io { .. })
+        assert match SlotIndex.lookup_live(store.slot_index, EntityKind.Card, "card-1") {
+            .Some(e) => !e.tombstone && e.slot_generation == gen_c1_before,
+            .None => false,
+        }
+        assert recolo.sched.RwkvEntityState.equals_bitwise(
+            StateStore.load_entity(mut store, EntityKind.Card, "card-1")?,
+            st_c1_rev2,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 12 (P1-2 + P2-1/P2-2/P2-3): Monotonic `slot_generation` & Codec/Open Guards
+// ---------------------------------------------------------------------------
+
+test "Layer B [P1-2, P2-1/2/3]: TailFastPath undo keeps slot_generation monotonic; SlotHeader/SlotIndex/open_or_create reject malformed inputs" {
+    // P2-2: `SlotHeader.decode` rejects `flags == 0` and `flags == 3` (only mutually exclusive LIVE/TOMBSTONE allowed).
+    let hdr_zero = SlotHeader.encode(SlotHeader.new(0u16, uid_hash64("card-1"), 1u64, 1u64, 0u32))
+    assert (try SlotHeader.decode(hdr_zero)) is .Err(StateStoreError.CorruptHeader { .. })
+    let hdr_both = SlotHeader.encode(SlotHeader.new(
+        SLOT_FLAG_LIVE | SLOT_FLAG_TOMBSTONE,
+        uid_hash64("card-1"),
+        1u64,
+        1u64,
+        0u32,
+    ))
+    assert (try SlotHeader.decode(hdr_both)) is .Err(StateStoreError.CorruptHeader { .. })
+
+    // P2-1: `SlotIndex.decode` rejects huge `count` before `Vec.with_capacity(count)` allocation.
+    let bad_idx = std.bytes.Bytes.with_capacity(36)
+    bad_idx.push_u32_le(SLOT_INDEX_MAGIC)
+    bad_idx.push_u16_le(SLOT_INDEX_VERSION)
+    bad_idx.push_u16_le(0u16)
+    for _ in 0u64..5u64 {
+        bad_idx.push_u32_le(0u32)
+    }
+    bad_idx.push_u32_le(0xFFFF_FFFFu32)
+    let bad_idx_crc = crc32c(bad_idx.view_of())
+    bad_idx.push_u32_le(bad_idx_crc)
+    let bad_idx_vec = bad_idx.into_vec()
+    assert (try SlotIndex.decode(bad_idx_vec.view_of())) is .Err(StateStoreError.CorruptSlotIndex { .. })
+
+    let model = make_fast_synthetic_model(0x2B0A_000Au32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let db = open_vault_db("/vault_p12/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        let store = StateStore.open_or_create_default("/vault_p12", model.identity)?
+        let t0: i64 = 1_700_000_010_000
+
+        // P1-2: Two commits on card-1 -> `slot_generation` 1 -> 2.
+        let r1 = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0,
+        }, CommitCrashPoint.None)?
+        assert match SlotIndex.lookup(store.slot_index, EntityKind.Card, "card-1") {
+            .Some(e) => e.slot_generation == 1u64 && !e.tombstone,
+            .None => false,
+        }
+        let r2 = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Hard, duration_ms: 2200, reviewed_at_ms: t0 + 30_000,
+        }, CommitCrashPoint.None)?
+        assert match SlotIndex.lookup(store.slot_index, EntityKind.Card, "card-1") {
+            .Some(e) => e.slot_generation == 2u64 && !e.tombstone,
+            .None => false,
+        }
+
+        // First `TailFastPath` undo (restores live pre-image): `slot_generation` MUST advance 2 -> 3!
+        let u2 = undo_review_rwkv(
+            mut db, mut store, model, .SimdF32x4,
+            r2.sqlite.event.event_uid, "undo", t0 + 60_000, 0, .None,
+        )?
+        assert u2 is UndoRwkvOutcome.TailFastPath { .. }
+        assert match SlotIndex.lookup(store.slot_index, EntityKind.Card, "card-1") {
+            .Some(e) => e.slot_generation == 3u64 && !e.tombstone,
+            .None => false,
+        }
+        let (_mf_a, _idx_a) = verify_store_directory(store.store_dir, model.identity)?
+
+        // Second `TailFastPath` undo (back to tombstone): `slot_generation` MUST advance 3 -> 4!
+        let u1 = undo_review_rwkv(
+            mut db, mut store, model, .SimdF32x4,
+            r1.sqlite.event.event_uid, "undo", t0 + 90_000, 0, .None,
+        )?
+        assert u1 is UndoRwkvOutcome.TailFastPath { .. }
+        assert match SlotIndex.lookup(store.slot_index, EntityKind.Card, "card-1") {
+            .Some(e) => e.slot_generation == 4u64 && e.tombstone,
+            .None => false,
+        }
+        let (_mf_b, _idx_b) = verify_store_directory(store.store_dir, model.identity)?
+
+        // Reactivate tombstoned slot (4 -> 5 live) then `TailFastPath` undo (5 -> 6 tombstone)!
+        let r3 = commit_review_rwkv(mut db, mut store, model, .SimdF32x4, CommitReviewRequest {
+            card_uid: "card-1", rating: .Easy, duration_ms: 1500, reviewed_at_ms: t0 + 120_000,
+        }, CommitCrashPoint.None)?
+        assert match SlotIndex.lookup(store.slot_index, EntityKind.Card, "card-1") {
+            .Some(e) => e.slot_generation == 5u64 && !e.tombstone,
+            .None => false,
+        }
+        let u3 = undo_review_rwkv(
+            mut db, mut store, model, .SimdF32x4,
+            r3.sqlite.event.event_uid, "undo", t0 + 150_000, 0, .None,
+        )?
+        assert u3 is UndoRwkvOutcome.TailFastPath { .. }
+        assert match SlotIndex.lookup(store.slot_index, EntityKind.Card, "card-1") {
+            .Some(e) => e.slot_generation == 6u64 && e.tombstone,
+            .None => false,
+        }
+        let (_mf_c, _idx_c) = verify_store_directory(store.store_dir, model.identity)?
+
+        // P2-3: `StateStore.open_or_create` MUST reject a `slot_index.bin` whose length/CRC disagrees with `manifest.bin`.
+        let mismatched_idx = SlotIndex.encode(SlotIndex.empty())
+        atomic_write_synced(StateStore.slot_index_path(store), mismatched_idx.view_of())?
+        let open_bad = try StateStore.open_or_create_default("/vault_p12", model.identity)
+        assert open_bad is .Err(StateStoreError.CorruptSlotIndex { .. })
+    }
+}

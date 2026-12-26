@@ -1,0 +1,633 @@
+namespace recolo.sched
+
+// BYO-Weights GGUF v3 three-layer import hard gate (RFC v2 §4.5):
+//   Gate 1: File size <= 64 MiB + SHA-256 + `gguf.inspect_strict` container verification (v3)
+//   Gate 2: Strict 14-key manifest validation + canonical `manifest_sha256` + exact 504-tensor
+//           exact-set check (`GGML_TYPE_F32`, exact dims, zero NaN/Inf across 2,762,884 floats)
+//   Gate 3: Built-in 4-vector Sentinel self-check (S1 zero-state, S2 skip=true bit-invariance,
+//           S3 2-step evolution + live `l0.v.*` bypass proof, S4 optional `recolo.sentinel_digest`)
+
+pub const RWKV_GGUF_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024
+pub const RWKV_GGUF_VERSION_REQUIRED: u32 = 3
+pub const RWKV_GGUF_ARCH: str = "recolo.srs_rwkv7"
+pub const RWKV_GGUF_SPEC_VERSION: u32 = 1
+pub const RWKV_SENTINEL_REF_LEN: u64 = 260
+pub const RWKV_SENTINEL_REF_MAX_ERR: f32 = 1e-4
+
+/// Structured diagnostic fingerprint returned upon successful BYO GGUF v3 import (RFC v2 P2-3 / §4.5).
+@derive(Eq)
+pub struct RwkvImportDiagnostics {
+    pub identity: ModelIdentity,
+    pub manifest_sha256: [u8; 32],
+    pub converter_version: str,
+    pub sentinel_status: SentinelCheckStatus,
+    pub tensor_count: u64,
+    pub param_count: u64,
+    pub s4_max_abs_err: Option<f32>,
+}
+
+/// Combined outcome of `load_rwkv_gguf_strict`: validated `RwkvModel` + import diagnostics.
+pub struct RwkvLoadOutcome {
+    pub model: RwkvModel,
+    pub diagnostics: RwkvImportDiagnostics,
+}
+
+/// Typed rejection reasons from Gates 1–3 of BYO GGUF v3 import.
+@derive(Copy, Eq, Show)
+pub enum RwkvLoadError {
+    FileTooLarge { size: u64, limit: u64 },
+    SizeMismatch { buf_len: u64, file_size: u64 },
+    ContainerInvalid { status: gguf.Status },
+    UnsupportedVersion { version: u32 },
+    MissingKv,
+    InvalidKvType,
+    InvalidArch,
+    InvalidSpecVersion,
+    EmptyConverterVersion,
+    FeatureSchemaMismatch,
+    InvalidHyperparams,
+    InvalidEntityOrder,
+    InvalidModuleLayout,
+    BypassFlagDisabled,
+    ManifestDigestMismatch,
+    WrongTensorCount { expected: u64, actual: u64 },
+    UnknownTensor,
+    DuplicateTensor,
+    MissingTensor,
+    WrongTensorDtype { expected: u32, actual: u32 },
+    WrongTensorShape,
+    TruncatedTensorPayload,
+    NonFiniteWeight,
+    SentinelS1Failed,
+    SentinelS2StateMutated,
+    SentinelS3Failed,
+    SentinelS4DigestInvalid,
+    SentinelS4Mismatch,
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Manifest SHA-256 (sorted 504 tensor metadata + required KV fields)
+// ---------------------------------------------------------------------------
+
+priv fn hash_str_field(mut h: std.crypto.Sha256, k: str, v: str) {
+    h.update(k)
+    h.update("=")
+    h.update(v)
+    h.update("\n")
+}
+
+priv fn hash_u32_le(mut h: std.crypto.Sha256, v: u32) {
+    let b: [u8; 4] = [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8) & 0xFFu32).to_u8(),
+        ((v >> 16) & 0xFFu32).to_u8(),
+        ((v >> 24) & 0xFFu32).to_u8(),
+    ]
+    h.update(b)
+}
+
+priv fn hash_u64_le(mut h: std.crypto.Sha256, v: u64) {
+    let b: [u8; 8] = [
+        (v & 0xFFu64).to_u8(),
+        ((v >> 8) & 0xFFu64).to_u8(),
+        ((v >> 16) & 0xFFu64).to_u8(),
+        ((v >> 24) & 0xFFu64).to_u8(),
+        ((v >> 32) & 0xFFu64).to_u8(),
+        ((v >> 40) & 0xFFu64).to_u8(),
+        ((v >> 48) & 0xFFu64).to_u8(),
+        ((v >> 56) & 0xFFu64).to_u8(),
+    ]
+    h.update(b)
+}
+
+/// Computes the canonical `recolo.manifest_sha256` over the normalized required KV fields
+/// and the lexicographically sorted 504 tensor metadata descriptors.
+pub fn compute_expected_manifest_sha256(converter_version: str) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update("recolo.manifest.v1\n")
+    hash_str_field(mut h, "general.architecture", RWKV_GGUF_ARCH)
+    hash_str_field(mut h, "recolo.spec_version", "1")
+    hash_str_field(mut h, "recolo.converter_version", converter_version)
+    hash_str_field(mut h, "recolo.feature_schema_sha256", recolo.domain.FEATURE_SCHEMA_SHA256_HEX)
+    hash_str_field(mut h, "recolo.d_model", "128")
+    hash_str_field(mut h, "recolo.n_heads", "4")
+    hash_u32_le(mut h, RWKV_LN_EPS.to_bits())
+    hash_u32_le(mut h, RWKV_GN_EPS.to_bits())
+    hash_str_field(mut h, "recolo.feature_id_order", "card,note,deck,preset")
+    hash_str_field(mut h, "recolo.exec_module_order", "card,deck,note,preset,user")
+    hash_str_field(mut h, "recolo.module_layers", "3,4,2,3,4")
+    hash_str_field(mut h, "recolo.module_k_dims", "192,256,192,256,256")
+    hash_str_field(mut h, "recolo.l0_v_lora_bypass", "true")
+
+    // Sort indices 0..504 lexicographically by tensor name.
+    let order: Vec<u64> = std.Vec.with_capacity(RWKV_EXPECTED_TENSOR_COUNT)
+    for i in 0u64..RWKV_EXPECTED_TENSOR_COUNT {
+        order.push(i)
+    }
+    std.slice.sort_by(mut order, |a, b| EXPECTED_TENSORS[a].name.cmp(EXPECTED_TENSORS[b].name))
+
+    for i in 0u64..RWKV_EXPECTED_TENSOR_COUNT {
+        let spec = EXPECTED_TENSORS[order[i]]
+        h.update(spec.name)
+        let nul: [u8; 1] = [0u8]
+        h.update(nul)
+        hash_u32_le(mut h, RWKV_GGML_TYPE_F32)
+        hash_u32_le(mut h, spec.n_dims)
+        hash_u64_le(mut h, spec.ne0)
+        hash_u64_le(mut h, spec.ne1)
+        hash_u64_le(mut h, 1u64)
+        hash_u64_le(mut h, 1u64)
+    }
+    h.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Strict KV helpers (no silent integer-width coercions)
+// ---------------------------------------------------------------------------
+
+priv fn require_kv_str(buf: [u8], key: str) -> str fails { RwkvLoadError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else { fail RwkvLoadError.MissingKv }
+    if entry.value_type != .String {
+        fail RwkvLoadError.InvalidKvType
+    }
+    let .Some(val) = entry.to_str(buf) else { fail RwkvLoadError.InvalidKvType }
+    val
+}
+
+priv fn require_kv_u32_exact(buf: [u8], key: str) -> u32 fails { RwkvLoadError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else { fail RwkvLoadError.MissingKv }
+    if entry.value_type != .Uint32 {
+        fail RwkvLoadError.InvalidKvType
+    }
+    let .Some(val) = entry.as_u32(buf) else { fail RwkvLoadError.InvalidKvType }
+    val
+}
+
+priv fn require_kv_f32_exact(buf: [u8], key: str) -> f32 fails { RwkvLoadError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else { fail RwkvLoadError.MissingKv }
+    if entry.value_type != .Float32 {
+        fail RwkvLoadError.InvalidKvType
+    }
+    let .Some(val) = entry.as_f32(buf) else { fail RwkvLoadError.InvalidKvType }
+    val
+}
+
+priv fn require_kv_bool_exact(buf: [u8], key: str) -> bool fails { RwkvLoadError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else { fail RwkvLoadError.MissingKv }
+    if entry.value_type != .Bool {
+        fail RwkvLoadError.InvalidKvType
+    }
+    let .Some(val) = entry.as_bool(buf) else { fail RwkvLoadError.InvalidKvType }
+    val
+}
+
+priv fn require_kv_str_array(buf: [u8], key: str, expected: [str]) fails { RwkvLoadError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else { fail RwkvLoadError.MissingKv }
+    let .Some(arr) = entry.as_array_info(buf) else { fail RwkvLoadError.InvalidKvType }
+    if arr.elem_type != .String {
+        fail RwkvLoadError.InvalidKvType
+    }
+    if arr.count != expected.len() {
+        fail RwkvLoadError.InvalidEntityOrder
+    }
+    let pos = arr.data_offset
+    for i in 0u64..arr.count {
+        let .Some(sr) = gguf.read_str_span(buf, pos, gguf.MAX_STR_LEN) else {
+            fail RwkvLoadError.InvalidKvType
+        }
+        let .Some(s) = sr.span.to_str(buf) else { fail RwkvLoadError.InvalidKvType }
+        if s != expected[i] {
+            fail RwkvLoadError.InvalidEntityOrder
+        }
+        pos = sr.next
+    }
+}
+
+priv fn require_kv_u32_array(buf: [u8], key: str, expected: [u32]) fails { RwkvLoadError } {
+    let .Some(entry) = gguf.find_kv(buf, key) else { fail RwkvLoadError.MissingKv }
+    let .Some(arr) = entry.as_array_info(buf) else { fail RwkvLoadError.InvalidKvType }
+    if arr.elem_type != .Uint32 {
+        fail RwkvLoadError.InvalidKvType
+    }
+    if arr.count != expected.len() {
+        fail RwkvLoadError.InvalidModuleLayout
+    }
+    if arr.data_offset > buf.len() || buf.len() - arr.data_offset < arr.count * 4 {
+        fail RwkvLoadError.InvalidKvType
+    }
+    for i in 0u64..arr.count {
+        let val = std.bytes.load_u32_le(buf, arr.data_offset + i * 4)
+        if val != expected[i] {
+            fail RwkvLoadError.InvalidModuleLayout
+        }
+    }
+}
+
+priv fn find_expected_tensor_index(name: [u8]) -> Option<u64> {
+    let nlen = name.len()
+    for i in 0u64..RWKV_EXPECTED_TENSOR_COUNT {
+        let spec_name = EXPECTED_TENSORS[i].name
+        if spec_name.len() == nlen && std.bytes.eq(name, spec_name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Built-in deterministic Sentinel Vectors (Gate 3: S1, S2, S3, S4)
+// ---------------------------------------------------------------------------
+
+/// Fixed public sentinel vector S1 (first committed review on zero/fresh 5-level state).
+pub fn rwkv_sentinel_s1_features() -> [f32; 92] fails { recolo.domain.FeatureError } {
+    let fi = recolo.domain.RwkvFeatureInput {
+        card_uid: "01900000-0000-7000-8000-000000000001",
+        note_uid: .Some("01900000-0000-7000-8000-000000000002"),
+        deck_uid: .Some("01900000-0000-7000-8000-000000000003"),
+        preset_uid: .Some("01900000-0000-7000-8000-000000000004"),
+        is_first_review: true,
+        elapsed_days: 0.0,
+        elapsed_days_cumulative: 0.0,
+        elapsed_seconds: 0.0,
+        elapsed_seconds_cumulative: 0.0,
+        duration_ms: 4200,
+        rating: .Some(.Good),
+        state_before: .New,
+        is_query: false,
+        day_offset: 10,
+        day_offset_diff: 0,
+        first_review_day: .None,
+        diff_new_cards: 0,
+        diff_reviews: 0,
+        cum_new_cards_today: 1,
+        cum_reviews_today: 0,
+    }
+    recolo.domain.build_rwkv_feature_vector(fi)?
+}
+
+/// Fixed public sentinel vector S2 (`InstantQuery` on subsequent day with `skip = true`).
+pub fn rwkv_sentinel_s2_features() -> [f32; 92] fails { recolo.domain.FeatureError } {
+    let fi = recolo.domain.RwkvFeatureInput {
+        card_uid: "01900000-0000-7000-8000-000000000001",
+        note_uid: .Some("01900000-0000-7000-8000-000000000002"),
+        deck_uid: .Some("01900000-0000-7000-8000-000000000003"),
+        preset_uid: .Some("01900000-0000-7000-8000-000000000004"),
+        is_first_review: false,
+        elapsed_days: 3.0,
+        elapsed_days_cumulative: 3.0,
+        elapsed_seconds: 259_200.0,
+        elapsed_seconds_cumulative: 259_200.0,
+        duration_ms: 0,
+        rating: .None,
+        state_before: .Review,
+        is_query: true,
+        day_offset: 13,
+        day_offset_diff: 3,
+        first_review_day: .Some(10),
+        diff_new_cards: 5,
+        diff_reviews: 42,
+        cum_new_cards_today: 2,
+        cum_reviews_today: 15,
+    }
+    recolo.domain.build_rwkv_feature_vector(fi)?
+}
+
+/// Fixed public sentinel vector S3 (second consecutive committed review for state evolution check).
+pub fn rwkv_sentinel_s3_features() -> [f32; 92] fails { recolo.domain.FeatureError } {
+    let fi = recolo.domain.RwkvFeatureInput {
+        card_uid: "01900000-0000-7000-8000-000000000001",
+        note_uid: .Some("01900000-0000-7000-8000-000000000002"),
+        deck_uid: .Some("01900000-0000-7000-8000-000000000003"),
+        preset_uid: .Some("01900000-0000-7000-8000-000000000004"),
+        is_first_review: false,
+        elapsed_days: 3.0,
+        elapsed_days_cumulative: 3.0,
+        elapsed_seconds: 259_200.0,
+        elapsed_seconds_cumulative: 259_200.0,
+        duration_ms: 5100,
+        rating: .Some(.Hard),
+        state_before: .Review,
+        is_query: false,
+        day_offset: 13,
+        day_offset_diff: 3,
+        first_review_day: .Some(10),
+        diff_new_cards: 5,
+        diff_reviews: 42,
+        cum_new_cards_today: 2,
+        cum_reviews_today: 15,
+    }
+    recolo.domain.build_rwkv_feature_vector(fi)?
+}
+
+/// Packs S1's 260 reference outputs `[out_w(128) || out_ahead_logits(128) || out_p(4)]`
+/// for optional `recolo.sentinel_digest` verification (Gate 3 S4).
+pub fn rwkv_pack_sentinel_reference(out: RwkvStepOutput) -> [f32; 260] {
+    let packed: [f32; 260] = [0.0f32; 260]
+    for i in 0u64..128 {
+        packed[i] = out.out_w[i]
+        packed[128 + i] = out.out_ahead_logits[i]
+    }
+    for i in 0u64..4 {
+        packed[256 + i] = out.out_p[i]
+    }
+    packed
+}
+
+priv fn step_outputs_bitwise_eq(a: RwkvStepOutput, b: RwkvStepOutput) -> bool {
+    if a.p_imm.to_bits() != b.p_imm.to_bits() {
+        return false
+    }
+    for i in 0u64..128 {
+        if a.out_w[i].to_bits() != b.out_w[i].to_bits()
+            || a.out_ahead_logits[i].to_bits() != b.out_ahead_logits[i].to_bits()
+        {
+            return false
+        }
+    }
+    for i in 0u64..4 {
+        if a.out_p[i].to_bits() != b.out_p[i].to_bits() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_sentinel_gates(
+    buf: [u8],
+    mut weights: Vec<f32>,
+) -> (SentinelCheckStatus, Option<f32>) fails { RwkvLoadError } {
+    // --- S1: Zero/fresh state first step ---
+    let s1_feat = try { rwkv_sentinel_s1_features()? } catch { _ => fail RwkvLoadError.SentinelS1Failed }
+    let st = RwkvFiveState.fresh()
+    let s1_out = try { rwkv_step_weights_simd(weights, s1_feat, mut st, false)? } catch {
+        _ => fail RwkvLoadError.SentinelS1Failed,
+    }
+    let w_sum: f32 = 0.0f32
+    for i in 0u64..128 {
+        w_sum = w_sum + s1_out.out_w[i]
+    }
+    let p_sum: f32 = 0.0f32
+    for i in 0u64..4 {
+        p_sum = p_sum + s1_out.out_p[i]
+    }
+    if std.f32.abs(w_sum - 1.0f32) >= 1e-5f32 || std.f32.abs(p_sum - 1.0f32) >= 1e-5f32 {
+        fail RwkvLoadError.SentinelS1Failed
+    }
+    if !RwkvFiveState.all_finite(st) {
+        fail RwkvLoadError.SentinelS1Failed
+    }
+    let curve_1d = try { rwkv_eval_curve(s1_out.out_w, s1_out.out_ahead_logits, 86_400.0f32)? } catch {
+        _ => fail RwkvLoadError.SentinelS1Failed,
+    }
+    if !std.f32.is_finite(curve_1d) || curve_1d <= 0.0f32 || curve_1d >= 1.0f32 {
+        fail RwkvLoadError.SentinelS1Failed
+    }
+
+    // --- S2: InstantQuery with skip=true must preserve all 5 entity states bit-for-bit ---
+    let st_before_s2 = RwkvFiveState.clone_state(st)
+    let s2_feat = try { rwkv_sentinel_s2_features()? } catch { _ => fail RwkvLoadError.SentinelS2StateMutated }
+    let _s2_out = try { rwkv_step_weights_simd(weights, s2_feat, mut st, true)? } catch {
+        _ => fail RwkvLoadError.SentinelS2StateMutated,
+    }
+    if !RwkvFiveState.equals_bitwise(st_before_s2, st) {
+        fail RwkvLoadError.SentinelS2StateMutated
+    }
+
+    // --- S3: Consecutive step 2 non-degenerate state evolution + live l0.v.* bypass check ---
+    let s3_feat = try { rwkv_sentinel_s3_features()? } catch { _ => fail RwkvLoadError.SentinelS3Failed }
+    let _s3_out = try { rwkv_step_weights_simd(weights, s3_feat, mut st, false)? } catch {
+        _ => fail RwkvLoadError.SentinelS3Failed,
+    }
+    if !RwkvFiveState.all_finite(st) || RwkvFiveState.equals_bitwise(st_before_s2, st) {
+        fail RwkvLoadError.SentinelS3Failed
+    }
+
+    // Perturb all 15 `l0.tm.v.{a,b,bias}` weights in place, re-run S1 on fresh state,
+    // verify bit-for-bit identical output, then restore original weights.
+    let saved_l0: Vec<f32> = std.Vec.with_capacity(10_880)
+    for ti in 0u64..RWKV_EXPECTED_TENSOR_COUNT {
+        let spec = EXPECTED_TENSORS[ti]
+        if spec.unused_at_l0 {
+            for k in 0u64..spec.elem_count {
+                let idx = spec.weight_offset + k
+                saved_l0.push(weights[idx])
+                weights[idx] = weights[idx] + 37.25f32
+            }
+        }
+    }
+    let st_bypass = RwkvFiveState.fresh()
+    let s1_perturbed = try { rwkv_step_weights_simd(weights, s1_feat, mut st_bypass, false)? } catch {
+        _ => fail RwkvLoadError.SentinelS3Failed,
+    }
+    let restore_pos: u64 = 0
+    for ti in 0u64..RWKV_EXPECTED_TENSOR_COUNT {
+        let spec = EXPECTED_TENSORS[ti]
+        if spec.unused_at_l0 {
+            for k in 0u64..spec.elem_count {
+                weights[spec.weight_offset + k] = saved_l0[restore_pos]
+                restore_pos = restore_pos + 1
+            }
+        }
+    }
+    if !step_outputs_bitwise_eq(s1_out, s1_perturbed)
+        || !RwkvFiveState.equals_bitwise(st_before_s2, st_bypass)
+    {
+        fail RwkvLoadError.SentinelS3Failed
+    }
+
+    // --- S4: Optional `recolo.sentinel_digest` Float32[260] reference comparison (<= 1e-4) ---
+    if gguf.find_kv(buf, "recolo.sentinel_digest") is .Some(entry) {
+        let .Some(arr) = entry.as_array_info(buf) else {
+            fail RwkvLoadError.SentinelS4DigestInvalid
+        }
+        if arr.elem_type != .Float32 || arr.count != RWKV_SENTINEL_REF_LEN {
+            fail RwkvLoadError.SentinelS4DigestInvalid
+        }
+        if arr.data_offset > buf.len() || buf.len() - arr.data_offset < arr.count * 4 {
+            fail RwkvLoadError.SentinelS4DigestInvalid
+        }
+        let actual = rwkv_pack_sentinel_reference(s1_out)
+        let max_err: f32 = 0.0f32
+        for i in 0u64..RWKV_SENTINEL_REF_LEN {
+            let expected_v = std.f32.from_bits(std.bytes.load_u32_le(buf, arr.data_offset + i * 4))
+            if !std.f32.is_finite(expected_v) {
+                fail RwkvLoadError.SentinelS4DigestInvalid
+            }
+            let diff = std.f32.abs(actual[i] - expected_v)
+            if diff > max_err {
+                max_err = diff
+            }
+        }
+        if max_err > RWKV_SENTINEL_REF_MAX_ERR {
+            fail RwkvLoadError.SentinelS4Mismatch
+        }
+        return (.PassedWithDigest, .Some(max_err))
+    }
+
+    (.PassedBasic, .None)
+}
+
+/// Validates and loads a BYO GGUF v3 `recolo.srs_rwkv7` model through all 3 hard import gates.
+pub fn load_rwkv_gguf_strict(buf: [u8], file_size: u64) -> RwkvLoadOutcome fails { RwkvLoadError } {
+    // --- Gate 1: Size cap (<= 64 MiB), model SHA-256, strict GGUF v3 container check ---
+    if file_size > RWKV_GGUF_MAX_FILE_BYTES || buf.len() > RWKV_GGUF_MAX_FILE_BYTES {
+        let offending = if file_size > buf.len() { file_size } else { buf.len() }
+        fail RwkvLoadError.FileTooLarge { size: offending, limit: RWKV_GGUF_MAX_FILE_BYTES }
+    }
+    if buf.len() != file_size {
+        fail RwkvLoadError.SizeMismatch { buf_len: buf.len(), file_size }
+    }
+    let model_sha256 = std.crypto.sha256(buf)
+    let info = gguf.inspect_strict(buf, file_size)
+    if !info.is_ok() {
+        fail RwkvLoadError.ContainerInvalid { status: info.status }
+    }
+    if info.version != RWKV_GGUF_VERSION_REQUIRED {
+        fail RwkvLoadError.UnsupportedVersion { version: info.version }
+    }
+
+    // --- Gate 2: Mandatory 14-key manifest + exact-set 504 tensors + finite scan ---
+    let arch = require_kv_str(buf, "general.architecture")?
+    if arch != RWKV_GGUF_ARCH {
+        fail RwkvLoadError.InvalidArch
+    }
+    let spec_ver = require_kv_u32_exact(buf, "recolo.spec_version")?
+    if spec_ver != RWKV_GGUF_SPEC_VERSION {
+        fail RwkvLoadError.InvalidSpecVersion
+    }
+    let converter_version = require_kv_str(buf, "recolo.converter_version")?
+    if converter_version.len() == 0 {
+        fail RwkvLoadError.EmptyConverterVersion
+    }
+    let schema_hex = require_kv_str(buf, "recolo.feature_schema_sha256")?
+    let .Some(schema_digest) = recolo.domain.hex_to_sha256(schema_hex) else {
+        fail RwkvLoadError.FeatureSchemaMismatch
+    }
+    if schema_digest != recolo.domain.FEATURE_SCHEMA_SHA256 {
+        fail RwkvLoadError.FeatureSchemaMismatch
+    }
+
+    let d_model = require_kv_u32_exact(buf, "recolo.d_model")?
+    let n_heads = require_kv_u32_exact(buf, "recolo.n_heads")?
+    let ln_eps = require_kv_f32_exact(buf, "recolo.ln_eps")?
+    let gn_eps = require_kv_f32_exact(buf, "recolo.gn_eps")?
+    if d_model != 128u32
+        || n_heads != 4u32
+        || !std.f32.is_finite(ln_eps)
+        || !std.f32.is_finite(gn_eps)
+        || std.f32.abs(ln_eps - RWKV_LN_EPS) > 1e-10f32
+        || std.f32.abs(gn_eps - RWKV_GN_EPS) > 1e-9f32
+    {
+        fail RwkvLoadError.InvalidHyperparams
+    }
+
+    require_kv_str_array(buf, "recolo.feature_id_order", recolo.domain.RWKV_FEATURE_ID_ORDER)?
+    require_kv_str_array(buf, "recolo.exec_module_order", recolo.domain.RWKV_EXEC_MODULE_ORDER)?
+    require_kv_u32_array(buf, "recolo.module_layers", recolo.domain.RWKV_EXEC_MODULE_LAYERS)?
+    require_kv_u32_array(buf, "recolo.module_k_dims", recolo.domain.RWKV_EXEC_MODULE_K_DIMS)?
+
+    let bypass_flag = require_kv_bool_exact(buf, "recolo.l0_v_lora_bypass")?
+    if !bypass_flag {
+        fail RwkvLoadError.BypassFlagDisabled
+    }
+
+    let manifest_hex = require_kv_str(buf, "recolo.manifest_sha256")?
+    let .Some(manifest_digest) = recolo.domain.hex_to_sha256(manifest_hex) else {
+        fail RwkvLoadError.ManifestDigestMismatch
+    }
+    let expected_manifest = compute_expected_manifest_sha256(converter_version)
+    if manifest_digest != expected_manifest {
+        fail RwkvLoadError.ManifestDigestMismatch
+    }
+
+    if info.tensor_count != RWKV_EXPECTED_TENSOR_COUNT {
+        fail RwkvLoadError.WrongTensorCount {
+            expected: RWKV_EXPECTED_TENSOR_COUNT,
+            actual: info.tensor_count,
+        }
+    }
+
+    let seen: [bool; 504] = [false; 504]
+    let weights: Vec<f32> = std.Vec.filled(RWKV_TOTAL_PARAMS, 0.0f32)
+    let it = gguf.TensorIter.new(info)
+    while it.next(buf) is .Some(t) {
+        let .Some(name_bytes) = t.name.slice(buf) else {
+            fail RwkvLoadError.UnknownTensor
+        }
+        let .Some(idx) = find_expected_tensor_index(name_bytes) else {
+            fail RwkvLoadError.UnknownTensor
+        }
+        if seen[idx] {
+            fail RwkvLoadError.DuplicateTensor
+        }
+        let spec = EXPECTED_TENSORS[idx]
+        if t.elem_type != RWKV_GGML_TYPE_F32 {
+            fail RwkvLoadError.WrongTensorDtype {
+                expected: RWKV_GGML_TYPE_F32,
+                actual: t.elem_type,
+            }
+        }
+        if t.n_dims != spec.n_dims
+            || t.dims[0] != spec.ne0
+            || t.dims[1] != spec.ne1
+            || t.dims[2] != 1
+            || t.dims[3] != 1
+        {
+            fail RwkvLoadError.WrongTensorShape
+        }
+        let .Some(data_span) = gguf.tensor_data_span(info, t) else {
+            fail RwkvLoadError.TruncatedTensorPayload
+        }
+        let .Some(payload) = data_span.slice(buf) else {
+            fail RwkvLoadError.TruncatedTensorPayload
+        }
+        if payload.len() != spec.elem_count * 4 {
+            fail RwkvLoadError.TruncatedTensorPayload
+        }
+        for k in 0u64..spec.elem_count {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(payload, k * 4))
+            if !std.f32.is_finite(v) {
+                fail RwkvLoadError.NonFiniteWeight
+            }
+            weights[spec.weight_offset + k] = v
+        }
+        seen[idx] = true
+    }
+
+    for i in 0u64..RWKV_EXPECTED_TENSOR_COUNT {
+        if !seen[i] {
+            fail RwkvLoadError.MissingTensor
+        }
+    }
+
+    // --- Gate 3: Built-in Sentinel Vectors S1–S4 ---
+    let (sentinel_status, s4_max_abs_err) = run_sentinel_gates(buf, mut weights)?
+
+    let identity_diag = ModelIdentity {
+        model_sha256,
+        feature_schema_sha256: schema_digest,
+        state_format_version: RWKV_STATE_FORMAT_VERSION,
+    }
+    let identity_model = ModelIdentity {
+        model_sha256,
+        feature_schema_sha256: schema_digest,
+        state_format_version: RWKV_STATE_FORMAT_VERSION,
+    }
+    let diagnostics = RwkvImportDiagnostics {
+        identity: identity_diag,
+        manifest_sha256: manifest_digest,
+        converter_version: converter_version.clone(),
+        sentinel_status,
+        tensor_count: RWKV_EXPECTED_TENSOR_COUNT,
+        param_count: RWKV_TOTAL_PARAMS,
+        s4_max_abs_err,
+    }
+    let model = RwkvModel {
+        weights,
+        identity: identity_model,
+        manifest_sha256: manifest_digest,
+        converter_version,
+        sentinel_status,
+    }
+    RwkvLoadOutcome { model, diagnostics }
+}

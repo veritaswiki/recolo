@@ -1,0 +1,439 @@
+namespace recolo.domain
+
+/// Total SrsRWKV input feature dimension (`24 base + 40 ID + 28 periodic`).
+pub const RWKV_FEATURE_DIM: u64 = 92
+pub const RWKV_BASE_FEATURE_DIM: u64 = 24
+pub const RWKV_ID_ENCODE_DIM: u64 = 40
+pub const RWKV_PERIODIC_DIM: u64 = 28
+
+/// Feature schema version locked to RFC v2 §4.3 / §4.5.
+pub const RWKV_FEATURE_SCHEMA_VERSION: u32 = 1
+
+/// Per-entity deterministic ID encoding dimensions (concatenated in feature ID order).
+pub const RWKV_ID_DIM_CARD: u64 = 12
+pub const RWKV_ID_DIM_NOTE: u64 = 12
+pub const RWKV_ID_DIM_DECK: u64 = 8
+pub const RWKV_ID_DIM_PRESET: u64 = 8
+
+/// Hard-isolated entity order for 40-dim ID feature concatenation (`dims 24..63`).
+/// NOTE: Deliberately distinct from `RWKV_EXEC_MODULE_ORDER` (`deck` and `note` are swapped).
+pub const RWKV_FEATURE_ID_ORDER: [str; 4] = ["card", "note", "deck", "preset"]
+
+/// Hard-isolated serial forward execution order for the 5 RWKV-7 submodules.
+pub const RWKV_EXEC_MODULE_ORDER: [str; 5] = ["card", "deck", "note", "preset", "user"]
+
+/// Layer counts per RWKV-7 submodule in execution order: `[3, 4, 2, 3, 4]` (sum = 16).
+pub const RWKV_EXEC_MODULE_LAYERS: [u32; 5] = [3, 4, 2, 3, 4]
+
+/// ChannelMixer hidden widths per RWKV-7 submodule in execution order: `[192, 256, 192, 256, 256]`.
+pub const RWKV_EXEC_MODULE_K_DIMS: [u32; 5] = [192, 256, 192, 256, 256]
+
+/// 7 periodic day-offset periods (in study days) generating 28 sin/cos features (`dims 64..91`).
+pub const RWKV_DAY_PERIODS: [i64; 7] = [3, 7, 30, 100, 365, 3650, 36500]
+
+/// Maximum feature-layer review duration in milliseconds (RFC v2 P2-4).
+pub const RWKV_MAX_DURATION_MS: u32 = 60_000
+
+/// Seconds in one calendar day for intra-day phase encoding.
+pub const RWKV_SECONDS_PER_DAY: f64 = 86_400.0
+
+/// Normalization constants matching upstream `data_processing.py` `STATISTICS`.
+pub const RWKV_STAT_ELAPSED_DAYS_MEAN: f64 = 1.51
+pub const RWKV_STAT_ELAPSED_DAYS_STD: f64 = 1.62
+pub const RWKV_STAT_ELAPSED_DAYS_CUM_MEAN: f64 = 2.14
+pub const RWKV_STAT_ELAPSED_DAYS_CUM_STD: f64 = 2.25
+pub const RWKV_STAT_ELAPSED_SECS_MEAN: f64 = 9.96
+pub const RWKV_STAT_ELAPSED_SECS_STD: f64 = 5.21
+pub const RWKV_STAT_ELAPSED_SECS_CUM_MEAN: f64 = 10.86
+pub const RWKV_STAT_ELAPSED_SECS_CUM_STD: f64 = 5.8
+pub const RWKV_STAT_DURATION_MEAN: f64 = 8.9
+pub const RWKV_STAT_DURATION_STD: f64 = 1.07
+pub const RWKV_STAT_DIFF_NEW_CARDS_MEAN: f64 = 2.945
+pub const RWKV_STAT_DIFF_NEW_CARDS_STD: f64 = 2.011
+pub const RWKV_STAT_DIFF_REVIEWS_MEAN: f64 = 4.64
+pub const RWKV_STAT_DIFF_REVIEWS_STD: f64 = 2.59
+pub const RWKV_STAT_CUM_NEW_TODAY_MEAN: f64 = 2.55
+pub const RWKV_STAT_CUM_NEW_TODAY_STD: f64 = 1.41
+pub const RWKV_STAT_CUM_REVIEWS_TODAY_MEAN: f64 = 4.59
+pub const RWKV_STAT_CUM_REVIEWS_TODAY_STD: f64 = 1.30
+
+/// Canonical specification string hashed to produce `FEATURE_SCHEMA_SHA256`.
+/// Any change to feature order, entity orders, normalization constants, or ID hash scheme
+/// changes this string and therefore invalidates incompatible GGUF imports and cached states.
+pub const RWKV_FEATURE_SCHEMA_CANONICAL: str = "recolo.srs_rwkv7.feature_schema.v1\ndim=92\nbase=scaled_elapsed_days,scaled_elapsed_days_cumulative,scaled_elapsed_seconds,elapsed_seconds_sin,elapsed_seconds_cos,scaled_elapsed_seconds_cumulative,elapsed_seconds_cumulative_sin,elapsed_seconds_cumulative_cos,scaled_duration,rating_1,rating_2,rating_3,rating_4,note_id_is_nan,deck_id_is_nan,preset_id_is_nan,day_offset_diff,day_of_week,diff_new_cards,diff_reviews,cum_new_cards_today,cum_reviews_today,scaled_state,is_query\nstats=1.51,1.62,2.14,2.25,9.96,5.21,10.86,5.8,8.9,1.07,2.945,2.011,4.64,2.59,2.55,1.41,4.59,1.30\nmax_duration_ms=60000\nfeature_id_order=card:12,note:12,deck:8,preset:8\nid_hash=sha256(scope_tag||uid):2bit_le->{-1.5,-0.5,0.5,1.5}\nexec_module_order=card:3:192,deck:4:256,note:2:192,preset:3:256,user:4:256\nday_periods=3,7,30,100,365,3650,36500\nfirst_review_day=absolute_no_double_sub\n"
+
+/// Locked SHA-256 digest of `RWKV_FEATURE_SCHEMA_CANONICAL` (verified against runtime SHA-256 in tests).
+pub const FEATURE_SCHEMA_SHA256: [u8; 32] = [
+    0x2fu8, 0x9du8, 0x0cu8, 0xdfu8, 0x3bu8, 0x58u8, 0x3fu8, 0x8eu8,
+    0x58u8, 0x3fu8, 0xb7u8, 0x69u8, 0xa8u8, 0x14u8, 0x2du8, 0x73u8,
+    0x6bu8, 0xddu8, 0x09u8, 0x40u8, 0xa2u8, 0x86u8, 0x29u8, 0x61u8,
+    0xa2u8, 0x51u8, 0xbdu8, 0x6au8, 0x80u8, 0xbfu8, 0xbbu8, 0xf2u8,
+]
+
+/// Lowercase hexadecimal string of `FEATURE_SCHEMA_SHA256`.
+pub const FEATURE_SCHEMA_SHA256_HEX: str = "2f9d0cdf3b583f8e583fb769a8142d736bdd0940a2862961a251bd6a80bfbbf2"
+
+/// Scope tags for deterministic SHA-256 entity ID encoding (domain-separated per entity kind).
+pub const RWKV_ID_SCOPE_CARD: str = "recolo.id.card:"
+pub const RWKV_ID_SCOPE_NOTE: str = "recolo.id.note:"
+pub const RWKV_ID_SCOPE_DECK: str = "recolo.id.deck:"
+pub const RWKV_ID_SCOPE_PRESET: str = "recolo.id.preset:"
+
+/// Errors returned when constructing SrsRWKV 92-dimensional feature vectors.
+@derive(Copy, Eq, Show)
+pub enum FeatureError {
+    EmptyCardUid,
+    NonFiniteValue,
+    NegativeElapsed,
+    NegativeCounter,
+    MissingRatingForReview,
+}
+
+/// Pure input record for constructing a 92-dimensional SrsRWKV feature vector.
+pub struct RwkvFeatureInput {
+    pub card_uid: str,
+    pub note_uid: Option<str>,
+    pub deck_uid: Option<str>,
+    pub preset_uid: Option<str>,
+    /// True for a card's very first review (maps elapsed intervals to `-1.0` -> log term `0.0`).
+    pub is_first_review: bool,
+    /// Elapsed days since previous review (ignored when `is_first_review` is true; must be `>= 0.0`).
+    pub elapsed_days: f64,
+    /// Cumulative elapsed days for this card (ignored when `is_first_review` is true; must be `>= 0.0`).
+    pub elapsed_days_cumulative: f64,
+    /// Elapsed seconds since previous review (ignored when `is_first_review` is true; must be `>= 0.0`).
+    pub elapsed_seconds: f64,
+    /// Cumulative elapsed seconds for this card (ignored when `is_first_review` is true; must be `>= 0.0`).
+    pub elapsed_seconds_cumulative: f64,
+    /// Feature-layer review duration in milliseconds (clamped to `60_000`; zeroed for `is_query`).
+    pub duration_ms: u32,
+    /// Rating for `CommittedReview` / `CounterfactualPreview`; ignored and zeroed when `is_query` is true.
+    pub rating: Option<Rating>,
+    /// Card state before this review; ignored and zeroed when `is_query` is true.
+    pub state_before: CardState,
+    /// True for `InstantQuery` (`is_query = 1.0`, zeros duration/rating/state); false otherwise.
+    pub is_query: bool,
+    /// Current monotonic study day offset relative to vault epoch.
+    pub day_offset: i64,
+    /// Days elapsed since the previous global review event (`>= 0`).
+    pub day_offset_diff: i64,
+    /// Absolute `day_offset` of this card's first review (`None` on first review -> uses `day_offset`).
+    /// Never subtracted a second time (RFC v2 §4.3 anti-double-subtraction rule).
+    pub first_review_day: Option<i64>,
+    /// Number of new cards introduced globally since this card's last review (`>= 0`).
+    pub diff_new_cards: u64,
+    /// Number of other reviews globally since this card's last review (`>= 0`).
+    pub diff_reviews: u64,
+    /// Cumulative new cards reviewed today including this step if first review (`>= 0`).
+    pub cum_new_cards_today: u64,
+    /// Cumulative reviews completed today prior to this step (`>= 0`, 0-based per day).
+    pub cum_reviews_today: u64,
+}
+
+/// Computes `SHA-256(RWKV_FEATURE_SCHEMA_CANONICAL)` at runtime.
+pub fn compute_feature_schema_sha256() -> [u8; 32] {
+    std.crypto.sha256(RWKV_FEATURE_SCHEMA_CANONICAL)
+}
+
+/// Formats a 32-byte SHA-256 digest as a 64-character lowercase hexadecimal string.
+pub fn sha256_to_hex(digest: [u8; 32]) -> str {
+    let out = std.text.with_capacity(64)
+    let i: u64 = 0
+    while i < 32 {
+        let b = digest[i]
+        push_hex_nibble(mut out, b >> 4)
+        push_hex_nibble(mut out, b & 0x0Fu8)
+        i = i + 1
+    }
+    out
+}
+
+/// Parses a 64-character lowercase/uppercase hex string into a 32-byte digest.
+pub fn hex_to_sha256(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return .None
+    }
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        let .Some(hi) = hex_val(std.text.byte(hex, i * 2)) else { return .None }
+        let .Some(lo) = hex_val(std.text.byte(hex, i * 2 + 1)) else { return .None }
+        out[i] = (hi << 4) | lo
+        i = i + 1
+    }
+    .Some(out)
+}
+
+/// Returns the canonical 64-char lowercase hex string of `FEATURE_SCHEMA_SHA256`.
+pub fn feature_schema_sha256_hex() -> str {
+    sha256_to_hex(compute_feature_schema_sha256())
+}
+
+/// Deterministic SHA-256 entity ID encoder: derives `out.len()` values in `{-1.5, -0.5, +0.5, +1.5}`
+/// by hashing `scope_tag || entity_uid` and mapping each successive 2-bit pair (LSB-first per byte).
+pub fn encode_entity_id_into(scope_tag: str, entity_uid: str, mut out: [f32]) requires out.len <= 128 {
+    let h = std.crypto.Sha256.new()
+    h.update(scope_tag)
+    h.update(entity_uid)
+    let digest = h.finish()
+    let i: u64 = 0
+    while i < out.len() {
+        let byte_val = digest[i / 4]
+        let shift = ((i % 4) * 2).to_u8()
+        let bits = (byte_val >> shift) & 0x03u8
+        let v: f32 = match bits {
+            0 => -1.5f32,
+            1 => -0.5f32,
+            2 => 0.5f32,
+            _ => 1.5f32,
+        }
+        out[i] = v
+        i = i + 1
+    }
+}
+
+/// Euclidean modulo for signed `i64` with strictly positive divisor (matches Python `%`).
+pub fn rem_euclid_i64(a: i64, m: i64) -> i64 requires m > 0 {
+    let r = a % m
+    if r < 0 { r + m } else { r }
+}
+
+priv fn scale_elapsed_log_z(is_first: bool, value: f64, mean: f64, std_dev: f64) -> f32 {
+    let log_term = if is_first {
+        0.0
+    } else {
+        std.f64.ln(1.0 + 1e-5 + value)
+    }
+    ((log_term - mean) / std_dev).to_f32()
+}
+
+priv fn scale_count_log_z(count: u64, mean: f64, std_dev: f64) -> f32 {
+    let x = count.to_f64()
+    ((std.f64.ln(3.0 + x) - mean) / std_dev).to_f32()
+}
+
+priv fn phase_sin_cos_seconds(is_first: bool, seconds: f64) -> (f32, f32) {
+    let raw = if is_first { -1.0 } else { seconds }
+    let rem = std.f64.rem_euclid(raw, RWKV_SECONDS_PER_DAY)
+    let angle = rem * std.f64.TAU / RWKV_SECONDS_PER_DAY
+    let (s, c) = std.f64.sin_cos(angle)
+    (s.to_f32(), c.to_f32())
+}
+
+/// Constructs the full 92-dimensional SrsRWKV feature vector per RFC v2 §4.3 and upstream
+/// `data_processing.py` / `prepare_batch.py` formulas (without `run_as_rnn.py`'s double-subtraction bug).
+pub fn build_rwkv_feature_vector(input: RwkvFeatureInput) -> [f32; 92] fails { FeatureError } {
+    if input.card_uid.len() == 0 {
+        fail FeatureError.EmptyCardUid
+    }
+    if !input.is_first_review {
+        if !std.f64.is_finite(input.elapsed_days)
+            || !std.f64.is_finite(input.elapsed_days_cumulative)
+            || !std.f64.is_finite(input.elapsed_seconds)
+            || !std.f64.is_finite(input.elapsed_seconds_cumulative)
+        {
+            fail FeatureError.NonFiniteValue
+        }
+        if input.elapsed_days < 0.0
+            || input.elapsed_days_cumulative < 0.0
+            || input.elapsed_seconds < 0.0
+            || input.elapsed_seconds_cumulative < 0.0
+        {
+            fail FeatureError.NegativeElapsed
+        }
+    }
+    if input.day_offset_diff < 0 {
+        fail FeatureError.NegativeCounter
+    }
+    if !input.is_query && (input.rating is .None) {
+        fail FeatureError.MissingRatingForReview
+    }
+
+    let out: [f32; 92] = [0.0f32; 92]
+
+    // Dims 0..7: log Z-score elapsed intervals + 86400s intra-day phase sin/cos.
+    out[0] = scale_elapsed_log_z(
+        input.is_first_review,
+        input.elapsed_days,
+        RWKV_STAT_ELAPSED_DAYS_MEAN,
+        RWKV_STAT_ELAPSED_DAYS_STD,
+    )
+    out[1] = scale_elapsed_log_z(
+        input.is_first_review,
+        input.elapsed_days_cumulative,
+        RWKV_STAT_ELAPSED_DAYS_CUM_MEAN,
+        RWKV_STAT_ELAPSED_DAYS_CUM_STD,
+    )
+    out[2] = scale_elapsed_log_z(
+        input.is_first_review,
+        input.elapsed_seconds,
+        RWKV_STAT_ELAPSED_SECS_MEAN,
+        RWKV_STAT_ELAPSED_SECS_STD,
+    )
+    let (es_sin, es_cos) = phase_sin_cos_seconds(input.is_first_review, input.elapsed_seconds)
+    out[3] = es_sin
+    out[4] = es_cos
+    out[5] = scale_elapsed_log_z(
+        input.is_first_review,
+        input.elapsed_seconds_cumulative,
+        RWKV_STAT_ELAPSED_SECS_CUM_MEAN,
+        RWKV_STAT_ELAPSED_SECS_CUM_STD,
+    )
+    let (esc_sin, esc_cos) = phase_sin_cos_seconds(input.is_first_review, input.elapsed_seconds_cumulative)
+    out[6] = esc_sin
+    out[7] = esc_cos
+
+    // Dim 8: scaled_duration (clamped at 60,000 ms; 0.0 for InstantQuery).
+    if input.is_query {
+        out[8] = 0.0f32
+    } else {
+        let clamped_ms = if input.duration_ms > RWKV_MAX_DURATION_MS {
+            RWKV_MAX_DURATION_MS
+        } else {
+            input.duration_ms
+        }
+        let d_val = (std.f64.ln(10.0 + clamped_ms.to_f64()) - RWKV_STAT_DURATION_MEAN) / RWKV_STAT_DURATION_STD
+        out[8] = d_val.to_f32()
+    }
+
+    // Dims 9..12: rating_1..4 one-hot (all 0.0 for InstantQuery).
+    if !input.is_query {
+        if input.rating is .Some(r) {
+            match r {
+                Rating.Again => out[9] = 1.0f32,
+                Rating.Hard => out[10] = 1.0f32,
+                Rating.Good => out[11] = 1.0f32,
+                Rating.Easy => out[12] = 1.0f32,
+            }
+        }
+    }
+
+    // Dims 13..15: note_id_is_nan, deck_id_is_nan, preset_id_is_nan.
+    let note_is_nan = match input.note_uid {
+        .Some(u) => u.len() == 0,
+        .None => true,
+    }
+    let deck_is_nan = match input.deck_uid {
+        .Some(u) => u.len() == 0,
+        .None => true,
+    }
+    let preset_is_nan = match input.preset_uid {
+        .Some(u) => u.len() == 0,
+        .None => true,
+    }
+    out[13] = if note_is_nan { 1.0f32 } else { 0.0f32 }
+    out[14] = if deck_is_nan { 1.0f32 } else { 0.0f32 }
+    out[15] = if preset_is_nan { 1.0f32 } else { 0.0f32 }
+
+    // Dims 16..17: day_offset_diff = ln(ln(e + diff)), day_of_week = ((day % 7) - 3) / 3.
+    let dod = input.day_offset_diff.to_f64()
+    out[16] = std.f64.ln(std.f64.ln(std.f64.E + dod)).to_f32()
+    let dow = rem_euclid_i64(input.day_offset, 7).to_f64()
+    out[17] = ((dow - 3.0) / 3.0).to_f32()
+
+    // Dims 18..21: diff_new_cards, diff_reviews, cum_new_cards_today, cum_reviews_today.
+    out[18] = scale_count_log_z(
+        input.diff_new_cards,
+        RWKV_STAT_DIFF_NEW_CARDS_MEAN,
+        RWKV_STAT_DIFF_NEW_CARDS_STD,
+    )
+    out[19] = scale_count_log_z(
+        input.diff_reviews,
+        RWKV_STAT_DIFF_REVIEWS_MEAN,
+        RWKV_STAT_DIFF_REVIEWS_STD,
+    )
+    out[20] = scale_count_log_z(
+        input.cum_new_cards_today,
+        RWKV_STAT_CUM_NEW_TODAY_MEAN,
+        RWKV_STAT_CUM_NEW_TODAY_STD,
+    )
+    out[21] = scale_count_log_z(
+        input.cum_reviews_today,
+        RWKV_STAT_CUM_REVIEWS_TODAY_MEAN,
+        RWKV_STAT_CUM_REVIEWS_TODAY_STD,
+    )
+
+    // Dim 22: scaled_state = state - 2 (0.0 for InstantQuery).
+    if input.is_query {
+        out[22] = 0.0f32
+    } else {
+        out[22] = (CardState.to_i64(input.state_before) - 2).to_f32()
+    }
+
+    // Dim 23: is_query.
+    out[23] = if input.is_query { 1.0f32 } else { 0.0f32 }
+
+    // Dims 24..63: 40-dim deterministic entity ID encoding in FEATURE ID ORDER:
+    // card_uid(12) || note_uid(12) || deck_uid(8) || preset_uid(8).
+    let card_enc: [f32; 12] = [0.0f32; 12]
+    encode_entity_id_into(RWKV_ID_SCOPE_CARD, input.card_uid, mut card_enc)
+    for i in 0u64..12 {
+        out[24 + i] = card_enc[i]
+    }
+
+    let note_enc: [f32; 12] = [0.0f32; 12]
+    if note_is_nan {
+        // Matches upstream `data_processing.py` unique-per-card NaN note placeholder.
+        let h = std.crypto.Sha256.new()
+        h.update(RWKV_ID_SCOPE_NOTE)
+        h.update("nan:")
+        h.update(input.card_uid)
+        let d = h.finish()
+        for i in 0u64..12 {
+            let bits = (d[i / 4] >> ((i % 4) * 2).to_u8()) & 0x03u8
+            note_enc[i] = match bits {
+                0 => -1.5f32,
+                1 => -0.5f32,
+                2 => 0.5f32,
+                _ => 1.5f32,
+            }
+        }
+    } else if input.note_uid is .Some(nuid) {
+        encode_entity_id_into(RWKV_ID_SCOPE_NOTE, nuid, mut note_enc)
+    }
+    for i in 0u64..12 {
+        out[36 + i] = note_enc[i]
+    }
+
+    let deck_enc: [f32; 8] = [0.0f32; 8]
+    if deck_is_nan {
+        encode_entity_id_into(RWKV_ID_SCOPE_DECK, "nan", mut deck_enc)
+    } else if input.deck_uid is .Some(duid) {
+        encode_entity_id_into(RWKV_ID_SCOPE_DECK, duid, mut deck_enc)
+    }
+    for i in 0u64..8 {
+        out[48 + i] = deck_enc[i]
+    }
+
+    let preset_enc: [f32; 8] = [0.0f32; 8]
+    if preset_is_nan {
+        encode_entity_id_into(RWKV_ID_SCOPE_PRESET, "nan", mut preset_enc)
+    } else if input.preset_uid is .Some(puid) {
+        encode_entity_id_into(RWKV_ID_SCOPE_PRESET, puid, mut preset_enc)
+    }
+    for i in 0u64..8 {
+        out[56 + i] = preset_enc[i]
+    }
+
+    // Dims 64..91: 7 periods [3, 7, 30, 100, 365, 3650, 36500] x (sin/cos day_offset, sin/cos first_review_day).
+    // Strictly enforces anti-double-subtraction: `first_day` is absolute `day_offset`.
+    let first_day = match input.first_review_day {
+        .Some(fd) => fd,
+        .None => input.day_offset,
+    }
+    for p_idx in 0u64..7 {
+        let period = RWKV_DAY_PERIODS[p_idx]
+        let freq = std.f64.TAU / period.to_f64()
+        let d_rem = rem_euclid_i64(input.day_offset, period).to_f64()
+        let fd_rem = rem_euclid_i64(first_day, period).to_f64()
+        let (ds, dc) = std.f64.sin_cos(freq * d_rem)
+        let (fs, fc) = std.f64.sin_cos(freq * fd_rem)
+        let base = 64 + p_idx * 4
+        out[base + 0] = ds.to_f32()
+        out[base + 1] = dc.to_f32()
+        out[base + 2] = fs.to_f32()
+        out[base + 3] = fc.to_f32()
+    }
+
+    out
+}

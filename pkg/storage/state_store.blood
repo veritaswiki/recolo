@@ -1,0 +1,1478 @@
+namespace recolo.storage
+
+// Full-fp32 dense-slot `StateStore` persistence layer (RFC v2 §3.4).
+//
+// Persistence & durability mapping on Blood `0.0.22` (`std.sys.Fs`):
+// - File persistence barrier: `std.sys.Fs.sync(fd, .Stable)` (flushes data & metadata to stable
+//   storage; note that on macOS/APFS, strict `F_FULLFSYNC` hardware sign-off remains a Layer C gate).
+// - Directory entry barrier after atomic `std.sys.Fs.rename`:
+//   `std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))`.
+// - Zero FFI: all storage I/O flows exclusively through `std.sys.Fs`, making every fault-injection
+//   and crash-recovery test deterministic under `provide { std.sys.MemFs, std.sys.Clock.Fixed }`.
+
+/// Default tombstone compaction thresholds (RFC v2 §3.4: > 25% tombstones AND > 64 MiB dead bytes).
+pub const DEFAULT_COMPACT_TOMBSTONE_RATIO: f64 = 0.25
+pub const DEFAULT_COMPACT_DEAD_BYTES: u64 = 64 * 1024 * 1024
+
+/// Default per-kind LRU capacities for hot RWKV-7 entity states in memory (~20 MiB RSS).
+pub const DEFAULT_LRU_CAP_CARD: u64 = 256
+pub const DEFAULT_LRU_CAP_NOTE: u64 = 128
+pub const DEFAULT_LRU_CAP_DECK: u64 = 64
+pub const DEFAULT_LRU_CAP_PRESET: u64 = 64
+pub const DEFAULT_LRU_CAP_USER: u64 = 1
+
+/// Configurable LRU cache capacities per entity kind.
+@derive(Copy, Eq, Show)
+pub struct StateLruConfig {
+    pub card_cap: u64 = DEFAULT_LRU_CAP_CARD,
+    pub note_cap: u64 = DEFAULT_LRU_CAP_NOTE,
+    pub deck_cap: u64 = DEFAULT_LRU_CAP_DECK,
+    pub preset_cap: u64 = DEFAULT_LRU_CAP_PRESET,
+    pub user_cap: u64 = DEFAULT_LRU_CAP_USER,
+}
+
+/// Configurable compaction thresholds (defaults match RFC v2 §3.4; tests can lower thresholds).
+@derive(Copy, Eq, Show)
+pub struct CompactionConfig {
+    pub tombstone_ratio_threshold: f64 = DEFAULT_COMPACT_TOMBSTONE_RATIO,
+    pub dead_bytes_threshold: u64 = DEFAULT_COMPACT_DEAD_BYTES,
+}
+
+/// Summary returned by `StateStore.maybe_compact`.
+@derive(Copy, Eq, Show)
+pub struct CompactionReport {
+    pub compacted: bool,
+    pub reclaimed_slots: u64,
+    pub reclaimed_bytes: u64,
+    pub new_state_revision: u64,
+}
+
+/// Metadata summary of a validated portable checkpoint under `checkpoints/<state_revision>/`.
+@derive(Eq, Show)
+pub struct CheckpointInfo {
+    pub state_revision: u64,
+    pub applied_event_count: u64,
+    pub applied_cursor: Option<EventCursor>,
+    pub effective_prefix_sha256: [u8; 32],
+    pub dir_path: str,
+}
+
+/// One cached entity entry inside `StateLruCache`.
+priv struct LruCacheEntry {
+    pub kind: EntityKind,
+    pub uid: str,
+    pub state: recolo.sched.RwkvEntityState,
+    pub last_access: u64,
+}
+
+/// Bounded in-memory LRU cache for hot RWKV-7 entity hidden states.
+pub struct StateLruCache {
+    pub config: StateLruConfig,
+    pub clock: u64,
+    pub hits: u64,
+    pub misses: u64,
+    priv entries: Vec<LruCacheEntry>,
+}
+
+pub fn StateLruCache.new(config: StateLruConfig) -> StateLruCache {
+    StateLruCache {
+        config,
+        clock: 0,
+        hits: 0,
+        misses: 0,
+        entries: Vec.new(),
+    }
+}
+
+priv fn StateLruCache.cap_for(c: StateLruCache, kind: EntityKind) -> u64 {
+    match kind {
+        EntityKind.Card => c.config.card_cap,
+        EntityKind.Note => c.config.note_cap,
+        EntityKind.Deck => c.config.deck_cap,
+        EntityKind.Preset => c.config.preset_cap,
+        EntityKind.User => c.config.user_cap,
+    }
+}
+
+pub fn StateLruCache.len(c: StateLruCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn StateLruCache.clear(mut c: StateLruCache) {
+    c.entries = Vec.new()
+}
+
+pub fn StateLruCache.evict(mut c: StateLruCache, kind: EntityKind, uid: str) {
+    let kept: Vec<LruCacheEntry> = Vec.with_capacity(c.entries.len())
+    for i in 0u64..c.entries.len() {
+        let e = c.entries[i]
+        if !(e.kind == kind && e.uid == uid) {
+            kept.push(LruCacheEntry {
+                kind: e.kind,
+                uid: e.uid.clone(),
+                state: recolo.sched.RwkvEntityState.clone_state(e.state),
+                last_access: e.last_access,
+            })
+        }
+    }
+    c.entries = kept
+}
+
+pub fn StateLruCache.get(mut c: StateLruCache, kind: EntityKind, uid: str) -> Option<recolo.sched.RwkvEntityState> {
+    let found_idx: Option<u64> = .None
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].kind == kind && c.entries[i].uid == uid {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    match found_idx {
+        .Some(i) => {
+            c.clock = c.clock + 1u64
+            c.hits = c.hits + 1u64
+            let cloned_uid = c.entries[i].uid.clone()
+            let cloned_state = recolo.sched.RwkvEntityState.clone_state(c.entries[i].state)
+            let ret_state = recolo.sched.RwkvEntityState.clone_state(cloned_state)
+            c.entries[i] = LruCacheEntry {
+                kind,
+                uid: cloned_uid,
+                state: cloned_state,
+                last_access: c.clock,
+            }
+            .Some(ret_state)
+        }
+        .None => {
+            c.misses = c.misses + 1u64
+            .None
+        }
+    }
+}
+
+pub fn StateLruCache.put(mut c: StateLruCache, kind: EntityKind, uid: str, state: recolo.sched.RwkvEntityState) {
+    let cap = StateLruCache.cap_for(c, kind)
+    if cap == 0u64 {
+        return
+    }
+    c.clock = c.clock + 1u64
+    let tick = c.clock
+    let existing_pos: Option<u64> = .None
+    let same_kind_count: u64 = 0
+    let oldest_pos: Option<u64> = .None
+    let oldest_tick: u64 = 0
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].kind == kind && c.entries[i].uid == uid {
+            existing_pos = .Some(i)
+            break
+        }
+        if c.entries[i].kind == kind {
+            same_kind_count = same_kind_count + 1u64
+            let access_t = c.entries[i].last_access
+            match oldest_pos {
+                .None => {
+                    oldest_pos = .Some(i)
+                    oldest_tick = access_t
+                }
+                .Some(_) => {
+                    if access_t < oldest_tick {
+                        oldest_pos = .Some(i)
+                        oldest_tick = access_t
+                    }
+                }
+            }
+        }
+    }
+    if existing_pos is .Some(pos) {
+        c.entries[pos] = LruCacheEntry {
+            kind,
+            uid: uid.clone(),
+            state: recolo.sched.RwkvEntityState.clone_state(state),
+            last_access: tick,
+        }
+        return
+    }
+    if same_kind_count >= cap {
+        if oldest_pos is .Some(pos) {
+            c.entries[pos] = LruCacheEntry {
+                kind,
+                uid: uid.clone(),
+                state: recolo.sched.RwkvEntityState.clone_state(state),
+                last_access: tick,
+            }
+            return
+        }
+    }
+    c.entries.push(LruCacheEntry {
+        kind,
+        uid: uid.clone(),
+        state: recolo.sched.RwkvEntityState.clone_state(state),
+        last_access: tick,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Low-level `std.sys.Fs` persistence helpers
+// ---------------------------------------------------------------------------
+
+priv fn io_err(ctx: str, e: std.sys.IoError) -> StateStoreError {
+    StateStoreError.Io { msg: "${ctx}: ${e}" }
+}
+
+priv fn sync_dir_path(dir: str) needs { std.sys.Fs } fails { StateStoreError } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    } catch {
+        e => fail io_err("sync_dir_os(${dir})", e)
+    }
+}
+
+priv fn write_exact_fd(fd: std.os.Fd, offset: u64, data: [u8]) needs { std.sys.Fs } fails { StateStoreError } {
+    let written: u64 = 0
+    while written < data.len() {
+        let n = try {
+            std.sys.Fs.write_at(fd, offset + written, data[written..data.len()])?
+        } catch {
+            e => fail io_err("write_at", e)
+        }
+        if n == 0u64 {
+            fail StateStoreError.Io { msg: "write_at made zero progress" }
+        }
+        written = written + n
+    }
+}
+
+priv fn read_exact_fd(fd: std.os.Fd, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { StateStoreError } {
+    let dst = std.bytes.Bytes.with_capacity(len)
+    let done: u64 = 0
+    while done < len {
+        let n = try {
+            std.sys.Fs.read_at(fd, offset + done, len - done, mut dst)?
+        } catch {
+            e => fail io_err("read_at", e)
+        }
+        if n == 0u64 {
+            fail StateStoreError.Io { msg: "unexpected EOF in read_at" }
+        }
+        done = done + n
+    }
+    dst.into_vec()
+}
+
+priv fn write_file_synced(path: str, data: [u8]) needs { std.sys.Fs } fails { StateStoreError } {
+    let fd = try {
+        std.sys.Fs.open(path, .Truncate)?
+    } catch {
+        e => fail io_err("open(.Truncate) ${path}", e)
+    }
+    defer std.sys.close_quiet(move fd)
+    if data.len() > 0u64 {
+        write_exact_fd(fd, 0u64, data)?
+    }
+    try {
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        e => fail io_err("sync(.Stable) ${path}", e)
+    }
+}
+
+/// Atomically writes `data` to `path` via `<path>.tmp` -> `Fs.sync(.Stable)` -> `Fs.rename` -> `Fs.sync_dir_os`.
+priv fn atomic_write_synced(path: str, data: [u8]) needs { std.sys.Fs } fails { StateStoreError } {
+    let tmp_path = "${path}.tmp"
+    write_file_synced(tmp_path, data)?
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        e => fail io_err("rename ${tmp_path} -> ${path}", e)
+    }
+    let parent = std.path.parent(path) ?? "."
+    let dir = if parent.len() == 0u64 { "." } else { parent }
+    sync_dir_path(dir)?
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { StateStoreError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail io_err("exists(${path})", e)
+    }
+}
+
+priv fn fs_size(path: str) -> u64 needs { std.sys.Fs } fails { StateStoreError } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        e => fail io_err("open(.Read) for size(${path})", e)
+    }
+    defer std.sys.close_quiet(move fd)
+    try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        e => fail io_err("size(${path})", e)
+    }
+}
+
+priv fn fs_read_all(path: str) -> Vec<u8> needs { std.sys.Fs } fails { StateStoreError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail io_err("read(${path})", e)
+    }
+}
+
+priv fn ensure_empty_file_synced(path: str) needs { std.sys.Fs } fails { StateStoreError } {
+    if !fs_exists(path)? {
+        let empty: [u8; 0] = []
+        write_file_synced(path, empty)?
+    }
+}
+
+priv fn open_rw_or_create(path: str) -> std.os.Fd needs { std.sys.Fs } fails { StateStoreError } {
+    if !fs_exists(path)? {
+        let empty: [u8; 0] = []
+        write_file_synced(path, empty)?
+    }
+    try {
+        std.sys.Fs.open(path, .ReadWrite)?
+    } catch {
+        e => fail io_err("open(.ReadWrite) ${path}", e)
+    }
+}
+
+priv fn write_slot_to_shard(
+    shard_path: str,
+    kind: EntityKind,
+    slot_id: u32,
+    header: SlotHeader,
+    payload: [u8],
+) needs { std.sys.Fs } fails { StateStoreError } {
+    let want_payload = EntityKind.payload_bytes(kind)
+    if payload.len() != want_payload {
+        fail StateStoreError.InvalidArgument { msg: "shard payload byte length mismatch" }
+    }
+    let hdr_bytes = SlotHeader.encode(header)
+    let stride = EntityKind.slot_bytes(kind)
+    let off = slot_id.to_u64() * stride
+    let fd = open_rw_or_create(shard_path)?
+    defer std.sys.close_quiet(move fd)
+    write_exact_fd(fd, off, hdr_bytes)?
+    write_exact_fd(fd, off + SLOT_HEADER_BYTES, payload)?
+    try {
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        e => fail io_err("sync shard ${shard_path}", e)
+    }
+}
+
+priv fn read_slot_from_shard(
+    shard_path: str,
+    kind: EntityKind,
+    slot_id: u32,
+) -> (SlotHeader, Vec<u8>) needs { std.sys.Fs } fails { StateStoreError } {
+    let stride = EntityKind.slot_bytes(kind)
+    let fsize = fs_size(shard_path)?
+    let total_slots = fsize / stride
+    if fsize % stride != 0u64 {
+        fail StateStoreError.CorruptPayload { msg: "shard file size is not a multiple of slot stride" }
+    }
+    if slot_id.to_u64() >= total_slots {
+        fail StateStoreError.SlotOutOfRange { slot_id, total_slots }
+    }
+    let off = slot_id.to_u64() * stride
+    let fd = try {
+        std.sys.Fs.open(shard_path, .Read)?
+    } catch {
+        e => fail io_err("open(.Read) ${shard_path}", e)
+    }
+    defer std.sys.close_quiet(move fd)
+    let raw = read_exact_fd(fd, off, stride)?
+    let raw_v = raw.view_of()
+    let hdr = SlotHeader.decode(raw_v[0..SLOT_HEADER_BYTES])?
+    let payload_len = EntityKind.payload_bytes(kind)
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in 0u64..payload_len {
+        payload.push(raw_v[SLOT_HEADER_BYTES + i])
+    }
+    let got_crc = crc32c(payload.view_of())
+    if got_crc != hdr.payload_crc32c {
+        fail StateStoreError.CorruptPayload { msg: "shard slot payload CRC32C mismatch" }
+    }
+    (hdr, payload)
+}
+
+priv fn truncate_shard_synced(shard_path: str, target_len: u64) needs { std.sys.Fs } fails { StateStoreError } {
+    let fd = open_rw_or_create(shard_path)?
+    defer std.sys.close_quiet(move fd)
+    try {
+        std.sys.Fs.truncate(fd, target_len)?
+    } catch {
+        e => fail io_err("truncate ${shard_path}", e)
+    }
+    try {
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        e => fail io_err("sync after truncate ${shard_path}", e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `StateStore`: Full-fp32 Dense-Slot Store + Checkpoints + Tail Undo Ring
+// ---------------------------------------------------------------------------
+
+/// Full-fp32 dense-slot RWKV-7 hidden state store bound to one `ModelIdentity`.
+/// Explicitly a discardable, deterministically rebuildable derived cache (RFC v2 §3.1 / §3.4).
+pub struct StateStore {
+    pub vault_dir: str,
+    pub store_dir: str,
+    pub identity: recolo.sched.ModelIdentity,
+    pub manifest: StateManifest,
+    pub slot_index: SlotIndex,
+    pub lru: StateLruCache,
+}
+
+pub fn StateStore.manifest_path(s: StateStore) -> str {
+    std.path.join(s.store_dir, "manifest.bin")
+}
+
+pub fn StateStore.slot_index_path(s: StateStore) -> str {
+    std.path.join(s.store_dir, "slot_index.bin")
+}
+
+pub fn StateStore.tail_undo_path(s: StateStore) -> str {
+    std.path.join(s.store_dir, "tail_undo_ring.bin")
+}
+
+pub fn StateStore.checkpoints_dir(s: StateStore) -> str {
+    std.path.join(s.store_dir, "checkpoints")
+}
+
+pub fn StateStore.shard_path(s: StateStore, kind: EntityKind) -> str {
+    std.path.join(s.store_dir, EntityKind.shard_filename(kind))
+}
+
+priv fn initialize_fresh_store_files(
+    store_dir: str,
+    id: recolo.sched.ModelIdentity,
+) -> (StateManifest, SlotIndex) needs { std.sys.Fs } fails { StateStoreError } {
+    try {
+        std.sys.Fs.make_dir_all(store_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(store_dir, "checkpoints"))?
+    } catch {
+        e => fail io_err("make_dir_all(${store_dir})", e)
+    }
+    let kinds = all_entity_kinds()
+    let empty: [u8; 0] = []
+    for i in 0u64..5u64 {
+        let sp = std.path.join(store_dir, EntityKind.shard_filename(kinds[i]))
+        write_file_synced(sp, empty)?
+    }
+    let idx = SlotIndex.empty()
+    let idx_bytes = SlotIndex.encode(idx)
+    let idx_crc = crc32c(idx_bytes.view_of())
+    atomic_write_synced(std.path.join(store_dir, "slot_index.bin"), idx_bytes.view_of())?
+
+    let ring_hdr = TailUndoRingHeader.encode(TailUndoRingHeader { head_seq: 0, count: 0 })
+    write_file_synced(std.path.join(store_dir, "tail_undo_ring.bin"), ring_hdr)?
+
+    let manifest = StateManifest.genesis(id, idx_bytes.len(), idx_crc)
+    let mf_bytes = StateManifest.encode(manifest)
+    atomic_write_synced(std.path.join(store_dir, "manifest.bin"), mf_bytes.view_of())?
+    (manifest, idx)
+}
+
+/// Opens an existing `StateStore` directory for `id` or initializes a clean genesis directory.
+/// If `manifest.bin` exists on disk, decodes it (failing with `CorruptManifest` / `IdentityMismatch`
+/// if damaged so the startup reconciler can self-heal via Case C).
+pub fn StateStore.open_or_create(
+    vault_dir: str,
+    id: recolo.sched.ModelIdentity,
+    lru_config: StateLruConfig,
+) -> StateStore needs { std.sys.Fs } fails { StateStoreError } {
+    let store_dir = state_store_dir_for_identity(vault_dir, id)
+    let mf_path = std.path.join(store_dir, "manifest.bin")
+    let idx_path = std.path.join(store_dir, "slot_index.bin")
+
+    if !fs_exists(mf_path)? {
+        let (manifest, slot_index) = initialize_fresh_store_files(store_dir, id)?
+        return StateStore {
+            vault_dir: vault_dir.clone(),
+            store_dir,
+            identity: clone_model_identity(id),
+            manifest,
+            slot_index,
+            lru: StateLruCache.new(lru_config),
+        }
+    }
+
+    let mf_raw = fs_read_all(mf_path)?
+    let manifest = StateManifest.decode(mf_raw.view_of())?
+    if StateManifest.identity(manifest) != id {
+        fail StateStoreError.IdentityMismatch
+    }
+    if !fs_exists(idx_path)? {
+        fail StateStoreError.CorruptSlotIndex { msg: "slot_index.bin missing" }
+    }
+    let idx_raw = fs_read_all(idx_path)?
+    if idx_raw.len() != manifest.slot_index_len {
+        fail StateStoreError.CorruptSlotIndex { msg: "slot_index.bin length disagrees with manifest" }
+    }
+    if crc32c(idx_raw.view_of()) != manifest.slot_index_crc32c {
+        fail StateStoreError.CorruptSlotIndex { msg: "slot_index.bin CRC32C disagrees with manifest" }
+    }
+    let slot_index = SlotIndex.decode(idx_raw.view_of())?
+
+    StateStore {
+        vault_dir: vault_dir.clone(),
+        store_dir,
+        identity: clone_model_identity(id),
+        manifest,
+        slot_index,
+        lru: StateLruCache.new(lru_config),
+    }
+}
+
+pub fn StateStore.open_or_create_default(
+    vault_dir: str,
+    id: recolo.sched.ModelIdentity,
+) -> StateStore needs { std.sys.Fs } fails { StateStoreError } {
+    StateStore.open_or_create(vault_dir, id, StateLruConfig {})?
+}
+
+/// Resets `store` on disk to an empty genesis state while preserving `checkpoints/`.
+pub fn StateStore.reset_to_genesis(mut store: StateStore) needs { std.sys.Fs } fails { StateStoreError } {
+    let prev_rev = store.manifest.state_revision
+    let (manifest_init, slot_index) = initialize_fresh_store_files(store.store_dir, store.identity)?
+    let manifest = manifest_init
+    if prev_rev > 0u64 {
+        // Keep `state_revision` strictly monotonic even across resets.
+        manifest = StateManifest { state_revision: prev_rev + 1u64, ..manifest }
+        let mf_bytes = StateManifest.encode(manifest)
+        atomic_write_synced(StateStore.manifest_path(store), mf_bytes.view_of())?
+    }
+    store.manifest = manifest
+    store.slot_index = slot_index
+    StateLruCache.clear(mut store.lru)
+}
+
+/// Loads one entity's full-fp32 hidden state (LRU cache -> dense shard slot with header, CRC32C,
+/// and `uid_hash64` verification). Returns an uninitialized `RwkvEntityState.fresh` when absent
+/// or tombstoned.
+pub fn StateStore.load_entity(
+    mut store: StateStore,
+    kind: EntityKind,
+    uid: str,
+) -> recolo.sched.RwkvEntityState needs { std.sys.Fs } fails { StateStoreError } {
+    let mod_idx = EntityKind.to_module_idx(kind)
+    match SlotIndex.lookup_live(store.slot_index, kind, uid) {
+        .None => {
+            let fresh = try { recolo.sched.RwkvEntityState.fresh(mod_idx)? } catch {
+                e => fail StateStoreError.RwkvEngine { err: e }
+            }
+            fresh
+        }
+        .Some(entry) => {
+            if StateLruCache.get(mut store.lru, kind, uid) is .Some(cached) {
+                return cached
+            }
+            let shard_path = StateStore.shard_path(store, kind)
+            let (hdr, payload) = read_slot_from_shard(shard_path, kind, entry.slot_id)?
+            if !SlotHeader.is_live(hdr) {
+                fail StateStoreError.CorruptHeader { msg: "live slot_index entry points to non-live shard slot" }
+            }
+            let want_uid_hash = uid_hash64(uid)
+            if hdr.uid_hash64 != want_uid_hash {
+                fail StateStoreError.UidHashMismatch { expected: want_uid_hash, actual: hdr.uid_hash64 }
+            }
+            if hdr.slot_generation != entry.slot_generation {
+                fail StateStoreError.CorruptHeader { msg: "slot_generation mismatch between slot_index and shard" }
+            }
+            let st = try {
+                recolo.sched.RwkvEntityState.from_le_bytes(mod_idx, payload.view_of())?
+            } catch {
+                e => fail StateStoreError.RwkvEngine { err: e }
+            }
+            StateLruCache.put(mut store.lru, kind, uid, st)
+            st
+        }
+    }
+}
+
+/// Loads all 5 RWKV-7 entity states for a review step (in execution-order bundle `RwkvFiveState`).
+pub fn StateStore.load_five_state(
+    mut store: StateStore,
+    target: recolo.sched.ReviewTarget,
+) -> recolo.sched.RwkvFiveState needs { std.sys.Fs } fails { StateStoreError } {
+    let card = StateStore.load_entity(mut store, EntityKind.Card, target.card_uid)?
+    let deck = StateStore.load_entity(mut store, EntityKind.Deck, target.deck_uid)?
+    let note = StateStore.load_entity(mut store, EntityKind.Note, target.note_uid)?
+    let preset = StateStore.load_entity(mut store, EntityKind.Preset, target.preset_uid)?
+    let user = StateStore.load_entity(mut store, EntityKind.User, USER_ENTITY_UID)?
+    recolo.sched.RwkvFiveState { card, deck, note, preset, user }
+}
+
+/// Verifies `manifest.bin`, `slot_index.bin`, and every slot of every shard file inside `dir`.
+/// Enforces: identity match, `slot_index` CRC & length match, exact shard file lengths,
+/// `SlotHeader` CRC & flags & `state_revision <= manifest.state_revision`, `uid_hash64` match,
+/// `slot_generation` match, `payload_crc32c` match, and finite IEEE-754 `f32` payloads.
+pub fn verify_store_directory(
+    dir: str,
+    expected_identity: recolo.sched.ModelIdentity,
+) -> (StateManifest, SlotIndex) needs { std.sys.Fs } fails { StateStoreError } {
+    let mf_path = std.path.join(dir, "manifest.bin")
+    let idx_path = std.path.join(dir, "slot_index.bin")
+    if !fs_exists(mf_path)? {
+        fail StateStoreError.CorruptManifest { msg: "manifest.bin missing" }
+    }
+    let mf_raw = fs_read_all(mf_path)?
+    let mf = StateManifest.decode(mf_raw.view_of())?
+    if StateManifest.identity(mf) != expected_identity {
+        fail StateStoreError.IdentityMismatch
+    }
+    if !fs_exists(idx_path)? {
+        fail StateStoreError.CorruptSlotIndex { msg: "slot_index.bin missing" }
+    }
+    let idx_raw = fs_read_all(idx_path)?
+    if idx_raw.len() != mf.slot_index_len {
+        fail StateStoreError.CorruptSlotIndex { msg: "slot_index.bin length disagrees with manifest" }
+    }
+    if crc32c(idx_raw.view_of()) != mf.slot_index_crc32c {
+        fail StateStoreError.CorruptSlotIndex { msg: "slot_index.bin CRC disagrees with manifest" }
+    }
+    let idx = SlotIndex.decode(idx_raw.view_of())?
+
+    let kinds = all_entity_kinds()
+    for k in 0u64..5u64 {
+        let kind = kinds[k]
+        let shard_meta = mf.shards[k]
+        let sp = std.path.join(dir, EntityKind.shard_filename(kind))
+        if !fs_exists(sp)? {
+            fail StateStoreError.CorruptPayload { msg: "missing shard file" }
+        }
+        let fsize = fs_size(sp)?
+        let stride = EntityKind.slot_bytes(kind)
+        if fsize != shard_meta.file_len || fsize != shard_meta.total_slots * stride {
+            fail StateStoreError.CorruptPayload { msg: "shard file length disagrees with manifest" }
+        }
+        if idx.next_slot_id[k].to_u64() != shard_meta.total_slots {
+            fail StateStoreError.CorruptSlotIndex { msg: "slot_index next_slot_id disagrees with manifest" }
+        }
+        let (live_cnt, _tomb_cnt) = SlotIndex.counts_for_kind(idx, kind)
+        if live_cnt != shard_meta.live_slots {
+            fail StateStoreError.CorruptSlotIndex { msg: "live_slots count disagrees with manifest" }
+        }
+    }
+
+    // Verify every entry in `slot_index` against its on-disk shard slot header, uid_hash64, and CRC32C.
+    let seen_slots: Map<str, bool> = Map.new()
+    for i in 0u64..idx.entries.len() {
+        let e = idx.entries[i]
+        let sk = "${EntityKind.to_u8(e.kind)}:${e.slot_id}"
+        if seen_slots.contains(sk) {
+            fail StateStoreError.CorruptSlotIndex { msg: "duplicate slot_id in slot_index" }
+        }
+        seen_slots.insert(sk, true)
+        let sp = std.path.join(dir, EntityKind.shard_filename(e.kind))
+        let (hdr, payload) = read_slot_from_shard(sp, e.kind, e.slot_id)?
+        if hdr.state_revision > mf.state_revision {
+            fail StateStoreError.CorruptHeader { msg: "slot state_revision ahead of manifest (uncommitted Step 3 write)" }
+        }
+        if hdr.slot_generation != e.slot_generation {
+            fail StateStoreError.CorruptHeader { msg: "slot_generation mismatch" }
+        }
+        let want_uid_hash = uid_hash64(e.uid)
+        if hdr.uid_hash64 != want_uid_hash {
+            fail StateStoreError.UidHashMismatch { expected: want_uid_hash, actual: hdr.uid_hash64 }
+        }
+        if e.tombstone {
+            if !SlotHeader.is_tombstone(hdr) {
+                fail StateStoreError.CorruptHeader { msg: "tombstone index entry lacks tombstone flag on shard" }
+            }
+        } else {
+            if !SlotHeader.is_live(hdr) {
+                fail StateStoreError.CorruptHeader { msg: "live index entry lacks live flag on shard" }
+            }
+            let mod_idx = EntityKind.to_module_idx(e.kind)
+            let _ = try {
+                recolo.sched.RwkvEntityState.from_le_bytes(mod_idx, payload.view_of())?
+            } catch {
+                err => fail StateStoreError.RwkvEngine { err }
+            }
+        }
+    }
+
+    // Also verify every physical slot in each shard has a valid header & state_revision <= manifest.
+    for k in 0u64..5u64 {
+        let kind = kinds[k]
+        let total = mf.shards[k].total_slots
+        let sp = std.path.join(dir, EntityKind.shard_filename(kind))
+        for sid in 0u64..total {
+            let (hdr, _payload) = read_slot_from_shard(sp, kind, sid.to_u32())?
+            if hdr.state_revision > mf.state_revision {
+                fail StateStoreError.CorruptHeader { msg: "physical slot state_revision exceeds manifest" }
+            }
+        }
+    }
+
+    (mf, idx)
+}
+
+/// Captures the exact pre-image of one entity before Step 3 mutates its shard slot.
+pub fn StateStore.capture_entity_pre_image(
+    store: StateStore,
+    kind: EntityKind,
+    uid: str,
+) -> TailUndoEntityPreImage needs { std.sys.Fs } fails { StateStoreError } {
+    let plen = EntityKind.payload_bytes(kind)
+    match SlotIndex.lookup(store.slot_index, kind, uid) {
+        .None => {
+            TailUndoEntityPreImage {
+                kind,
+                uid: uid.clone(),
+                prev_existed: false,
+                prev_tombstone: false,
+                prev_slot_id: 0u32,
+                prev_slot_generation: 0u64,
+                prev_state_revision: 0u64,
+                prev_payload: Vec.filled(plen, 0u8),
+            }
+        }
+        .Some(entry) => {
+            let sp = StateStore.shard_path(store, kind)
+            let (hdr, payload) = read_slot_from_shard(sp, kind, entry.slot_id)?
+            TailUndoEntityPreImage {
+                kind,
+                uid: uid.clone(),
+                prev_existed: true,
+                prev_tombstone: entry.tombstone,
+                prev_slot_id: entry.slot_id,
+                prev_slot_generation: entry.slot_generation,
+                prev_state_revision: hdr.state_revision,
+                prev_payload: payload,
+            }
+        }
+    }
+}
+
+/// Captures the 5-entity pre-image bundle for Step 2 (`tail_undo_ring.bin`).
+pub fn StateStore.capture_five_pre_images(
+    store: StateStore,
+    target: recolo.sched.ReviewTarget,
+) -> (
+    TailUndoEntityPreImage,
+    TailUndoEntityPreImage,
+    TailUndoEntityPreImage,
+    TailUndoEntityPreImage,
+    TailUndoEntityPreImage,
+) needs { std.sys.Fs } fails { StateStoreError } {
+    let c = StateStore.capture_entity_pre_image(store, EntityKind.Card, target.card_uid)?
+    let n = StateStore.capture_entity_pre_image(store, EntityKind.Note, target.note_uid)?
+    let d = StateStore.capture_entity_pre_image(store, EntityKind.Deck, target.deck_uid)?
+    let p = StateStore.capture_entity_pre_image(store, EntityKind.Preset, target.preset_uid)?
+    let u = StateStore.capture_entity_pre_image(store, EntityKind.User, USER_ENTITY_UID)?
+    (c, n, d, p, u)
+}
+
+// ---------------------------------------------------------------------------
+// 32-slot `tail_undo_ring.bin` disk operations
+// ---------------------------------------------------------------------------
+
+pub fn StateStore.read_tail_undo_header(store: StateStore) -> TailUndoRingHeader
+    needs { std.sys.Fs }
+    fails { StateStoreError }
+{
+    let path = StateStore.tail_undo_path(store)
+    if !fs_exists(path)? {
+        return TailUndoRingHeader { head_seq: 0, count: 0 }
+    }
+    let fsize = fs_size(path)?
+    if fsize < TAIL_UNDO_HEADER_BYTES {
+        fail StateStoreError.CorruptUndoRing { msg: "tail_undo_ring.bin shorter than header" }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        e => fail io_err("open(.Read) tail_undo_ring.bin", e)
+    }
+    defer std.sys.close_quiet(move fd)
+    let hdr_raw = read_exact_fd(fd, 0u64, TAIL_UNDO_HEADER_BYTES)?
+    TailUndoRingHeader.decode(hdr_raw.view_of())?
+}
+
+/// Appends one pre-image slot into `tail_undo_ring.bin` (fixed 32-slot ring) and syncs the file.
+/// Writes the slot payload first, syncs, then updates the 32-byte ring header and syncs.
+pub fn StateStore.push_tail_undo_entry(
+    store: StateStore,
+    entry: TailUndoEntry,
+) -> TailUndoRingHeader needs { std.sys.Fs } fails { StateStoreError } {
+    let path = StateStore.tail_undo_path(store)
+    let cur = match try StateStore.read_tail_undo_header(store) {
+        .Ok(h) => h,
+        .Err(StateStoreError.CorruptUndoRing { .. }) => TailUndoRingHeader { head_seq: 0, count: 0 },
+        .Err(e) => fail e,
+    }
+    let next_seq = cur.head_seq + 1u64
+    let next_count: u32 = if cur.count.to_u64() < TAIL_UNDO_RING_SLOTS {
+        cur.count + 1u32
+    } else {
+        TAIL_UNDO_RING_SLOTS.to_u32()
+    }
+    let slot_bytes = TailUndoEntry.encode_fixed_slot_with_seq(entry, next_seq)?
+    let slot_idx = (next_seq - 1u64) % TAIL_UNDO_RING_SLOTS
+    let slot_off = TAIL_UNDO_HEADER_BYTES + slot_idx * TAIL_UNDO_SLOT_BYTES
+
+    let fd = open_rw_or_create(path)?
+    defer std.sys.close_quiet(move fd)
+    write_exact_fd(fd, slot_off, slot_bytes.view_of())?
+    try {
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        e => fail io_err("sync tail_undo_ring slot", e)
+    }
+    let next_hdr = TailUndoRingHeader { head_seq: next_seq, count: next_count }
+    let hdr_bytes = TailUndoRingHeader.encode(next_hdr)
+    write_exact_fd(fd, 0u64, hdr_bytes)?
+    try {
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        e => fail io_err("sync tail_undo_ring header", e)
+    }
+    next_hdr
+}
+
+/// Reads the newest entry in `tail_undo_ring.bin` without popping it.
+pub fn StateStore.peek_tail_undo_entry(store: StateStore) -> Option<TailUndoEntry>
+    needs { std.sys.Fs }
+    fails { StateStoreError }
+{
+    let path = StateStore.tail_undo_path(store)
+    if !fs_exists(path)? {
+        return .None
+    }
+    let hdr = StateStore.read_tail_undo_header(store)?
+    if hdr.count == 0u32 || hdr.head_seq == 0u64 {
+        return .None
+    }
+    let slot_idx = (hdr.head_seq - 1u64) % TAIL_UNDO_RING_SLOTS
+    let slot_off = TAIL_UNDO_HEADER_BYTES + slot_idx * TAIL_UNDO_SLOT_BYTES
+    let fsize = fs_size(path)?
+    if slot_off + TAIL_UNDO_SLOT_BYTES > fsize {
+        fail StateStoreError.CorruptUndoRing { msg: "tail_undo_ring.bin truncated before head slot" }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        e => fail io_err("open(.Read) tail_undo_ring.bin", e)
+    }
+    defer std.sys.close_quiet(move fd)
+    let raw = read_exact_fd(fd, slot_off, TAIL_UNDO_SLOT_BYTES)?
+    let entry = TailUndoEntry.decode_fixed_slot(raw.view_of())?
+    if entry.ring_seq != hdr.head_seq {
+        fail StateStoreError.CorruptUndoRing { msg: "tail_undo_ring slot sequence mismatch" }
+    }
+    .Some(entry)
+}
+
+/// Pops the newest entry from `tail_undo_ring.bin` by decrementing `head_seq` and `count` and syncing.
+pub fn StateStore.pop_tail_undo_header(store: StateStore) -> TailUndoRingHeader
+    needs { std.sys.Fs }
+    fails { StateStoreError }
+{
+    let path = StateStore.tail_undo_path(store)
+    let cur = StateStore.read_tail_undo_header(store)?
+    let next_hdr = if cur.count == 0u32 || cur.head_seq == 0u64 {
+        TailUndoRingHeader { head_seq: 0, count: 0 }
+    } else {
+        TailUndoRingHeader {
+            head_seq: cur.head_seq - 1u64,
+            count: cur.count - 1u32,
+        }
+    }
+    let fd = open_rw_or_create(path)?
+    defer std.sys.close_quiet(move fd)
+    let hdr_bytes = TailUndoRingHeader.encode(next_hdr)
+    write_exact_fd(fd, 0u64, hdr_bytes)?
+    try {
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        e => fail io_err("sync tail_undo_ring pop", e)
+    }
+    next_hdr
+}
+
+/// Resets `tail_undo_ring.bin` to empty (count = 0) atomically and syncs file + parent dir.
+pub fn StateStore.clear_tail_undo_ring(store: StateStore) needs { std.sys.Fs } fails { StateStoreError } {
+    let ring_hdr = TailUndoRingHeader.encode(TailUndoRingHeader { head_seq: 0, count: 0 })
+    atomic_write_synced(StateStore.tail_undo_path(store), ring_hdr)?
+}
+
+/// Pops the newest entry from `tail_undo_ring.bin` during `TailFastPath` undo and, if another
+/// entry remains at the top of the ring, stamps its `post_state_revision = new_post_state_revision`
+/// so consecutive O(1) tail undos maintain `top.post_state_revision == store.manifest.state_revision`.
+pub fn StateStore.pop_tail_undo_and_rebase_top_revision(
+    store: StateStore,
+    new_post_state_revision: u64,
+) -> TailUndoRingHeader needs { std.sys.Fs } fails { StateStoreError } {
+    let path = StateStore.tail_undo_path(store)
+    let cur = StateStore.read_tail_undo_header(store)?
+    if cur.count <= 1u32 || cur.head_seq <= 1u64 {
+        let empty_hdr = TailUndoRingHeader {
+            head_seq: if cur.head_seq > 0u64 { cur.head_seq - 1u64 } else { 0u64 },
+            count: 0u32,
+        }
+        let fd = open_rw_or_create(path)?
+        defer std.sys.close_quiet(move fd)
+        let hdr_bytes = TailUndoRingHeader.encode(empty_hdr)
+        write_exact_fd(fd, 0u64, hdr_bytes)?
+        try {
+            std.sys.Fs.sync(fd, .Stable)?
+        } catch {
+            e => fail io_err("sync tail_undo_ring pop empty", e)
+        }
+        return empty_hdr
+    }
+
+    let next_seq = cur.head_seq - 1u64
+    let next_count = cur.count - 1u32
+    let slot_idx = (next_seq - 1u64) % TAIL_UNDO_RING_SLOTS
+    let slot_off = TAIL_UNDO_HEADER_BYTES + slot_idx * TAIL_UNDO_SLOT_BYTES
+    let fsize = fs_size(path)?
+    if slot_off + TAIL_UNDO_SLOT_BYTES > fsize {
+        StateStore.clear_tail_undo_ring(store)?
+        return TailUndoRingHeader { head_seq: 0, count: 0 }
+    }
+
+    let fd = open_rw_or_create(path)?
+    defer std.sys.close_quiet(move fd)
+    let raw = read_exact_fd(fd, slot_off, TAIL_UNDO_SLOT_BYTES)?
+    let prev_res = try TailUndoEntry.decode_fixed_slot(raw.view_of())
+    match prev_res {
+        .Ok(prev_entry) => {
+            if prev_entry.ring_seq != next_seq {
+                let clear_hdr = TailUndoRingHeader { head_seq: 0, count: 0 }
+                write_exact_fd(fd, 0u64, TailUndoRingHeader.encode(clear_hdr))?
+                try {
+                    std.sys.Fs.sync(fd, .Stable)?
+                } catch {
+                    e => fail io_err("sync tail_undo_ring clear", e)
+                }
+                return clear_hdr
+            }
+            let rebased = TailUndoEntry {
+                post_state_revision: new_post_state_revision,
+                ..prev_entry
+            }
+            let slot_bytes = TailUndoEntry.encode_fixed_slot_with_seq(rebased, next_seq)?
+            write_exact_fd(fd, slot_off, slot_bytes.view_of())?
+            try {
+                std.sys.Fs.sync(fd, .Stable)?
+            } catch {
+                e => fail io_err("sync tail_undo_ring rebased slot", e)
+            }
+            let next_hdr = TailUndoRingHeader { head_seq: next_seq, count: next_count }
+            write_exact_fd(fd, 0u64, TailUndoRingHeader.encode(next_hdr))?
+            try {
+                std.sys.Fs.sync(fd, .Stable)?
+            } catch {
+                e => fail io_err("sync tail_undo_ring rebased header", e)
+            }
+            next_hdr
+        }
+        .Err(_) => {
+            let clear_hdr = TailUndoRingHeader { head_seq: 0, count: 0 }
+            write_exact_fd(fd, 0u64, TailUndoRingHeader.encode(clear_hdr))?
+            try {
+                std.sys.Fs.sync(fd, .Stable)?
+            } catch {
+                e => fail io_err("sync tail_undo_ring clear corrupt", e)
+            }
+            clear_hdr
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tombstone Deletion & Atomic Compaction (RFC v2 §3.4)
+// ---------------------------------------------------------------------------
+
+/// Marks `(kind, uid)` as a tombstone in its shard header and `slot_index.bin`, then atomically
+/// advances `manifest.bin`. Never creates sparse `card_id` holes.
+/// Clears and syncs `tail_undo_ring.bin` BEFORE publishing `manifest.bin`, and stages all
+/// `SlotIndex` mutations off-line so an I/O failure never contaminates in-memory state.
+pub fn StateStore.mark_entity_tombstone(
+    mut store: StateStore,
+    kind: EntityKind,
+    uid: str,
+) -> bool needs { std.sys.Fs } fails { StateStoreError } {
+    if kind == .User {
+        fail StateStoreError.InvalidArgument { msg: "cannot tombstone singleton user.state" }
+    }
+    let pos = match SlotIndex.find_pos(store.slot_index, kind, uid) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let cur = store.slot_index.entries[pos]
+    if cur.tombstone {
+        return false
+    }
+    let next_rev = store.manifest.state_revision + 1u64
+    let next_gen = cur.slot_generation + 1u64
+
+    // Invalidate `tail_undo_ring.bin` before mutating shards/manifest so a subsequent tail undo
+    // cannot resurrect the tombstoned entity even across crashes (P0-1).
+    StateStore.clear_tail_undo_ring(store)?
+
+    let zero_payload: Vec<u8> = Vec.filled(EntityKind.payload_bytes(kind), 0u8)
+    let zero_crc = crc32c(zero_payload.view_of())
+    let tomb_hdr = SlotHeader.new(
+        SLOT_FLAG_TOMBSTONE,
+        uid_hash64(uid),
+        next_gen,
+        next_rev,
+        zero_crc,
+    )
+    write_slot_to_shard(
+        StateStore.shard_path(store, kind),
+        kind,
+        cur.slot_id,
+        tomb_hdr,
+        zero_payload.view_of(),
+    )?
+
+    let staged_idx = SlotIndex.clone_index(store.slot_index)
+    staged_idx.entries[pos] = SlotIndexEntry {
+        kind: cur.kind,
+        uid: cur.uid.clone(),
+        slot_id: cur.slot_id,
+        slot_generation: next_gen,
+        tombstone: true,
+    }
+    let idx_bytes = SlotIndex.encode(staged_idx)
+    let idx_crc = crc32c(idx_bytes.view_of())
+    atomic_write_synced(StateStore.slot_index_path(store), idx_bytes.view_of())?
+
+    let k_idx = EntityKind.to_u8(kind).to_u64()
+    let shards = store.manifest.shards
+    let (live_cnt, _tomb_cnt) = SlotIndex.counts_for_kind(staged_idx, kind)
+    shards[k_idx] = ShardManifestEntry {
+        live_slots: live_cnt,
+        ..shards[k_idx]
+    }
+    let next_manifest = StateManifest {
+        state_revision: next_rev,
+        shards,
+        slot_index_len: idx_bytes.len(),
+        slot_index_crc32c: idx_crc,
+        ..StateManifest.clone_manifest(store.manifest)
+    }
+    let mf_bytes = StateManifest.encode(next_manifest)
+    atomic_write_synced(StateStore.manifest_path(store), mf_bytes.view_of())?
+    store.slot_index = staged_idx
+    store.manifest = next_manifest
+    StateLruCache.evict(mut store.lru, kind, uid)
+    true
+}
+
+/// Checks per-shard tombstone ratio & dead bytes against `config`. When any shard exceeds both
+/// `tombstone_ratio > config.tombstone_ratio_threshold && dead_bytes > config.dead_bytes_threshold`,
+/// writes compact temporary shard files, syncs all of them, and atomically switches them along
+/// with the new `slot_index.bin` and `manifest.bin` (RFC v2 §3.4).
+pub fn StateStore.maybe_compact(
+    mut store: StateStore,
+    config: CompactionConfig,
+) -> CompactionReport needs { std.sys.Fs } fails { StateStoreError } {
+    let kinds = all_entity_kinds()
+    let needs_compact: [bool; 5] = [false, false, false, false, false]
+    let any_compact = false
+    for k in 0u64..5u64 {
+        let kind = kinds[k]
+        if kind == .User {
+            continue
+        }
+        let total = store.manifest.shards[k].total_slots
+        let (live, tomb) = SlotIndex.counts_for_kind(store.slot_index, kind)
+        let dead_slots = if total > live { total - live } else { tomb }
+        if total > 0u64 && dead_slots > 0u64 {
+            let ratio = dead_slots.to_f64() / total.to_f64()
+            let dead_bytes = dead_slots * EntityKind.slot_bytes(kind)
+            if ratio > config.tombstone_ratio_threshold && dead_bytes > config.dead_bytes_threshold {
+                needs_compact[k] = true
+                any_compact = true
+            }
+        }
+    }
+    if !any_compact {
+        return CompactionReport {
+            compacted: false,
+            reclaimed_slots: 0,
+            reclaimed_bytes: 0,
+            new_state_revision: store.manifest.state_revision,
+        }
+    }
+
+    let next_rev = store.manifest.state_revision + 1u64
+    let new_idx = SlotIndex.empty()
+    let new_shards = store.manifest.shards
+    let reclaimed_slots: u64 = 0
+    let reclaimed_bytes: u64 = 0
+    let tmp_paths: Vec<(str, str)> = Vec.new()
+
+    for k in 0u64..5u64 {
+        let kind = kinds[k]
+        if !needs_compact[k] {
+            new_idx.next_slot_id[k] = store.slot_index.next_slot_id[k]
+            for i in 0u64..store.slot_index.entries.len() {
+                let e = store.slot_index.entries[i]
+                if e.kind == kind {
+                    new_idx.entries.push(SlotIndexEntry {
+                        kind: e.kind,
+                        uid: e.uid.clone(),
+                        slot_id: e.slot_id,
+                        slot_generation: e.slot_generation,
+                        tombstone: e.tombstone,
+                    })
+                }
+            }
+            continue
+        }
+
+        let old_total = store.manifest.shards[k].total_slots
+        let src_path = StateStore.shard_path(store, kind)
+        let tmp_path = "${src_path}.compact.tmp"
+        let stride = EntityKind.slot_bytes(kind)
+        let compact_buf = std.bytes.Bytes.new()
+        let next_sid: u32 = 0
+
+        for i in 0u64..store.slot_index.entries.len() {
+            let e = store.slot_index.entries[i]
+            if e.kind != kind || e.tombstone {
+                continue
+            }
+            let (old_hdr, payload) = read_slot_from_shard(src_path, kind, e.slot_id)?
+            let want_uh = uid_hash64(e.uid)
+            if !SlotHeader.is_live(old_hdr) || old_hdr.uid_hash64 != want_uh {
+                fail StateStoreError.CorruptHeader { msg: "invalid live slot encountered during compaction" }
+            }
+            let new_gen = e.slot_generation + 1u64
+            let new_hdr = SlotHeader.new(
+                SLOT_FLAG_LIVE,
+                want_uh,
+                new_gen,
+                next_rev,
+                crc32c(payload.view_of()),
+            )
+            compact_buf.push_bytes(SlotHeader.encode(new_hdr))
+            compact_buf.push_bytes(payload.view_of())
+            new_idx.entries.push(SlotIndexEntry {
+                kind,
+                uid: e.uid.clone(),
+                slot_id: next_sid,
+                slot_generation: new_gen,
+                tombstone: false,
+            })
+            next_sid = next_sid + 1u32
+        }
+        new_idx.next_slot_id[k] = next_sid
+        write_file_synced(tmp_path, compact_buf.view_of())?
+        tmp_paths.push((tmp_path, src_path))
+
+        let new_total = next_sid.to_u64()
+        let diff_slots = if old_total > new_total { old_total - new_total } else { 0u64 }
+        reclaimed_slots = reclaimed_slots + diff_slots
+        reclaimed_bytes = reclaimed_bytes + diff_slots * stride
+        new_shards[k] = ShardManifestEntry {
+            file_len: new_total * stride,
+            generation: store.manifest.shards[k].generation + 1u64,
+            live_slots: new_total,
+            total_slots: new_total,
+        }
+    }
+
+    let idx_bytes = SlotIndex.encode(new_idx)
+    let idx_crc = crc32c(idx_bytes.view_of())
+    let idx_tmp = "${StateStore.slot_index_path(store)}.tmp"
+    write_file_synced(idx_tmp, idx_bytes.view_of())?
+
+    let next_manifest = StateManifest {
+        state_revision: next_rev,
+        shards: new_shards,
+        slot_index_len: idx_bytes.len(),
+        slot_index_crc32c: idx_crc,
+        ..StateManifest.clone_manifest(store.manifest)
+    }
+    let mf_bytes = StateManifest.encode(next_manifest)
+    let mf_tmp = "${StateStore.manifest_path(store)}.tmp"
+    write_file_synced(mf_tmp, mf_bytes.view_of())?
+
+    // Clear and sync `tail_undo_ring.bin` BEFORE publishing compacted shards and `manifest.bin`
+    // so a crash right after `manifest.bin` rename cannot leave stale pre-compaction slot_ids (P0-1).
+    StateStore.clear_tail_undo_ring(store)?
+
+    // All temporary compacted shards, slot_index, and manifest are synced; perform atomic swap.
+    for i in 0u64..tmp_paths.len() {
+        let (from_p, to_p) = tmp_paths[i]
+        try {
+            std.sys.Fs.rename(from_p, to_p)?
+        } catch {
+            e => fail io_err("rename compacted shard ${from_p}", e)
+        }
+    }
+    try {
+        std.sys.Fs.rename(idx_tmp, StateStore.slot_index_path(store))?
+        std.sys.Fs.rename(mf_tmp, StateStore.manifest_path(store))?
+    } catch {
+        e => fail io_err("rename compacted index/manifest", e)
+    }
+    sync_dir_path(store.store_dir)?
+
+    store.slot_index = new_idx
+    store.manifest = next_manifest
+    StateLruCache.clear(mut store.lru)
+
+    CompactionReport {
+        compacted: true,
+        reclaimed_slots,
+        reclaimed_bytes,
+        new_state_revision: next_rev,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Portable Versioned Checkpoints (`checkpoints/<state_revision>/`, RFC v2 §3.4)
+// ---------------------------------------------------------------------------
+
+priv fn copy_file_synced(src: str, dst: str) needs { std.sys.Fs } fails { StateStoreError } {
+    let raw = fs_read_all(src)?
+    write_file_synced(dst, raw.view_of())?
+}
+
+/// Creates a portable versioned checkpoint at `checkpoints/<state_revision>/` without relying on
+/// APFS `clonefile`. Writes into a temporary directory, syncs every file, validates full CRC &
+/// `uid_hash64` integrity, then atomically renames into place and syncs `checkpoints/`.
+pub fn StateStore.create_checkpoint(store: StateStore) -> CheckpointInfo
+    needs { std.sys.Fs }
+    fails { StateStoreError }
+{
+    let rev = store.manifest.state_revision
+    let cp_root = StateStore.checkpoints_dir(store)
+    try {
+        std.sys.Fs.make_dir_all(cp_root)?
+    } catch {
+        e => fail io_err("make_dir_all(${cp_root})", e)
+    }
+    let final_dir = std.path.join(cp_root, "${rev}")
+    let tmp_dir = std.path.join(cp_root, ".tmp_${rev}")
+    if fs_exists(tmp_dir)? {
+        try { std.sys.Fs.remove_tree(tmp_dir)? } catch {
+            e => fail io_err("remove stale checkpoint tmp", e)
+        }
+    }
+    if fs_exists(final_dir)? {
+        // Verify existing checkpoint at this revision; if valid return it, else replace.
+        let existing = try verify_store_directory(final_dir, store.identity)
+        if existing is .Ok((mf, _)) {
+            return CheckpointInfo {
+                state_revision: mf.state_revision,
+                applied_event_count: mf.applied_event_count,
+                applied_cursor: mf.applied_cursor,
+                effective_prefix_sha256: mf.effective_prefix_sha256,
+                dir_path: final_dir,
+            }
+        }
+        try { std.sys.Fs.remove_tree(final_dir)? } catch {
+            e => fail io_err("remove corrupt checkpoint dir", e)
+        }
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(tmp_dir)?
+    } catch {
+        e => fail io_err("make_dir_all(${tmp_dir})", e)
+    }
+
+    let kinds = all_entity_kinds()
+    for k in 0u64..5u64 {
+        let fname = EntityKind.shard_filename(kinds[k])
+        copy_file_synced(
+            std.path.join(store.store_dir, fname),
+            std.path.join(tmp_dir, fname),
+        )?
+    }
+    copy_file_synced(
+        StateStore.slot_index_path(store),
+        std.path.join(tmp_dir, "slot_index.bin"),
+    )?
+    copy_file_synced(
+        StateStore.manifest_path(store),
+        std.path.join(tmp_dir, "manifest.bin"),
+    )?
+    sync_dir_path(tmp_dir)?
+
+    // Integrity gate on staged checkpoint before publishing.
+    let (verified_mf, _) = verify_store_directory(tmp_dir, store.identity)?
+
+    try {
+        std.sys.Fs.rename(tmp_dir, final_dir)?
+    } catch {
+        e => fail io_err("rename checkpoint ${tmp_dir} -> ${final_dir}", e)
+    }
+    sync_dir_path(cp_root)?
+
+    CheckpointInfo {
+        state_revision: verified_mf.state_revision,
+        applied_event_count: verified_mf.applied_event_count,
+        applied_cursor: verified_mf.applied_cursor,
+        effective_prefix_sha256: verified_mf.effective_prefix_sha256,
+        dir_path: final_dir,
+    }
+}
+
+priv fn str_starts_with_dot(s: str) -> bool {
+    s.len() > 0u64 && std.text.byte(s, 0) == 46u8
+}
+
+/// Enumerates and validates all portable checkpoints under `<store_dir>/checkpoints/`.
+/// Ignores `.tmp_*` staging dirs and skips any corrupt or mismatched-identity checkpoints.
+/// Returns valid checkpoints sorted ascending by `(applied_event_count, state_revision)`.
+pub fn StateStore.list_valid_checkpoints(store: StateStore) -> Vec<CheckpointInfo>
+    needs { std.sys.Fs }
+    fails { StateStoreError }
+{
+    let cp_root = StateStore.checkpoints_dir(store)
+    if !fs_exists(cp_root)? {
+        return Vec.new()
+    }
+    let entries = try {
+        std.sys.Fs.list(cp_root)?
+    } catch {
+        e => fail io_err("list(${cp_root})", e)
+    }
+    let out: Vec<CheckpointInfo> = Vec.new()
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        if !(ent.kind is .Dir) || str_starts_with_dot(ent.name) {
+            continue
+        }
+        let cp_dir = std.path.join(cp_root, ent.name)
+        let verified = try verify_store_directory(cp_dir, store.identity)
+        if verified is .Ok((mf, _)) {
+            out.push(CheckpointInfo {
+                state_revision: mf.state_revision,
+                applied_event_count: mf.applied_event_count,
+                applied_cursor: mf.applied_cursor,
+                effective_prefix_sha256: mf.effective_prefix_sha256,
+                dir_path: cp_dir,
+            })
+        }
+    }
+    // Simple insertion sort by (applied_event_count asc, state_revision asc).
+    let n = out.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a = out[j - 1u64]
+            let b = out[j]
+            let swap = (b.applied_event_count < a.applied_event_count)
+                || (b.applied_event_count == a.applied_event_count && b.state_revision < a.state_revision)
+            if !swap {
+                break
+            }
+            let tmp = CheckpointInfo {
+                state_revision: a.state_revision,
+                applied_event_count: a.applied_event_count,
+                applied_cursor: match a.applied_cursor {
+                    .Some(c) => .Some(EventCursor.clone_cursor(c)),
+                    .None => .None,
+                },
+                effective_prefix_sha256: a.effective_prefix_sha256,
+                dir_path: a.dir_path.clone(),
+            }
+            out[j - 1u64] = CheckpointInfo {
+                state_revision: b.state_revision,
+                applied_event_count: b.applied_event_count,
+                applied_cursor: match b.applied_cursor {
+                    .Some(c) => .Some(EventCursor.clone_cursor(c)),
+                    .None => .None,
+                },
+                effective_prefix_sha256: b.effective_prefix_sha256,
+                dir_path: b.dir_path.clone(),
+            }
+            out[j] = tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Restores `store` from a validated checkpoint directory at `checkpoints/<revision>/`.
+/// Syncs all copied shards & `slot_index.bin`, resets `tail_undo_ring.bin`, and atomically
+/// publishes the restored `manifest.bin` (preserving monotonic `state_revision >= prev_rev + 1`
+/// when recovering from a later revision so `SlotHeader.state_revision <= manifest.state_revision`).
+pub fn StateStore.restore_checkpoint(
+    mut store: StateStore,
+    revision: u64,
+) -> CheckpointInfo needs { std.sys.Fs } fails { StateStoreError } {
+    let cp_dir = std.path.join(StateStore.checkpoints_dir(store), "${revision}")
+    if !fs_exists(cp_dir)? {
+        fail StateStoreError.CheckpointNotFound { revision }
+    }
+    let (cp_mf, cp_idx) = try { verify_store_directory(cp_dir, store.identity)? } catch {
+        e => fail StateStoreError.CorruptCheckpoint { revision, msg: "${e}" }
+    }
+
+    let kinds = all_entity_kinds()
+    let tmp_swaps: Vec<(str, str)> = Vec.new()
+    for k in 0u64..5u64 {
+        let fname = EntityKind.shard_filename(kinds[k])
+        let src = std.path.join(cp_dir, fname)
+        let dst = std.path.join(store.store_dir, fname)
+        let tmp = "${dst}.restore.tmp"
+        copy_file_synced(src, tmp)?
+        tmp_swaps.push((tmp, dst))
+    }
+    let idx_tmp = "${StateStore.slot_index_path(store)}.restore.tmp"
+    copy_file_synced(std.path.join(cp_dir, "slot_index.bin"), idx_tmp)?
+
+    let restored_rev = if store.manifest.state_revision >= cp_mf.state_revision {
+        store.manifest.state_revision + 1u64
+    } else {
+        cp_mf.state_revision
+    }
+    let restored_mf = StateManifest {
+        state_revision: restored_rev,
+        ..StateManifest.clone_manifest(cp_mf)
+    }
+    let mf_bytes = StateManifest.encode(restored_mf)
+    let mf_tmp = "${StateStore.manifest_path(store)}.tmp"
+    write_file_synced(mf_tmp, mf_bytes.view_of())?
+
+    // Clear and sync `tail_undo_ring.bin` BEFORE publishing restored shards and `manifest.bin` (P0-1).
+    StateStore.clear_tail_undo_ring(store)?
+
+    for i in 0u64..tmp_swaps.len() {
+        let (from_p, to_p) = tmp_swaps[i]
+        try {
+            std.sys.Fs.rename(from_p, to_p)?
+        } catch {
+            e => fail io_err("rename restored shard ${from_p}", e)
+        }
+    }
+    try {
+        std.sys.Fs.rename(idx_tmp, StateStore.slot_index_path(store))?
+        std.sys.Fs.rename(mf_tmp, StateStore.manifest_path(store))?
+    } catch {
+        e => fail io_err("rename restored index/manifest", e)
+    }
+    sync_dir_path(store.store_dir)?
+
+    store.manifest = restored_mf
+    store.slot_index = cp_idx
+    StateLruCache.clear(mut store.lru)
+
+    CheckpointInfo {
+        state_revision: cp_mf.state_revision,
+        applied_event_count: cp_mf.applied_event_count,
+        applied_cursor: cp_mf.applied_cursor,
+        effective_prefix_sha256: cp_mf.effective_prefix_sha256,
+        dir_path: cp_dir,
+    }
+}
