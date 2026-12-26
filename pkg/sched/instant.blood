@@ -1,0 +1,792 @@
+namespace recolo.sched
+
+// Wave 3B: Pure `RWKV-Instant` real-time reranking engine, `QueueEpoch` concurrency barrier,
+// cooperative `Atomic<bool>` cancellation, and fairness-preserving `tail[1..]` reordering
+// (RFC v2 §4.4). Zero IO, zero FFI (`caps: []`, `test_caps: []`).
+
+/// Hard cap on the `RWKV-Instant` candidate pool (Bucket 0 + Bucket 1 + Bucket 3; never Bucket 2).
+pub const RWKV_INSTANT_MAX_POOL_SIZE: u64 = 48
+
+/// Domain separator for canonical ordered candidate-pool SHA-256 digests.
+priv const POOL_DIGEST_DOMAIN: str = "recolo.queue_pool_digest.v1\n"
+
+/// Typed errors returned by `RWKV-Instant` candidate validation and forward scoring.
+@derive(Eq, Show)
+pub enum InstantError {
+    NewCardInInstantPool { card_uid: str },
+    PoolTooLarge { max: u64, actual: u64 },
+    Feature { err: Error },
+    Engine { err: RwkvError },
+    StateMutatedDuringQuery { card_uid: str },
+}
+
+/// Concurrency version barrier preventing stale/out-of-order background `RWKV-Instant`
+/// rerank results from mutating a newer review queue (RFC v2 §4.4 / P0-4).
+@derive(Copy, Eq)
+pub struct QueueEpoch {
+    /// Monotonically incremented on deck switch, session start, undo, or scheduler/model switch.
+    pub session_generation: u64,
+    /// Monotonically incremented on every committed review, undo, or replay completion.
+    pub state_revision: u64,
+    /// Deterministic SHA-256 over the ordered candidate-pool `card_uid` list.
+    pub pool_digest: [u8; 32],
+}
+
+/// Specific reason a background `InstantRerankResult` was silently discarded by the epoch barrier.
+@derive(Copy, Eq, Show)
+pub enum InstantDiscardReason {
+    SessionGenerationMismatch,
+    StateRevisionMismatch,
+    PoolDigestMismatch,
+}
+
+/// Deterministic fairness bucket classification matching `build_queue_snapshot` (RFC v2 §4.4).
+@derive(Copy, Eq, Show)
+pub enum QueueBucket {
+    Bucket0Debt,
+    Bucket1Review,
+    Bucket2New,
+    Bucket3Lookahead,
+    Ineligible,
+}
+
+/// Single candidate card's `RWKV-Instant` query output.
+@derive(Eq, Show)
+pub struct InstantCardScore {
+    pub card_uid: str,
+    /// Immediate recall probability `p_imm = 1.0 - out_p[0]` from `EvalMode.InstantQuery`.
+    pub p_imm: f32,
+    /// Higher-is-more-urgent rerank score (default `1.0 - p_imm`, i.e., immediate lapse risk).
+    pub score: f32,
+}
+
+/// Immutable per-card input snapshot captured by `SchedulerActor` for background `InstantQuery`.
+pub struct InstantCandidate {
+    pub card_uid: str,
+    pub note_uid: str,
+    pub deck_uid: str,
+    pub preset_uid: str,
+    pub state_before: recolo.domain.CardState,
+    pub elapsed: ElapsedKind,
+    pub feature_ctx: RwkvFeatureContext,
+    pub five_state: RwkvFiveState,
+}
+
+/// Completely self-contained, immutable work package for background `RWKV-Instant` scoring.
+pub struct InstantJobSnapshot {
+    pub epoch: QueueEpoch,
+    pub model_identity: ModelIdentity,
+    pub candidates: Vec<InstantCandidate>,
+}
+
+/// Completed background `RWKV-Instant` scoring output tagged with its capture `QueueEpoch`.
+pub struct InstantRerankResult {
+    pub epoch: QueueEpoch,
+    pub scores: Vec<InstantCardScore>,
+    pub evaluated_count: u64,
+}
+
+/// Cooperative-cancellation outcome of running an `InstantJobSnapshot`.
+pub enum InstantBatchOutcome {
+    Completed { result: InstantRerankResult },
+    Cancelled { epoch: QueueEpoch, evaluated_count: u64 },
+}
+
+/// Outcome of applying an `InstantRerankResult` to the live session queue.
+pub enum InstantApplyOutcome {
+    Applied { queue: Vec<QueueCard>, reranked_tail_count: u64 },
+    Discarded { reason: InstantDiscardReason, queue: Vec<QueueCard> },
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn instant_hash_u64_le(mut h: std.crypto.Sha256, v: u64) {
+    let b: [u8; 8] = [
+        (v & 0xFFu64).to_u8(),
+        ((v >> 8u64) & 0xFFu64).to_u8(),
+        ((v >> 16u64) & 0xFFu64).to_u8(),
+        ((v >> 24u64) & 0xFFu64).to_u8(),
+        ((v >> 32u64) & 0xFFu64).to_u8(),
+        ((v >> 40u64) & 0xFFu64).to_u8(),
+        ((v >> 48u64) & 0xFFu64).to_u8(),
+        ((v >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    h.update(b)
+}
+
+priv fn instant_clone_queue_card(item: QueueCard) -> QueueCard {
+    QueueCard {
+        card_uid: item.card_uid.clone(),
+        note_uid: item.note_uid.clone(),
+        state: item.state,
+        due_at_ms: item.due_at_ms,
+        suspended: item.suspended,
+        buried_until_day: item.buried_until_day,
+        overdue_severity: item.overdue_severity,
+        retention_now: item.retention_now,
+        last_again_at_ms: match item.last_again_at_ms {
+            .Some(v) => .Some(v),
+            .None => .None,
+        },
+    }
+}
+
+priv fn instant_clone_cards(cards: [QueueCard]) -> Vec<QueueCard> {
+    let out: Vec<QueueCard> = Vec.with_capacity(cards.len())
+    for i in 0u64..cards.len() {
+        out.push(instant_clone_queue_card(cards[i]))
+    }
+    out
+}
+
+/// Clones a `QueueHistory` cleanly for session undo stacks and snapshots.
+pub fn QueueHistory.clone_history(history: QueueHistory) -> QueueHistory {
+    let again_copy: Vec<QueueAgainState> = Vec.with_capacity(history.again_cards.len())
+    for i in 0u64..history.again_cards.len() {
+        again_copy.push(QueueAgainState {
+            card_uid: history.again_cards[i].card_uid.clone(),
+            other_cards_shown: history.again_cards[i].other_cards_shown,
+        })
+    }
+    QueueHistory {
+        last_card_uid: match history.last_card_uid {
+            .Some(u) => .Some(u.clone()),
+            .None => .None,
+        },
+        same_card_streak: history.same_card_streak,
+        again_cards: again_copy,
+    }
+}
+
+/// Advances per-session Again cooldown and consecutive-card streak tracking after one real review.
+pub fn QueueHistory.record_review(
+    history: QueueHistory,
+    card_uid: str,
+    rating: recolo.domain.Rating,
+) -> QueueHistory {
+    let streak: u8 = match history.last_card_uid {
+        .Some(prev) => {
+            if prev == card_uid {
+                if history.same_card_streak < 255u8 {
+                    history.same_card_streak + 1u8
+                } else {
+                    255u8
+                }
+            } else {
+                1u8
+            }
+        }
+        .None => 1u8,
+    }
+
+    let next_again: Vec<QueueAgainState> = Vec.with_capacity(history.again_cards.len() + 1u64)
+    let found_self = false
+    for i in 0u64..history.again_cards.len() {
+        let entry = history.again_cards[i]
+        if entry.card_uid == card_uid {
+            found_self = true
+            if rating == .Again {
+                next_again.push(QueueAgainState {
+                    card_uid: card_uid.clone(),
+                    other_cards_shown: 0u64,
+                })
+            }
+        } else {
+            let next_other = entry.other_cards_shown + 1u64
+            next_again.push(QueueAgainState {
+                card_uid: entry.card_uid.clone(),
+                other_cards_shown: next_other,
+            })
+        }
+    }
+    if rating == .Again && !found_self {
+        next_again.push(QueueAgainState {
+            card_uid: card_uid.clone(),
+            other_cards_shown: 0u64,
+        })
+    }
+
+    QueueHistory {
+        last_card_uid: .Some(card_uid.clone()),
+        same_card_streak: streak,
+        again_cards: next_again,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// QueueEpoch & deterministic SHA-256 pool_digest
+// ---------------------------------------------------------------------------
+
+/// Computes a collision-free, length-prefixed SHA-256 digest over an ordered list of `card_uid`s.
+/// Any change in membership, order, or boundaries produces a distinct digest.
+pub fn compute_pool_digest(card_uids: [str]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(POOL_DIGEST_DOMAIN)
+    instant_hash_u64_le(mut h, card_uids.len())
+    for i in 0u64..card_uids.len() {
+        let uid = card_uids[i]
+        instant_hash_u64_le(mut h, uid.len())
+        h.update(uid)
+    }
+    h.finish()
+}
+
+/// Computes `pool_digest` directly from an ordered slice of `QueueCard`s.
+pub fn compute_cards_pool_digest(cards: [QueueCard]) -> [u8; 32] {
+    let uids: Vec<str> = Vec.with_capacity(cards.len())
+    for i in 0u64..cards.len() {
+        uids.push(cards[i].card_uid.clone())
+    }
+    compute_pool_digest(uids.view_of())
+}
+
+/// Constructs a `QueueEpoch` from explicit version counters and a precomputed digest.
+pub fn QueueEpoch.new(
+    session_generation: u64,
+    state_revision: u64,
+    pool_digest: [u8; 32],
+) -> QueueEpoch {
+    QueueEpoch {
+        session_generation,
+        state_revision,
+        pool_digest,
+    }
+}
+
+/// Constructs a `QueueEpoch` for an ordered `card_uid` candidate pool.
+pub fn QueueEpoch.for_uids(
+    session_generation: u64,
+    state_revision: u64,
+    card_uids: [str],
+) -> QueueEpoch {
+    QueueEpoch {
+        session_generation,
+        state_revision,
+        pool_digest: compute_pool_digest(card_uids),
+    }
+}
+
+/// Constructs a `QueueEpoch` for an ordered slice of `QueueCard`s.
+pub fn QueueEpoch.for_cards(
+    session_generation: u64,
+    state_revision: u64,
+    cards: [QueueCard],
+) -> QueueEpoch {
+    QueueEpoch {
+        session_generation,
+        state_revision,
+        pool_digest: compute_cards_pool_digest(cards),
+    }
+}
+
+/// Constructs a `QueueEpoch` for a `QueueSnapshot`'s candidate pool.
+pub fn QueueEpoch.for_snapshot(
+    session_generation: u64,
+    state_revision: u64,
+    snapshot: QueueSnapshot,
+) -> QueueEpoch {
+    QueueEpoch.for_cards(session_generation, state_revision, snapshot.candidate_pool.view_of())
+}
+
+/// Checks whether `got` matches `expected` across all three barrier fields.
+/// Returns `.None` on an exact match, or the specific `InstantDiscardReason` on mismatch.
+pub fn check_epoch_match(expected: QueueEpoch, got: QueueEpoch) -> Option<InstantDiscardReason> {
+    if got.session_generation != expected.session_generation {
+        return .Some(.SessionGenerationMismatch)
+    }
+    if got.state_revision != expected.state_revision {
+        return .Some(.StateRevisionMismatch)
+    }
+    if got.pool_digest != expected.pool_digest {
+        return .Some(.PoolDigestMismatch)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Score normalization & `InstantQuery` forward scoring
+// ---------------------------------------------------------------------------
+
+/// Safely normalizes an Instant rerank score, mapping `NaN`/`Inf` to `0.0` and `-0.0` to `+0.0`.
+pub fn normalize_instant_score(score: f32) -> f32 {
+    if !std.f32.is_finite(score) {
+        return 0.0f32
+    }
+    if score == 0.0f32 {
+        return 0.0f32
+    }
+    score
+}
+
+/// Converts immediate recall probability `p_imm = 1.0 - out_p[0]` into a finite urgency score
+/// `1.0 - clamp(p_imm, 0.0, 1.0)` (lower recall probability => higher urgency => sorted earlier).
+pub fn instant_urgency_from_p_imm(p_imm: f32) -> f32 {
+    if !std.f32.is_finite(p_imm) {
+        return 0.0f32
+    }
+    let clamped = std.f32.clamp(p_imm, 0.0f32, 1.0f32)
+    normalize_instant_score(1.0f32 - clamped)
+}
+
+/// Constructs an `InstantCardScore` from a raw `p_imm` output.
+pub fn InstantCardScore.from_p_imm(card_uid: str, p_imm: f32) -> InstantCardScore {
+    let safe_p = if std.f32.is_finite(p_imm) {
+        std.f32.clamp(p_imm, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    InstantCardScore {
+        card_uid: card_uid.clone(),
+        p_imm: safe_p,
+        score: instant_urgency_from_p_imm(p_imm),
+    }
+}
+
+priv fn build_instant_query_features(cand: InstantCandidate) -> [f32; 92] fails { InstantError } {
+    if cand.state_before == .New {
+        fail InstantError.NewCardInInstantPool { card_uid: cand.card_uid.clone() }
+    }
+    let input = ReviewInput {
+        card_uid: cand.card_uid.clone(),
+        note_uid: cand.note_uid.clone(),
+        deck_uid: cand.deck_uid.clone(),
+        preset_uid: cand.preset_uid.clone(),
+        state_before: cand.state_before,
+        elapsed: cand.elapsed,
+        mode: EvalMode.InstantQuery,
+    }
+    try { build_rwkv_features(input, cand.feature_ctx)? } catch {
+        e => fail InstantError.Feature { err: e }
+    }
+}
+
+/// Runs a single `EvalMode.InstantQuery` forward pass (`is_query=1, skip=true, rating=0,
+/// scaled_state=0, scaled_duration=0`) using the zero-FFI `SimdF32x4` microkernel.
+/// Strictly rejects Bucket 2 (`CardState.New`) candidates and verifies zero bitwise mutation
+/// of all 5 RWKV hidden-state levels.
+pub fn score_instant_candidate_simd(
+    model: RwkvModel,
+    cand: InstantCandidate,
+) -> InstantCardScore fails { InstantError } {
+    let feats = build_instant_query_features(cand)?
+    let scratch = RwkvFiveState.clone_state(cand.five_state)
+    let out = try { rwkv_step_simd(model, feats, mut scratch, true)? } catch {
+        e => fail InstantError.Engine { err: e }
+    }
+    if !RwkvFiveState.equals_bitwise(scratch, cand.five_state) {
+        fail InstantError.StateMutatedDuringQuery { card_uid: cand.card_uid.clone() }
+    }
+    InstantCardScore.from_p_imm(cand.card_uid, out.p_imm)
+}
+
+/// Runs a single `EvalMode.InstantQuery` forward pass on the selected compute backend
+/// (`Blas` or `SimdF32x4`), rejecting `.New` cards and verifying zero hidden-state mutation.
+pub fn score_instant_candidate(
+    model: RwkvModel,
+    backend: RwkvBackend,
+    cand: InstantCandidate,
+) -> InstantCardScore needs { blas.Blas } fails { InstantError } {
+    let feats = build_instant_query_features(cand)?
+    let scratch = RwkvFiveState.clone_state(cand.five_state)
+    let out = try { rwkv_step(model, backend, feats, mut scratch, true)? } catch {
+        e => fail InstantError.Engine { err: e }
+    }
+    if !RwkvFiveState.equals_bitwise(scratch, cand.five_state) {
+        fail InstantError.StateMutatedDuringQuery { card_uid: cand.card_uid.clone() }
+    }
+    InstantCardScore.from_p_imm(cand.card_uid, out.p_imm)
+}
+
+/// Evaluates up to 48 candidate cards with `SimdF32x4` under cooperative `Atomic<bool>` cancellation.
+/// Checks `cancel.load(.Acquire)` before and after every candidate forward pass so cancelled
+/// background work aborts immediately without wasting compute.
+pub fn run_instant_rerank_simd(
+    model: RwkvModel,
+    job: InstantJobSnapshot,
+    cancel: std.sync.Atomic<bool>,
+) -> InstantBatchOutcome fails { InstantError } {
+    if job.candidates.len() > RWKV_INSTANT_MAX_POOL_SIZE {
+        fail InstantError.PoolTooLarge {
+            max: RWKV_INSTANT_MAX_POOL_SIZE,
+            actual: job.candidates.len(),
+        }
+    }
+    let scores: Vec<InstantCardScore> = Vec.with_capacity(job.candidates.len())
+    let evaluated: u64 = 0u64
+    for i in 0u64..job.candidates.len() {
+        if cancel.load(.Acquire) {
+            return InstantBatchOutcome.Cancelled {
+                epoch: job.epoch,
+                evaluated_count: evaluated,
+            }
+        }
+        let sc = score_instant_candidate_simd(model, job.candidates[i])?
+        evaluated = evaluated + 1u64
+        scores.push(sc)
+        if cancel.load(.Acquire) {
+            return InstantBatchOutcome.Cancelled {
+                epoch: job.epoch,
+                evaluated_count: evaluated,
+            }
+        }
+    }
+    InstantBatchOutcome.Completed {
+        result: InstantRerankResult {
+            epoch: job.epoch,
+            scores,
+            evaluated_count: evaluated,
+        },
+    }
+}
+
+/// Shared-handle variant of `run_instant_rerank_simd` for background worker threads holding
+/// a `Shared<Atomic<bool>>` cancellation flag.
+pub fn run_instant_rerank_simd_shared(
+    model: RwkvModel,
+    job: InstantJobSnapshot,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> InstantBatchOutcome fails { InstantError } {
+    if job.candidates.len() > RWKV_INSTANT_MAX_POOL_SIZE {
+        fail InstantError.PoolTooLarge {
+            max: RWKV_INSTANT_MAX_POOL_SIZE,
+            actual: job.candidates.len(),
+        }
+    }
+    let scores: Vec<InstantCardScore> = Vec.with_capacity(job.candidates.len())
+    let evaluated: u64 = 0u64
+    for i in 0u64..job.candidates.len() {
+        if std.sync.Shared.with(cancel, |flag| flag.load(.Acquire)) {
+            return InstantBatchOutcome.Cancelled {
+                epoch: job.epoch,
+                evaluated_count: evaluated,
+            }
+        }
+        let sc = score_instant_candidate_simd(model, job.candidates[i])?
+        evaluated = evaluated + 1u64
+        scores.push(sc)
+        if std.sync.Shared.with(cancel, |flag| flag.load(.Acquire)) {
+            return InstantBatchOutcome.Cancelled {
+                epoch: job.epoch,
+                evaluated_count: evaluated,
+            }
+        }
+    }
+    InstantBatchOutcome.Completed {
+        result: InstantRerankResult {
+            epoch: job.epoch,
+            scores,
+            evaluated_count: evaluated,
+        },
+    }
+}
+
+/// Evaluates up to 48 candidate cards on the selected compute backend under `Atomic<bool>` cancellation.
+pub fn run_instant_rerank(
+    model: RwkvModel,
+    backend: RwkvBackend,
+    job: InstantJobSnapshot,
+    cancel: std.sync.Atomic<bool>,
+) -> InstantBatchOutcome needs { blas.Blas } fails { InstantError } {
+    if job.candidates.len() > RWKV_INSTANT_MAX_POOL_SIZE {
+        fail InstantError.PoolTooLarge {
+            max: RWKV_INSTANT_MAX_POOL_SIZE,
+            actual: job.candidates.len(),
+        }
+    }
+    let scores: Vec<InstantCardScore> = Vec.with_capacity(job.candidates.len())
+    let evaluated: u64 = 0u64
+    for i in 0u64..job.candidates.len() {
+        if cancel.load(.Acquire) {
+            return InstantBatchOutcome.Cancelled {
+                epoch: job.epoch,
+                evaluated_count: evaluated,
+            }
+        }
+        let sc = score_instant_candidate(model, backend, job.candidates[i])?
+        evaluated = evaluated + 1u64
+        scores.push(sc)
+        if cancel.load(.Acquire) {
+            return InstantBatchOutcome.Cancelled {
+                epoch: job.epoch,
+                evaluated_count: evaluated,
+            }
+        }
+    }
+    InstantBatchOutcome.Completed {
+        result: InstantRerankResult {
+            epoch: job.epoch,
+            scores,
+            evaluated_count: evaluated,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fairness bucket classification, base queue ordering, and strict `tail[1..]` rerank
+// ---------------------------------------------------------------------------
+
+/// Classifies a `QueueCard` into the exact 4-tier fairness buckets defined in RFC v2 §4.4.
+pub fn classify_queue_bucket(item: QueueCard, policy: QueuePolicy) -> QueueBucket {
+    if item.suspended || item.buried_until_day >= policy.current_day {
+        return .Ineligible
+    }
+    let overdue = item.due_at_ms <= policy.now_ms
+    let retention_severe = match item.retention_now {
+        .Some(r) => std.f32.is_finite(r) && r < policy.target_retention - 0.15f32,
+        .None => false,
+    }
+    let overdue_severe = overdue && policy.now_ms - item.due_at_ms > 3 * 86_400_000
+    let severe = item.state != .New && overdue && (retention_severe || overdue_severe)
+    if (item.state == .Learning || item.state == .Relearning) && overdue || severe {
+        return .Bucket0Debt
+    }
+    if item.state == .Review && overdue {
+        return .Bucket1Review
+    }
+    if item.state == .New {
+        return .Bucket2New
+    }
+    if item.due_at_ms > policy.now_ms
+        && item.due_at_ms <= policy.now_ms + 86_400_000
+        && match item.retention_now {
+            .Some(r) => std.f32.is_finite(r) && r <= policy.target_retention + 0.05f32,
+            .None => false,
+        }
+    {
+        return .Bucket3Lookahead
+    }
+    .Ineligible
+}
+
+/// Evaluates the exact Again cooldown (`>= 60s` or `>= 2` other cards) and
+/// 2-consecutive-card streak guard matching `next_base_card`.
+pub fn is_card_again_blocked(
+    item: QueueCard,
+    policy: QueuePolicy,
+    history: QueueHistory,
+) -> bool {
+    let time_blocked = match item.last_again_at_ms {
+        .Some(t) => policy.now_ms - t < 60_000,
+        .None => false,
+    }
+    let other_cards_shown: u64 = 0u64
+    for i in 0u64..history.again_cards.len() {
+        let entry = history.again_cards[i]
+        if entry.card_uid == item.card_uid {
+            other_cards_shown = entry.other_cards_shown
+            break
+        }
+    }
+    let streak_blocked = match history.last_card_uid {
+        .Some(last) => last == item.card_uid && history.same_card_streak >= 2u8,
+        .None => false,
+    }
+    (time_blocked && other_cards_shown < 2u64) || streak_blocked
+}
+
+/// Builds the deterministic ordered base queue from `snapshot.candidate_pool` while honoring
+/// Again cooldown and the 2-consecutive-card cap. Guarantees `out[0]` equals `next_base_card`.
+pub fn build_ordered_base_queue(
+    snapshot: QueueSnapshot,
+    policy: QueuePolicy,
+    history: QueueHistory,
+) -> Vec<QueueCard> {
+    let unblocked: Vec<QueueCard> = Vec.with_capacity(snapshot.candidate_pool.len())
+    let blocked: Vec<QueueCard> = Vec.new()
+    for i in 0u64..snapshot.candidate_pool.len() {
+        let item = snapshot.candidate_pool[i]
+        if item.state == .New {
+            continue
+        }
+        if is_card_again_blocked(item, policy, history) {
+            blocked.push(instant_clone_queue_card(item))
+        } else {
+            unblocked.push(instant_clone_queue_card(item))
+        }
+    }
+    let out: Vec<QueueCard> = Vec.with_capacity(unblocked.len() + blocked.len())
+    for i in 0u64..unblocked.len() {
+        out.push(instant_clone_queue_card(unblocked[i]))
+    }
+    for i in 0u64..blocked.len() {
+        out.push(instant_clone_queue_card(blocked[i]))
+    }
+    out
+}
+
+/// Builds the active session queue `[current_card, tail_1, ...]` integrating the Bucket 2
+/// new-card interleave quota (default 5:1). Guarantees `out[0]` equals `next_fair_card`
+/// while never placing Bucket 2 new cards inside the Instant rerankable pool.
+pub fn build_session_queue(
+    snapshot: QueueSnapshot,
+    policy: QueuePolicy,
+    history: QueueHistory,
+    reviews_since_new: u64,
+) -> Vec<QueueCard> {
+    let base = build_ordered_base_queue(snapshot, policy, history)
+    let want_new = snapshot.new_cards.len() > 0u64
+        && (reviews_since_new >= policy.interleave_reviews || base.len() == 0u64)
+    if want_new {
+        let out: Vec<QueueCard> = Vec.with_capacity(base.len() + 1u64)
+        out.push(instant_clone_queue_card(snapshot.new_cards[0]))
+        for i in 0u64..base.len() {
+            out.push(instant_clone_queue_card(base[i]))
+        }
+        return out
+    }
+    base
+}
+
+priv struct ScoredTailCard {
+    pub card: QueueCard,
+    pub score: f32,
+}
+
+priv fn clone_scored_tail_card(s: ScoredTailCard) -> ScoredTailCard {
+    ScoredTailCard {
+        card: instant_clone_queue_card(s.card),
+        score: s.score,
+    }
+}
+
+/// Deterministic total order for reranking within a fairness tier:
+/// `(normalize_instant_score(score) desc, due_at_ms asc, card_uid asc)`.
+priv fn scored_tail_before(a: ScoredTailCard, b: ScoredTailCard) -> bool {
+    let sa = normalize_instant_score(a.score)
+    let sb = normalize_instant_score(b.score)
+    if sa != sb {
+        return sa > sb
+    }
+    if a.card.due_at_ms != b.card.due_at_ms {
+        return a.card.due_at_ms < b.card.due_at_ms
+    }
+    a.card.card_uid < b.card.card_uid
+}
+
+priv fn sort_scored_tail(move items: Vec<ScoredTailCard>) -> Vec<ScoredTailCard> {
+    for i in 1u64..items.len() {
+        let value = clone_scored_tail_card(items[i])
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && scored_tail_before(value, items[j.to_u64()]) {
+            items[j.to_u64() + 1u64] = clone_scored_tail_card(items[j.to_u64()])
+            j = j - 1
+        }
+        items[(j + 1).to_u64()] = value
+    }
+    items
+}
+
+/// Strictly applies a background `InstantRerankResult` to `queue`:
+/// 1. Verifies `result.epoch == current_epoch` across all three barrier fields; any mismatch
+///    silently discards the result with zero queue modification.
+/// 2. Pins `queue[0]` (`current_card`) unconditionally — never replaced or jittered.
+/// 3. Reranks ONLY `queue[1..]` while strictly preserving:
+///    - Bucket 2 (`CardState.New`) cards never enter Instant preemption (stay fixed in place),
+///    - Unblocked cards strictly precede Again-cooldown / consecutive-streak blocked cards,
+///    - Bucket 0 mandatory debt strictly precedes Bucket 1 / Bucket 3 cards,
+///    - Within each tier, deterministic tie-breaker `(score desc, due_at_ms asc, card_uid asc)`
+///      with `NaN`/`Inf` scores safely normalized to `0.0`.
+pub fn apply_instant_rerank(
+    queue: [QueueCard],
+    current_epoch: QueueEpoch,
+    result: InstantRerankResult,
+    policy: QueuePolicy,
+    history: QueueHistory,
+) -> InstantApplyOutcome {
+    match check_epoch_match(current_epoch, result.epoch) {
+        .Some(reason) => {
+            return InstantApplyOutcome.Discarded {
+                reason,
+                queue: instant_clone_cards(queue),
+            }
+        }
+        .None => (),
+    }
+
+    if queue.len() <= 1u64 {
+        return InstantApplyOutcome.Applied {
+            queue: instant_clone_cards(queue),
+            reranked_tail_count: 0u64,
+        }
+    }
+
+    let score_map: Map<str, f32> = Map.new()
+    for i in 0u64..result.scores.len() {
+        let entry = result.scores[i]
+        score_map.insert(entry.card_uid.clone(), normalize_instant_score(entry.score))
+    }
+
+    let unblocked_b0: Vec<ScoredTailCard> = Vec.new()
+    let unblocked_b13: Vec<ScoredTailCard> = Vec.new()
+    let blocked_b0: Vec<ScoredTailCard> = Vec.new()
+    let blocked_b13: Vec<ScoredTailCard> = Vec.new()
+    let is_fixed_new: Vec<bool> = Vec.with_capacity(queue.len() - 1u64)
+
+    for i in 1u64..queue.len() {
+        let item = queue[i]
+        if item.state == .New {
+            is_fixed_new.push(true)
+            continue
+        }
+        is_fixed_new.push(false)
+        let sc = score_map.lookup(item.card_uid) ?? 0.0f32
+        let bucket = classify_queue_bucket(item, policy)
+        let blocked = is_card_again_blocked(item, policy, history)
+        let entry = ScoredTailCard {
+            card: instant_clone_queue_card(item),
+            score: sc,
+        }
+        if !blocked {
+            if bucket == .Bucket0Debt {
+                unblocked_b0.push(entry)
+            } else {
+                unblocked_b13.push(entry)
+            }
+        } else if bucket == .Bucket0Debt {
+            blocked_b0.push(entry)
+        } else {
+            blocked_b13.push(entry)
+        }
+    }
+
+    let s_ub0 = sort_scored_tail(move unblocked_b0)
+    let s_ub13 = sort_scored_tail(move unblocked_b13)
+    let s_b0 = sort_scored_tail(move blocked_b0)
+    let s_b13 = sort_scored_tail(move blocked_b13)
+
+    let ordered_reranked: Vec<QueueCard> = Vec.with_capacity(
+        s_ub0.len() + s_ub13.len() + s_b0.len() + s_b13.len(),
+    )
+    for i in 0u64..s_ub0.len() {
+        ordered_reranked.push(instant_clone_queue_card(s_ub0[i].card))
+    }
+    for i in 0u64..s_ub13.len() {
+        ordered_reranked.push(instant_clone_queue_card(s_ub13[i].card))
+    }
+    for i in 0u64..s_b0.len() {
+        ordered_reranked.push(instant_clone_queue_card(s_b0[i].card))
+    }
+    for i in 0u64..s_b13.len() {
+        ordered_reranked.push(instant_clone_queue_card(s_b13[i].card))
+    }
+
+    let out: Vec<QueueCard> = Vec.with_capacity(queue.len())
+    // Invariant: `queue[0]` (`current_card`) is unconditionally pinned.
+    out.push(instant_clone_queue_card(queue[0]))
+    let cursor: u64 = 0u64
+    for i in 1u64..queue.len() {
+        if is_fixed_new[i - 1u64] {
+            out.push(instant_clone_queue_card(queue[i]))
+        } else {
+            out.push(instant_clone_queue_card(ordered_reranked[cursor]))
+            cursor = cursor + 1u64
+        }
+    }
+
+    InstantApplyOutcome.Applied {
+        queue: out,
+        reranked_tail_count: ordered_reranked.len(),
+    }
+}

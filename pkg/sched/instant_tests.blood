@@ -1,0 +1,475 @@
+namespace recolo.sched
+
+// Layer B: Deterministic empirical tests for Wave 3B `RWKV-Instant` reranking,
+// `QueueEpoch` concurrency barrier, 48-card `InstantQuery` zero-state-mutation,
+// Bucket 2 exclusion, `tail[0]` stability, fairness guards, and `Atomic<bool>` cancellation.
+
+priv fn instant_test_card(
+    uid: str,
+    state: recolo.domain.CardState,
+    due_at_ms: i64,
+    overdue_severity: f32,
+    retention_now: Option<f32>,
+    last_again_at_ms: Option<i64>,
+) -> QueueCard {
+    QueueCard {
+        card_uid: uid.clone(),
+        note_uid: "note-${uid}",
+        state,
+        due_at_ms,
+        suspended: false,
+        buried_until_day: -1,
+        overdue_severity,
+        retention_now,
+        last_again_at_ms,
+    }
+}
+
+priv fn clone_instant_test_identity(id: ModelIdentity) -> ModelIdentity {
+    ModelIdentity {
+        model_sha256: id.model_sha256,
+        feature_schema_sha256: id.feature_schema_sha256,
+        state_format_version: id.state_format_version,
+    }
+}
+
+priv fn make_instant_test_model(seed: u32) -> RwkvModel {
+    let weights = gen_synthetic_weights(seed)
+    let msha = std.crypto.sha256("recolo-w3b-instant-model-${seed}")
+    RwkvModel {
+        weights,
+        identity: ModelIdentity {
+            model_sha256: msha,
+            feature_schema_sha256: recolo.domain.FEATURE_SCHEMA_SHA256,
+            state_format_version: RWKV_STATE_FORMAT_VERSION,
+        },
+        manifest_sha256: compute_expected_manifest_sha256("recolo-w3b-test"),
+        converter_version: "recolo-w3b-test",
+        sentinel_status: SentinelCheckStatus.PassedBasic,
+    }
+}
+
+priv fn instant_test_feature_ctx(day: i64, cum_s: f64, rev_idx: u64) -> RwkvFeatureContext {
+    RwkvFeatureContext {
+        elapsed_days_cumulative: cum_s / 86_400.0,
+        elapsed_seconds_cumulative: cum_s,
+        day_offset: day,
+        day_offset_diff: 1,
+        first_review_day: .Some(1),
+        diff_new_cards: rev_idx % 5u64,
+        diff_reviews: rev_idx + 1u64,
+        cum_new_cards_today: 3u64,
+        cum_reviews_today: 10u64 + rev_idx,
+        note_id_is_nan: false,
+        deck_id_is_nan: false,
+        preset_id_is_nan: false,
+    }
+}
+
+test "wave3b_pool_digest_determinism_and_epoch_barrier_reasons" {
+    let u1: [str; 2] = ["card-a", "card-b"]
+    let u2: [str; 2] = ["card-a", "card-b"]
+    let u_rev: [str; 2] = ["card-b", "card-a"]
+    let u_sub: [str; 2] = ["card-a", "card-c"]
+    let u_more: [str; 3] = ["card-a", "card-b", "card-c"]
+
+    // Deterministic & sensitive to order and membership.
+    let d1 = compute_pool_digest(u1)
+    assert d1 == compute_pool_digest(u2)
+    assert d1 != compute_pool_digest(u_rev)
+    assert d1 != compute_pool_digest(u_sub)
+    assert d1 != compute_pool_digest(u_more)
+
+    // Length-prefixed collision resistance: ["ab", "c"] != ["a", "bc"].
+    let split_a: [str; 2] = ["ab", "c"]
+    let split_b: [str; 2] = ["a", "bc"]
+    assert compute_pool_digest(split_a) != compute_pool_digest(split_b)
+
+    let ep = QueueEpoch.for_uids(3u64, 17u64, u1)
+    assert check_epoch_match(ep, ep) == .None
+    assert check_epoch_match(ep, QueueEpoch.for_uids(2u64, 17u64, u1)) == .Some(.SessionGenerationMismatch)
+    assert check_epoch_match(ep, QueueEpoch.for_uids(3u64, 16u64, u1)) == .Some(.StateRevisionMismatch)
+    assert check_epoch_match(ep, QueueEpoch.for_uids(3u64, 17u64, u_sub)) == .Some(.PoolDigestMismatch)
+}
+
+test "wave3b_instant_query_48_card_pool_zero_state_mutation_and_no_new_cards" {
+    provide { blas.Ref } {
+        let model = make_instant_test_model(0x3B01u32)
+
+        // First evolve non-zero 5-level hidden states via a real CommittedReview step
+        // so bitwise immutability is tested on non-trivial fp32 matrices, not all-zero tensors.
+        let base_state = RwkvFiveState.fresh()
+        let seed_input = ReviewInput {
+            card_uid: "seed-card",
+            note_uid: "seed-note",
+            deck_uid: "deck-main",
+            preset_uid: "preset-main",
+            state_before: .Review,
+            elapsed: ElapsedKind.subsequent_seconds(86_400.0f32)?,
+            mode: EvalMode.CommittedReview {
+                rating: .Good,
+                duration: DurationPolicy.ActualMs { ms: 4200u32 },
+            },
+        }
+        let seed_feats = build_rwkv_features(seed_input, instant_test_feature_ctx(5, 86_400.0, 1u64))?
+        let _ = rwkv_step_simd(model, seed_feats, mut base_state, false)?
+        assert !RwkvFiveState.equals_bitwise(base_state, RwkvFiveState.fresh())
+
+        // Verify EvalMode.InstantQuery feature contract directly:
+        // scaled_duration(8)=0, rating(9..13)=0, scaled_state(22)=0, is_query(23)=1.
+        let q_input = ReviewInput {
+            card_uid: "pool-card-0",
+            note_uid: "note-0",
+            deck_uid: "deck-main",
+            preset_uid: "preset-main",
+            state_before: .Relearning,
+            elapsed: ElapsedKind.subsequent_seconds(3600.0f32)?,
+            mode: EvalMode.InstantQuery,
+        }
+        let q_feats = build_rwkv_features(q_input, instant_test_feature_ctx(6, 90_000.0, 2u64))?
+        assert q_feats[8] == 0.0f32
+        assert q_feats[9] == 0.0f32
+        assert q_feats[10] == 0.0f32
+        assert q_feats[11] == 0.0f32
+        assert q_feats[12] == 0.0f32
+        assert q_feats[22] == 0.0f32
+        assert q_feats[23] == 1.0f32
+
+        // Build full 48-card candidate pool (Bucket 0 Learning/Relearning + Bucket 1/3 Review).
+        let candidates: Vec<InstantCandidate> = Vec.with_capacity(RWKV_INSTANT_MAX_POOL_SIZE)
+        let snapshots_before: Vec<RwkvFiveState> = Vec.with_capacity(RWKV_INSTANT_MAX_POOL_SIZE)
+        let uids: Vec<str> = Vec.with_capacity(RWKV_INSTANT_MAX_POOL_SIZE)
+        for i in 0u64..RWKV_INSTANT_MAX_POOL_SIZE {
+            let cuid = "pool-card-${i}"
+            uids.push(cuid.clone())
+            let st_before: recolo.domain.CardState = if i < 6u64 {
+                .Learning
+            } else if i < 12u64 {
+                .Relearning
+            } else {
+                .Review
+            }
+            let elapsed_s = (1800u64 + i * 3600u64).to_f32()
+            let state_copy = RwkvFiveState.clone_state(base_state)
+            snapshots_before.push(RwkvFiveState.clone_state(base_state))
+            candidates.push(InstantCandidate {
+                card_uid: cuid,
+                note_uid: "note-${i}",
+                deck_uid: "deck-main",
+                preset_uid: "preset-main",
+                state_before: st_before,
+                elapsed: ElapsedKind.subsequent_seconds(elapsed_s)?,
+                feature_ctx: instant_test_feature_ctx(10, elapsed_s.to_f64() * 2.0, i),
+                five_state: state_copy,
+            })
+        }
+
+        let epoch = QueueEpoch.for_uids(1u64, 42u64, uids.view_of())
+        let job = InstantJobSnapshot {
+            epoch,
+            model_identity: clone_instant_test_identity(model.identity),
+            candidates,
+        }
+        let cancel = std.sync.Atomic.new(false)
+        let outcome = run_instant_rerank_simd(model, job, cancel)?
+        match outcome {
+            InstantBatchOutcome.Completed { result } => {
+                assert result.epoch == epoch
+                assert result.evaluated_count == 48u64
+                assert result.scores.len() == 48u64
+                for i in 0u64..48u64 {
+                    let sc = result.scores[i]
+                    assert sc.card_uid == uids[i]
+                    assert std.f32.is_finite(sc.p_imm)
+                    assert sc.p_imm > 0.0f32 && sc.p_imm < 1.0f32
+                    assert std.f32.is_finite(sc.score)
+                    assert std.f32.abs(sc.score - (1.0f32 - sc.p_imm)) < 1e-6f32
+                    // Verify zero bitwise state modification on every single candidate.
+                    assert RwkvFiveState.equals_bitwise(job.candidates[i].five_state, snapshots_before[i])
+                }
+                // Cross-check backend parity (SimdF32x4 vs Blas) on first candidate.
+                let blas_sc = score_instant_candidate(model, .Blas, job.candidates[0])?
+                assert std.f32.abs(blas_sc.p_imm - result.scores[0].p_imm) < 1e-4f32
+            }
+            InstantBatchOutcome.Cancelled { .. } => assert false,
+        }
+
+        // Bucket 2 (New) card MUST be rejected by Instant scoring.
+        let new_cand = InstantCandidate {
+            card_uid: "new-card-illegal",
+            note_uid: "note-new",
+            deck_uid: "deck-main",
+            preset_uid: "preset-main",
+            state_before: .New,
+            elapsed: ElapsedKind.FirstReview,
+            feature_ctx: instant_test_feature_ctx(10, 0.0, 0u64),
+            five_state: RwkvFiveState.fresh(),
+        }
+        let new_res = try score_instant_candidate_simd(model, new_cand)
+        assert new_res is .Err(InstantError.NewCardInInstantPool { .. })
+
+        // Pool exceeding 48 cards MUST be rejected with PoolTooLarge.
+        let over_cands: Vec<InstantCandidate> = Vec.with_capacity(49u64)
+        for i in 0u64..49u64 {
+            over_cands.push(InstantCandidate {
+                card_uid: "over-${i}",
+                note_uid: "note-over-${i}",
+                deck_uid: "deck-main",
+                preset_uid: "preset-main",
+                state_before: .Review,
+                elapsed: ElapsedKind.subsequent_seconds(3600.0f32)?,
+                feature_ctx: instant_test_feature_ctx(10, 3600.0, i),
+                five_state: RwkvFiveState.fresh(),
+            })
+        }
+        let over_job = InstantJobSnapshot {
+            epoch,
+            model_identity: clone_instant_test_identity(model.identity),
+            candidates: over_cands,
+        }
+        let over_res = try run_instant_rerank_simd(model, over_job, std.sync.Atomic.new(false))
+        assert over_res is .Err(InstantError.PoolTooLarge { max: 48u64, actual: 49u64 })
+    }
+}
+
+test "wave3b_apply_instant_rerank_pins_current_card_and_deterministic_tiebreakers" {
+    let now_ms: i64 = 1_700_000_000_000
+    let policy = QueuePolicy.default(now_ms, 20)
+    let history = QueueHistory.empty()
+
+    // tail[0] is current_card with lowest score; tail[1..] tests score desc, NaN/Inf fallback,
+    // due_at_ms asc, and card_uid asc tie-breakers.
+    let queue: Vec<QueueCard> = [
+        instant_test_card("cur-card", .Review, now_ms - 10_000, 0.1f32, .Some(0.85f32), .None),
+        instant_test_card("tie-b", .Review, now_ms - 5_000, 0.1f32, .Some(0.85f32), .None),
+        instant_test_card("tie-a", .Review, now_ms - 5_000, 0.1f32, .Some(0.85f32), .None),
+        instant_test_card("tie-earlier", .Review, now_ms - 20_000, 0.1f32, .Some(0.85f32), .None),
+        instant_test_card("nan-card", .Review, now_ms - 1_000, 0.1f32, .Some(0.85f32), .None),
+        instant_test_card("inf-card", .Review, now_ms - 3_000, 0.1f32, .Some(0.85f32), .None),
+        instant_test_card("high-risk", .Review, now_ms - 500, 0.1f32, .Some(0.85f32), .None),
+    ]
+    let epoch = QueueEpoch.for_cards(2u64, 9u64, queue.view_of())
+    let nan_val = 0.0f32 / 0.0f32
+    let pos_inf = 1.0f32 / 0.0f32
+
+    let scores: Vec<InstantCardScore> = [
+        InstantCardScore { card_uid: "cur-card", p_imm: 0.99f32, score: 0.01f32 },
+        InstantCardScore { card_uid: "tie-b", p_imm: 0.50f32, score: 0.50f32 },
+        InstantCardScore { card_uid: "tie-a", p_imm: 0.50f32, score: 0.50f32 },
+        InstantCardScore { card_uid: "tie-earlier", p_imm: 0.50f32, score: 0.50f32 },
+        InstantCardScore { card_uid: "nan-card", p_imm: nan_val, score: nan_val },
+        InstantCardScore { card_uid: "inf-card", p_imm: pos_inf, score: pos_inf },
+        InstantCardScore { card_uid: "high-risk", p_imm: 0.10f32, score: 0.90f32 },
+    ]
+    let res = InstantRerankResult {
+        epoch,
+        scores,
+        evaluated_count: 7u64,
+    }
+
+    match apply_instant_rerank(queue.view_of(), epoch, res, policy, history) {
+        InstantApplyOutcome.Applied { queue: out, reranked_tail_count } => {
+            assert reranked_tail_count == 6u64
+            assert out.len() == 7u64
+            // tail[0] MUST remain pinned unconditionally.
+            assert out[0].card_uid == "cur-card"
+            // tail[1..]: high-risk (0.90) -> 0.50 ties by (due_at_ms asc, uid asc) -> 0.0 (Inf/NaN) by due_at_ms asc.
+            assert out[1].card_uid == "high-risk"
+            assert out[2].card_uid == "tie-earlier"
+            assert out[3].card_uid == "tie-a"
+            assert out[4].card_uid == "tie-b"
+            assert out[5].card_uid == "inf-card"
+            assert out[6].card_uid == "nan-card"
+        }
+        InstantApplyOutcome.Discarded { .. } => assert false,
+    }
+
+    // Verify Bucket 2 (New) card pinned at tail[0] OR in tail[1..] is NEVER preempted by Instant.
+    let mixed_queue: Vec<QueueCard> = [
+        instant_test_card("new-current", .New, now_ms, 0.0f32, .None, .None),
+        instant_test_card("rev-low", .Review, now_ms - 10_000, 0.1f32, .Some(0.85f32), .None),
+        instant_test_card("new-slot", .New, now_ms, 0.0f32, .None, .None),
+        instant_test_card("rev-high", .Review, now_ms - 1_000, 0.1f32, .Some(0.85f32), .None),
+    ]
+    let ep2 = QueueEpoch.for_cards(2u64, 10u64, mixed_queue.view_of())
+    let res2 = InstantRerankResult {
+        epoch: ep2,
+        scores: [
+            InstantCardScore { card_uid: "rev-low", p_imm: 0.90f32, score: 0.10f32 },
+            InstantCardScore { card_uid: "rev-high", p_imm: 0.10f32, score: 0.90f32 },
+            InstantCardScore { card_uid: "new-slot", p_imm: 0.01f32, score: 0.99f32 },
+        ],
+        evaluated_count: 3u64,
+    }
+    match apply_instant_rerank(mixed_queue.view_of(), ep2, res2, policy, history) {
+        InstantApplyOutcome.Applied { queue: out, reranked_tail_count } => {
+            assert reranked_tail_count == 2u64
+            assert out[0].card_uid == "new-current"
+            assert out[1].card_uid == "rev-high"
+            // Fixed Bucket 2 interleave slot stayed at index 2 despite score 0.99.
+            assert out[2].card_uid == "new-slot"
+            assert out[3].card_uid == "rev-low"
+        }
+        InstantApplyOutcome.Discarded { .. } => assert false,
+    }
+}
+
+test "wave3b_apply_instant_rerank_preserves_bucket0_debt_and_again_cooldown_guards" {
+    let now_ms: i64 = 1_700_000_000_000
+    let policy = QueuePolicy.default(now_ms, 20)
+    let history = QueueHistory {
+        last_card_uid: .Some("streak-blocked-b1"),
+        same_card_streak: 2u8,
+        again_cards: [
+            QueueAgainState { card_uid: "again-blocked-b0", other_cards_shown: 0u64 },
+        ],
+    }
+
+    let queue: Vec<QueueCard> = [
+        instant_test_card("cur-card", .Review, now_ms - 10_000, 0.2f32, .Some(0.85f32), .None),
+        instant_test_card("b1-regular", .Review, now_ms - 5_000, 0.2f32, .Some(0.88f32), .None),
+        instant_test_card("b3-rescue", .Review, now_ms + 3_600_000, 0.0f32, .Some(0.92f32), .None),
+        instant_test_card("b0-debt-low-score", .Learning, now_ms - 1_000, 1.0f32, .Some(0.80f32), .None),
+        instant_test_card("again-blocked-b0", .Relearning, now_ms - 500, 1.5f32, .Some(0.60f32), .Some(now_ms - 10_000)),
+        instant_test_card("streak-blocked-b1", .Review, now_ms - 2_000, 0.5f32, .Some(0.82f32), .None),
+    ]
+    let epoch = QueueEpoch.for_cards(4u64, 12u64, queue.view_of())
+    let res = InstantRerankResult {
+        epoch,
+        scores: [
+            InstantCardScore { card_uid: "b0-debt-low-score", p_imm: 0.90f32, score: 0.10f32 },
+            InstantCardScore { card_uid: "b1-regular", p_imm: 0.30f32, score: 0.70f32 },
+            InstantCardScore { card_uid: "b3-rescue", p_imm: 0.05f32, score: 0.95f32 },
+            InstantCardScore { card_uid: "again-blocked-b0", p_imm: 0.001f32, score: 0.999f32 },
+            InstantCardScore { card_uid: "streak-blocked-b1", p_imm: 0.001f32, score: 0.999f32 },
+        ],
+        evaluated_count: 5u64,
+    }
+
+    match apply_instant_rerank(queue.view_of(), epoch, res, policy, history) {
+        InstantApplyOutcome.Applied { queue: out, .. } => {
+            assert out[0].card_uid == "cur-card"
+            // Unblocked Bucket 0 debt MUST strictly precede Bucket 1 & Bucket 3 despite low score.
+            assert out[1].card_uid == "b0-debt-low-score"
+            // Unblocked Bucket 3 lookahead rescues ahead of unblocked Bucket 1 when Instant score is higher.
+            assert out[2].card_uid == "b3-rescue"
+            assert out[3].card_uid == "b1-regular"
+            // Cooldown/streak-blocked cards NEVER jump ahead of unblocked cards; blocked B0 still precedes blocked B1.
+            assert out[4].card_uid == "again-blocked-b0"
+            assert out[5].card_uid == "streak-blocked-b1"
+        }
+        InstantApplyOutcome.Discarded { .. } => assert false,
+    }
+}
+
+test "wave3b_stale_epoch_all_three_mismatch_classes_silently_discarded" {
+    let now_ms: i64 = 1_700_000_000_000
+    let policy = QueuePolicy.default(now_ms, 20)
+    let history = QueueHistory.empty()
+    let queue: Vec<QueueCard> = [
+        instant_test_card("c0", .Review, now_ms - 5_000, 0.2f32, .Some(0.85f32), .None),
+        instant_test_card("c1", .Review, now_ms - 4_000, 0.2f32, .Some(0.85f32), .None),
+        instant_test_card("c2", .Review, now_ms - 3_000, 0.2f32, .Some(0.85f32), .None),
+    ]
+    let current_epoch = QueueEpoch.for_cards(5u64, 11u64, queue.view_of())
+    let flip_scores: Vec<InstantCardScore> = [
+        InstantCardScore { card_uid: "c1", p_imm: 0.95f32, score: 0.05f32 },
+        InstantCardScore { card_uid: "c2", p_imm: 0.05f32, score: 0.95f32 },
+    ]
+
+    // 1. Stale session_generation (deck switch / undo).
+    let stale_gen = InstantRerankResult {
+        epoch: QueueEpoch.new(4u64, 11u64, current_epoch.pool_digest),
+        scores: [
+            InstantCardScore { card_uid: "c1", p_imm: 0.95f32, score: 0.05f32 },
+            InstantCardScore { card_uid: "c2", p_imm: 0.05f32, score: 0.95f32 },
+        ],
+        evaluated_count: 2u64,
+    }
+    match apply_instant_rerank(queue.view_of(), current_epoch, stale_gen, policy, history) {
+        InstantApplyOutcome.Discarded { reason, queue: out } => {
+            assert reason == .SessionGenerationMismatch
+            assert out[0].card_uid == "c0" && out[1].card_uid == "c1" && out[2].card_uid == "c2"
+        }
+        InstantApplyOutcome.Applied { .. } => assert false,
+    }
+
+    // 2. Stale state_revision (fast-rated next card).
+    let stale_rev = InstantRerankResult {
+        epoch: QueueEpoch.new(5u64, 10u64, current_epoch.pool_digest),
+        scores: [
+            InstantCardScore { card_uid: "c1", p_imm: 0.95f32, score: 0.05f32 },
+            InstantCardScore { card_uid: "c2", p_imm: 0.05f32, score: 0.95f32 },
+        ],
+        evaluated_count: 2u64,
+    }
+    match apply_instant_rerank(queue.view_of(), current_epoch, stale_rev, policy, history) {
+        InstantApplyOutcome.Discarded { reason, queue: out } => {
+            assert reason == .StateRevisionMismatch
+            assert out[0].card_uid == "c0" && out[1].card_uid == "c1" && out[2].card_uid == "c2"
+        }
+        InstantApplyOutcome.Applied { .. } => assert false,
+    }
+
+    // 3. Stale pool_digest (pool membership changed).
+    let other_pool: [str; 3] = ["c0", "c1", "c3"]
+    let stale_digest = InstantRerankResult {
+        epoch: QueueEpoch.for_uids(5u64, 11u64, other_pool),
+        scores: flip_scores,
+        evaluated_count: 2u64,
+    }
+    match apply_instant_rerank(queue.view_of(), current_epoch, stale_digest, policy, history) {
+        InstantApplyOutcome.Discarded { reason, queue: out } => {
+            assert reason == .PoolDigestMismatch
+            assert out[0].card_uid == "c0" && out[1].card_uid == "c1" && out[2].card_uid == "c2"
+        }
+        InstantApplyOutcome.Applied { .. } => assert false,
+    }
+}
+
+test "wave3b_cooperative_atomic_cancellation_aborts_immediately" {
+    let model = make_instant_test_model(0x3B02u32)
+    let cands: Vec<InstantCandidate> = Vec.with_capacity(8u64)
+    let uids: Vec<str> = Vec.with_capacity(8u64)
+    for i in 0u64..8u64 {
+        let cuid = "cancel-card-${i}"
+        uids.push(cuid.clone())
+        cands.push(InstantCandidate {
+            card_uid: cuid,
+            note_uid: "note-${i}",
+            deck_uid: "deck-main",
+            preset_uid: "preset-main",
+            state_before: .Review,
+            elapsed: ElapsedKind.subsequent_seconds(3600.0f32)?,
+            feature_ctx: instant_test_feature_ctx(5, 3600.0, i),
+            five_state: RwkvFiveState.fresh(),
+        })
+    }
+    let ep = QueueEpoch.for_uids(1u64, 1u64, uids.view_of())
+    let job1 = InstantJobSnapshot {
+        epoch: ep,
+        model_identity: clone_instant_test_identity(model.identity),
+        candidates: cands,
+    }
+    let pre_cancelled = std.sync.Atomic.new(true)
+    match run_instant_rerank_simd(model, job1, pre_cancelled)? {
+        InstantBatchOutcome.Cancelled { epoch, evaluated_count } => {
+            assert epoch == ep
+            assert evaluated_count == 0u64
+        }
+        InstantBatchOutcome.Completed { .. } => assert false,
+    }
+
+    // Shared<Atomic<bool>> variant also aborts immediately at checkpoint 0.
+    let shared_cancel = std.sync.Shared.new_atomic<bool>(true)
+    defer {
+        std.sync.Shared.release_atomic(move shared_cancel)
+    }
+    match run_instant_rerank_simd_shared(model, job1, shared_cancel)? {
+        InstantBatchOutcome.Cancelled { epoch, evaluated_count } => {
+            assert epoch == ep
+            assert evaluated_count == 0u64
+        }
+        InstantBatchOutcome.Completed { .. } => assert false,
+    }
+}
