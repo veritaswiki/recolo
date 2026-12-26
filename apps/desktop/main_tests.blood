@@ -1,21 +1,79 @@
 namespace recolo.app
 
-test "root app wires domain, sched, storage, ui, and platform layers without empty ffi block" {
+test "end-to-end DesktopSession smoke succeeds twice consecutively with clean cleanup" {
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
-        std.sys.Random.Fixed,
+        std.sys.Random.Live,
         std.sys.Stdio.Null,
         blas.Ref,
+        ui.desktop.Host.Memory,
         recolo.platform.mac.SurfaceSys,
         recolo.platform.mac.SurfaceHostLive,
         recolo.platform.mac.AudioSys,
         recolo.platform.mac.AudioPlayerLive,
+        recolo.platform.mac.FileDialogLive,
     } {
-        assert headless_bootstrap_check() == 0
+        assert run_end_to_end_smoke("/mem-smoke-run-1") == 0u8
+        assert !std.sys.Fs.exists("/mem-smoke-run-1")?
+        assert run_end_to_end_smoke("/mem-smoke-run-2") == 0u8
+        assert !std.sys.Fs.exists("/mem-smoke-run-2")?
+    }
+}
 
-        let db = recolo.storage.open_vault_db("/app-smoke/recolo.sqlite3")?
-        defer recolo.storage.close_vault_db(move db)
-        assert recolo.storage.count_effective_events(mut db)? == 0
+test "DesktopSession polls RecoloKeyBridge events and gates them on modal state" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        blas.Ref,
+        ui.desktop.Host.Memory,
+        recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive,
+        recolo.platform.mac.AudioSys,
+        recolo.platform.mac.AudioPlayerLive,
+        recolo.platform.mac.FileDialogLive,
+    } {
+        let session = DesktopSession.open("/mem-key-bridge-vault", 0)?
+        defer session.close()
+        let ts = now_unix_ms()
+        let deck = recolo.storage.create_deck(mut session.db, recolo.storage.NewDeck {
+            name: "Core",
+            preset_uid: session.default_preset_uid.clone(),
+            updated_at_ms: ts,
+        })?
+        let note = recolo.storage.create_note(mut session.db, recolo.storage.NewNote {
+            deck_uid: deck.uid.clone(),
+            front_md: "Front",
+            back_md: "Back",
+            media_refs: ["media/clip.mp3"],
+            created_at_ms: ts,
+        })?
+        let _card = recolo.storage.create_card(mut session.db, recolo.storage.NewCard {
+            note_uid: note.uid.clone(),
+            deck_uid: deck.uid.clone(),
+            updated_at_ms: ts,
+        })?
+        session.dispatch(.StartReview)?
+        assert !session.ui.card_revealed
+
+        // Inject Space and R via SurfaceSys ring buffer and poll through DesktopSession.
+        assert recolo.platform.mac.SurfaceSys.inject_key(1) == 0
+        assert recolo.platform.mac.SurfaceSys.inject_key(6) == 0
+        session.poll_surface_keys()?
+        assert session.ui.card_revealed
+        assert recolo.ui.AudioPlayer.poll_state() == .Playing
+
+        // Inject Cmd+K -> opens modal and stops audio.
+        assert recolo.platform.mac.SurfaceSys.inject_key(8) == 0
+        session.poll_surface_keys()?
+        assert session.ui.modal_open
+        assert recolo.ui.AudioPlayer.poll_state() == .Idle
+
+        // Inject '3' (Good) while modal is open -> must NOT commit review.
+        assert recolo.platform.mac.SurfaceSys.inject_key(4) == 0
+        session.poll_surface_keys()?
+        assert recolo.storage.count_effective_events(mut session.db)? == 0
     }
 }

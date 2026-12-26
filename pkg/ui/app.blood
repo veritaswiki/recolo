@@ -1,0 +1,619 @@
+namespace recolo.ui
+
+/// Card surface slot id shared with `SurfaceHost.attach` and `Scene.surfaces()`.
+pub const CARD_SURFACE_SLOT_ID: u32 = 0u32
+
+priv fn active_surface_html(state: AppState) -> str {
+    match state.route {
+        AppRoute.ReviewSession => match state.current_card {
+            .Some(card) => if state.card_revealed { card.back_html.clone() } else { card.front_html.clone() },
+            .None => "<p>No cards due in the current queue.</p>",
+        },
+        AppRoute.CardEditor => state.editor.preview_html.clone(),
+        _ => "",
+    }
+}
+
+priv fn queue_surface_render(mut state: AppState) {
+    let html = active_surface_html(state)
+    state.surface_doc_rev = state.surface_doc_rev + 1u64
+    state.pending_commands.push(.RenderSurface {
+        doc_rev: state.surface_doc_rev,
+        html,
+        theme: state.theme,
+    })
+}
+
+priv fn update_editor_preview(mut state: AppState) {
+    let combined = if state.editor.extra_md.is_empty() {
+        "${state.editor.front_md}\n\n---\n\n${state.editor.back_md}"
+    } else {
+        "${state.editor.front_md}\n\n---\n\n${state.editor.back_md}\n\n${state.editor.extra_md}"
+    }
+    state.editor.preview_html = recolo.domain.render_safe_html(combined)
+}
+
+priv fn selected_deck_prefix(state: AppState) -> Option<str> {
+    match state.selected_deck_uid {
+        .Some(uid) => {
+            for d in state.decks {
+                if d.uid == uid {
+                    return .Some(d.full_path.clone())
+                }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+/// Pure Elm state reducer (RFC v2 §5.1). Updates pure state and queues typed `UiCommand`
+/// intents for the desktop session controller to execute against storage/sched/platform.
+pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        Msg.Navigate { route } => {
+            let was_modal = state.modal_open
+            state.route = route
+            state.modal_open = false
+            state.text_input_focused = false
+            state.pending_commands.push(.AudioStop)
+            if was_modal {
+                state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false })
+            }
+            if route is .ReviewSession || route is .CardEditor {
+                if route is .CardEditor && state.editor.preview_html.is_empty() {
+                    update_editor_preview(mut state)
+                }
+                queue_surface_render(mut state)
+            }
+            if route is .DeckOverview || route is .SettingsAndStats {
+                state.pending_commands.push(.RefreshVault)
+            }
+        }
+        Msg.ToggleTheme => {
+            state.theme = match state.theme {
+                ThemeMode.Light => ThemeMode.Dark,
+                ThemeMode.Dark => ThemeMode.Light,
+            }
+            state.deck_cache_revision = state.deck_cache_revision + 1u64
+            if state.route is .ReviewSession || state.route is .CardEditor {
+                queue_surface_render(mut state)
+            }
+        }
+        Msg.SetModalOpen { open } => {
+            state.modal_open = open
+            if open {
+                state.text_input_focused = false
+                state.pending_commands.push(.AudioStop)
+            }
+            state.pending_commands.push(.SetSurfaceModalBlocked { blocked: open })
+        }
+        Msg.SetTextInputFocused { focused } => {
+            state.text_input_focused = focused
+        }
+        Msg.SearchChanged { value } => {
+            state.search_query = value.clone()
+            state.deck_cache_revision = state.deck_cache_revision + 1u64
+            state.pending_commands.push(.RunSearch {
+                query: value,
+                deck_prefix: selected_deck_prefix(state),
+            })
+        }
+        Msg.SelectDeck { deck_uid } => {
+            state.selected_deck_uid = deck_uid.clone()
+            state.deck_cache_revision = state.deck_cache_revision + 1u64
+            state.pending_commands.push(.SelectDeck { deck_uid })
+        }
+        Msg.NewDeckNameChanged { value } => {
+            state.new_deck_name = value
+        }
+        Msg.CreateDeck => {
+            let trimmed = state.new_deck_name.clone()
+            if !trimmed.is_empty() {
+                state.new_deck_name = ""
+                state.deck_cache_revision = state.deck_cache_revision + 1u64
+                state.pending_commands.push(.CreateDeck { name: trimmed })
+            }
+        }
+        Msg.StartReview => {
+            let was_modal = state.modal_open
+            state.route = .ReviewSession
+            state.modal_open = false
+            state.text_input_focused = false
+            state.card_revealed = false
+            state.pending_commands.push(.AudioStop)
+            if was_modal {
+                state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false })
+            }
+            state.pending_commands.push(.StartReview)
+            queue_surface_render(mut state)
+        }
+        Msg.ToggleCard => {
+            if state.current_card is .Some(_) {
+                state.card_revealed = !state.card_revealed
+                state.pending_commands.push(.AudioStop)
+                queue_surface_render(mut state)
+            }
+        }
+        Msg.Rate { rating } => {
+            match state.current_card {
+                .Some(card) => {
+                    state.card_revealed = false
+                    state.undo_available = true
+                    state.pending_commands.push(.AudioStop)
+                    state.pending_commands.push(.CommitRating {
+                        card_uid: card.card_uid.clone(),
+                        rating,
+                    })
+                }
+                .None => (),
+            }
+        }
+        Msg.ReplayAudio => {
+            match state.current_card {
+                .Some(card) => match card.audio_rel_path {
+                    .Some(rel_path) => {
+                        state.pending_commands.push(.AudioPlay {
+                            rel_path: rel_path.clone(),
+                            rate: state.audio_rate,
+                        })
+                    }
+                    .None => {
+                        state.status_notice = "Current card has no audio attachment."
+                    }
+                },
+                .None => (),
+            }
+        }
+        Msg.Undo => {
+            if !state.modal_open {
+                state.pending_commands.push(.AudioStop)
+                state.pending_commands.push(.UndoLastReview)
+            }
+        }
+        Msg.EditorFrontChanged { value } => {
+            state.editor.front_md = value
+            state.editor.dirty = true
+            update_editor_preview(mut state)
+            queue_surface_render(mut state)
+        }
+        Msg.EditorBackChanged { value } => {
+            state.editor.back_md = value
+            state.editor.dirty = true
+            update_editor_preview(mut state)
+            queue_surface_render(mut state)
+        }
+        Msg.EditorExtraChanged { value } => {
+            state.editor.extra_md = value
+            state.editor.dirty = true
+            update_editor_preview(mut state)
+            queue_surface_render(mut state)
+        }
+        Msg.EditorTagsChanged { value } => {
+            state.editor.tags_csv = value
+            state.editor.dirty = true
+        }
+        Msg.SaveEditorCard => {
+            let target_deck = if !state.editor.deck_uid.is_empty() {
+                state.editor.deck_uid.clone()
+            } else {
+                match state.selected_deck_uid {
+                    .Some(uid) => uid.clone(),
+                    .None => if !state.decks.is_empty() { state.decks[0u64].uid.clone() } else { "" },
+                }
+            }
+            if !target_deck.is_empty() && !state.editor.front_md.is_empty() {
+                state.editor.dirty = false
+                state.pending_commands.push(.SaveNote {
+                    editing_note_uid: state.editor.editing_note_uid.clone(),
+                    deck_uid: target_deck,
+                    front_md: state.editor.front_md.clone(),
+                    back_md: state.editor.back_md.clone(),
+                    extra_md: state.editor.extra_md.clone(),
+                    tags_csv: state.editor.tags_csv.clone(),
+                })
+            } else {
+                state.status_notice = "Select a deck and enter front text before saving."
+            }
+        }
+        Msg.NewEditorCard => {
+            let deck_uid = match state.selected_deck_uid {
+                .Some(uid) => uid.clone(),
+                .None => if !state.decks.is_empty() { state.decks[0u64].uid.clone() } else { "" },
+            }
+            state.editor = EditorDraft { deck_uid }
+            update_editor_preview(mut state)
+            queue_surface_render(mut state)
+        }
+        Msg.SwitchFsrs => {
+            state.scheduler = .Fsrs7
+            state.rebuild_want_instant = false
+            state.rebuild_done = 0u64
+            state.rebuild_total = 0u64
+            state.pending_commands.push(.SwitchToFsrs7)
+        }
+        Msg.SwitchRwkvCurve => {
+            // P1-9: preserve want_instant = false so rebuild lands on .RwkvCurve.
+            state.rebuild_want_instant = false
+            state.scheduler = .RebuildingFallback
+            state.rebuild_done = 0u64
+            state.pending_commands.push(.SwitchToRwkv { want_instant: false })
+        }
+        Msg.SwitchRwkvHybrid => {
+            // P1-9: preserve want_instant = true so rebuild lands on .RwkvHybrid.
+            state.rebuild_want_instant = true
+            state.scheduler = .RebuildingFallback
+            state.rebuild_done = 0u64
+            state.pending_commands.push(.SwitchToRwkv { want_instant: true })
+        }
+        Msg.StepRebuild { amount } => {
+            let step = if amount == 0u64 { 1u64 } else { amount }
+            state.pending_commands.push(.StepRwkvRebuild { max_events: step })
+        }
+        Msg.ApplyRebuildProgress { done, total } => {
+            state.rebuild_total = total
+            state.rebuild_done = if done < total { done } else { total }
+            if state.scheduler is .RebuildingFallback && total > 0u64 && state.rebuild_done >= total {
+                state.scheduler = if state.rebuild_want_instant {
+                    SchedulerBadge.RwkvHybrid
+                } else {
+                    SchedulerBadge.RwkvCurve
+                }
+            }
+        }
+        Msg.SyncScheduler { badge, want_instant, done, total } => {
+            state.scheduler = badge
+            state.rebuild_want_instant = want_instant
+            state.rebuild_done = done
+            state.rebuild_total = total
+        }
+        Msg.ImportModel => {
+            state.pending_commands.push(.ImportGgufModel)
+        }
+        Msg.ExportVault => {
+            state.pending_commands.push(.ExportVault)
+        }
+        Msg.DismissNotice => {
+            state.status_notice = ""
+        }
+    }
+}
+
+priv fn kit_theme_mode(state: AppState) -> ui.tokens.Theme {
+    match state.theme {
+        ThemeMode.Dark => ui.tokens.Theme.Dark,
+        ThemeMode.Light => ui.tokens.Theme.Light,
+    }
+}
+
+priv fn draw_topbar(mut v: ui.View<Msg>, state: AppState) {
+    v.row("topbar", ui.Box { gap: 10.0, h: .Fixed { pt: 44.0 } }) { mut v =>
+        v.text("wordmark", "Recolo", ui.StyleId.none())
+        v.text("scheduler-badge", scheduler_label(state.scheduler), ui.StyleId.none())
+        v.spacer("topbar-push", .Fill, .Fill)
+        v.button("theme-btn", if state.theme is .Dark { "Light" } else { "Dark" }, .ToggleTheme)
+        v.button("cmd-palette-btn", "⌘K", .SetModalOpen { open: !state.modal_open })
+    }
+}
+
+priv fn draw_nav(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    ui.kit.panel(mut v, "nav", 14.0, 8.0, th, |mut v| {
+        v.text("brand", "RECOLO", ui.StyleId.none())
+        v.text("vault-summary", "${state.stats.total_decks} decks · ${state.stats.total_cards} cards", ui.StyleId.none())
+        ui.kit.divider_h(mut v, "nav-rule", th)
+        v.button("nav-decks", "Decks", .Navigate { route: .DeckOverview })
+        v.button("nav-review", "Review (${state.stats.due_count})", .Navigate { route: .ReviewSession })
+        v.button("nav-editor", "Card editor", .Navigate { route: .CardEditor })
+        v.button("nav-settings", "Settings & stats", .Navigate { route: .SettingsAndStats })
+        ui.kit.divider_h(mut v, "nav-rule-2", th)
+        v.text("cache-rev", "Tree rev ${state.deck_cache_revision}", ui.StyleId.none())
+    })
+}
+
+priv fn draw_deck_overview(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    v.text("heading", "Deck overview", ui.StyleId.none())
+    v.field(
+        "search-input",
+        "Search decks, notes, Cloze, code, or LaTeX",
+        state.search_query,
+        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } },
+        |move val| Msg.SearchChanged { value: move val },
+    )
+
+    ui.kit.card(mut v, "today-stats", 14.0, 8.0, 10.0, th, |mut v| {
+        v.text("stats-title", "Today", ui.StyleId.none())
+        v.row("stats-row", ui.Box { gap: 20.0 }) { mut v =>
+            v.text("due-stat", "${state.stats.due_count} due", ui.StyleId.none())
+            v.text("new-stat", "${state.stats.new_count} new", ui.StyleId.none())
+            v.text("rev-stat", "${state.stats.reviewed_today} reviewed", ui.StyleId.none())
+            v.text("ev-stat", "${state.stats.total_effective_events} events", ui.StyleId.none())
+        }
+    })
+
+    // Cached materialized deck tree via `v.col_rev`.
+    v.col_rev("deck-tree-cached", state.deck_cache_revision, ui.Box { gap: 6.0 }) { mut v =>
+        ui.kit.card(mut v, "deck-tree", 14.0, 6.0, 10.0, th, |mut v| {
+            v.row("tree-header", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("tree-title", "Decks", ui.StyleId.none())
+                v.button("all-decks", "All", .SelectDeck { deck_uid: .None })
+                v.button("start-review", "Start review", .StartReview)
+            }
+            if state.decks.is_empty() {
+                v.text("decks-empty", "No decks yet. Create one below to begin.", ui.StyleId.none())
+            } else {
+                for i in 0u64..state.decks.len() {
+                    let d = state.decks[i]
+                    let is_sel = match state.selected_deck_uid {
+                        .Some(uid) => uid == d.uid,
+                        .None => false,
+                    }
+                    let marker = if is_sel { "▸ " } else { "  " }
+                    let label = "${marker}${d.full_path} · ${d.due_count} due · ${d.new_count} new (${d.total_count})"
+                    v.row_at("deck-row", i, ui.Box { gap: 8.0 }) { mut v =>
+                        v.button("select", label, .SelectDeck { deck_uid: .Some(d.uid.clone()) })
+                    }
+                }
+            }
+            v.row("new-deck-row", ui.Box { gap: 8.0 }) { mut v =>
+                v.field(
+                    "new-deck-input",
+                    "New deck path (e.g. Languages::Japanese)",
+                    state.new_deck_name,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+                    |move val| Msg.NewDeckNameChanged { value: move val },
+                )
+                v.button("create-deck-btn", "+ Add deck", .CreateDeck)
+            }
+        })
+    }
+
+    if !state.search_query.is_empty() {
+        ui.kit.card(mut v, "search-results", 14.0, 6.0, 10.0, th, |mut v| {
+            v.text("search-count", "Search hits: ${state.search_hits.len()}", ui.StyleId.none())
+            if state.search_hits.is_empty() {
+                v.text("search-none", "No matching notes.", ui.StyleId.none())
+            } else {
+                for i in 0u64..state.search_hits.len() {
+                    let hit = state.search_hits[i]
+                    v.text(
+                        "hit-${i}",
+                        "[${hit.deck_full_path}] ${hit.front_preview} — ${hit.back_preview}",
+                        ui.StyleId.none(),
+                    )
+                }
+            }
+        })
+    }
+}
+
+priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    v.text("heading", "Review session", ui.StyleId.none())
+    let telemetry = match state.current_card {
+        .Some(card) => {
+            let r_txt = match card.curve_retention_now {
+                .Some(r) => "Curve R(now)=${(r * 100.0f32).to_u64()}%",
+                .None => "Curve R(now)=n/a",
+            }
+            let p_txt = match card.instant_p_imm {
+                .Some(p) => "Instant P_imm=${(p * 100.0f32).to_u64()}%",
+                .None => "Instant P_imm=n/a",
+            }
+            "${scheduler_label(state.scheduler)} · ${card.deck_full_path} · ${card.state_label} · ${r_txt} · ${p_txt}"
+        }
+        .None => "${scheduler_label(state.scheduler)} · Queue complete",
+    }
+    v.text("review-telemetry", telemetry, ui.StyleId.none())
+
+    ui.kit.card(mut v, "surface-card", 16.0, 10.0, 12.0, th, |mut v| {
+        // Real hosted surface slot synced to macOS WKWebView via `Scene.surfaces()`.
+        v.surface("card-surface", CARD_SURFACE_SLOT_ID, .Fill, .Fixed { pt: 220.0 })
+        match state.current_card {
+            .Some(card) => {
+                v.text(
+                    "card-fallback-text",
+                    if state.card_revealed { card.back_md } else { card.front_md },
+                    ui.StyleId.none(),
+                )
+                v.row("card-actions", ui.Box { gap: 8.0 }) { mut v =>
+                    v.button(
+                        "flip-btn",
+                        if state.card_revealed { "Hide answer (Space)" } else { "Show answer (Space)" },
+                        .ToggleCard,
+                    )
+                    if card.audio_rel_path is .Some(_) {
+                        v.button("replay-audio-btn", "Replay audio (R)", .ReplayAudio)
+                    }
+                    if state.undo_available {
+                        v.button("undo-btn", "Undo (⌘Z)", .Undo)
+                    }
+                }
+            }
+            .None => {
+                v.text("queue-empty", "All due and new cards in this queue are finished.", ui.StyleId.none())
+                v.button("back-decks-btn", "Back to decks", .Navigate { route: .DeckOverview })
+            }
+        }
+    })
+
+    if state.current_card is .Some(_) {
+        v.row("rating-bar", ui.Box { gap: 8.0 }) { mut v =>
+            if state.previews.is_empty() {
+                v.button("rate-again", "1 · Again", .Rate { rating: .Again })
+                v.button("rate-hard", "2 · Hard", .Rate { rating: .Hard })
+                v.button("rate-good", "3 · Good", .Rate { rating: .Good })
+                v.button("rate-easy", "4 · Easy", .Rate { rating: .Easy })
+            } else {
+                for i in 0u64..state.previews.len() {
+                    let pv = state.previews[i]
+                    let key_num = pv.rating.to_i64()
+                    let est = if pv.is_estimated { " (est.)" } else { "" }
+                    let label = "${key_num} · ${rating_label(pv.rating)} · ${pv.interval_label}${est}"
+                    v.button("rate-${key_num}", label, .Rate { rating: pv.rating })
+                }
+            }
+        }
+        v.text(
+            "estimate-note",
+            "Intervals are counterfactual estimates; Space flips, 1-4 rate, R replays audio, ⌘Z retracts.",
+            ui.StyleId.none(),
+        )
+    }
+}
+
+priv fn draw_card_editor(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    v.text("heading", "Card editor", ui.StyleId.none())
+    v.row("editor-columns", ui.Box { gap: 12.0, h: .Fill }) { mut v =>
+        ui.kit.panel(mut v, "editor-pane", 12.0, 8.0, th, |mut v| {
+            v.text("editor-label", "Markdown / Cloze / LaTeX", ui.StyleId.none())
+            v.field(
+                "editor-front",
+                "Front markdown (supports {{c1::cloze}} and $$math$$)",
+                state.editor.front_md,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 } },
+                |move val| Msg.EditorFrontChanged { value: move val },
+            )
+            v.field(
+                "editor-back",
+                "Back markdown",
+                state.editor.back_md,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 } },
+                |move val| Msg.EditorBackChanged { value: move val },
+            )
+            v.field(
+                "editor-extra",
+                "Extra notes (optional)",
+                state.editor.extra_md,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } },
+                |move val| Msg.EditorExtraChanged { value: move val },
+            )
+            v.field(
+                "editor-tags",
+                "Tags (comma-separated)",
+                state.editor.tags_csv,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } },
+                |move val| Msg.EditorTagsChanged { value: move val },
+            )
+            v.row("editor-actions", ui.Box { gap: 8.0 }) { mut v =>
+                v.button("save-card-btn", "Save card", .SaveEditorCard)
+                v.button("new-card-btn", "Reset draft", .NewEditorCard)
+            }
+        })
+        ui.kit.card(mut v, "preview-pane", 12.0, 8.0, 10.0, th, |mut v| {
+            v.text("preview-label", "Safe HTML preview (CardSurface)", ui.StyleId.none())
+            v.surface("editor-surface", CARD_SURFACE_SLOT_ID, .Fill, .Fixed { pt: 180.0 })
+            v.text("preview-html", state.editor.preview_html, ui.StyleId.none())
+        })
+    }
+}
+
+priv fn draw_settings_and_stats(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    v.text("heading", "Settings & stats", ui.StyleId.none())
+    ui.kit.card(mut v, "engine-card", 14.0, 8.0, 10.0, th, |mut v| {
+        v.text("engine-title", "Active scheduler · ${scheduler_label(state.scheduler)}", ui.StyleId.none())
+        v.row("engine-actions", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("sched-fsrs", "FSRS-7", .SwitchFsrs)
+            v.button("sched-curve", "RWKV-Curve", .SwitchRwkvCurve)
+            v.button("sched-hybrid", "RWKV-Hybrid", .SwitchRwkvHybrid)
+        }
+        if state.scheduler is .RebuildingFallback {
+            let target = if state.rebuild_want_instant { "RWKV-Hybrid" } else { "RWKV-Curve" }
+            v.text(
+                "rebuild-progress",
+                "Rebuilding for ${target}: ${state.rebuild_done}/${state.rebuild_total}",
+                ui.StyleId.none(),
+            )
+            v.button("rebuild-step-btn", "Step rebuild (+32)", .StepRebuild { amount: 32u64 })
+        }
+    })
+
+    ui.kit.card(mut v, "gguf-diagnostics", 14.0, 6.0, 10.0, th, |mut v| {
+        v.text("diag-title", "BYO GGUF v3 diagnostics (5 fingerprints)", ui.StyleId.none())
+        v.text("diag-model", "model_sha256: ${state.fingerprint.model_sha256}", ui.StyleId.none())
+        v.text("diag-manifest", "manifest_sha256: ${state.fingerprint.manifest_sha256}", ui.StyleId.none())
+        v.text("diag-schema", "feature_schema_sha256: ${state.fingerprint.feature_schema_sha256}", ui.StyleId.none())
+        v.text("diag-converter", "converter_version: ${state.fingerprint.converter_version}", ui.StyleId.none())
+        v.text("diag-sentinel", "sentinel_check_status: ${state.fingerprint.sentinel_check_status}", ui.StyleId.none())
+        v.row("io-actions", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("import-gguf-btn", "Import BYO GGUF…", .ImportModel)
+            v.button("export-vault-btn", "Lossless export…", .ExportVault)
+        }
+    })
+
+    ui.kit.card(mut v, "vault-stats-card", 14.0, 6.0, 10.0, th, |mut v| {
+        v.text("vault-stats-title", "Vault statistics", ui.StyleId.none())
+        v.text(
+            "vault-stats-body",
+            "Decks: ${state.stats.total_decks} · Notes: ${state.stats.total_notes} · Cards: ${state.stats.total_cards} · Effective events: ${state.stats.total_effective_events}",
+            ui.StyleId.none(),
+        )
+    })
+}
+
+/// Top-level Elm `draw` function (RFC v2 §5.1). Registers global `Cmd+K` / `Cmd+Z` and
+/// strictly-gated review shortcuts (`Space`, `1-4`, `R`) directly on the `ui.View`.
+pub fn draw(state: AppState, mut v: ui.View<Msg>) {
+    let th = kit_theme_mode(state)
+
+    // Global command palette toggle (Cmd+K).
+    v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, .SetModalOpen { open: !state.modal_open })
+
+    // Global undo (Cmd+Z) when no modal or text input owns focus.
+    if !state.modal_open && !state.text_input_focused {
+        v.key(ui.KeyIn.Char { ch: 122u32 }, ui.Mods { cmd: true }, .Undo)
+    }
+
+    // Single-key review shortcuts are strictly gated to active ReviewSession with no modal/focus.
+    if review_hotkeys_enabled(state) {
+        v.key(ui.KeyIn.Space, ui.Mods {}, .ToggleCard)
+        v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods {}, .Rate { rating: .Again })
+        v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods {}, .Rate { rating: .Hard })
+        v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods {}, .Rate { rating: .Good })
+        v.key(ui.KeyIn.Char { ch: 52u32 }, ui.Mods {}, .Rate { rating: .Easy })
+        v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods {}, .ReplayAudio)
+        v.key(ui.KeyIn.Char { ch: 82u32 }, ui.Mods {}, .ReplayAudio)
+    }
+
+    v.stack("recolo-root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            draw_topbar(mut v, state)
+            if !state.status_notice.is_empty() {
+                v.row("notice-bar", ui.Box { gap: 8.0 }) { mut v =>
+                    v.text("notice-text", state.status_notice, ui.StyleId.none())
+                    v.button("notice-dismiss", "Dismiss", .DismissNotice)
+                }
+            }
+            v.row("body", ui.Box { gap: 0.0, w: .Fill, h: .Fill }) { mut v =>
+                draw_nav(mut v, state, th)
+                ui.kit.panel(mut v, "content", 20.0, 14.0, th, |mut v| {
+                    match state.route {
+                        AppRoute.DeckOverview => draw_deck_overview(mut v, state, th),
+                        AppRoute.ReviewSession => draw_review_session(mut v, state, th),
+                        AppRoute.CardEditor => draw_card_editor(mut v, state, th),
+                        AppRoute.SettingsAndStats => draw_settings_and_stats(mut v, state, th),
+                    }
+                })
+            }
+        }
+
+        if state.modal_open {
+            ui.kit.dialog(
+                mut v,
+                "command-palette",
+                true,
+                "Command palette",
+                th,
+                .SetModalOpen { open: false },
+                |mut v| {
+                    v.text("palette-hint", "Review single-key shortcuts are paused while this dialog is open.", ui.StyleId.none())
+                    v.button("pal-decks", "Go to Decks", .Navigate { route: .DeckOverview })
+                    v.button("pal-review", "Start Review Session", .StartReview)
+                    v.button("pal-editor", "Open Card Editor", .Navigate { route: .CardEditor })
+                    v.button("pal-settings", "Open Settings & Stats", .Navigate { route: .SettingsAndStats })
+                    v.button("pal-theme", "Toggle Light/Dark Theme", .ToggleTheme)
+                    v.button("pal-export", "Lossless Export Vault…", .ExportVault)
+                    v.button("pal-close", "Close (Esc)", .SetModalOpen { open: false })
+                },
+            )
+        }
+    }
+}
