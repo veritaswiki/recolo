@@ -1,9 +1,9 @@
 # Recolo Agent Guidelines
 
-## 1. Toolchain Pin
-- Blood toolchain is locked to `0.0.22` in `workspace.blood` (`toolchain: "0.0.22"`).
-- Always commit `package.lock` after dependency updates; keep all `.Blood` first-party packages on the pinned `v0.0.22` tag.
-- Run `.agents/setup` to idempotently install `blood 0.0.22` (and Linux native build dependencies `clang` + `libopenblas-dev`, while keeping `libharfbuzz-dev` absent on headless Linux so Blood `0.0.22`'s `-fno-gnu-inline-asm` for external packages does not clash with `pkg/ui/linux/ui_linux.h`'s `UI_LINUX_DEP_LIB` macro).
+## 1. Toolchain Tracking
+- Track the latest official Blood release; do **not** pin `toolchain` in `workspace.blood`.
+- Run `blood update` and `blood pkg update` as needed to stay on the latest official Blood toolchain and matching `.Blood` first-party packages, and always commit `package.lock` after dependency updates.
+- Run `.agents/setup` to idempotently install or update Blood (and Linux native build dependencies `clang` + `libopenblas-dev`, while keeping `libharfbuzz-dev` absent on headless Linux because Blood `0.0.23` still compiles external C sources with `-fno-gnu-inline-asm`, which clashes with `pkg/ui/linux/ui_linux.h`'s `UI_LINUX_DEP_LIB` `__asm__` macro).
 
 ## 2. 6-Package Least-Privilege Boundaries
 - `pkg/domain` (`recolo.domain`, `caps: []`): pure domain types, entity UIDs, HLC total order, 92-dim features, Cloze/Math/MD safe HTML, search normalization. Zero IO, zero FFI.

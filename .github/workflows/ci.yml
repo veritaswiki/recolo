@@ -17,16 +17,15 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang libopenblas-dev
-          # Blood 0.0.22 compiles external C sources with `-fno-gnu-inline-asm`, which clashes
-          # with `pkg/ui/linux/ui_linux.h` `UI_LINUX_DEP_LIB` when libharfbuzz-dev is present.
+          # Latest Blood (verified on 0.0.23) compiles external C sources with `-fno-gnu-inline-asm`,
+          # which clashes with `pkg/ui/linux/ui_linux.h` `UI_LINUX_DEP_LIB` (`__asm__`) when libharfbuzz-dev is present.
           if dpkg -s libharfbuzz-dev >/dev/null 2>&1; then
             sudo apt-get remove -y -qq libharfbuzz-dev
           fi
 
-      - name: Install blood 0.0.22
+      - name: Install latest official blood
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh \
-            | sh -s -- --version 0.0.22
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Verify toolchain version
@@ -54,10 +53,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install blood 0.0.22
+      - name: Install latest official blood
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh \
-            | sh -s -- --version 0.0.22
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Verify toolchain version

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BLOOD_VERSION="0.0.22"
 BLOOD_HOME="${BLOOD_HOME:-$HOME/.blood}"
 BLOOD_BIN="$BLOOD_HOME/bin/blood"
+BLOOD_INSTALL_URL="https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh"
 
-if [ -x "$BLOOD_BIN" ] && "$BLOOD_BIN" --version 2>/dev/null | grep -q "^blood ${BLOOD_VERSION}\b"; then
-  echo "blood ${BLOOD_VERSION} already installed at ${BLOOD_BIN}"
+if [ -x "$BLOOD_BIN" ]; then
+  echo "Updating existing blood installation at ${BLOOD_BIN}..."
+  "$BLOOD_BIN" update || echo "warning: blood update failed; continuing with installed toolchain" >&2
 else
-  echo "Installing blood ${BLOOD_VERSION}..."
-  curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" \
-    | sh -s -- --version "${BLOOD_VERSION}"
+  echo "Installing latest official blood release..."
+  curl -fsSL "$BLOOD_INSTALL_URL" | sh
 fi
 
 # Expose blood on standard user PATH locations when available.
@@ -18,10 +18,10 @@ mkdir -p "$HOME/.local/bin"
 ln -sfn "$BLOOD_BIN" "$HOME/.local/bin/blood"
 
 # On Linux (Debian/Ubuntu), ensure clang (16+) and libopenblas-dev are present for native builds.
-# Also ensure libharfbuzz-dev is absent: Blood 0.0.22 appends `-fno-gnu-inline-asm` for external
-# packages, which conflicts with `pkg/ui/linux/ui_linux.h`'s `UI_LINUX_DEP_LIB` (`__asm__`) macro
-# when HarfBuzz/FreeType/Fontconfig headers are all installed. Without `libharfbuzz-dev`, `pkg/ui`
-# cleanly compiles its intended headless Linux stubs.
+# Also ensure libharfbuzz-dev is absent: latest Blood (verified on 0.0.23) still appends
+# `-fno-gnu-inline-asm` for external packages, which conflicts with `pkg/ui/linux/ui_linux.h`'s
+# `UI_LINUX_DEP_LIB` (`__asm__`) macro when HarfBuzz/FreeType/Fontconfig headers are all installed.
+# Without `libharfbuzz-dev`, `pkg/ui` cleanly compiles its intended headless Linux stubs.
 if [ "$(uname -s)" = "Linux" ] && command -v apt-get >/dev/null 2>&1; then
   run_apt() {
     if [ "$(id -u)" -eq 0 ]; then
