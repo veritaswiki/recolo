@@ -1,0 +1,1474 @@
+namespace recolo.storage
+
+// Wave 3B: Single-writer `SchedulerActor` exclusively owning `bsqlite.Database` and `StateStore`
+// write authority, issuing cancellable immutable up-to-48-card `RWKV-Instant` snapshots gated by
+// `QueueEpoch`, and providing a thread-safe result channel + wake notification hook for Wave 4's
+// `blood_ui_watch_fd` main-loop wakeup (RFC v2 §4.4).
+//
+// Capabilities: `[.Clock, .Fs, .Stdio, .Random]` — zero FFI, zero `.Scheduler`.
+
+/// Maximum number of session history entries kept in memory for actor-level undo restoration.
+priv const ACTOR_UNDO_HISTORY_CAP: u64 = 64
+
+/// Saved session queue counters pushed before each committed review for clean undo restoration.
+priv struct ActorHistorySnapshot {
+    pub history: recolo.sched.QueueHistory,
+    pub reviews_since_new: u64,
+}
+
+/// Observable counters maintained by `SchedulerActor` for diagnostics and stress assertions.
+@derive(Eq, Show)
+pub struct SchedulerActorMetrics {
+    pub commits: u64,
+    pub undos: u64,
+    pub deck_switches: u64,
+    pub model_switches: u64,
+    pub pool_refreshes: u64,
+    pub snapshots_captured: u64,
+    pub jobs_cancelled: u64,
+    pub instant_applied: u64,
+    pub stale_session_generation: u64,
+    pub stale_state_revision: u64,
+    pub stale_pool_digest: u64,
+}
+
+pub fn SchedulerActorMetrics.zero() -> SchedulerActorMetrics {
+    SchedulerActorMetrics {
+        commits: 0u64,
+        undos: 0u64,
+        deck_switches: 0u64,
+        model_switches: 0u64,
+        pool_refreshes: 0u64,
+        snapshots_captured: 0u64,
+        jobs_cancelled: 0u64,
+        instant_applied: 0u64,
+        stale_session_generation: 0u64,
+        stale_state_revision: 0u64,
+        stale_pool_digest: 0u64,
+    }
+}
+
+/// Self-contained, immutable background `RWKV-Instant` rerank work package.
+/// Holds zero reference to `SchedulerActor`, `bsqlite.Database`, or `StateStore`.
+pub linear struct InstantRerankJob {
+    pub snapshot: recolo.sched.InstantJobSnapshot,
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+/// Returns `true` if `SchedulerActor` has already signalled cooperative cancellation for this job.
+pub fn InstantRerankJob.is_cancelled(job: InstantRerankJob) -> bool {
+    std.sync.Shared.with(job.cancel, |flag| flag.load(.Acquire))
+}
+
+/// Releases an `InstantRerankJob`'s shared cancellation handle when discarding without execution.
+pub fn InstantRerankJob.release(move job: InstantRerankJob) {
+    let InstantRerankJob { cancel, .. } = move job
+    std.sync.Shared.release_atomic(move cancel)
+}
+
+/// Thread-safe producer handle used by background `RWKV-Instant` worker threads/tasks to
+/// deliver results to `SchedulerActor` and wake the UI event loop.
+///
+/// In Wave 4 (`recolo.app`), workers invoke `deliver_and_wake` with a closure that writes a byte
+/// to the pipe registered with `blood_ui_watch_fd`, or a wake bridge waits on `WaitFlag`.
+pub linear struct InstantResultSender {
+    sink: std.sync.Sink<recolo.sched.InstantRerankResult>,
+    wake_flag: std.sync.Shared<std.sync.WaitFlag>,
+    wake_count: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+/// Clones a thread-safe `InstantResultSender` for another background worker.
+pub fn InstantResultSender.share(sender: InstantResultSender) -> InstantResultSender {
+    InstantResultSender {
+        sink: std.sync.Sink.share(sender.sink),
+        wake_flag: std.sync.Shared.share(sender.wake_flag),
+        wake_count: std.sync.Shared.share(sender.wake_count),
+    }
+}
+
+/// Releases an `InstantResultSender` cleanly.
+pub fn InstantResultSender.release(move sender: InstantResultSender) {
+    let InstantResultSender { sink, wake_flag, wake_count } = move sender
+    std.sync.Sink.release(move sink)
+    std.sync.Shared.release_with(move wake_flag) { move flag => std.sync.WaitFlag.close(move flag) }
+    std.sync.Shared.release_atomic(move wake_count)
+}
+
+/// Non-blockingly delivers `result` into `SchedulerActor`'s inbox and signals the wake flag.
+/// Returns `true` if accepted by the open channel, or `false` if the actor has shut down.
+pub fn InstantResultSender.deliver(
+    sender: InstantResultSender,
+    move result: recolo.sched.InstantRerankResult,
+) -> bool {
+    match sender.sink.try_send(move result) {
+        .Ok(_) => {
+            let _ = std.sync.Shared.with(sender.wake_count, |c| c.fetch_add(1u64, .Release))
+            std.sync.Shared.with(sender.wake_flag, |flag| flag.notify_all())
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Delivers `result` into `SchedulerActor`'s inbox, signals `WaitFlag`, and invokes `on_wake`
+/// (e.g., writing 1 byte to a `blood_ui_watch_fd` wake pipe in Wave 4).
+pub fn InstantResultSender.deliver_and_wake(
+    sender: InstantResultSender,
+    move result: recolo.sched.InstantRerankResult,
+    on_wake: || -> (),
+) -> bool {
+    let ok = InstantResultSender.deliver(sender, move result)
+    if ok {
+        on_wake()
+    }
+    ok
+}
+
+/// Executes a captured immutable `InstantRerankJob` on the zero-FFI `SimdF32x4` microkernel
+/// (safe on real background OS threads) with per-card `Atomic<bool>` cooperative cancellation,
+/// delivering completed results through `sender` and invoking `on_wake` on delivery.
+pub fn execute_instant_job_simd_with_wake(
+    model: recolo.sched.RwkvModel,
+    move job: InstantRerankJob,
+    sender: InstantResultSender,
+    on_wake: || -> (),
+) -> recolo.sched.InstantBatchOutcome fails { recolo.sched.InstantError } {
+    let InstantRerankJob { snapshot, cancel } = move job
+    defer {
+        std.sync.Shared.release_atomic(move cancel)
+    }
+    let outcome = recolo.sched.run_instant_rerank_simd_shared(model, snapshot, cancel)?
+    match outcome {
+        recolo.sched.InstantBatchOutcome.Completed { result } => {
+            if std.sync.Shared.with(cancel, |flag| flag.load(.Acquire)) {
+                return recolo.sched.InstantBatchOutcome.Cancelled {
+                    epoch: result.epoch,
+                    evaluated_count: result.evaluated_count,
+                }
+            }
+            let summary_epoch = result.epoch
+            let summary_count = result.evaluated_count
+            let scores_copy = clone_instant_scores(result.scores.view_of())
+            let _ = InstantResultSender.deliver_and_wake(sender, move result, on_wake)
+            recolo.sched.InstantBatchOutcome.Completed {
+                result: recolo.sched.InstantRerankResult {
+                    epoch: summary_epoch,
+                    scores: scores_copy,
+                    evaluated_count: summary_count,
+                },
+            }
+        }
+        recolo.sched.InstantBatchOutcome.Cancelled { epoch, evaluated_count } => {
+            recolo.sched.InstantBatchOutcome.Cancelled { epoch, evaluated_count }
+        }
+    }
+}
+
+/// Convenience wrapper over `execute_instant_job_simd_with_wake` using only the built-in `WaitFlag`.
+pub fn execute_instant_job_simd(
+    model: recolo.sched.RwkvModel,
+    move job: InstantRerankJob,
+    sender: InstantResultSender,
+) -> recolo.sched.InstantBatchOutcome fails { recolo.sched.InstantError } {
+    execute_instant_job_simd_with_wake(model, move job, sender, || -> () {})?
+}
+
+/// Engine-specific commit payload produced by `SchedulerActor.commit_review`.
+pub enum ActorCommitDetail {
+    Fsrs7 { outcome: CommitReviewOutcome },
+    Rwkv { outcome: CommitRwkvOutcome },
+}
+
+/// Outcome returned by `SchedulerActor.commit_review`.
+pub struct ActorCommitOutcome {
+    pub event_uid: str,
+    pub detail: ActorCommitDetail,
+    pub active_scheduler: recolo.sched.ActiveScheduler,
+    pub epoch: recolo.sched.QueueEpoch,
+}
+
+/// Engine-specific undo payload produced by `SchedulerActor.undo_review`.
+pub enum ActorUndoDetail {
+    Fsrs7 { retraction: EventRetractionRecord },
+    Rwkv { outcome: UndoRwkvOutcome },
+}
+
+/// Outcome returned by `SchedulerActor.undo_review`.
+pub struct ActorUndoOutcome {
+    pub retraction_uid: str,
+    pub detail: ActorUndoDetail,
+    pub active_scheduler: recolo.sched.ActiveScheduler,
+    pub epoch: recolo.sched.QueueEpoch,
+}
+
+/// Single-writer coordinator exclusively owning `bsqlite.Database` and `StateStore` writes
+/// (RFC v2 §4.4). Serializes real review commits, undos, deck/session switches, scheduler/model
+/// switches, and `QueueEpoch`-gated `RWKV-Instant` tail reranking.
+pub linear struct SchedulerActor {
+    db: bsqlite.Database,
+    store: Option<StateStore>,
+    model: Option<recolo.sched.RwkvModel>,
+    backend: recolo.sched.RwkvBackend,
+    active_scheduler: recolo.sched.ActiveScheduler,
+    active_deck_prefix: Option<str>,
+    policy: recolo.sched.QueuePolicy,
+    tz_offset_s: i64,
+    session_generation: u64,
+    state_revision: u64,
+    current_snapshot: recolo.sched.QueueSnapshot,
+    active_queue: Vec<recolo.sched.QueueCard>,
+    current_epoch: recolo.sched.QueueEpoch,
+    history: recolo.sched.QueueHistory,
+    reviews_since_new: u64,
+    undo_history: Vec<ActorHistorySnapshot>,
+    instant_scores: Map<str, recolo.sched.InstantCardScore>,
+    instant_applied_epoch: Option<recolo.sched.QueueEpoch>,
+    active_cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    result_channel: std.sync.Channel<recolo.sched.InstantRerankResult>,
+    wake_flag: std.sync.Shared<std.sync.WaitFlag>,
+    wake_count: std.sync.Shared<std.sync.Atomic<u64>>,
+    metrics: SchedulerActorMetrics,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn clone_instant_scores(scores: [recolo.sched.InstantCardScore]) -> Vec<recolo.sched.InstantCardScore> {
+    let out: Vec<recolo.sched.InstantCardScore> = Vec.with_capacity(scores.len())
+    for i in 0u64..scores.len() {
+        out.push(recolo.sched.InstantCardScore {
+            card_uid: scores[i].card_uid.clone(),
+            p_imm: scores[i].p_imm,
+            score: scores[i].score,
+        })
+    }
+    out
+}
+
+priv fn actor_clone_queue_card(item: recolo.sched.QueueCard) -> recolo.sched.QueueCard {
+    recolo.sched.QueueCard {
+        card_uid: item.card_uid.clone(),
+        note_uid: item.note_uid.clone(),
+        state: item.state,
+        due_at_ms: item.due_at_ms,
+        suspended: item.suspended,
+        buried_until_day: item.buried_until_day,
+        overdue_severity: item.overdue_severity,
+        retention_now: item.retention_now,
+        last_again_at_ms: match item.last_again_at_ms {
+            .Some(v) => .Some(v),
+            .None => .None,
+        },
+    }
+}
+
+priv fn actor_clone_model_identity(id: recolo.sched.ModelIdentity) -> recolo.sched.ModelIdentity {
+    recolo.sched.ModelIdentity {
+        model_sha256: id.model_sha256,
+        feature_schema_sha256: id.feature_schema_sha256,
+        state_format_version: id.state_format_version,
+    }
+}
+
+priv fn actor_clone_active_scheduler(s: recolo.sched.ActiveScheduler) -> recolo.sched.ActiveScheduler {
+    match s {
+        recolo.sched.ActiveScheduler.Fsrs7 => .Fsrs7,
+        recolo.sched.ActiveScheduler.RwkvCurve { id } => .RwkvCurve {
+            id: actor_clone_model_identity(id),
+        },
+        recolo.sched.ActiveScheduler.RwkvHybrid { id, pool_size } => .RwkvHybrid {
+            id: actor_clone_model_identity(id),
+            pool_size,
+        },
+        recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { target, want_instant, done, total } => {
+            .RwkvRebuildingFallbackFsrs7 {
+                target: actor_clone_model_identity(target),
+                want_instant,
+                done,
+                total,
+            }
+        }
+    }
+}
+
+priv fn actor_row_blob(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<Vec<u8>> {
+    match rows.cell(row, col) {
+        .Some(bsqlite.OwnedVal.Blob(v)) => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
+priv fn actor_compute_overdue_severity(
+    state: recolo.domain.CardState,
+    overdue_ms: i64,
+    retention_now: Option<f32>,
+    target_retention: f32,
+) -> f32 {
+    if state == .New {
+        return 0.0f32
+    }
+    let time_sev = if overdue_ms <= 0 {
+        0.0f32
+    } else {
+        overdue_ms.to_f32() / 86_400_000.0f32 / 3.0f32
+    }
+    let retention_sev = match retention_now {
+        .Some(r) => {
+            if std.f32.is_finite(r) && std.f32.is_finite(target_retention) && r < target_retention {
+                (target_retention - r) / 0.15f32
+            } else {
+                0.0f32
+            }
+        }
+        .None => 0.0f32,
+    }
+    time_sev + retention_sev
+}
+
+/// Builds a live database-backed 4-tier `QueueSnapshot`, optionally scoped to a deck prefix.
+pub fn queue_snapshot_from_db_for_deck(
+    mut db: bsqlite.Database,
+    policy: recolo.sched.QueuePolicy,
+    deck_prefix: Option<str>,
+) -> recolo.sched.QueueSnapshot
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let allowed_decks: Map<str, bool> = Map.new()
+    let has_filter = match deck_prefix {
+        .Some(prefix) => {
+            if prefix.len() > 0u64 {
+                let decks = list_decks(mut db, false)?
+                for i in 0u64..decks.len() {
+                    let d = decks[i]
+                    if deck_matches_prefix(d.full_path, prefix) {
+                        allowed_decks.insert(d.uid.clone(), true)
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        .None => false,
+    }
+
+    let cards = list_cards(mut db, false)?
+    let effective_events = list_effective_events(mut db)?
+    let last_again_map: Map<str, i64> = Map.new()
+    for i in 0u64..effective_events.len() {
+        let ev = effective_events[i]
+        if ev.rating == 1 {
+            let prev = last_again_map.lookup(ev.card_uid)
+            let should_update = match prev {
+                .Some(t) => ev.reviewed_at_ms > t,
+                .None => true,
+            }
+            if should_update {
+                last_again_map.insert(ev.card_uid.clone(), ev.reviewed_at_ms)
+            }
+        }
+    }
+
+    let items: Vec<recolo.sched.QueueCard> = Vec.with_capacity(cards.len())
+    for i in 0u64..cards.len() {
+        let card = cards[i]
+        if has_filter && !allowed_decks.contains(card.deck_uid) {
+            continue
+        }
+        let state = recolo.domain.CardState.from_i64(card.state) ?? .New
+        let overdue_ms = policy.now_ms - card.due_at_ms
+        let curve_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(card.uid)]
+        let curve_rows = db.query_params(
+            "SELECT curve_blob FROM card_rwkv_curve WHERE card_uid = ?",
+            curve_params.view_of(),
+        )?
+        let retention_now: Option<f32> = if curve_rows.is_empty() {
+            .None
+        } else {
+            match actor_row_blob(curve_rows, 0u64, 0u64) {
+                .Some(blob) => {
+                    let parsed: Option<recolo.sched.RwkvCurveBlob> = try {
+                        .Some(recolo.sched.decode_rwkv_curve_blob(blob.view_of())?)
+                    } catch {
+                        recolo.sched.RwkvError.InvalidElapsed
+                        | recolo.sched.RwkvError.NonFiniteOutput
+                        | recolo.sched.RwkvError.InvalidModuleIndex
+                        | recolo.sched.RwkvError.InvalidStateLength
+                        | recolo.sched.RwkvError.NonFiniteState
+                        | recolo.sched.RwkvError.NonFiniteInput
+                        | recolo.sched.RwkvError.InvalidWeightBuffer
+                        | recolo.sched.RwkvError.BlasFailure { .. } => .None,
+                    }
+                    match parsed {
+                        .Some(curve) => {
+                            let elapsed = match card.last_review_ms {
+                                .Some(t) => if policy.now_ms > t { (policy.now_ms - t).to_f32() / 1000.0f32 } else { 0.0f32 },
+                                .None => 0.0f32,
+                            }
+                            let evaluated: Option<f32> = try {
+                                let r = recolo.sched.rwkv_eval_curve(curve.out_w, curve.out_ahead_logits, elapsed)?
+                                if std.f32.is_finite(r) { .Some(r) } else { .None }
+                            } catch {
+                                recolo.sched.RwkvError.InvalidElapsed
+                                | recolo.sched.RwkvError.NonFiniteOutput
+                                | recolo.sched.RwkvError.InvalidModuleIndex
+                                | recolo.sched.RwkvError.InvalidStateLength
+                                | recolo.sched.RwkvError.NonFiniteState
+                                | recolo.sched.RwkvError.NonFiniteInput
+                                | recolo.sched.RwkvError.InvalidWeightBuffer
+                                | recolo.sched.RwkvError.BlasFailure { .. } => .None,
+                            }
+                            evaluated
+                        }
+                        .None => .None,
+                    }
+                }
+                .None => .None,
+            }
+        }
+        let overdue_severity = actor_compute_overdue_severity(state, overdue_ms, retention_now, policy.target_retention)
+        let last_again_at_ms = last_again_map.lookup(card.uid)
+        items.push(recolo.sched.QueueCard {
+            card_uid: card.uid.clone(),
+            note_uid: card.note_uid.clone(),
+            state,
+            due_at_ms: card.due_at_ms,
+            suspended: card.suspended,
+            buried_until_day: card.buried_until_day,
+            overdue_severity,
+            retention_now,
+            last_again_at_ms,
+        })
+    }
+    recolo.sched.build_queue_snapshot(items.view_of(), policy)
+}
+
+priv fn SchedulerActor.rotate_cancel_flag(mut actor: SchedulerActor) {
+    std.sync.Shared.with(actor.active_cancel, |flag| flag.store(true, .Release))
+    let fresh = std.sync.Shared.new_atomic<bool>(false)
+    let old = std.mem.replace(mut actor.active_cancel, move fresh)
+    std.sync.Shared.release_atomic(move old)
+    actor.metrics.jobs_cancelled = actor.metrics.jobs_cancelled + 1u64
+}
+
+priv fn SchedulerActor.rebuild_queue_and_epoch(mut actor: SchedulerActor)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let snap = queue_snapshot_from_db_for_deck(
+        mut actor.db,
+        actor.policy,
+        match actor.active_deck_prefix {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        },
+    )?
+    let queue = recolo.sched.build_session_queue(
+        snap,
+        actor.policy,
+        actor.history,
+        actor.reviews_since_new,
+    )
+    let epoch = recolo.sched.QueueEpoch.for_snapshot(
+        actor.session_generation,
+        actor.state_revision,
+        snap,
+    )
+    actor.current_snapshot = snap
+    actor.active_queue = queue
+    actor.current_epoch = epoch
+    actor.instant_scores = Map.new()
+    actor.instant_applied_epoch = .None
+}
+
+priv fn SchedulerActor.rwkv_ready_for_commit(actor: SchedulerActor) -> bool {
+    let want_id: Option<recolo.sched.ModelIdentity> = match actor.active_scheduler {
+        recolo.sched.ActiveScheduler.RwkvCurve { id } => .Some(actor_clone_model_identity(id)),
+        recolo.sched.ActiveScheduler.RwkvHybrid { id, .. } => .Some(actor_clone_model_identity(id)),
+        _ => .None,
+    }
+    match (want_id, actor.store, actor.model) {
+        (.Some(id), .Some(st), .Some(mdl)) => st.identity == id && mdl.identity == id,
+        _ => false,
+    }
+}
+
+priv fn SchedulerActor.instant_pool_cap(actor: SchedulerActor) -> Option<u64> {
+    match actor.active_scheduler {
+        recolo.sched.ActiveScheduler.RwkvHybrid { id, pool_size } => {
+            match (actor.store, actor.model) {
+                (.Some(st), .Some(mdl)) => {
+                    if st.identity == id && mdl.identity == id {
+                        let req_cap = pool_size.to_u64()
+                        let capped = if req_cap == 0u64 || req_cap > recolo.sched.RWKV_INSTANT_MAX_POOL_SIZE {
+                            recolo.sched.RWKV_INSTANT_MAX_POOL_SIZE
+                        } else {
+                            req_cap
+                        }
+                        .Some(capped)
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public `SchedulerActor` lifecycle & inspection API
+// ---------------------------------------------------------------------------
+
+/// Constructs a single-writer `SchedulerActor` taking exclusive ownership of `db` and optional
+/// RWKV `StateStore` / `RwkvModel`, initializing `QueueEpoch` and the thread-safe result inbox.
+pub fn SchedulerActor.new(
+    move db: bsqlite.Database,
+    move store: Option<StateStore>,
+    move model: Option<recolo.sched.RwkvModel>,
+    backend: recolo.sched.RwkvBackend,
+    policy: recolo.sched.QueuePolicy,
+    tz_offset_s: i64,
+    deck_prefix: Option<str>,
+) -> SchedulerActor
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let meta = try { read_vault_meta(mut db)? } catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+    let active = decode_active_scheduler_json(meta.active_scheduler_json)
+    let init_rev: u64 = match store {
+        .Some(st) => st.manifest.state_revision,
+        .None => {
+            let ev_count = try { count_effective_events(mut db)? } catch {
+                e => {
+                    bsqlite.Database.close(move db)
+                    fail e
+                }
+            }
+            if ev_count > 0 { ev_count.to_u64() } else { 0u64 }
+        }
+    }
+    let history = recolo.sched.QueueHistory.empty()
+    let snap = try {
+        queue_snapshot_from_db_for_deck(
+            mut db,
+            policy,
+            match deck_prefix {
+                .Some(p) => .Some(p.clone()),
+                .None => .None,
+            },
+        )?
+    } catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+    let queue = recolo.sched.build_session_queue(snap, policy, history, 0u64)
+    let epoch = recolo.sched.QueueEpoch.for_snapshot(1u64, init_rev, snap)
+
+    SchedulerActor {
+        db,
+        store,
+        model,
+        backend,
+        active_scheduler: active,
+        active_deck_prefix: match deck_prefix {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        },
+        policy,
+        tz_offset_s,
+        session_generation: 1u64,
+        state_revision: init_rev,
+        current_snapshot: snap,
+        active_queue: queue,
+        current_epoch: epoch,
+        history,
+        reviews_since_new: 0u64,
+        undo_history: Vec.new(),
+        instant_scores: Map.new(),
+        instant_applied_epoch: .None,
+        active_cancel: std.sync.Shared.new_atomic<bool>(false),
+        result_channel: std.sync.Channel.unbounded(),
+        wake_flag: std.sync.Shared.new(std.sync.WaitFlag.new()),
+        wake_count: std.sync.Shared.new_atomic<u64>(0u64),
+        metrics: SchedulerActorMetrics.zero(),
+    }
+}
+
+/// Cancels any in-flight background job, releases synchronization handles, and closes the database.
+pub fn SchedulerActor.close(move actor: SchedulerActor) needs { std.sys.Fs } {
+    let SchedulerActor {
+        db,
+        active_cancel,
+        result_channel,
+        wake_flag,
+        wake_count,
+        ..
+    } = move actor
+    std.sync.Shared.with(active_cancel, |flag| flag.store(true, .Release))
+    std.sync.Shared.release_atomic(move active_cancel)
+    std.sync.Channel.close(result_channel)
+    std.sync.Channel.release(move result_channel)
+    std.sync.Shared.with(wake_flag, |flag| flag.notify_all())
+    std.sync.Shared.release_with(move wake_flag) { move flag => std.sync.WaitFlag.close(move flag) }
+    std.sync.Shared.release_atomic(move wake_count)
+    close_vault_db(move db)
+}
+
+/// Cancels any in-flight background job, releases synchronization handles, and returns owned
+/// `(db, store)` for callers that need direct post-session inspection or checkpointing.
+pub fn SchedulerActor.into_parts(move actor: SchedulerActor) -> (bsqlite.Database, Option<StateStore>) {
+    let SchedulerActor {
+        db,
+        store,
+        active_cancel,
+        result_channel,
+        wake_flag,
+        wake_count,
+        ..
+    } = move actor
+    std.sync.Shared.with(active_cancel, |flag| flag.store(true, .Release))
+    std.sync.Shared.release_atomic(move active_cancel)
+    std.sync.Channel.close(result_channel)
+    std.sync.Channel.release(move result_channel)
+    std.sync.Shared.with(wake_flag, |flag| flag.notify_all())
+    std.sync.Shared.release_with(move wake_flag) { move flag => std.sync.WaitFlag.close(move flag) }
+    std.sync.Shared.release_atomic(move wake_count)
+    (db, store)
+}
+
+/// Creates a thread-safe `InstantResultSender` bound to this actor's inbox and wake flag.
+pub fn SchedulerActor.create_result_sender(actor: SchedulerActor) -> InstantResultSender {
+    InstantResultSender {
+        sink: actor.result_channel.sink(),
+        wake_flag: std.sync.Shared.share(actor.wake_flag),
+        wake_count: std.sync.Shared.share(actor.wake_count),
+    }
+}
+
+/// Returns the current `QueueEpoch` concurrency barrier.
+pub fn SchedulerActor.current_epoch(actor: SchedulerActor) -> recolo.sched.QueueEpoch {
+    actor.current_epoch
+}
+
+/// Returns the currently active scheduler state.
+pub fn SchedulerActor.active_scheduler(actor: SchedulerActor) -> recolo.sched.ActiveScheduler {
+    actor_clone_active_scheduler(actor.active_scheduler)
+}
+
+/// Returns the currently displayed card (`active_queue[0]`), if any.
+pub fn SchedulerActor.current_card(actor: SchedulerActor) -> Option<recolo.sched.QueueCard> {
+    if actor.active_queue.len() == 0u64 {
+        return .None
+    }
+    .Some(actor_clone_queue_card(actor.active_queue[0]))
+}
+
+/// Returns a cloned copy of the active queue `[current_card, tail_1, ...]`.
+pub fn SchedulerActor.active_queue_cards(actor: SchedulerActor) -> Vec<recolo.sched.QueueCard> {
+    let out: Vec<recolo.sched.QueueCard> = Vec.with_capacity(actor.active_queue.len())
+    for i in 0u64..actor.active_queue.len() {
+        out.push(actor_clone_queue_card(actor.active_queue[i]))
+    }
+    out
+}
+
+/// Returns the ordered `card_uid` list of the active queue `[current_card, tail_1, ...]`.
+pub fn SchedulerActor.active_queue_uids(actor: SchedulerActor) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(actor.active_queue.len())
+    for i in 0u64..actor.active_queue.len() {
+        out.push(actor.active_queue[i].card_uid.clone())
+    }
+    out
+}
+
+/// Returns the latest applied `InstantCardScore` (`p_imm` + urgency score) for `card_uid`
+/// in the current epoch (for auxiliary UI badges; never persisted as a due date).
+pub fn SchedulerActor.instant_score_for(
+    actor: SchedulerActor,
+    card_uid: str,
+) -> Option<recolo.sched.InstantCardScore> {
+    match actor.instant_scores.lookup(card_uid) {
+        .Some(sc) => .Some(recolo.sched.InstantCardScore {
+            card_uid: sc.card_uid.clone(),
+            p_imm: sc.p_imm,
+            score: sc.score,
+        }),
+        .None => .None,
+    }
+}
+
+/// Returns the total wake notifications signalled by background workers so far.
+pub fn SchedulerActor.wake_count(actor: SchedulerActor) -> u64 {
+    std.sync.Shared.with(actor.wake_count, |c| c.load(.Acquire))
+}
+
+/// Returns a snapshot of `SchedulerActorMetrics`.
+pub fn SchedulerActor.metrics(actor: SchedulerActor) -> SchedulerActorMetrics {
+    SchedulerActorMetrics {
+        commits: actor.metrics.commits,
+        undos: actor.metrics.undos,
+        deck_switches: actor.metrics.deck_switches,
+        model_switches: actor.metrics.model_switches,
+        pool_refreshes: actor.metrics.pool_refreshes,
+        snapshots_captured: actor.metrics.snapshots_captured,
+        jobs_cancelled: actor.metrics.jobs_cancelled,
+        instant_applied: actor.metrics.instant_applied,
+        stale_session_generation: actor.metrics.stale_session_generation,
+        stale_state_revision: actor.metrics.stale_state_revision,
+        stale_pool_digest: actor.metrics.stale_pool_digest,
+    }
+}
+
+/// Returns the current `QueueHistory` (Again cooldown and consecutive-card streak state).
+pub fn SchedulerActor.history(actor: SchedulerActor) -> recolo.sched.QueueHistory {
+    recolo.sched.QueueHistory.clone_history(actor.history)
+}
+
+/// Returns the latest `QueuePolicy`.
+pub fn SchedulerActor.policy(actor: SchedulerActor) -> recolo.sched.QueuePolicy {
+    actor.policy
+}
+
+/// Waits up to `timeout_ns` for a background worker delivery notification.
+pub fn SchedulerActor.wait_for_wake(actor: SchedulerActor, timeout_ns: u64) -> bool {
+    std.sync.Shared.with(actor.wake_flag, |flag| flag.wait_timeout(timeout_ns))
+}
+
+/// Reads a single live card record through the actor's owned SQLite handle.
+pub fn SchedulerActor.get_card(mut actor: SchedulerActor, card_uid: str) -> Option<CardRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    get_card(mut actor.db, card_uid)?
+}
+
+// ---------------------------------------------------------------------------
+// Immutable read-only snapshot capture for background `RWKV-Instant` workers
+// ---------------------------------------------------------------------------
+
+/// Captures an immutable read-only `InstantRerankJob` (up to 48 Bucket 0/1/3 cards, never
+/// Bucket 2 new cards, tagged with `current_epoch` and sharing `active_cancel`) for off-actor
+/// background execution. Returns `.None` when `RWKV-Instant` is not active or pool is empty.
+pub fn SchedulerActor.capture_instant_job(mut actor: SchedulerActor) -> Option<InstantRerankJob>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, StateStoreError }
+{
+    let cap = match SchedulerActor.instant_pool_cap(actor) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    if actor.current_snapshot.candidate_pool.len() == 0u64 {
+        return .None
+    }
+
+    let st = match std.mem.replace(mut actor.store, .None) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let meta_res = try read_vault_meta(mut actor.db)
+    let meta = match meta_res {
+        .Ok(m) => m,
+        .Err(e) => {
+            actor.store = .Some(st)
+            fail e
+        }
+    }
+    let day_offset = recolo.domain.day_offset_since_epoch(
+        actor.policy.now_ms,
+        meta.epoch_day_utc,
+        actor.tz_offset_s,
+        meta.day_rollover_hour,
+    )
+
+    let counters_res = try list_daily_counters(mut actor.db)
+    let counters = match counters_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            actor.store = .Some(st)
+            fail e
+        }
+    }
+    let global_new: i64 = 0
+    let global_rev: i64 = 0
+    let has_last_global_day = false
+    let last_global_day: i64 = 0
+    let today_new: i64 = 0
+    let today_rev: i64 = 0
+    for i in 0u64..counters.len() {
+        let row = counters[i]
+        if !has_last_global_day || row.day_offset > last_global_day {
+            has_last_global_day = true
+            last_global_day = row.day_offset
+            global_new = row.cum_new_cards_global
+            global_rev = row.cum_reviews_global
+        }
+        if row.day_offset == day_offset {
+            today_new = row.new_cards_today
+            today_rev = row.reviews_today
+        }
+    }
+    let day_diff: i64 = if has_last_global_day && day_offset > last_global_day {
+        day_offset - last_global_day
+    } else {
+        0
+    }
+
+    let decks_res = try list_decks(mut actor.db, false)
+    let decks = match decks_res {
+        .Ok(ds) => ds,
+        .Err(e) => {
+            actor.store = .Some(st)
+            fail e
+        }
+    }
+    let deck_preset_map: Map<str, str> = Map.new()
+    for i in 0u64..decks.len() {
+        deck_preset_map.insert(decks[i].uid.clone(), decks[i].preset_uid.clone())
+    }
+
+    let pool_len = actor.current_snapshot.candidate_pool.len()
+    let limit = if pool_len < cap { pool_len } else { cap }
+    let candidates: Vec<recolo.sched.InstantCandidate> = Vec.with_capacity(limit)
+
+    let build_err_restore = try {
+        for i in 0u64..limit {
+            let qcard = actor.current_snapshot.candidate_pool[i]
+            // Hard guard: Bucket 2 new cards NEVER enter Instant scoring.
+            if qcard.state == .New {
+                continue
+            }
+            let card_opt = get_card(mut actor.db, qcard.card_uid)?
+            let card = match card_opt {
+                .Some(c) => {
+                    if c.deleted_at_ms is .Some(_) {
+                        continue
+                    }
+                    c
+                }
+                .None => continue,
+            }
+            let state_before = recolo.domain.CardState.from_i64(card.state) ?? .New
+            if state_before == .New {
+                continue
+            }
+            let preset_uid = deck_preset_map.lookup(card.deck_uid) ?? ""
+            let is_first = card.review_count == 0
+            let elapsed_s: f64 = if is_first {
+                0.0
+            } else {
+                match card.last_review_ms {
+                    .Some(t) => if actor.policy.now_ms > t { (actor.policy.now_ms - t).to_f64() / 1000.0 } else { 0.0 },
+                    .None => 0.0,
+                }
+            }
+            let elapsed_d: f64 = elapsed_s / 86_400.0
+            let elapsed = if is_first {
+                recolo.sched.ElapsedKind.FirstReview
+            } else {
+                try { recolo.sched.ElapsedKind.subsequent_seconds(elapsed_s.to_f32())? } catch {
+                    e => fail StateStoreError.Scheduler { err: e }
+                }
+            }
+            let cum_s = if is_first { 0.0 } else { card.cum_elapsed_seconds + elapsed_s }
+            let cum_d = if is_first { 0.0 } else { card.cum_elapsed_days + elapsed_d }
+            let diff_new: u64 = if !is_first && global_new > card.last_global_new_seen {
+                (global_new - card.last_global_new_seen).to_u64()
+            } else {
+                0u64
+            }
+            let diff_rev: u64 = if !is_first && global_rev > card.last_global_rev_seen {
+                (global_rev - card.last_global_rev_seen).to_u64()
+            } else {
+                0u64
+            }
+            let target = recolo.sched.ReviewTarget {
+                card_uid: card.uid.clone(),
+                note_uid: card.note_uid.clone(),
+                deck_uid: card.deck_uid.clone(),
+                preset_uid: preset_uid.clone(),
+            }
+            let five_state = StateStore.load_five_state(mut st, target)?
+            candidates.push(recolo.sched.InstantCandidate {
+                card_uid: card.uid.clone(),
+                note_uid: card.note_uid.clone(),
+                deck_uid: card.deck_uid.clone(),
+                preset_uid: preset_uid.clone(),
+                state_before,
+                elapsed,
+                feature_ctx: recolo.sched.RwkvFeatureContext {
+                    elapsed_days_cumulative: cum_d,
+                    elapsed_seconds_cumulative: cum_s,
+                    day_offset,
+                    day_offset_diff: day_diff,
+                    first_review_day: card.first_review_day,
+                    diff_new_cards: diff_new,
+                    diff_reviews: diff_rev,
+                    cum_new_cards_today: if today_new > 0 { today_new.to_u64() } else { 0u64 },
+                    cum_reviews_today: if today_rev > 0 { today_rev.to_u64() } else { 0u64 },
+                    note_id_is_nan: card.note_uid.len() == 0u64,
+                    deck_id_is_nan: card.deck_uid.len() == 0u64,
+                    preset_id_is_nan: preset_uid.len() == 0u64,
+                },
+                five_state,
+            })
+        }
+    } catch {
+        e => {
+            actor.store = .Some(st)
+            fail e
+        }
+    }
+    let _ = build_err_restore
+    let identity_copy = actor_clone_model_identity(st.identity)
+    actor.store = .Some(st)
+
+    if candidates.len() == 0u64 {
+        return .None
+    }
+
+    actor.metrics.snapshots_captured = actor.metrics.snapshots_captured + 1u64
+    .Some(InstantRerankJob {
+        snapshot: recolo.sched.InstantJobSnapshot {
+            epoch: actor.current_epoch,
+            model_identity: identity_copy,
+            candidates,
+        },
+        cancel: std.sync.Shared.share(actor.active_cancel),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Serialized state transitions (commits, undos, deck switches, model switches, pool refresh)
+// ---------------------------------------------------------------------------
+
+/// Serializes one real review commit through the single-writer actor:
+/// 1. Immediately cancels any in-flight background Instant job via `Atomic<bool>`.
+/// 2. Persists the review via `commit_review_rwkv` (when RWKV is active & ready) or `commit_review` (FSRS-7).
+/// 3. Monotonically advances `state_revision`, updates `QueueHistory` and `policy.now_ms`,
+///    and refreshes `active_queue` and `current_epoch`.
+pub fn SchedulerActor.commit_review(
+    mut actor: SchedulerActor,
+    req: CommitReviewRequest,
+) -> ActorCommitOutcome
+    needs { std.sys.Fs, std.sys.Random, blas.Blas }
+    fails { bsqlite.Error, std.os.Errno, Error, std.json.Bad, recolo.sched.Error, recolo.domain.HlcError, StateStoreError }
+{
+    SchedulerActor.rotate_cancel_flag(mut actor)
+
+    let prev_card_opt = get_card(mut actor.db, req.card_uid)?
+    let was_new = match prev_card_opt {
+        .Some(c) => c.state == 0,
+        .None => false,
+    }
+
+    let event_uid: str = ""
+    let detail: ActorCommitDetail = if SchedulerActor.rwkv_ready_for_commit(actor) {
+        let sched_kind = if actor.active_scheduler is recolo.sched.ActiveScheduler.RwkvHybrid { .. } {
+            "rwkv_hybrid"
+        } else {
+            "rwkv_curve"
+        }
+        let rwkv_req = CommitReviewRequest {
+            card_uid: req.card_uid.clone(),
+            rating: req.rating,
+            duration_ms: req.duration_ms,
+            reviewed_at_ms: req.reviewed_at_ms,
+            tz_offset_s: req.tz_offset_s,
+            event_uid: match req.event_uid {
+                .Some(u) => .Some(u.clone()),
+                .None => .None,
+            },
+            scheduler_kind: sched_kind,
+            model_sha256: match req.model_sha256 {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            },
+            feature_schema_hash: match req.feature_schema_hash {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            },
+            rwkv_state_revision: req.rwkv_state_revision,
+            rwkv_curve_blob: match req.rwkv_curve_blob {
+                .Some(b) => .Some(b.clone()),
+                .None => .None,
+            },
+            rwkv_due_at_ms: req.rwkv_due_at_ms,
+        }
+        let st = match std.mem.replace(mut actor.store, .None) {
+            .Some(s) => s,
+            .None => fail StateStoreError.InvalidArgument { msg: "missing StateStore for active RWKV commit" },
+        }
+        let mdl = match std.mem.replace(mut actor.model, .None) {
+            .Some(m) => m,
+            .None => {
+                actor.store = .Some(st)
+                fail StateStoreError.InvalidArgument { msg: "missing RwkvModel for active RWKV commit" }
+            }
+        }
+        let out = try {
+            commit_review_rwkv(
+                mut actor.db,
+                mut st,
+                mdl,
+                actor.backend,
+                rwkv_req,
+                CommitCrashPoint.None,
+            )?
+        } catch {
+            e => {
+                actor.store = .Some(st)
+                actor.model = .Some(mdl)
+                fail e
+            }
+        }
+        let store_rev = st.manifest.state_revision
+        actor.store = .Some(st)
+        actor.model = .Some(mdl)
+        if store_rev > actor.state_revision {
+            actor.state_revision = store_rev
+        } else {
+            actor.state_revision = actor.state_revision + 1u64
+        }
+        event_uid = out.sqlite.event.event_uid.clone()
+        ActorCommitDetail.Rwkv { outcome: out }
+    } else {
+        let out = commit_review(mut actor.db, req)?
+        actor.state_revision = actor.state_revision + 1u64
+        event_uid = out.event.event_uid.clone()
+        ActorCommitDetail.Fsrs7 { outcome: out }
+    }
+
+    // Record pre-review queue history for undo restoration.
+    if actor.undo_history.len() >= ACTOR_UNDO_HISTORY_CAP {
+        let trimmed: Vec<ActorHistorySnapshot> = Vec.with_capacity(ACTOR_UNDO_HISTORY_CAP)
+        for i in 1u64..actor.undo_history.len() {
+            trimmed.push(ActorHistorySnapshot {
+                history: recolo.sched.QueueHistory.clone_history(actor.undo_history[i].history),
+                reviews_since_new: actor.undo_history[i].reviews_since_new,
+            })
+        }
+        actor.undo_history = trimmed
+    }
+    actor.undo_history.push(ActorHistorySnapshot {
+        history: recolo.sched.QueueHistory.clone_history(actor.history),
+        reviews_since_new: actor.reviews_since_new,
+    })
+
+    actor.history = recolo.sched.QueueHistory.record_review(actor.history, req.card_uid, req.rating)
+    if was_new {
+        actor.reviews_since_new = 0u64
+    } else {
+        actor.reviews_since_new = actor.reviews_since_new + 1u64
+    }
+
+    if req.reviewed_at_ms > actor.policy.now_ms {
+        actor.policy.now_ms = req.reviewed_at_ms
+        let meta = read_vault_meta(mut actor.db)?
+        actor.policy.current_day = recolo.domain.day_offset_since_epoch(
+            actor.policy.now_ms,
+            meta.epoch_day_utc,
+            actor.tz_offset_s,
+            meta.day_rollover_hour,
+        )
+    }
+
+    SchedulerActor.rebuild_queue_and_epoch(mut actor)?
+    actor.metrics.commits = actor.metrics.commits + 1u64
+
+    ActorCommitOutcome {
+        event_uid,
+        detail,
+        active_scheduler: actor_clone_active_scheduler(actor.active_scheduler),
+        epoch: actor.current_epoch,
+    }
+}
+
+/// Serializes an undo/retraction through the single-writer actor:
+/// 1. Immediately cancels any in-flight background Instant job via `Atomic<bool>`.
+/// 2. Executes `undo_review_rwkv` (O(1) tail fast-path or checkpoint replay) when RWKV is active,
+///    or `retract_review_event` under FSRS-7.
+/// 3. Monotonically increments BOTH `session_generation` and `state_revision`, restores session
+///    queue history, and refreshes `active_queue` and `current_epoch`.
+pub fn SchedulerActor.undo_review(
+    mut actor: SchedulerActor,
+    target_event_uid: str,
+    reason: str,
+    created_at_ms: i64,
+    retraction_uid: Option<str>,
+) -> ActorUndoOutcome
+    needs { std.sys.Fs, std.sys.Random, blas.Blas }
+    fails { bsqlite.Error, std.os.Errno, Error, std.json.Bad, recolo.sched.Error, recolo.domain.HlcError, StateStoreError }
+{
+    SchedulerActor.rotate_cancel_flag(mut actor)
+
+    let retraction_uid_out: str = ""
+    let detail: ActorUndoDetail = if SchedulerActor.rwkv_ready_for_commit(actor) {
+        let st = match std.mem.replace(mut actor.store, .None) {
+            .Some(s) => s,
+            .None => fail StateStoreError.InvalidArgument { msg: "missing StateStore for active RWKV undo" },
+        }
+        let mdl = match std.mem.replace(mut actor.model, .None) {
+            .Some(m) => m,
+            .None => {
+                actor.store = .Some(st)
+                fail StateStoreError.InvalidArgument { msg: "missing RwkvModel for active RWKV undo" }
+            }
+        }
+        let out = try {
+            undo_review_rwkv(
+                mut actor.db,
+                mut st,
+                mdl,
+                actor.backend,
+                target_event_uid,
+                reason,
+                created_at_ms,
+                actor.tz_offset_s,
+                retraction_uid,
+            )?
+        } catch {
+            e => {
+                actor.store = .Some(st)
+                actor.model = .Some(mdl)
+                fail e
+            }
+        }
+        actor.store = .Some(st)
+        actor.model = .Some(mdl)
+        retraction_uid_out = match out {
+            UndoRwkvOutcome.TailFastPath { retraction, .. } => retraction.retraction_uid.clone(),
+            UndoRwkvOutcome.CheckpointReplay { retraction, .. } => retraction.retraction_uid.clone(),
+        }
+        ActorUndoDetail.Rwkv { outcome: out }
+    } else {
+        let ret = retract_review_event(
+            mut actor.db,
+            target_event_uid,
+            reason,
+            created_at_ms,
+            actor.tz_offset_s,
+            retraction_uid,
+        )?
+        retraction_uid_out = ret.retraction_uid.clone()
+        ActorUndoDetail.Fsrs7 { retraction: ret }
+    }
+
+    actor.session_generation = actor.session_generation + 1u64
+    actor.state_revision = actor.state_revision + 1u64
+
+    if actor.undo_history.len() > 0u64 {
+        let last_idx = actor.undo_history.len() - 1u64
+        let restored_hist = recolo.sched.QueueHistory.clone_history(actor.undo_history[last_idx].history)
+        let restored_reviews = actor.undo_history[last_idx].reviews_since_new
+        actor.undo_history.truncate(last_idx)
+        actor.history = restored_hist
+        actor.reviews_since_new = restored_reviews
+    } else {
+        actor.history = recolo.sched.QueueHistory.empty()
+        actor.reviews_since_new = 0u64
+    }
+
+    SchedulerActor.rebuild_queue_and_epoch(mut actor)?
+    actor.metrics.undos = actor.metrics.undos + 1u64
+
+    ActorUndoOutcome {
+        retraction_uid: retraction_uid_out,
+        detail,
+        active_scheduler: actor_clone_active_scheduler(actor.active_scheduler),
+        epoch: actor.current_epoch,
+    }
+}
+
+/// Switches the active deck filter or starts a fresh review session:
+/// cancels any in-flight Instant job, monotonically increments `session_generation`, resets
+/// per-session cooldown/interleave state, and recomputes `active_queue` and `current_epoch`.
+pub fn SchedulerActor.switch_deck_session(
+    mut actor: SchedulerActor,
+    deck_prefix: Option<str>,
+    policy: recolo.sched.QueuePolicy,
+) -> recolo.sched.QueueEpoch
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    SchedulerActor.rotate_cancel_flag(mut actor)
+    actor.active_deck_prefix = match deck_prefix {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    actor.policy = policy
+    actor.history = recolo.sched.QueueHistory.empty()
+    actor.reviews_since_new = 0u64
+    actor.undo_history = Vec.new()
+    actor.session_generation = actor.session_generation + 1u64
+    SchedulerActor.rebuild_queue_and_epoch(mut actor)?
+    actor.metrics.deck_switches = actor.metrics.deck_switches + 1u64
+    actor.current_epoch
+}
+
+/// Switches the active scheduler to FSRS-7 immediately (preserving RWKV state on disk),
+/// cancels any in-flight Instant job, and monotonically increments `session_generation`.
+pub fn SchedulerActor.switch_to_fsrs7(mut actor: SchedulerActor) -> recolo.sched.QueueEpoch
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    SchedulerActor.rotate_cancel_flag(mut actor)
+    switch_scheduler_to_fsrs7(mut actor.db, actor.tz_offset_s)?
+    actor.active_scheduler = .Fsrs7
+    actor.session_generation = actor.session_generation + 1u64
+    SchedulerActor.rebuild_queue_and_epoch(mut actor)?
+    actor.metrics.model_switches = actor.metrics.model_switches + 1u64
+    actor.current_epoch
+}
+
+/// Switches the active scheduler to an RWKV model (`want_instant: true` for `.RwkvHybrid`,
+/// `false` for `.RwkvCurve`). Cancels any in-flight Instant job, monotonically increments
+/// `session_generation` (and `state_revision` on immediate promotion), and refreshes `QueueEpoch`.
+pub fn SchedulerActor.switch_to_rwkv(
+    mut actor: SchedulerActor,
+    move store: StateStore,
+    move model: recolo.sched.RwkvModel,
+    want_instant: bool,
+) -> recolo.sched.ActiveScheduler
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error, StateStoreError }
+{
+    SchedulerActor.rotate_cancel_flag(mut actor)
+    let st = store
+    let next_active = switch_scheduler_to_rwkv(
+        mut actor.db,
+        mut st,
+        model,
+        actor.backend,
+        want_instant,
+        actor.tz_offset_s,
+    )?
+    let promoted = next_active is recolo.sched.ActiveScheduler.RwkvCurve { .. }
+        || next_active is recolo.sched.ActiveScheduler.RwkvHybrid { .. }
+    let st_rev = st.manifest.state_revision
+    actor.store = .Some(st)
+    actor.model = .Some(model)
+    actor.active_scheduler = actor_clone_active_scheduler(next_active)
+    actor.session_generation = actor.session_generation + 1u64
+    if promoted {
+        if st_rev > actor.state_revision {
+            actor.state_revision = st_rev
+        } else {
+            actor.state_revision = actor.state_revision + 1u64
+        }
+    }
+    SchedulerActor.rebuild_queue_and_epoch(mut actor)?
+    actor.metrics.model_switches = actor.metrics.model_switches + 1u64
+    next_active
+}
+
+/// Advances an in-progress `RwkvRebuildingFallbackFsrs7` replay batch; on atomic promotion to
+/// `.RwkvCurve` / `.RwkvHybrid`, cancels stale Instant jobs, increments `session_generation`
+/// and `state_revision`, and refreshes `active_queue` and `current_epoch`.
+pub fn SchedulerActor.step_rwkv_rebuild(
+    mut actor: SchedulerActor,
+    max_events: u64,
+) -> recolo.sched.ActiveScheduler
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error, StateStoreError }
+{
+    let st = match std.mem.replace(mut actor.store, .None) {
+        .Some(s) => s,
+        .None => fail StateStoreError.InvalidArgument { msg: "missing StateStore for RWKV rebuild" },
+    }
+    let mdl = match std.mem.replace(mut actor.model, .None) {
+        .Some(m) => m,
+        .None => {
+            actor.store = .Some(st)
+            fail StateStoreError.InvalidArgument { msg: "missing RwkvModel for RWKV rebuild" }
+        }
+    }
+    let was_rebuilding = actor.active_scheduler is recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { .. }
+    let next_active = try {
+        step_rwkv_rebuild(
+            mut actor.db,
+            mut st,
+            mdl,
+            actor.backend,
+            max_events,
+            actor.tz_offset_s,
+        )?
+    } catch {
+        e => {
+            actor.store = .Some(st)
+            actor.model = .Some(mdl)
+            fail e
+        }
+    }
+    let st_rev = st.manifest.state_revision
+    actor.store = .Some(st)
+    actor.model = .Some(mdl)
+    actor.active_scheduler = actor_clone_active_scheduler(next_active)
+    let now_ready = next_active is recolo.sched.ActiveScheduler.RwkvCurve { .. }
+        || next_active is recolo.sched.ActiveScheduler.RwkvHybrid { .. }
+    if was_rebuilding && now_ready {
+        SchedulerActor.rotate_cancel_flag(mut actor)
+        actor.session_generation = actor.session_generation + 1u64
+        if st_rev > actor.state_revision {
+            actor.state_revision = st_rev
+        } else {
+            actor.state_revision = actor.state_revision + 1u64
+        }
+        SchedulerActor.rebuild_queue_and_epoch(mut actor)?
+    }
+    next_active
+}
+
+/// Updates card visibility flags (suspend/bury) through the actor's exclusive SQLite writer
+/// and refreshes the candidate pool without advancing `session_generation` or `state_revision`,
+/// updating `pool_digest` so stale Instant results for the old pool membership are discarded.
+pub fn SchedulerActor.update_card_flags_and_refresh_pool(
+    mut actor: SchedulerActor,
+    card_uid: str,
+    deck_uid: str,
+    suspended: bool,
+    buried_until_day: i64,
+    updated_at_ms: i64,
+) -> recolo.sched.QueueEpoch
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    let _ = update_card_flags(mut actor.db, card_uid, deck_uid, suspended, buried_until_day, updated_at_ms)?
+    let cur_policy = actor.policy
+    SchedulerActor.refresh_pool(mut actor, cur_policy)?
+}
+
+/// Refreshes the candidate pool under `policy` without incrementing `session_generation` or
+/// `state_revision`. If `pool_digest` changes, immediately cancels any in-flight Instant job
+/// and updates `active_queue` / `current_epoch`.
+pub fn SchedulerActor.refresh_pool(
+    mut actor: SchedulerActor,
+    policy: recolo.sched.QueuePolicy,
+) -> recolo.sched.QueueEpoch
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let prev_digest = actor.current_epoch.pool_digest
+    actor.policy = policy
+    let snap = queue_snapshot_from_db_for_deck(
+        mut actor.db,
+        actor.policy,
+        match actor.active_deck_prefix {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        },
+    )?
+    let new_epoch = recolo.sched.QueueEpoch.for_snapshot(
+        actor.session_generation,
+        actor.state_revision,
+        snap,
+    )
+    if new_epoch.pool_digest != prev_digest {
+        SchedulerActor.rotate_cancel_flag(mut actor)
+        actor.current_snapshot = snap
+        actor.active_queue = recolo.sched.build_session_queue(
+            actor.current_snapshot,
+            actor.policy,
+            actor.history,
+            actor.reviews_since_new,
+        )
+        actor.current_epoch = new_epoch
+        actor.instant_scores = Map.new()
+        actor.instant_applied_epoch = .None
+        actor.metrics.pool_refreshes = actor.metrics.pool_refreshes + 1u64
+    }
+    actor.current_epoch
+}
+
+// ---------------------------------------------------------------------------
+// Strict `QueueEpoch`-gated application & inbox draining
+// ---------------------------------------------------------------------------
+
+/// Applies one background `InstantRerankResult` to `actor`:
+/// - Any `QueueEpoch` field mismatch (`session_generation`, `state_revision`, or `pool_digest`)
+///   is silently discarded with zero queue or state mutation and counted in `metrics`.
+/// - On exact match, reranks ONLY `active_queue[1..]`, preserving `active_queue[0]` (`current_card`),
+///   Bucket 0 mandatory debt priority, Bucket 2 exclusion, and Again cooldown/streak invariants.
+/// - Never mutates persisted SQLite `cards.due_at_ms` or `StateStore`.
+pub fn SchedulerActor.apply_instant_result(
+    mut actor: SchedulerActor,
+    result: recolo.sched.InstantRerankResult,
+) -> recolo.sched.InstantApplyOutcome {
+    let scores_copy = clone_instant_scores(result.scores.view_of())
+    let outcome = recolo.sched.apply_instant_rerank(
+        actor.active_queue.view_of(),
+        actor.current_epoch,
+        result,
+        actor.policy,
+        actor.history,
+    )
+    match outcome {
+        recolo.sched.InstantApplyOutcome.Applied { queue, reranked_tail_count } => {
+            let ret_queue: Vec<recolo.sched.QueueCard> = Vec.with_capacity(queue.len())
+            for i in 0u64..queue.len() {
+                ret_queue.push(actor_clone_queue_card(queue[i]))
+            }
+            actor.active_queue = queue
+            let score_map: Map<str, recolo.sched.InstantCardScore> = Map.new()
+            for i in 0u64..scores_copy.len() {
+                let sc = scores_copy[i]
+                score_map.insert(
+                    sc.card_uid.clone(),
+                    recolo.sched.InstantCardScore {
+                        card_uid: sc.card_uid.clone(),
+                        p_imm: sc.p_imm,
+                        score: recolo.sched.normalize_instant_score(sc.score),
+                    },
+                )
+            }
+            actor.instant_scores = score_map
+            actor.instant_applied_epoch = .Some(actor.current_epoch)
+            actor.metrics.instant_applied = actor.metrics.instant_applied + 1u64
+            recolo.sched.InstantApplyOutcome.Applied {
+                queue: ret_queue,
+                reranked_tail_count,
+            }
+        }
+        recolo.sched.InstantApplyOutcome.Discarded { reason, queue } => {
+            match reason {
+                recolo.sched.InstantDiscardReason.SessionGenerationMismatch => {
+                    actor.metrics.stale_session_generation = actor.metrics.stale_session_generation + 1u64
+                }
+                recolo.sched.InstantDiscardReason.StateRevisionMismatch => {
+                    actor.metrics.stale_state_revision = actor.metrics.stale_state_revision + 1u64
+                }
+                recolo.sched.InstantDiscardReason.PoolDigestMismatch => {
+                    actor.metrics.stale_pool_digest = actor.metrics.stale_pool_digest + 1u64
+                }
+            }
+            recolo.sched.InstantApplyOutcome.Discarded { reason, queue }
+        }
+    }
+}
+
+/// Non-blockingly drains all pending `InstantRerankResult`s delivered to the actor's channel
+/// (including late/out-of-order background results) and applies each through the `QueueEpoch` barrier.
+pub fn SchedulerActor.drain_instant_results(
+    mut actor: SchedulerActor,
+) -> Vec<recolo.sched.InstantApplyOutcome> {
+    let outcomes: Vec<recolo.sched.InstantApplyOutcome> = Vec.new()
+    loop {
+        match actor.result_channel.try_recv() {
+            .Ok(res) => {
+                outcomes.push(SchedulerActor.apply_instant_result(mut actor, res))
+            }
+            .Err(_) => break,
+        }
+    }
+    outcomes
+}

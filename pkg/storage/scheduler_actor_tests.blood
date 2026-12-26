@@ -1,0 +1,1270 @@
+namespace recolo.storage
+
+// Layer B: Deterministic empirical end-to-end & high-frequency concurrency/stress tests
+// for Wave 3B `SchedulerActor`, `QueueEpoch` barriers, `Atomic<bool>` cancellation,
+// immutable 48-card snapshots, thread-safe `InstantResultSender` + wake hook, and
+// real SQLite + `MemFs` + `StateStore` + 504-tensor synthetic RWKV-7 integration.
+//
+// Zero external or restricted weights: synthetic RWKV-7 weights are generated in memory.
+
+// ---------------------------------------------------------------------------
+// Self-contained test helpers (zero coupling to Wave 3A test files)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct W3bRng {
+    pub s: u32,
+}
+
+priv fn W3bRng.next_u32(mut r: W3bRng) -> u32 {
+    let x = r.s
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    r.s = x
+    x
+}
+
+priv fn W3bRng.next_sym(mut r: W3bRng, scale: f32) -> f32 {
+    let u = (r.next_u32() & 0xFFFFu32).to_f32() / 32768.0f32 - 1.0f32
+    u * scale
+}
+
+priv fn w3b_ends_with(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if std.text.byte(s, off + i) != std.text.byte(suffix, i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn w3b_gen_rwkv_weights(seed: u32) -> Vec<f32> {
+    let rng = W3bRng { s: seed }
+    let weights: Vec<f32> = Vec.with_capacity(recolo.sched.RWKV_TOTAL_PARAMS)
+    for ti in 0u64..recolo.sched.RWKV_EXPECTED_TENSOR_COUNT {
+        let spec = recolo.sched.EXPECTED_TENSORS[ti]
+        let is_ln_w = w3b_ends_with(spec.name, ".ln.w") || w3b_ends_with(spec.name, ".gn.w")
+        let is_lerp = w3b_ends_with(spec.name, ".lerp")
+        let is_d_bias = w3b_ends_with(spec.name, ".d.bias")
+        let is_bias = w3b_ends_with(spec.name, ".b") || w3b_ends_with(spec.name, ".bias")
+        if is_ln_w {
+            for _ in 0u64..spec.elem_count {
+                weights.push(1.0f32 + rng.next_sym(0.1f32))
+            }
+        } else if is_lerp {
+            for _ in 0u64..spec.elem_count {
+                weights.push(0.5f32 + rng.next_sym(0.3f32))
+            }
+        } else if is_d_bias {
+            for _ in 0u64..spec.elem_count {
+                weights.push(-1.5f32 + rng.next_sym(0.8f32))
+            }
+        } else if is_bias {
+            for _ in 0u64..spec.elem_count {
+                weights.push(rng.next_sym(0.05f32))
+            }
+        } else {
+            let in_dim = if spec.n_dims == 2u32 { spec.ne0 } else { 1u64 }
+            let sc = 0.30f32 / std.f32.sqrt(in_dim.to_f32())
+            for _ in 0u64..spec.elem_count {
+                weights.push(rng.next_sym(sc))
+            }
+        }
+    }
+    weights
+}
+
+priv fn w3b_make_synthetic_model(seed: u32) -> recolo.sched.RwkvModel {
+    let weights = w3b_gen_rwkv_weights(seed)
+    let msha = std.crypto.sha256("recolo-w3b-actor-model-seed-${seed}")
+    recolo.sched.RwkvModel {
+        weights,
+        identity: recolo.sched.ModelIdentity {
+            model_sha256: msha,
+            feature_schema_sha256: recolo.domain.FEATURE_SCHEMA_SHA256,
+            state_format_version: recolo.sched.RWKV_STATE_FORMAT_VERSION,
+        },
+        manifest_sha256: recolo.sched.compute_expected_manifest_sha256("recolo-w3b-test"),
+        converter_version: "recolo-w3b-test",
+        sentinel_status: recolo.sched.SentinelCheckStatus.PassedBasic,
+    }
+}
+
+priv fn w3b_clone_model(m: recolo.sched.RwkvModel) -> recolo.sched.RwkvModel {
+    recolo.sched.RwkvModel {
+        weights: m.weights.clone(),
+        identity: recolo.sched.ModelIdentity {
+            model_sha256: m.identity.model_sha256,
+            feature_schema_sha256: m.identity.feature_schema_sha256,
+            state_format_version: m.identity.state_format_version,
+        },
+        manifest_sha256: m.manifest_sha256,
+        converter_version: m.converter_version.clone(),
+        sentinel_status: m.sentinel_status,
+    }
+}
+
+priv fn w3b_clone_result(r: recolo.sched.InstantRerankResult) -> recolo.sched.InstantRerankResult {
+    let scs: Vec<recolo.sched.InstantCardScore> = Vec.with_capacity(r.scores.len())
+    for i in 0u64..r.scores.len() {
+        scs.push(recolo.sched.InstantCardScore {
+            card_uid: r.scores[i].card_uid.clone(),
+            p_imm: r.scores[i].p_imm,
+            score: r.scores[i].score,
+        })
+    }
+    recolo.sched.InstantRerankResult {
+        epoch: r.epoch,
+        scores: scs,
+        evaluated_count: r.evaluated_count,
+    }
+}
+
+/// Evaluates an `InstantRerankJob` in place without consuming it, so tests can keep the job
+/// handle alive to verify its `Atomic<bool>` cancel flag flips after a subsequent actor mutation.
+priv fn w3b_eval_job_keeping_cancel(
+    worker_model: recolo.sched.RwkvModel,
+    job: InstantRerankJob,
+) -> recolo.sched.InstantBatchOutcome fails { recolo.sched.InstantError } {
+    recolo.sched.run_instant_rerank_simd_shared(worker_model, job.snapshot, job.cancel)?
+}
+
+/// Verifies fairness invariants on `active_queue[1..]`:
+/// - Unblocked Bucket 0 debt strictly precedes unblocked Bucket 1/3;
+/// - Again-cooldown / streak-blocked cards never jump ahead of unblocked cards.
+priv fn w3b_assert_tail_fairness_invariants(
+    queue: [recolo.sched.QueueCard],
+    policy: recolo.sched.QueuePolicy,
+    history: recolo.sched.QueueHistory,
+) needs { std.test.Asserts } {
+    if queue.len() <= 1u64 {
+        return ()
+    }
+    let seen_unblocked_non_b0 = false
+    let seen_blocked = false
+    for i in 1u64..queue.len() {
+        let item = queue[i]
+        if item.state == .New {
+            continue
+        }
+        let blocked = recolo.sched.is_card_again_blocked(item, policy, history)
+        let bucket = recolo.sched.classify_queue_bucket(item, policy)
+        if !blocked {
+            assert !seen_blocked
+            if bucket == .Bucket0Debt {
+                assert !seen_unblocked_non_b0
+            } else {
+                seen_unblocked_non_b0 = true
+            }
+        } else {
+            seen_blocked = true
+        }
+    }
+}
+
+priv fn w3b_snapshot_due_map(mut actor: SchedulerActor, card_uids: [str]) -> Map<str, i64>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let out: Map<str, i64> = Map.new()
+    for i in 0u64..card_uids.len() {
+        let uid = card_uids[i]
+        match SchedulerActor.get_card(mut actor, uid)? {
+            .Some(c) => out.insert(uid.clone(), c.due_at_ms),
+            .None => (),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: 48-card pool end-to-end Instant rerank, Bucket 2 exclusion, wake hook,
+// `tail[0]` pinning, and zero persisted `due_at_ms` mutation
+// ---------------------------------------------------------------------------
+
+test "wave3b_actor_end_to_end_48_card_pool_instant_rerank_and_wake_hook" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let vault = "/mem/w3b_48_pool"
+        std.sys.Fs.make_dir_all(vault)?
+        let db = open_vault_db(std.path.join(vault, "recolo.sqlite3"))?
+        let t0: i64 = 1_700_000_000_000
+
+        // Seed 52 cards: 48 cards that will receive an initial review (Bucket 0/1/3)
+        // plus 4 untouched Bucket 2 New cards that MUST NEVER enter Instant scoring.
+        let all_uids: Vec<str> = Vec.with_capacity(52u64)
+        let _ = try {
+            let _ = create_preset(mut db, NewPreset { uid: .Some("preset-main"), name: "Main", updated_at_ms: t0 })?
+            let _ = create_deck(mut db, NewDeck {
+                uid: .Some("deck-main"),
+                name: "MainDeck",
+                preset_uid: "preset-main",
+                daily_new_limit: 50,
+                daily_review_limit: 200,
+                updated_at_ms: t0,
+            })?
+            for i in 0u64..52u64 {
+                let nuid = "note-${i}"
+                let cuid = "card-${i}"
+                let _ = create_note(mut db, NewNote {
+                    uid: .Some(nuid.clone()),
+                    deck_uid: "deck-main",
+                    note_kind: "basic",
+                    front_md: "Front ${i}",
+                    back_md: "Back ${i}",
+                    created_at_ms: t0,
+                })?
+                let _ = create_card(mut db, NewCard {
+                    uid: .Some(cuid.clone()),
+                    note_uid: nuid,
+                    deck_uid: "deck-main",
+                    ordinal: 0,
+                    updated_at_ms: t0,
+                })?
+                all_uids.push(cuid)
+            }
+        } catch {
+            e => {
+                close_vault_db(move db)
+                fail e
+            }
+        }
+
+        let model = w3b_make_synthetic_model(0x3B10u32)
+        let worker_model = w3b_clone_model(model)
+        let store = try { StateStore.open_or_create_default(vault, model.identity)? } catch {
+            e => {
+                close_vault_db(move db)
+                fail e
+            }
+        }
+
+        let init_policy = recolo.sched.QueuePolicy.default(t0, 0)
+        let actor = SchedulerActor.new(
+            move db,
+            .None,
+            .None,
+            .SimdF32x4,
+            init_policy,
+            0,
+            .None,
+        )?
+        defer SchedulerActor.close(move actor)
+
+        let active = SchedulerActor.switch_to_rwkv(mut actor, move store, move model, true)?
+        assert active is recolo.sched.ActiveScheduler.RwkvHybrid { .. }
+
+        // Commit 48 real RWKV reviews (cards 0..48): 8 Again (Learning -> Bucket 0) + 40 Good (Review -> Bucket 1).
+        // Cards 48..52 remain untouched New cards (Bucket 2).
+        for i in 0u64..48u64 {
+            let rating = if i < 8u64 { recolo.domain.Rating.Again } else { recolo.domain.Rating.Good }
+            let _ = SchedulerActor.commit_review(mut actor, CommitReviewRequest {
+                card_uid: all_uids[i].clone(),
+                rating,
+                duration_ms: 2500u32 + (i * 100u64).to_u32(),
+                reviewed_at_ms: t0 + (i.to_i64() + 1) * 1000,
+                event_uid: .Some("ev-init-${i}"),
+            })?
+        }
+
+        // Advance session clock well past all 48 cards' due dates so all 48 enter the candidate pool.
+        let review_now_ms = t0 + 180 * 86_400_000
+        let session_policy = recolo.sched.QueuePolicy.default(review_now_ms, 180)
+        let ep_session = SchedulerActor.switch_deck_session(mut actor, .Some("MainDeck"), session_policy)?
+
+        let current_before = match SchedulerActor.current_card(actor) {
+            .Some(c) => c.card_uid.clone(),
+            .None => {
+                assert false
+                ""
+            }
+        }
+        let due_before = w3b_snapshot_due_map(mut actor, all_uids.view_of())?
+
+        // Capture immutable 48-card snapshot for background worker.
+        let sender = SchedulerActor.create_result_sender(actor)
+        defer InstantResultSender.release(move sender)
+
+        let job = match SchedulerActor.capture_instant_job(mut actor)? {
+            .Some(j) => j,
+            .None => {
+                assert false
+                return ()
+            }
+        }
+
+        assert job.snapshot.epoch == ep_session
+        assert job.snapshot.candidates.len() == 48u64
+        // Verify ZERO Bucket 2 New cards (card-48..card-51) entered the Instant candidate pool.
+        for i in 0u64..job.snapshot.candidates.len() {
+            assert job.snapshot.candidates[i].state_before != .New
+            assert job.snapshot.candidates[i].card_uid != "card-48"
+            assert job.snapshot.candidates[i].card_uid != "card-49"
+            assert job.snapshot.candidates[i].card_uid != "card-50"
+            assert job.snapshot.candidates[i].card_uid != "card-51"
+        }
+
+        // Execute off-actor with thread-safe sender and custom Wave-4 wake hook.
+        let wake_hook_hits = std.sync.Atomic.new(0u64)
+        let batch_out = execute_instant_job_simd_with_wake(
+            worker_model,
+            move job,
+            sender,
+            || -> () {
+                let _ = wake_hook_hits.fetch_add(1u64, .Release)
+            },
+        )?
+
+        assert match batch_out {
+            recolo.sched.InstantBatchOutcome.Completed { result } => result.evaluated_count == 48u64,
+            recolo.sched.InstantBatchOutcome.Cancelled { .. } => false,
+        }
+        assert wake_hook_hits.load(.Acquire) == 1u64
+        assert SchedulerActor.wake_count(actor) == 1u64
+        assert SchedulerActor.wait_for_wake(actor, 1_000_000u64)
+
+        // Drain inbox and verify tail[0] pinning, fairness, badge scores, and zero persisted due changes.
+        let outcomes = SchedulerActor.drain_instant_results(mut actor)
+        assert outcomes.len() == 1u64
+        assert outcomes[0] is recolo.sched.InstantApplyOutcome.Applied { reranked_tail_count: 47u64, .. }
+
+        let current_after = match SchedulerActor.current_card(actor) {
+            .Some(c) => c.card_uid.clone(),
+            .None => "",
+        }
+        assert current_after == current_before
+
+        let q_after = SchedulerActor.active_queue_cards(actor)
+        assert q_after.len() == 48u64
+        w3b_assert_tail_fairness_invariants(
+            q_after.view_of(),
+            SchedulerActor.policy(actor),
+            SchedulerActor.history(actor),
+        )
+
+        // Instant scores exposed for UI badges on pool cards, absent for New cards.
+        match SchedulerActor.instant_score_for(actor, "card-0") {
+            .Some(sc) => {
+                assert std.f32.is_finite(sc.p_imm)
+                assert sc.p_imm > 0.0f32 && sc.p_imm < 1.0f32
+            }
+            .None => assert false,
+        }
+        assert SchedulerActor.instant_score_for(actor, "card-48") is .None
+
+        // Persisted SQLite `due_at_ms` MUST NEVER be modified by Instant reranking.
+        let due_after = w3b_snapshot_due_map(mut actor, all_uids.view_of())?
+        for i in 0u64..all_uids.len() {
+            let uid = all_uids[i]
+            assert due_before.lookup(uid) == due_after.lookup(uid)
+        }
+
+        let m = SchedulerActor.metrics(actor)
+        assert m.instant_applied == 1u64
+        assert m.stale_session_generation == 0u64
+        assert m.stale_state_revision == 0u64
+        assert m.stale_pool_digest == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: All 3 stale `QueueEpoch` mismatch classes silently discarded by SchedulerActor
+// ---------------------------------------------------------------------------
+
+test "wave3b_actor_three_stale_epoch_barriers_discard_silently" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let vault = "/mem/w3b_three_barriers"
+        std.sys.Fs.make_dir_all(vault)?
+        let db = open_vault_db(std.path.join(vault, "recolo.sqlite3"))?
+        let t0: i64 = 1_700_100_000_000
+        let uids: [str; 6] = ["c1", "c2", "c3", "c4", "c5", "c6"]
+        let _ = try {
+            let _ = create_preset(mut db, NewPreset { uid: .Some("p1"), name: "P1", updated_at_ms: t0 })?
+            let _ = create_deck(mut db, NewDeck { uid: .Some("d1"), name: "DeckOne", preset_uid: "p1", updated_at_ms: t0 })?
+            let _ = create_deck(mut db, NewDeck { uid: .Some("d2"), name: "DeckTwo", preset_uid: "p1", updated_at_ms: t0 })?
+            for i in 0u64..6u64 {
+                let deck = if i < 5u64 { "d1" } else { "d2" }
+                let _ = create_note(mut db, NewNote {
+                    uid: .Some("n-${i}"),
+                    deck_uid: deck.clone(),
+                    note_kind: "basic",
+                    front_md: "Q${i}",
+                    back_md: "A${i}",
+                    created_at_ms: t0,
+                })?
+                let _ = create_card(mut db, NewCard {
+                    uid: .Some(uids[i].clone()),
+                    note_uid: "n-${i}",
+                    deck_uid: deck,
+                    ordinal: 0,
+                    updated_at_ms: t0,
+                })?
+            }
+        } catch {
+            e => {
+                close_vault_db(move db)
+                fail e
+            }
+        }
+
+        let model = w3b_make_synthetic_model(0x3B20u32)
+        let worker_model = w3b_clone_model(model)
+        let store = try { StateStore.open_or_create_default(vault, model.identity)? } catch {
+            e => {
+                close_vault_db(move db)
+                fail e
+            }
+        }
+        let actor = SchedulerActor.new(
+            move db,
+            .None,
+            .None,
+            .SimdF32x4,
+            recolo.sched.QueuePolicy.default(t0, 0),
+            0,
+            .None,
+        )?
+        defer SchedulerActor.close(move actor)
+        let _ = SchedulerActor.switch_to_rwkv(mut actor, move store, move model, true)?
+
+        for i in 0u64..6u64 {
+            let _ = SchedulerActor.commit_review(mut actor, CommitReviewRequest {
+                card_uid: uids[i].clone(),
+                rating: .Good,
+                duration_ms: 2000u32,
+                reviewed_at_ms: t0 + (i.to_i64() + 1) * 1000,
+                event_uid: .Some("seed-${i}"),
+            })?
+        }
+
+        let now_ms = t0 + 120 * 86_400_000
+        let _ = SchedulerActor.switch_deck_session(
+            mut actor,
+            .Some("DeckOne"),
+            recolo.sched.QueuePolicy.default(now_ms, 120),
+        )?
+        let sender = SchedulerActor.create_result_sender(actor)
+        defer InstantResultSender.release(move sender)
+
+        // --- Class 1: Stale `state_revision` (fast-rated next card before Instant returns) ---
+        let fast_event_uid: str = ""
+        {
+            let job1 = match SchedulerActor.capture_instant_job(mut actor)? {
+                .Some(j) => j,
+                .None => {
+                    assert false
+                    return ()
+                }
+            }
+            defer InstantRerankJob.release(move job1)
+            let res1 = match w3b_eval_job_keeping_cancel(worker_model, job1)? {
+                recolo.sched.InstantBatchOutcome.Completed { result } => result,
+                recolo.sched.InstantBatchOutcome.Cancelled { .. } => {
+                    assert false
+                    return ()
+                }
+            }
+            let cur1 = match SchedulerActor.current_card(actor) { .Some(c) => c.card_uid.clone(), .None => "" }
+            let fast_commit = SchedulerActor.commit_review(mut actor, CommitReviewRequest {
+                card_uid: cur1,
+                rating: .Good,
+                duration_ms: 1500u32,
+                reviewed_at_ms: now_ms + 5000,
+                event_uid: .Some("fast-rate-1"),
+            })?
+            fast_event_uid = fast_commit.event_uid
+            assert InstantRerankJob.is_cancelled(job1)
+
+            let queue_before_rev = SchedulerActor.active_queue_uids(actor)
+            assert InstantResultSender.deliver(sender, move res1)
+            let out_rev = SchedulerActor.drain_instant_results(mut actor)
+            assert out_rev.len() == 1u64
+            assert out_rev[0] is recolo.sched.InstantApplyOutcome.Discarded { reason: .StateRevisionMismatch, .. }
+            assert SchedulerActor.active_queue_uids(actor) == queue_before_rev
+        }
+
+        // --- Class 2: Stale `session_generation` (undo) ---
+        {
+            let job2 = match SchedulerActor.capture_instant_job(mut actor)? {
+                .Some(j) => j,
+                .None => {
+                    assert false
+                    return ()
+                }
+            }
+            defer InstantRerankJob.release(move job2)
+            let res2 = match w3b_eval_job_keeping_cancel(worker_model, job2)? {
+                recolo.sched.InstantBatchOutcome.Completed { result } => result,
+                recolo.sched.InstantBatchOutcome.Cancelled { .. } => {
+                    assert false
+                    return ()
+                }
+            }
+            let _ = SchedulerActor.undo_review(
+                mut actor,
+                fast_event_uid,
+                "undo",
+                now_ms + 6000,
+                .Some("ret-fast-1"),
+            )?
+            assert InstantRerankJob.is_cancelled(job2)
+
+            let queue_before_gen = SchedulerActor.active_queue_uids(actor)
+            assert InstantResultSender.deliver(sender, move res2)
+            let out_gen = SchedulerActor.drain_instant_results(mut actor)
+            assert out_gen.len() == 1u64
+            assert out_gen[0] is recolo.sched.InstantApplyOutcome.Discarded { reason: .SessionGenerationMismatch, .. }
+            assert SchedulerActor.active_queue_uids(actor) == queue_before_gen
+        }
+
+        // --- Class 3: Stale `pool_digest` (pool membership changed with SAME gen & rev!) ---
+        {
+            let ep_before_pool = SchedulerActor.current_epoch(actor)
+            let job3 = match SchedulerActor.capture_instant_job(mut actor)? {
+                .Some(j) => j,
+                .None => {
+                    assert false
+                    return ()
+                }
+            }
+            defer InstantRerankJob.release(move job3)
+            let res3 = match w3b_eval_job_keeping_cancel(worker_model, job3)? {
+                recolo.sched.InstantBatchOutcome.Completed { result } => result,
+                recolo.sched.InstantBatchOutcome.Cancelled { .. } => {
+                    assert false
+                    return ()
+                }
+            }
+            let tail_uid = SchedulerActor.active_queue_uids(actor)[1]
+            let ep_after_pool = SchedulerActor.update_card_flags_and_refresh_pool(
+                mut actor,
+                tail_uid,
+                "d1",
+                true,
+                -1,
+                now_ms + 7000,
+            )?
+            assert ep_after_pool.session_generation == ep_before_pool.session_generation
+            assert ep_after_pool.state_revision == ep_before_pool.state_revision
+            assert ep_after_pool.pool_digest != ep_before_pool.pool_digest
+            assert InstantRerankJob.is_cancelled(job3)
+
+            let queue_before_dig = SchedulerActor.active_queue_uids(actor)
+            assert InstantResultSender.deliver(sender, move res3)
+            let out_dig = SchedulerActor.drain_instant_results(mut actor)
+            assert out_dig.len() == 1u64
+            assert out_dig[0] is recolo.sched.InstantApplyOutcome.Discarded { reason: .PoolDigestMismatch, .. }
+            assert SchedulerActor.active_queue_uids(actor) == queue_before_dig
+        }
+
+        let m = SchedulerActor.metrics(actor)
+        assert m.stale_state_revision == 1u64
+        assert m.stale_session_generation == 1u64
+        assert m.stale_pool_digest == 1u64
+        assert m.instant_applied == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Cooperative `Atomic<bool>` cancellation + deck/scheduler/model switching
+// ---------------------------------------------------------------------------
+
+test "wave3b_actor_atomic_cancellation_and_deck_model_switching" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let vault = "/mem/w3b_cancel_switch"
+        std.sys.Fs.make_dir_all(vault)?
+        let db = open_vault_db(std.path.join(vault, "recolo.sqlite3"))?
+        let t0: i64 = 1_700_200_000_000
+        let a_uids: [str; 3] = ["a1", "a2", "a3"]
+        let b_uids: [str; 3] = ["b1", "b2", "b3"]
+        let _ = try {
+            let _ = create_preset(mut db, NewPreset { uid: .Some("p1"), name: "P1", updated_at_ms: t0 })?
+            let _ = create_deck(mut db, NewDeck { uid: .Some("da"), name: "DeckA", preset_uid: "p1", updated_at_ms: t0 })?
+            let _ = create_deck(mut db, NewDeck { uid: .Some("db"), name: "DeckB", preset_uid: "p1", updated_at_ms: t0 })?
+            for i in 0u64..3u64 {
+                let _ = create_note(mut db, NewNote { uid: .Some("na-${i}"), deck_uid: "da", note_kind: "basic", front_md: "FA${i}", back_md: "BA${i}", created_at_ms: t0 })?
+                let _ = create_card(mut db, NewCard { uid: .Some(a_uids[i].clone()), note_uid: "na-${i}", deck_uid: "da", ordinal: 0, updated_at_ms: t0 })?
+                let _ = create_note(mut db, NewNote { uid: .Some("nb-${i}"), deck_uid: "db", note_kind: "basic", front_md: "FB${i}", back_md: "BB${i}", created_at_ms: t0 })?
+                let _ = create_card(mut db, NewCard { uid: .Some(b_uids[i].clone()), note_uid: "nb-${i}", deck_uid: "db", ordinal: 0, updated_at_ms: t0 })?
+            }
+        } catch {
+            e => {
+                close_vault_db(move db)
+                fail e
+            }
+        }
+
+        let model = w3b_make_synthetic_model(0x3B30u32)
+        let worker_model = w3b_clone_model(model)
+        let model_return = w3b_clone_model(model)
+        let store = try { StateStore.open_or_create_default(vault, model.identity)? } catch {
+            e => {
+                close_vault_db(move db)
+                fail e
+            }
+        }
+        let actor = SchedulerActor.new(
+            move db,
+            .None,
+            .None,
+            .SimdF32x4,
+            recolo.sched.QueuePolicy.default(t0, 0),
+            0,
+            .None,
+        )?
+        defer SchedulerActor.close(move actor)
+        let _ = SchedulerActor.switch_to_rwkv(mut actor, move store, move model, true)?
+
+        for i in 0u64..3u64 {
+            let _ = SchedulerActor.commit_review(mut actor, CommitReviewRequest {
+                card_uid: a_uids[i].clone(),
+                rating: .Good,
+                duration_ms: 1800u32,
+                reviewed_at_ms: t0 + (i.to_i64() + 1) * 1000,
+                event_uid: .Some("ev-a-${i}"),
+            })?
+            let _ = SchedulerActor.commit_review(mut actor, CommitReviewRequest {
+                card_uid: b_uids[i].clone(),
+                rating: .Good,
+                duration_ms: 1800u32,
+                reviewed_at_ms: t0 + (i.to_i64() + 10) * 1000,
+                event_uid: .Some("ev-b-${i}"),
+            })?
+        }
+
+        let now_ms = t0 + 120 * 86_400_000
+        let pol = recolo.sched.QueuePolicy.default(now_ms, 120)
+        let _ = SchedulerActor.switch_deck_session(mut actor, .Some("DeckA"), pol)?
+        let sender = SchedulerActor.create_result_sender(actor)
+        defer InstantResultSender.release(move sender)
+
+        // DeckA job contains ONLY DeckA cards.
+        let job_a = match SchedulerActor.capture_instant_job(mut actor)? {
+            .Some(j) => j,
+            .None => {
+                assert false
+                return ()
+            }
+        }
+        assert job_a.snapshot.candidates.len() == 3u64
+        for i in 0u64..3u64 {
+            assert job_a.snapshot.candidates[i].deck_uid == "da"
+        }
+
+        // Switching to DeckB immediately cancels job_a BEFORE worker even starts -> 0 cards evaluated!
+        let ep_b = try { SchedulerActor.switch_deck_session(mut actor, .Some("DeckB"), pol)? } catch {
+            e => {
+                InstantRerankJob.release(move job_a)
+                fail e
+            }
+        }
+        assert InstantRerankJob.is_cancelled(job_a)
+        let cancel_out = execute_instant_job_simd(worker_model, move job_a, sender)?
+        assert cancel_out is recolo.sched.InstantBatchOutcome.Cancelled { evaluated_count: 0u64, .. }
+        assert SchedulerActor.wake_count(actor) == 0u64
+
+        // DeckB job contains ONLY DeckB cards and succeeds cleanly.
+        let job_b = match SchedulerActor.capture_instant_job(mut actor)? {
+            .Some(j) => j,
+            .None => {
+                assert false
+                return ()
+            }
+        }
+        assert job_b.snapshot.epoch == ep_b
+        assert job_b.snapshot.candidates.len() == 3u64
+        for i in 0u64..3u64 {
+            assert job_b.snapshot.candidates[i].deck_uid == "db"
+        }
+        let ok_b = execute_instant_job_simd(worker_model, move job_b, sender)?
+        assert ok_b is recolo.sched.InstantBatchOutcome.Completed { .. }
+        let applied_b = SchedulerActor.drain_instant_results(mut actor)
+        assert applied_b.len() == 1u64
+        assert applied_b[0] is recolo.sched.InstantApplyOutcome.Applied { .. }
+
+        // Switching to FSRS-7 disables Instant capture, allows FSRS commits, then re-enabling
+        // the same RWKV identity rebuilds incrementally and promotes back to RwkvHybrid.
+        let _ = SchedulerActor.switch_to_fsrs7(mut actor)?
+        assert SchedulerActor.active_scheduler(actor) == .Fsrs7
+        match SchedulerActor.capture_instant_job(mut actor)? {
+            .Some(j) => {
+                InstantRerankJob.release(move j)
+                assert false
+            }
+            .None => (),
+        }
+
+        let _ = SchedulerActor.commit_review(mut actor, CommitReviewRequest {
+            card_uid: "b1",
+            rating: .Good,
+            duration_ms: 1900u32,
+            reviewed_at_ms: now_ms + 2000,
+            event_uid: .Some("ev-fsrs-mid"),
+        })?
+
+        let reopened_store = StateStore.open_or_create_default(vault, model_return.identity)?
+        let rebuilding = SchedulerActor.switch_to_rwkv(mut actor, move reopened_store, move model_return, true)?
+        assert rebuilding is recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { .. }
+
+        let promoted = SchedulerActor.step_rwkv_rebuild(mut actor, 16u64)?
+        assert promoted is recolo.sched.ActiveScheduler.RwkvHybrid { .. }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: High-frequency stress test — rapid consecutive commits + interleaved undos
+// + deck switches + out-of-order late stale/fresh Instant deliveries + Atomic cancellation
+// + full from-zero RWKV oracle verification
+// ---------------------------------------------------------------------------
+
+test "wave3b_actor_high_frequency_stress_commits_undos_deck_switches_out_of_order_late_instant" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let vault = "/mem/w3b_stress"
+        std.sys.Fs.make_dir_all(vault)?
+        let db = open_vault_db(std.path.join(vault, "recolo.sqlite3"))?
+        let t0: i64 = 1_700_300_000_000
+        let all_cards: Vec<str> = Vec.with_capacity(14u64)
+        let _ = try {
+            let _ = create_preset(mut db, NewPreset { uid: .Some("p-stress"), name: "Stress", updated_at_ms: t0 })?
+            let _ = create_deck(mut db, NewDeck { uid: .Some("deck-alpha"), name: "Alpha", preset_uid: "p-stress", updated_at_ms: t0 })?
+            let _ = create_deck(mut db, NewDeck { uid: .Some("deck-beta"), name: "Beta", preset_uid: "p-stress", updated_at_ms: t0 })?
+            for i in 0u64..14u64 {
+                let deck = if i < 8u64 { "deck-alpha" } else { "deck-beta" }
+                let cuid = "s-card-${i}"
+                let _ = create_note(mut db, NewNote {
+                    uid: .Some("s-note-${i}"),
+                    deck_uid: deck.clone(),
+                    note_kind: "basic",
+                    front_md: "Stress Q ${i}",
+                    back_md: "Stress A ${i}",
+                    created_at_ms: t0,
+                })?
+                let _ = create_card(mut db, NewCard {
+                    uid: .Some(cuid.clone()),
+                    note_uid: "s-note-${i}",
+                    deck_uid: deck,
+                    ordinal: 0,
+                    updated_at_ms: t0,
+                })?
+                all_cards.push(cuid)
+            }
+        } catch {
+            e => {
+                close_vault_db(move db)
+                fail e
+            }
+        }
+
+        let model = w3b_make_synthetic_model(0x3B40u32)
+        let worker_model = w3b_clone_model(model)
+        let oracle_model = w3b_clone_model(model)
+        let store = try { StateStore.open_or_create_default(vault, model.identity)? } catch {
+            e => {
+                close_vault_db(move db)
+                fail e
+            }
+        }
+        let actor = SchedulerActor.new(
+            move db,
+            .None,
+            .None,
+            .SimdF32x4,
+            recolo.sched.QueuePolicy.default(t0, 0),
+            0,
+            .None,
+        )?
+        let _ = try {
+            let _ = SchedulerActor.switch_to_rwkv(mut actor, move store, move model, true)?
+
+            // Seed initial review history for 12 cards (leaving s-card-7 and s-card-13 as Bucket 2 New cards).
+            let seed_ts = t0 + 1000
+            for i in 0u64..14u64 {
+                if i == 7u64 || i == 13u64 {
+                    continue
+                }
+                let rating = if i == 0u64 || i == 1u64 || i == 8u64 {
+                    recolo.domain.Rating.Again
+                } else {
+                    recolo.domain.Rating.Good
+                }
+                let _ = SchedulerActor.commit_review(mut actor, CommitReviewRequest {
+                    card_uid: all_cards[i].clone(),
+                    rating,
+                    duration_ms: 2100u32,
+                    reviewed_at_ms: seed_ts,
+                    event_uid: .Some("stress-seed-${i}"),
+                })?
+                seed_ts = seed_ts + 1000
+            }
+
+            let sim_now = t0 + 150 * 86_400_000
+            let _ = SchedulerActor.switch_deck_session(
+                mut actor,
+                .None,
+                recolo.sched.QueuePolicy.default(sim_now, 150),
+            )?
+
+            let delayed_stale: Vec<recolo.sched.InstantRerankResult> = Vec.new()
+            let committed_events: Vec<str> = Vec.new()
+            let injected_stale_total: u64 = 0u64
+            let injected_fresh_total: u64 = 0u64
+
+            {
+                let sender_primary = SchedulerActor.create_result_sender(actor)
+                defer InstantResultSender.release(move sender_primary)
+                let sender_worker_b = InstantResultSender.share(sender_primary)
+                defer InstantResultSender.release(move sender_worker_b)
+
+                // Run 20 rapid interleaved cycles: commit + undo + deck switch + out-of-order late Instant results.
+                for step in 0u64..20u64 {
+                    sim_now = sim_now + 5_000
+
+                    // 1. Capture a real InstantRerankJob at the start of this step and evaluate it.
+                    let computed_stale_opt: Option<recolo.sched.InstantRerankResult> = match SchedulerActor.capture_instant_job(mut actor)? {
+                        .Some(job) => {
+                            defer InstantRerankJob.release(move job)
+                            for ci in 0u64..job.snapshot.candidates.len() {
+                                assert job.snapshot.candidates[ci].state_before != .New
+                            }
+                            match w3b_eval_job_keeping_cancel(worker_model, job)? {
+                                recolo.sched.InstantBatchOutcome.Completed { result } => .Some(result),
+                                recolo.sched.InstantBatchOutcome.Cancelled { .. } => .None,
+                            }
+                        }
+                        .None => .None,
+                    }
+
+                    // Capture an in-flight job that MUST be cancelled by the state transition below.
+                    let cancelled_job_opt = SchedulerActor.capture_instant_job(mut actor)?
+
+                    // 2. Execute state transition: rapid commits interleaved with undos and deck switches.
+                    let _ = try {
+                        if step == 4u64 || step == 11u64 || step == 16u64 {
+                            let last_idx = committed_events.len() - 1u64
+                            let target_ev = committed_events[last_idx].clone()
+                            committed_events.truncate(last_idx)
+                            let _ = SchedulerActor.undo_review(
+                                mut actor,
+                                target_ev,
+                                "undo",
+                                sim_now,
+                                .Some("stress-ret-${step}"),
+                            )?
+                        } else if step == 6u64 {
+                            let _ = SchedulerActor.switch_deck_session(
+                                mut actor,
+                                .Some("Alpha"),
+                                recolo.sched.QueuePolicy.default(sim_now, 150),
+                            )?
+                        } else if step == 12u64 {
+                            let _ = SchedulerActor.switch_deck_session(
+                                mut actor,
+                                .Some("Beta"),
+                                recolo.sched.QueuePolicy.default(sim_now, 150),
+                            )?
+                        } else if step == 15u64 {
+                            let _ = SchedulerActor.switch_deck_session(
+                                mut actor,
+                                .None,
+                                recolo.sched.QueuePolicy.default(sim_now, 150),
+                            )?
+                        } else {
+                            let pick_uid = match SchedulerActor.current_card(actor) {
+                                .Some(c) => c.card_uid.clone(),
+                                .None => all_cards[step % all_cards.len()].clone(),
+                            }
+                            let rating: recolo.domain.Rating = match step % 4u64 {
+                                0u64 => .Again,
+                                1u64 => .Good,
+                                2u64 => .Hard,
+                                _ => .Easy,
+                            }
+                            let out = SchedulerActor.commit_review(mut actor, CommitReviewRequest {
+                                card_uid: pick_uid,
+                                rating,
+                                duration_ms: 1200u32 + (step * 75u64).to_u32(),
+                                reviewed_at_ms: sim_now,
+                                event_uid: .Some("stress-ev-${step}"),
+                            })?
+                            committed_events.push(out.event_uid)
+                        }
+                    } catch {
+                        e => {
+                            match cancelled_job_opt {
+                                .Some(cj) => InstantRerankJob.release(move cj),
+                                .None => (),
+                            }
+                            fail e
+                        }
+                    }
+
+                    // Verify cooperative AtomicBool cancellation aborted the superseded job immediately.
+                    match cancelled_job_opt {
+                        .Some(cjob) => {
+                            assert InstantRerankJob.is_cancelled(cjob)
+                            let c_out = execute_instant_job_simd(worker_model, move cjob, sender_worker_b)?
+                            assert c_out is recolo.sched.InstantBatchOutcome.Cancelled { evaluated_count: 0u64, .. }
+                        }
+                        .None => (),
+                    }
+
+                    match computed_stale_opt {
+                        .Some(sr) => delayed_stale.push(sr),
+                        .None => (),
+                    }
+
+                    // 3. Deliver out-of-order late stale results AND a fresh current-epoch result.
+                    let current_before_drain: Option<str> = match SchedulerActor.current_card(actor) {
+                        .Some(c) => .Some(c.card_uid.clone()),
+                        .None => .None,
+                    }
+                    let due_before_drain = w3b_snapshot_due_map(mut actor, all_cards.view_of())?
+
+                    if delayed_stale.len() > 0u64 {
+                        let newest_stale = w3b_clone_result(delayed_stale[delayed_stale.len() - 1u64])
+                        assert InstantResultSender.deliver(sender_worker_b, move newest_stale)
+                        injected_stale_total = injected_stale_total + 1u64
+                        if delayed_stale.len() >= 3u64 {
+                            let older_idx = (step * 3u64) % (delayed_stale.len() - 1u64)
+                            let older_stale = w3b_clone_result(delayed_stale[older_idx])
+                            assert InstantResultSender.deliver(sender_primary, move older_stale)
+                            injected_stale_total = injected_stale_total + 1u64
+                        }
+                    }
+
+                    if step % 2u64 == 0u64 {
+                        match SchedulerActor.capture_instant_job(mut actor)? {
+                            .Some(fresh_job) => {
+                                let f_out = execute_instant_job_simd(worker_model, move fresh_job, sender_primary)?
+                                assert f_out is recolo.sched.InstantBatchOutcome.Completed { .. }
+                                injected_fresh_total = injected_fresh_total + 1u64
+                            }
+                            .None => (),
+                        }
+                    }
+
+                    // 4. Drain all pending messages & verify EVERY invariant unconditionally!
+                    let _ = SchedulerActor.drain_instant_results(mut actor)
+
+                    let current_after_drain: Option<str> = match SchedulerActor.current_card(actor) {
+                        .Some(c) => .Some(c.card_uid.clone()),
+                        .None => .None,
+                    }
+                    assert current_after_drain == current_before_drain
+
+                    let q_now = SchedulerActor.active_queue_cards(actor)
+                    w3b_assert_tail_fairness_invariants(
+                        q_now.view_of(),
+                        SchedulerActor.policy(actor),
+                        SchedulerActor.history(actor),
+                    )
+
+                    let due_after_drain = w3b_snapshot_due_map(mut actor, all_cards.view_of())?
+                    for ci in 0u64..all_cards.len() {
+                        let uid = all_cards[ci]
+                        assert due_before_drain.lookup(uid) == due_after_drain.lookup(uid)
+                    }
+                }
+            }
+
+            // Verify exact stale vs fresh accounting: ZERO stale writes!
+            let m = SchedulerActor.metrics(actor)
+            let total_stale_discarded = m.stale_session_generation + m.stale_state_revision + m.stale_pool_digest
+            assert total_stale_discarded == injected_stale_total
+            assert total_stale_discarded >= 20u64
+            assert m.instant_applied == injected_fresh_total
+            assert m.instant_applied >= 8u64
+            assert m.undos == 3u64
+            assert m.deck_switches >= 4u64
+            assert m.jobs_cancelled >= 20u64
+        } catch {
+            e => {
+                SchedulerActor.close(move actor)
+                fail e
+            }
+        }
+
+        // Verify single-writer `StateStore` integrity against a fresh from-zero RWKV-7 replay over SQLite E_eff!
+        let (db_final, store_opt) = SchedulerActor.into_parts(move actor)
+        defer close_vault_db(move db_final)
+        let st_final = match store_opt {
+            .Some(s) => s,
+            .None => {
+                assert false
+                return ()
+            }
+        }
+        let eff_events = list_effective_events(mut db_final)?
+        let oracle = replay_rwkv_from_zero_in_memory(eff_events.view_of(), oracle_model, .SimdF32x4)?
+        assert st_final.manifest.applied_event_count == oracle.applied_count
+        assert st_final.manifest.effective_prefix_sha256 == oracle.effective_prefix_sha256
+        StateLruCache.clear(mut st_final.lru)
+        for i in 0u64..all_cards.len() {
+            let got = StateStore.load_entity(mut st_final, EntityKind.Card, all_cards[i])?
+            let want = InMemoryRwkvReplay.get_entity(oracle, EntityKind.Card, all_cards[i])?
+            assert recolo.sched.RwkvEntityState.equals_bitwise(got, want)
+        }
+        let got_user = StateStore.load_entity(mut st_final, EntityKind.User, USER_ENTITY_UID)?
+        let want_user = InMemoryRwkvReplay.get_entity(oracle, EntityKind.User, USER_ENTITY_UID)?
+        assert recolo.sched.RwkvEntityState.equals_bitwise(got_user, want_user)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Production `scope`/`fork` worker channel topology (`Tasks.Deterministic`) —
+// background Instant workers over `Channel<InstantRerankJob>` + `InstantResultSender`
+// racing with live actor commit, cancellation, and `WaitFlag` wakeup
+// ---------------------------------------------------------------------------
+
+priv linear struct W3bWorkerPacket {
+    pub model: recolo.sched.RwkvModel,
+    pub job: InstantRerankJob,
+    pub sender: InstantResultSender,
+}
+
+priv fn W3bWorkerPacket.release(move p: W3bWorkerPacket) {
+    let W3bWorkerPacket { job, sender, .. } = move p
+    InstantRerankJob.release(move job)
+    InstantResultSender.release(move sender)
+}
+
+test "wave3b_actor_scoped_worker_channels_cancel_and_wake" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref, std.tasks.Tasks.Deterministic } {
+        let vault = "/mem/w3b_concurrent_threads"
+        std.sys.Fs.make_dir_all(vault)?
+        let db = open_vault_db(std.path.join(vault, "recolo.sqlite3"))?
+        let t0: i64 = 1_700_400_000_000
+        let uids: Vec<str> = Vec.with_capacity(24u64)
+        let _ = try {
+            let _ = create_preset(mut db, NewPreset { uid: .Some("p-mt"), name: "MT", updated_at_ms: t0 })?
+            let _ = create_deck(mut db, NewDeck { uid: .Some("d-mt"), name: "MTDeck", preset_uid: "p-mt", updated_at_ms: t0 })?
+            for i in 0u64..24u64 {
+                let cuid = "mt-card-${i}"
+                let _ = create_note(mut db, NewNote {
+                    uid: .Some("mt-note-${i}"),
+                    deck_uid: "d-mt",
+                    note_kind: "basic",
+                    front_md: "MT Q ${i}",
+                    back_md: "MT A ${i}",
+                    created_at_ms: t0,
+                })?
+                let _ = create_card(mut db, NewCard {
+                    uid: .Some(cuid.clone()),
+                    note_uid: "mt-note-${i}",
+                    deck_uid: "d-mt",
+                    ordinal: 0,
+                    updated_at_ms: t0,
+                })?
+                uids.push(cuid)
+            }
+        } catch {
+            e => {
+                close_vault_db(move db)
+                fail e
+            }
+        }
+
+        let model = w3b_make_synthetic_model(0x3B50u32)
+        let worker1_model = w3b_clone_model(model)
+        let worker2_model = w3b_clone_model(model)
+        let store = try { StateStore.open_or_create_default(vault, model.identity)? } catch {
+            e => {
+                close_vault_db(move db)
+                fail e
+            }
+        }
+        let actor = SchedulerActor.new(
+            move db,
+            .None,
+            .None,
+            .SimdF32x4,
+            recolo.sched.QueuePolicy.default(t0, 0),
+            0,
+            .None,
+        )?
+        defer SchedulerActor.close(move actor)
+        let _ = SchedulerActor.switch_to_rwkv(mut actor, move store, move model, true)?
+
+        for i in 0u64..24u64 {
+            let _ = SchedulerActor.commit_review(mut actor, CommitReviewRequest {
+                card_uid: uids[i].clone(),
+                rating: .Good,
+                duration_ms: 1500u32,
+                reviewed_at_ms: t0 + (i.to_i64() + 1) * 1000,
+                event_uid: .Some("mt-seed-${i}"),
+            })?
+        }
+
+        let now_ms = t0 + 120 * 86_400_000
+        let _ = SchedulerActor.switch_deck_session(
+            mut actor,
+            .Some("MTDeck"),
+            recolo.sched.QueuePolicy.default(now_ms, 120),
+        )?
+
+        let sender = SchedulerActor.create_result_sender(actor)
+        defer InstantResultSender.release(move sender)
+
+        // Production Wave 4 worker topology:
+        // Actor -> `Channel<W3bWorkerPacket>` (proving `InstantRerankJob`, `InstantResultSender`,
+        //          and `RwkvModel` are all compiler-verified `std.Portable`)
+        //       -> `fork` worker tasks
+        //       -> `InstantResultSender` (`Channel<InstantRerankResult>` + `WaitFlag`) -> Actor.
+        let ch1: std.sync.Channel<W3bWorkerPacket> = std.sync.Channel.unbounded()
+        let ch2: std.sync.Channel<W3bWorkerPacket> = std.sync.Channel.unbounded()
+        defer {
+            std.sync.Channel.close_drain(move ch1) { move p => W3bWorkerPacket.release(move p) }
+            std.sync.Channel.close_drain(move ch2) { move p => W3bWorkerPacket.release(move p) }
+        }
+
+        let job1 = match SchedulerActor.capture_instant_job(mut actor)? {
+            .Some(j) => j,
+            .None => {
+                assert false
+                return ()
+            }
+        }
+        let pkt1 = W3bWorkerPacket {
+            model: worker1_model,
+            job: job1,
+            sender: InstantResultSender.share(sender),
+        }
+        match ch1.try_send(move pkt1) {
+            .Ok(_) => (),
+            .Err(std.sync.SendError.Full { item }) => {
+                W3bWorkerPacket.release(move item)
+                assert false
+                return ()
+            }
+            .Err(std.sync.SendError.Closed { item }) => {
+                W3bWorkerPacket.release(move item)
+                assert false
+                return ()
+            }
+        }
+
+        let current_epoch2_card: str = ""
+        let w1_was_cancelled = false
+        scope {
+            let t1 = fork {
+                match ch1.try_recv() {
+                    .Ok(pkt) => {
+                        let W3bWorkerPacket { model: m, job: j, sender: s } = move pkt
+                        defer InstantResultSender.release(move s)
+                        execute_instant_job_simd(m, move j, s)?
+                    }
+                    .Err(_) => recolo.sched.InstantBatchOutcome.Cancelled {
+                        epoch: recolo.sched.QueueEpoch.new(0u64, 0u64, [0u8; 32]),
+                        evaluated_count: 0u64,
+                    },
+                }
+            }
+
+            let cur1 = match SchedulerActor.current_card(actor) { .Some(c) => c.card_uid.clone(), .None => "" }
+            let _ = try {
+                let _ = SchedulerActor.commit_review(mut actor, CommitReviewRequest {
+                    card_uid: cur1,
+                    rating: .Good,
+                    duration_ms: 1400u32,
+                    reviewed_at_ms: now_ms + 3000,
+                    event_uid: .Some("mt-live-commit"),
+                })?
+            } catch {
+                e => {
+                    let _ = std.tasks.Task.join(move t1)
+                    fail e
+                }
+            }
+            current_epoch2_card = match SchedulerActor.current_card(actor) { .Some(c) => c.card_uid.clone(), .None => "" }
+
+            let job2 = match try { SchedulerActor.capture_instant_job(mut actor)? } catch {
+                e => {
+                    let _ = std.tasks.Task.join(move t1)
+                    fail e
+                }
+            } {
+                .Some(j) => j,
+                .None => {
+                    let _ = std.tasks.Task.join(move t1)
+                    assert false
+                    return ()
+                }
+            }
+            let pkt2 = W3bWorkerPacket {
+                model: worker2_model,
+                job: job2,
+                sender: InstantResultSender.share(sender),
+            }
+            match ch2.try_send(move pkt2) {
+                .Ok(_) => (),
+                .Err(std.sync.SendError.Full { item }) => {
+                    W3bWorkerPacket.release(move item)
+                    let _ = std.tasks.Task.join(move t1)
+                    assert false
+                    return ()
+                }
+                .Err(std.sync.SendError.Closed { item }) => {
+                    W3bWorkerPacket.release(move item)
+                    let _ = std.tasks.Task.join(move t1)
+                    assert false
+                    return ()
+                }
+            }
+
+            let t2 = fork {
+                match ch2.try_recv() {
+                    .Ok(pkt) => {
+                        let W3bWorkerPacket { model: m, job: j, sender: s } = move pkt
+                        defer InstantResultSender.release(move s)
+                        execute_instant_job_simd(m, move j, s)?
+                    }
+                    .Err(_) => recolo.sched.InstantBatchOutcome.Cancelled {
+                        epoch: recolo.sched.QueueEpoch.new(0u64, 0u64, [0u8; 32]),
+                        evaluated_count: 0u64,
+                    },
+                }
+            }
+
+            let r1 = std.tasks.Task.join(move t1)
+            let r2 = std.tasks.Task.join(move t2)
+            match r1 {
+                .Ok(out1) => {
+                    if out1 is recolo.sched.InstantBatchOutcome.Cancelled { .. } {
+                        w1_was_cancelled = true
+                    }
+                }
+                .Err(_) => assert false,
+            }
+            match r2 {
+                .Ok(out2) => assert out2 is recolo.sched.InstantBatchOutcome.Completed { .. },
+                .Err(_) => assert false,
+            }
+        }
+
+        // WaitFlag must be signalled by Worker 2 (and possibly Worker 1 if it raced ahead of cancel).
+        assert SchedulerActor.wake_count(actor) >= 1u64
+        assert SchedulerActor.wait_for_wake(actor, 5_000_000u64)
+
+        let outcomes = SchedulerActor.drain_instant_results(mut actor)
+        assert outcomes.len() >= 1u64
+
+        // Invariant: Epoch 2 applied exactly once, current_card pinned, and zero stale writes!
+        let m = SchedulerActor.metrics(actor)
+        assert m.instant_applied == 1u64
+        if !w1_was_cancelled {
+            // If Worker 1 finished before seeing cancel, its stale result MUST be discarded by QueueEpoch!
+            assert m.stale_state_revision == 1u64
+        }
+        let after_cur = match SchedulerActor.current_card(actor) { .Some(c) => c.card_uid.clone(), .None => "" }
+        assert after_cur == current_epoch2_card
+        w3b_assert_tail_fairness_invariants(
+            SchedulerActor.active_queue_cards(actor).view_of(),
+            SchedulerActor.policy(actor),
+            SchedulerActor.history(actor),
+        )
+    }
+}
