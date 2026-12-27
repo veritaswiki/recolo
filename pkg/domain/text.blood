@@ -1,9 +1,5 @@
 namespace recolo.domain
 
-priv fn is_search_space(cp: u32) -> bool {
-    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 12u32 || cp == 0x3000u32
-}
-
 priv fn parse_cloze_open(s: str, at: u64) -> Option<(u32, u64)> {
     let n = s.len()
     if at + 6 > n {
@@ -35,14 +31,40 @@ priv fn parse_cloze_open(s: str, at: u64) -> Option<(u32, u64)> {
     .Some((ord.to_u32(), i + 2))
 }
 
+priv const CLOZE_MAX_BRACE_DEPTH: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+priv enum ClozeScan {
+    Found { ans_end: u64, hint_start: Option<u64>, after_close: u64 },
+    UnclosedHere,
+    NoCloseAnywhere,
+}
+
+priv fn has_double_rbrace_from(s: str, from: u64) -> bool {
+    let n = s.len()
+    if from + 1 >= n {
+        return false
+    }
+    let i = std.text.find_byte_in(s, from, n, 125)
+    while i + 1 < n {
+        if std.text.byte(s, i + 1) == 125 {
+            return true
+        }
+        i = std.text.find_byte_in(s, i + 1, n, 125)
+    }
+    false
+}
+
 /// Finds the matching `}}` closing a Cloze starting at `body_start`, respecting nested `{...}`
 /// (such as LaTeX `\frac{1}{\sqrt{2}}`) and splitting optional `::hint` at depth 0.
-/// Returns `(answer_end, hint_start_opt, close_after)`.
-priv fn scan_cloze_body(s: str, body_start: u64) -> Option<(u64, Option<u64>, u64)> {
+/// Returns `.NoCloseAnywhere` whenever no `}}` exists at or after `body_start`, allowing callers
+/// to skip all subsequent cloze scans in O(1) and guarantee linear-time completion.
+priv fn scan_cloze_body_checked(s: str, body_start: u64) -> ClozeScan {
     let n = s.len()
     let i = body_start
     let brace_depth: u64 = 0
     let hint_sep: Option<u64> = .None
+    let seen_double_rbrace = false
     while i < n {
         let b = std.text.byte(s, i)
         if b == 92 && i + 1 < n {
@@ -52,20 +74,27 @@ priv fn scan_cloze_body(s: str, body_start: u64) -> Option<(u64, Option<u64>, u6
         }
         if b == 123 {
             brace_depth = brace_depth + 1
+            if brace_depth > CLOZE_MAX_BRACE_DEPTH {
+                if seen_double_rbrace || has_double_rbrace_from(s, i + 1) {
+                    return .UnclosedHere
+                }
+                return .NoCloseAnywhere
+            }
             i = i + 1
             continue
         }
         if b == 125 {
+            if i + 1 < n && std.text.byte(s, i + 1) == 125 {
+                seen_double_rbrace = true
+                if brace_depth == 0 {
+                    match hint_sep {
+                        .Some(sep) => return .Found { ans_end: sep, hint_start: .Some(sep + 2), after_close: i + 2 },
+                        .None => return .Found { ans_end: i, hint_start: .None, after_close: i + 2 },
+                    }
+                }
+            }
             if brace_depth > 0 {
                 brace_depth = brace_depth - 1
-                i = i + 1
-                continue
-            }
-            if i + 1 < n && std.text.byte(s, i + 1) == 125 {
-                match hint_sep {
-                    .Some(sep) => return .Some((sep, .Some(sep + 2), i + 2)),
-                    .None => return .Some((i, .None, i + 2)),
-                }
             }
             i = i + 1
             continue
@@ -77,44 +106,179 @@ priv fn scan_cloze_body(s: str, body_start: u64) -> Option<(u64, Option<u64>, u6
         }
         i = i + 1
     }
-    .None
+    if seen_double_rbrace { .UnclosedHere } else { .NoCloseAnywhere }
 }
 
-/// Strips Cloze `{{cN::answer::hint}}` wrappers while keeping both answer and hint text.
-priv fn strip_cloze_for_search(s: str) -> str {
-    let out = std.text.with_capacity(s.len())
+/// Finds the matching `}}` closing a Cloze starting at `body_start`, respecting nested `{...}`
+/// (such as LaTeX `\frac{1}{\sqrt{2}}`) and splitting optional `::hint` at depth 0.
+/// Returns `(answer_end, hint_start_opt, close_after)`.
+priv fn scan_cloze_body(s: str, body_start: u64) -> Option<(u64, Option<u64>, u64)> {
+    match scan_cloze_body_checked(s, body_start) {
+        .Found { ans_end, hint_start, after_close } => .Some((ans_end, hint_start, after_close)),
+        .UnclosedHere | .NoCloseAnywhere => .None,
+    }
+}
+
+priv fn is_already_normalized_ascii(s: str) -> bool {
     let n = s.len()
     let i: u64 = 0
+    let prev_space = true
     while i < n {
-        match parse_cloze_open(s, i) {
-            .Some((_, body_start)) => {
-                match scan_cloze_body(s, body_start) {
-                    .Some((ans_end, hint_opt, after_close)) => {
-                        let ans: view str = s[body_start..ans_end]
-                        out.push(ans)
-                        match hint_opt {
-                            .Some(h_start) => {
-                                let hint_end = after_close - 2
-                                if h_start < hint_end {
-                                    out.push(" ")
-                                    let hint: view str = s[h_start..hint_end]
-                                    out.push(hint)
+        let b = std.text.byte(s, i)
+        if b >= 128 {
+            return false
+        }
+        if b == 32 {
+            if prev_space {
+                return false
+            }
+            prev_space = true
+            i = i + 1
+            continue
+        }
+        if b == 9 || b == 10 || b == 13 || b == 12
+            || (b >= 65 && b <= 90)
+            || b == 35 || b == 42 || b == 96 || b == 123
+        {
+            return false
+        }
+        if b == 126 && i + 1 < n && std.text.byte(s, i + 1) == 126 {
+            return false
+        }
+        prev_space = false
+        i = i + 1
+    }
+    !(n > 0 && prev_space)
+}
+
+priv fn normalize_search_range_into(
+    src: str,
+    from: u64,
+    to: u64,
+    strip_cloze: bool,
+    mut out: str,
+    mut prev_space: bool,
+) {
+    let can_strip_cloze = strip_cloze
+    let i = from
+    while i < to {
+        let b = std.text.byte(src, i)
+        if can_strip_cloze && b == 123 {
+            match parse_cloze_open(src, i) {
+                .Some((_, body_start)) => {
+                    if body_start <= to {
+                        match scan_cloze_body_checked(src, body_start) {
+                            .Found { ans_end, hint_start, after_close } => {
+                                if after_close <= to {
+                                    normalize_search_range_into(src, body_start, ans_end, false, mut out, mut prev_space)
+                                    match hint_start {
+                                        .Some(h_start) => {
+                                            let hint_end = after_close - 2
+                                            if h_start < hint_end {
+                                                if !prev_space {
+                                                    std.text.push_byte(mut out, 32)
+                                                    prev_space = true
+                                                }
+                                                normalize_search_range_into(src, h_start, hint_end, false, mut out, mut prev_space)
+                                            }
+                                        }
+                                        .None => ()
+                                    }
+                                    i = after_close
+                                    continue
                                 }
                             }
-                            .None => ()
+                            .NoCloseAnywhere => {
+                                can_strip_cloze = false
+                            }
+                            .UnclosedHere => ()
                         }
-                        i = after_close
-                        continue
                     }
-                    .None => ()
                 }
+                .None => ()
             }
-            .None => ()
         }
-        let dec = std.text.decode_char(s, i)
-        let ch: view str = s[i..i + dec.len]
-        out.push(ch)
-        i = i + dec.len
+        // Strip Markdown structural delimiters (`#`, `*`, `` ` ``, and `~~`).
+        if b == 35 || b == 42 || b == 96 {
+            if !prev_space {
+                std.text.push_byte(mut out, 32)
+                prev_space = true
+            }
+            i = i + 1
+            continue
+        }
+        if b == 126 && i + 1 < to && std.text.byte(src, i + 1) == 126 {
+            if !prev_space {
+                std.text.push_byte(mut out, 32)
+                prev_space = true
+            }
+            i = i + 2
+            continue
+        }
+        // ASCII whitespace (` `, `\t`, `\n`, `\r`, `\f`)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 {
+            if !prev_space {
+                std.text.push_byte(mut out, 32)
+                prev_space = true
+            }
+            i = i + 1
+            continue
+        }
+        // Ideographic space U+3000 (`0xE3 0x80 0x80`)
+        if b == 227 && i + 2 < to && std.text.byte(src, i + 1) == 128 && std.text.byte(src, i + 2) == 128 {
+            if !prev_space {
+                std.text.push_byte(mut out, 32)
+                prev_space = true
+            }
+            i = i + 3
+            continue
+        }
+        // Uppercase ASCII -> lowercase
+        if b >= 65 && b <= 90 {
+            std.text.push_byte(mut out, b + 32)
+            prev_space = false
+            i = i + 1
+            continue
+        }
+        // Bulk span-copy safe lowercase ASCII and non-U+3000 UTF-8 bytes in one run.
+        let run_start = i
+        i = i + 1
+        while i < to {
+            let c = std.text.byte(src, i)
+            if c < 128 {
+                if c == 32 || c == 9 || c == 10 || c == 13 || c == 12
+                    || (c >= 65 && c <= 90)
+                    || c == 35 || c == 42 || c == 96
+                    || (can_strip_cloze && c == 123)
+                {
+                    break
+                }
+                if c == 126 && i + 1 < to && std.text.byte(src, i + 1) == 126 {
+                    break
+                }
+                i = i + 1
+            } else if c == 227 && i + 2 < to && std.text.byte(src, i + 1) == 128 && std.text.byte(src, i + 2) == 128 {
+                break
+            } else {
+                i = i + 1
+            }
+        }
+        let span: view str = src[run_start..i]
+        out.push(span)
+        prev_space = false
+    }
+}
+
+priv fn normalize_search_inner(src: str) -> str {
+    let n = src.len()
+    let out = std.text.with_capacity(n)
+    let prev_space = true
+    let has_brace = std.text.find_byte_in(src, 0, n, 123) != n
+    normalize_search_range_into(src, 0, n, has_brace, mut out, mut prev_space)
+    // Trim single trailing space if present.
+    if out.len() > 0 && std.text.byte(out, out.len() - 1) == 32 {
+        let trimmed: view str = out[0..out.len() - 1]
+        return trimmed.to_owned()
     }
     out
 }
@@ -127,54 +291,14 @@ priv fn strip_cloze_for_search(s: str) -> str {
 /// - Collapse consecutive whitespace and trim
 /// - Preserve all CJK characters, code identifiers (`_`, etc.), and LaTeX symbols (`\`, `{`, `}`, `$`, etc.)
 pub fn normalize_search(text: str) -> str {
+    if is_already_normalized_ascii(text) {
+        return text.clone()
+    }
+    if nfc_is_already_nfc(text) {
+        return normalize_search_inner(text)
+    }
     let nfc = normalize_nfc(text)
-    let unclozed = strip_cloze_for_search(nfc)
-    let out = std.text.with_capacity(unclozed.len())
-    let n = unclozed.len()
-    let i: u64 = 0
-    let prev_space = true
-    while i < n {
-        let b = std.text.byte(unclozed, i)
-        // Strip Markdown structural delimiters (`#`, `*`, `` ` ``, and `~~`).
-        if b == 35 || b == 42 || b == 96 {
-            if !prev_space {
-                std.text.push_byte(mut out, 32)
-                prev_space = true
-            }
-            i = i + 1
-            continue
-        }
-        if b == 126 && i + 1 < n && std.text.byte(unclozed, i + 1) == 126 {
-            if !prev_space {
-                std.text.push_byte(mut out, 32)
-                prev_space = true
-            }
-            i = i + 2
-            continue
-        }
-        let dec = std.text.decode_char(unclozed, i)
-        let cp = std.text.scalar_at(unclozed, i)
-        if is_search_space(cp) {
-            if !prev_space {
-                std.text.push_byte(mut out, 32)
-                prev_space = true
-            }
-        } else if dec.len == 1 && b < 128 {
-            std.text.push_byte(mut out, std.text.ascii_lower(b))
-            prev_space = false
-        } else {
-            let slice: view str = unclozed[i..i + dec.len]
-            out.push(slice)
-            prev_space = false
-        }
-        i = i + dec.len
-    }
-    // Trim single trailing space if present.
-    if out.len() > 0 && std.text.byte(out, out.len() - 1) == 32 {
-        let trimmed: view str = out[0..out.len() - 1]
-        return trimmed.to_owned()
-    }
-    out
+    normalize_search_inner(nfc)
 }
 
 /// Splits a user search query into normalized non-empty AND terms.
@@ -186,13 +310,19 @@ pub fn search_terms(query: str) -> Vec<str> {
     std.text.split_whitespace(norm)
 }
 
-/// Evaluates multi-term AND substring search against a pre-normalized `search_norm` field.
-pub fn matches_search_norm(search_norm: str, query: str) -> bool {
-    let terms = search_terms(query)
+/// Evaluates pre-normalized AND search terms against a pre-normalized `search_norm` field.
+/// Callers scanning multiple rows should compute `search_terms(query)` once and pass it here.
+pub fn matches_search_terms(search_norm: str, terms: [str]) -> bool {
     for term in terms {
         if !search_norm.contains(term) {
             return false
         }
     }
     true
+}
+
+/// Evaluates multi-term AND substring search against a pre-normalized `search_norm` field.
+pub fn matches_search_norm(search_norm: str, query: str) -> bool {
+    let terms = search_terms(query)
+    matches_search_terms(search_norm, terms.view_of())
 }

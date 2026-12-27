@@ -10,6 +10,7 @@ pub struct VaultSnapshot {
     pub notes: Vec<NoteRecord>,
     pub cards: Vec<CardRecord>,
     pub daily_counters: Vec<DailyCounterRecord>,
+    pub note_types: Vec<NoteTypeBundle> = Vec.new(),
 }
 
 /// Optional BYO RWKV reference manifest persisted in `rwkv_manifest_ref.json` (RFC v2 §3.5).
@@ -255,6 +256,7 @@ priv fn build_media_manifest(notes: [NoteRecord]) -> MediaManifest
 priv struct ExportReadData {
     meta: VaultMeta,
     presets: Vec<PresetRecord>,
+    note_types: Vec<NoteTypeBundle>,
     decks: Vec<DeckRecord>,
     notes: Vec<NoteRecord>,
     cards: Vec<CardRecord>,
@@ -381,6 +383,7 @@ pub fn export_vault(
     let data = db.transaction(|mut tx: bsqlite.Database| -> ExportReadData {
         let meta = read_vault_meta(mut tx)?
         let presets = list_presets(mut tx, true)?
+        let note_types = list_note_type_bundles(mut tx, true)?
         let decks = list_decks(mut tx, true)?
         let notes = list_notes(mut tx, true)?
         let cards = list_cards(mut tx, true)?
@@ -390,6 +393,7 @@ pub fn export_vault(
         ExportReadData {
             meta,
             presets,
+            note_types,
             decks,
             notes,
             cards,
@@ -400,6 +404,7 @@ pub fn export_vault(
     })?
     let meta = data.meta
     let presets = data.presets
+    let note_types = data.note_types
     let decks = data.decks
     let notes = data.notes
     let cards = data.cards
@@ -449,6 +454,7 @@ pub fn export_vault(
         notes: notes.clone(),
         cards: cards.clone(),
         daily_counters,
+        note_types,
     }
     let snapshot_path = std.path.join(export_dir, "snapshot.json")
     std.sys.write_text(snapshot_path, std.json.encode<VaultSnapshot>(snapshot))?
@@ -489,8 +495,9 @@ priv fn ensure_empty_table_for_import(mut tx: bsqlite.Database, table_name: str,
     }
 }
 
-/// Imports a lossless RFC v2 §3.5 export directory into an empty database, replays `E_eff`
-/// to reconstruct all FSRS-7 projections and `daily_counters`, and executes `PRAGMA wal_checkpoint(TRUNCATE)`.
+/// Imports a lossless RFC v2 §3.5 export directory (schema v1 or v2) into an empty database,
+/// automatically backfilling v1 note types/fields, replays `E_eff` to reconstruct all FSRS-7
+/// projections and `daily_counters`, and executes `PRAGMA wal_checkpoint(TRUNCATE)`.
 pub fn import_vault_into_db(
     mut db: bsqlite.Database,
     export_dir: str,
@@ -501,7 +508,7 @@ pub fn import_vault_into_db(
 {
     let snapshot_raw = std.sys.Fs.read_text(std.path.join(export_dir, "snapshot.json"))?
     let snapshot = std.json.decode<VaultSnapshot>(snapshot_raw)?
-    if snapshot.schema_version != SCHEMA_VERSION {
+    if snapshot.schema_version != 1 && snapshot.schema_version != SCHEMA_VERSION {
         fail Error.CorruptExport { msg: "unsupported snapshot schema_version" }
     }
 
@@ -538,7 +545,22 @@ pub fn import_vault_into_db(
         ensure_empty_table_for_import(mut tx, "daily_counters", "SELECT COUNT(*) FROM daily_counters")?
         ensure_empty_table_for_import(mut tx, "card_rwkv_curve", "SELECT COUNT(*) FROM card_rwkv_curve")?
 
-        write_vault_meta(mut tx, snapshot.meta)?
+        let target_meta = VaultMeta {
+            schema_version: SCHEMA_VERSION,
+            vault_uid: snapshot.meta.vault_uid.clone(),
+            device_uid: snapshot.meta.device_uid.clone(),
+            epoch_day_utc: snapshot.meta.epoch_day_utc,
+            day_rollover_hour: snapshot.meta.day_rollover_hour,
+            active_scheduler_json: snapshot.meta.active_scheduler_json.clone(),
+            hlc_last_ms: snapshot.meta.hlc_last_ms,
+            hlc_last_counter: snapshot.meta.hlc_last_counter,
+        }
+        write_vault_meta(mut tx, target_meta)?
+
+        ensure_builtin_note_types_in_tx(mut tx, snapshot.meta.hlc_last_ms)?
+        for nt in snapshot.note_types {
+            upsert_note_type_bundle_in_tx(mut tx, nt)?
+        }
 
         for p in snapshot.presets {
             let _ = parse_fsrs7_params_json(p.fsrs7_params_json)?
@@ -573,14 +595,15 @@ pub fn import_vault_into_db(
                 bsqlite.OwnedVal.text(d.preset_uid.clone()),
                 bsqlite.OwnedVal.Int(d.daily_new_limit),
                 bsqlite.OwnedVal.Int(d.daily_review_limit),
+                bsqlite.OwnedVal.bool(d.collapsed),
                 bsqlite.OwnedVal.Int(d.updated_at_ms),
                 opt_i64_param(d.deleted_at_ms),
             ]
             let _ = tx.exec_params(
                 r#"INSERT INTO decks (
                     uid, parent_uid, full_path, name, depth, preset_uid,
-                    daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                    daily_new_limit, daily_review_limit, collapsed, updated_at_ms, deleted_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
                 params.view_of(),
             )?
         }
@@ -591,10 +614,29 @@ pub fn import_vault_into_db(
             for r in media_refs {
                 let _ = validate_media_rel_path(r)?
             }
-            let recomputed_norm = compute_note_search_norm(
-                n.front_md,
-                n.back_md,
-                n.extra_md,
+            let resolved_nt: Option<str> = match n.note_type_uid {
+                .Some(u) => if u.is_empty() {
+                    if n.note_kind == "cloze" { .Some(BUILTIN_NOTETYPE_CLOZE_UID) } else { .Some(BUILTIN_NOTETYPE_BASIC_UID) }
+                } else {
+                    .Some(u.clone())
+                },
+                .None => if n.note_kind == "cloze" {
+                    .Some(BUILTIN_NOTETYPE_CLOZE_UID)
+                } else {
+                    .Some(BUILTIN_NOTETYPE_BASIC_UID)
+                },
+            }
+            let decoded_fields = try { decode_str_list_json(n.fields_json)? } catch {
+                std.json.Bad { .. } => Vec.new(),
+            }
+            let resolved_fields: Vec<str> = if decoded_fields.is_empty() {
+                [n.front_md.clone(), n.back_md.clone(), n.extra_md.clone()]
+            } else {
+                decoded_fields
+            }
+            let resolved_fields_json = encode_str_list_json(resolved_fields.view_of())
+            let recomputed_norm = compute_note_fields_search_norm(
+                resolved_fields.view_of(),
                 tags.view_of(),
             )
             let params: Vec<bsqlite.OwnedVal> = [
@@ -607,6 +649,9 @@ pub fn import_vault_into_db(
                 bsqlite.OwnedVal.text(n.tags_json.clone()),
                 bsqlite.OwnedVal.text(n.media_refs_json.clone()),
                 bsqlite.OwnedVal.text(recomputed_norm),
+                opt_str_param(resolved_nt),
+                bsqlite.OwnedVal.text(resolved_fields_json),
+                opt_str_param(n.anki_guid.clone()),
                 bsqlite.OwnedVal.Int(n.created_at_ms),
                 bsqlite.OwnedVal.Int(n.updated_at_ms),
                 opt_i64_param(n.deleted_at_ms),
@@ -615,8 +660,9 @@ pub fn import_vault_into_db(
                 r#"INSERT INTO notes (
                     uid, deck_uid, note_kind, front_md, back_md, extra_md,
                     tags_json, media_refs_json, search_norm,
+                    note_type_uid, fields_json, anki_guid,
                     created_at_ms, updated_at_ms, deleted_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
                 params.view_of(),
             )?
         }

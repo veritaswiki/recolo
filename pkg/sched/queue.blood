@@ -74,9 +74,9 @@ pub struct QueueSnapshot {
     pub bucket3_count: u64,
 }
 
-priv fn uid_before(a: str, b: str) -> bool { a < b }
-
-priv fn more_urgent(a: QueueCard, b: QueueCard) -> bool {
+priv fn idx_more_urgent(items: [QueueCard], a_idx: u64, b_idx: u64) -> bool {
+    let a = items[a_idx]
+    let b = items[b_idx]
     let a_severity = if std.f32.is_finite(a.overdue_severity) { a.overdue_severity } else { 0.0 }
     let b_severity = if std.f32.is_finite(b.overdue_severity) { b.overdue_severity } else { 0.0 }
     if a_severity != b_severity {
@@ -85,20 +85,128 @@ priv fn more_urgent(a: QueueCard, b: QueueCard) -> bool {
     if a.due_at_ms != b.due_at_ms {
         return a.due_at_ms < b.due_at_ms
     }
-    uid_before(a.card_uid, b.card_uid)
+    if a.card_uid < b.card_uid {
+        return true
+    }
+    if b.card_uid < a.card_uid {
+        return false
+    }
+    a_idx < b_idx
 }
 
-priv fn sort_urgent(move cards: Vec<QueueCard>) -> Vec<QueueCard> {
-    for i in 1u64..cards.len() {
-        let value = clone_queue_card(cards[i])
-        let j: i64 = i.to_i64() - 1
-        while j >= 0 && more_urgent(value, cards[j.to_u64()]) {
-            cards[j.to_u64() + 1] = clone_queue_card(cards[j.to_u64()])
-            j = j - 1
-        }
-        cards[(j + 1).to_u64()] = value
+/// Iterative O(N log N) stable merge sort over card indices (zero `QueueCard` clones).
+priv fn sort_urgent_indices(items: [QueueCard], mut idxs: Vec<u64>) {
+    let n = idxs.len()
+    if n <= 1u64 {
+        return
     }
-    cards
+    let tmp: Vec<u64> = std.Vec.filled(n, 0u64)
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2u64 < n { left + width * 2u64 } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if idx_more_urgent(items, idxs[j], idxs[i]) {
+                    tmp[k] = idxs[j]
+                    j = j + 1u64
+                } else {
+                    tmp[k] = idxs[i]
+                    i = i + 1u64
+                }
+                k = k + 1u64
+            }
+            while i < mid {
+                tmp[k] = idxs[i]
+                i = i + 1u64
+                k = k + 1u64
+            }
+            while j < right {
+                tmp[k] = idxs[j]
+                j = j + 1u64
+                k = k + 1u64
+            }
+            left = right
+        }
+        for p in 0u64..n {
+            idxs[p] = tmp[p]
+        }
+        width = width * 2u64
+    }
+}
+
+/// Sifts `heap[start]` down so `heap[0]` is always the LEAST urgent index in the top-k heap.
+priv fn sift_down_least_urgent(items: [QueueCard], mut heap: Vec<u64>, start: u64) {
+    let n = heap.len()
+    let pos = start
+    while true {
+        let left = pos * 2u64 + 1u64
+        if left >= n {
+            break
+        }
+        let right = left + 1u64
+        // Pick the child that is LESS urgent (i.e., `pos` should sit above the less-urgent child).
+        let worst = if right < n && idx_more_urgent(items, heap[left], heap[right]) {
+            right
+        } else {
+            left
+        }
+        if idx_more_urgent(items, heap[pos], heap[worst]) {
+            let t = heap[pos]
+            heap[pos] = heap[worst]
+            heap[worst] = t
+            pos = worst
+        } else {
+            break
+        }
+    }
+}
+
+/// Returns up to `limit` most-urgent indices in exact deterministic urgency order.
+/// Uses O(N log k) bounded heap selection when `n > limit` and `limit <= 64`,
+/// and O(N log N) bottom-up merge sort otherwise.
+priv fn select_top_urgent_indices(items: [QueueCard], idxs: [u64], limit: u64) -> Vec<u64> {
+    let n = idxs.len()
+    if n == 0u64 || limit == 0u64 {
+        return Vec.new()
+    }
+    if n <= limit || limit > 64u64 {
+        let out: Vec<u64> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            out.push(idxs[i])
+        }
+        sort_urgent_indices(items, mut out)
+        if out.len() > limit {
+            let trimmed: Vec<u64> = Vec.with_capacity(limit)
+            for i in 0u64..limit {
+                trimmed.push(out[i])
+            }
+            return trimmed
+        }
+        return out
+    }
+    let heap: Vec<u64> = Vec.with_capacity(limit)
+    for i in 0u64..limit {
+        heap.push(idxs[i])
+    }
+    let p: i64 = (limit / 2u64).to_i64() - 1
+    while p >= 0 {
+        sift_down_least_urgent(items, mut heap, p.to_u64())
+        p = p - 1
+    }
+    for i in limit..n {
+        let cand = idxs[i]
+        if idx_more_urgent(items, cand, heap[0]) {
+            heap[0] = cand
+            sift_down_least_urgent(items, mut heap, 0u64)
+        }
+    }
+    sort_urgent_indices(items, mut heap)
+    heap
 }
 
 priv fn sibling_is_buried(item: QueueCard, day: i64) -> bool {
@@ -113,11 +221,12 @@ priv fn is_visible(item: QueueCard, policy: QueuePolicy) -> bool {
 /// Builds the four deterministic fairness buckets. Bucket 2 is deliberately kept out
 /// of `candidate_pool`; callers release it through `next_fair_card`'s 1:5 quota.
 pub fn build_queue_snapshot(items: [QueueCard], policy: QueuePolicy) -> QueueSnapshot {
-    let b0: Vec<QueueCard> = Vec.new()
-    let b1: Vec<QueueCard> = Vec.new()
-    let b2: Vec<QueueCard> = Vec.new()
-    let b3: Vec<QueueCard> = Vec.new()
-    for item in items {
+    let b0: Vec<u64> = Vec.new()
+    let b1: Vec<u64> = Vec.new()
+    let b2: Vec<u64> = Vec.new()
+    let b3: Vec<u64> = Vec.new()
+    for i in 0u64..items.len() {
+        let item = items[i]
         if !is_visible(item, policy) { continue }
         let overdue = item.due_at_ms <= policy.now_ms
         let retention_severe = match item.retention_now {
@@ -127,53 +236,57 @@ pub fn build_queue_snapshot(items: [QueueCard], policy: QueuePolicy) -> QueueSna
         let overdue_severe = overdue && policy.now_ms - item.due_at_ms > 3 * 86_400_000
         let severe = item.state != .New && overdue && (retention_severe || overdue_severe)
         if (item.state == .Learning || item.state == .Relearning) && overdue || severe {
-            b0.push(clone_queue_card(item))
+            b0.push(i)
         } else if item.state == .Review && overdue {
-            b1.push(clone_queue_card(item))
+            b1.push(i)
         } else if item.state == .New {
-            b2.push(clone_queue_card(item))
+            b2.push(i)
         } else if item.due_at_ms > policy.now_ms
             && item.due_at_ms <= policy.now_ms + 86_400_000
             && match item.retention_now { .Some(r) => std.f32.is_finite(r) && r <= policy.target_retention + 0.05, .None => false }
         {
-            b3.push(clone_queue_card(item))
+            b3.push(i)
         }
     }
-    let sorted0 = sort_urgent(move b0)
-    let sorted1_all = sort_urgent(move b1)
-    let sorted2_all = sort_urgent(move b2)
-    let sorted2: Vec<QueueCard> = Vec.new()
-    for i in 0u64..sorted2_all.len() {
-        if i >= policy.daily_new_limit { break }
-        sorted2.push(clone_queue_card(sorted2_all[i]))
+
+    let b0_idxs = select_top_urgent_indices(items, b0.view_of(), 48u64)
+    let rem_after_b0 = if b0_idxs.len() < 48u64 { 48u64 - b0_idxs.len() } else { 0u64 }
+    let b1_cap_raw = if policy.daily_review_limit < 36u64 { policy.daily_review_limit } else { 36u64 }
+    let b1_cap = if b1_cap_raw < rem_after_b0 { b1_cap_raw } else { rem_after_b0 }
+    let b1_idxs = select_top_urgent_indices(items, b1.view_of(), b1_cap)
+
+    let rem_after_b1 = if b0_idxs.len() + b1_idxs.len() < 48u64 {
+        48u64 - b0_idxs.len() - b1_idxs.len()
+    } else {
+        0u64
     }
-    let sorted3_all = sort_urgent(move b3)
-    let sorted1: Vec<QueueCard> = Vec.new()
-    for i in 0u64..sorted1_all.len() {
-        if i >= policy.daily_review_limit || i >= 36 { break }
-        sorted1.push(clone_queue_card(sorted1_all[i]))
+    let b3_cap = if 12u64 < rem_after_b1 { 12u64 } else { rem_after_b1 }
+    let b3_idxs = select_top_urgent_indices(items, b3.view_of(), b3_cap)
+
+    let b2_idxs = select_top_urgent_indices(items, b2.view_of(), policy.daily_new_limit)
+
+    let pool: Vec<QueueCard> = Vec.with_capacity(b0_idxs.len() + b1_idxs.len() + b3_idxs.len())
+    for i in 0u64..b0_idxs.len() {
+        pool.push(clone_queue_card(items[b0_idxs[i]]))
     }
-    let pool: Vec<QueueCard> = Vec.with_capacity(48)
-    let pool_b0: u64 = 0
-    let pool_b1: u64 = 0
-    let pool_b3: u64 = 0
-    for item in sorted0 { if pool.len() < 48 { pool.push(clone_queue_card(item)); pool_b0 = pool_b0 + 1 } }
-    for item in sorted1 { if pool.len() < 48 { pool.push(clone_queue_card(item)); pool_b1 = pool_b1 + 1 } }
-    if pool.len() < 48 {
-        let count = 0u64
-        for item in sorted3_all {
-            if count >= 12 || pool.len() >= 48 { break }
-            pool.push(clone_queue_card(item))
-            count = count + 1
-            pool_b3 = pool_b3 + 1
-        }
+    for i in 0u64..b1_idxs.len() {
+        pool.push(clone_queue_card(items[b1_idxs[i]]))
     }
+    for i in 0u64..b3_idxs.len() {
+        pool.push(clone_queue_card(items[b3_idxs[i]]))
+    }
+
+    let sorted2: Vec<QueueCard> = Vec.with_capacity(b2_idxs.len())
+    for i in 0u64..b2_idxs.len() {
+        sorted2.push(clone_queue_card(items[b2_idxs[i]]))
+    }
+
     QueueSnapshot {
         candidate_pool: pool,
         new_cards: sorted2,
-        bucket0_count: pool_b0,
-        bucket1_count: pool_b1,
-        bucket3_count: pool_b3,
+        bucket0_count: b0_idxs.len(),
+        bucket1_count: b1_idxs.len(),
+        bucket3_count: b3_idxs.len(),
     }
 }
 
@@ -196,8 +309,10 @@ priv fn is_again_blocked(item: QueueCard, policy: QueuePolicy, history: QueueHis
 }
 
 priv fn is_streak_blocked(item: QueueCard, history: QueueHistory) -> bool {
-    history.last_card_uid == .Some(item.card_uid.clone())
-        && history.same_card_streak >= 2
+    match history.last_card_uid {
+        .Some(last) => last == item.card_uid && history.same_card_streak >= 2,
+        .None => false,
+    }
 }
 
 /// Returns the next card in three deterministic tiers:

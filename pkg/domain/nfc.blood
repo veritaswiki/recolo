@@ -766,6 +766,9 @@ priv fn lookup_compose(first: u32, second: u32) -> Option<u32> {
             return .Some(first + (second - HANGUL_TBASE))
         }
     }
+    if second < 0x0300u32 {
+        return .None
+    }
     let key = (first.to_u64() << 21) | second.to_u64()
     let lo: u64 = 0
     let hi: u64 = 941
@@ -821,15 +824,55 @@ priv fn decompose_scalar(cp: u32, mut out: Vec<u32>) {
     out.push(cp)
 }
 
+/// Returns true iff `cp` is provably an NFC-stable starter (CCC == 0, never in DECOMP1_TABLE,
+/// never a composition second char or Hangul Jamo, and self-recomposed if in DECOMP2_TABLE).
+priv fn nfc_is_safe_starter(cp: u32) -> bool {
+    cp <= 0x017Fu32
+        || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0x3040u32 && cp <= 0x30FFu32 && cp != 0x3099u32 && cp != 0x309Au32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0x2002u32 && cp <= 0x206Fu32)
+        || (cp >= 0x3000u32 && cp <= 0x3029u32)
+        || (cp >= 0x3030u32 && cp <= 0x303Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFFEFu32)
+}
+
+/// Fast-path NFC quick-check: returns true when every scalar in `text` is a guaranteed
+/// NFC-stable starter (zero binary searches, zero heap allocations).
+priv fn nfc_is_already_nfc(text: str) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(text, i)
+        if b < 128 {
+            i = i + 1
+            continue
+        }
+        let dec = std.text.decode_char(text, i)
+        let cp = std.text.scalar_at(text, i)
+        if !nfc_is_safe_starter(cp) {
+            return false
+        }
+        i = i + dec.len
+    }
+    true
+}
+
 /// Normalizes a UTF-8 string to Unicode Canonical Composition (NFC) form.
 pub fn normalize_nfc(text: str) -> str {
-    if std.text.is_ascii(text) {
+    if nfc_is_already_nfc(text) {
         return text.clone()
     }
     let cps: Vec<u32> = Vec.with_capacity(text.len())
     let at: u64 = 0
     let n = text.len()
     while at < n {
+        let b = std.text.byte(text, at)
+        if b < 128 {
+            cps.push(b.to_u32())
+            at = at + 1
+            continue
+        }
         let dec = std.text.decode_char(text, at)
         let cp = std.text.scalar_at(text, at)
         decompose_scalar(cp, mut cps)

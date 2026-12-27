@@ -189,6 +189,82 @@ priv fn next_difficulty_for_retention(w: [f32; 34], d: f32, rating: i64, retenti
     clamp_f32(mean_reversion_scalar(init_difficulty_scalar(w, 4), new_d), FSRS7_D_MIN, FSRS7_D_MAX)
 }
 
+priv const FSRS7_MIN_LOG_T: f32 = -11.366743f32
+priv const FSRS7_MAX_LOG_T: f32 = 10.505068f32
+
+@derive(Copy)
+priv struct Fsrs7CurveCoeffs {
+    decay1: f32,
+    factor1_over_s_fast: f32,
+    decay2: f32,
+    factor2_d_over_s: f32,
+    w1_norm: f32,
+    w2_norm: f32,
+}
+
+priv fn fsrs7_curve_coeffs(w: [f32; 34], state: Fsrs7State) -> Fsrs7CurveCoeffs {
+    let s = std.f32.max(state.stability, FSRS7_S_MIN)
+    let s_fast = std.f32.max(state.stability_fast, FSRS7_S_MIN)
+    let d = clamp_f32(state.difficulty, FSRS7_D_MIN, FSRS7_D_MAX)
+
+    let decay1_mag = clamp_f32(w[23] * std.f32.pow(s_fast, w[33] - 0.3), 0.01, 0.95)
+    let decay1 = -decay1_mag
+    let factor1 = std.f32.exp(std.f32.min(std.f32.ln(w[25]) / decay1, 60.0)) - 1.0
+
+    let decay2 = -clamp_f32(w[24], 0.01, 0.95)
+    let factor2 = std.f32.pow(w[26], 1.0 / decay2) - 1.0
+    let d_timescale = std.f32.exp((d - 5.0) * (w[32] - 0.3))
+
+    let weight1 = w[27] * std.f32.pow(s_fast, -w[29])
+    let weight2 = w[28] * std.f32.pow(s, w[30]) * std.f32.exp((d - 5.0) * (w[31] - 0.5))
+    let inv_weight_sum = 1.0f32 / std.f32.max(weight1 + weight2, 1e-9)
+
+    Fsrs7CurveCoeffs {
+        decay1,
+        factor1_over_s_fast: factor1 / s_fast,
+        decay2,
+        factor2_d_over_s: factor2 * d_timescale / s,
+        w1_norm: weight1 * inv_weight_sum,
+        w2_norm: weight2 * inv_weight_sum,
+    }
+}
+
+@inline
+priv fn fsrs7_eval_curve_components(c: Fsrs7CurveCoeffs, t_days: f32) -> (f32, f32) {
+    let t = std.f32.max(t_days, 0.0)
+    let b1 = std.f32.fma(c.factor1_over_s_fast, t, 1.0)
+    let r1 = std.f32.exp(c.decay1 * std.f32.ln(b1))
+    let b2 = std.f32.fma(c.factor2_d_over_s, t, 1.0)
+    let r2 = std.f32.exp(c.decay2 * std.f32.ln(b2))
+    let retention = c.w1_norm * r1 + c.w2_norm * r2
+    (std.f32.fma(retention, 1.0 - 2e-5, 1e-5), r1)
+}
+
+@inline
+priv fn fsrs7_eval_curve_with_coeffs(c: Fsrs7CurveCoeffs, t_days: f32) -> f32 {
+    let (r, _) = fsrs7_eval_curve_components(c, t_days)
+    r
+}
+
+@inline
+priv fn fsrs7_eval_curve_and_deriv_with_coeffs(c: Fsrs7CurveCoeffs, t_days: f32) -> (f32, f32) {
+    let t = std.f32.max(t_days, 0.0)
+    let b1 = std.f32.fma(c.factor1_over_s_fast, t, 1.0)
+    let r1 = std.f32.exp(c.decay1 * std.f32.ln(b1))
+    let dr1_dt = (c.decay1 * c.factor1_over_s_fast) * (r1 / b1)
+
+    let b2 = std.f32.fma(c.factor2_d_over_s, t, 1.0)
+    let r2 = std.f32.exp(c.decay2 * std.f32.ln(b2))
+    let dr2_dt = (c.decay2 * c.factor2_d_over_s) * (r2 / b2)
+
+    let retention = c.w1_norm * r1 + c.w2_norm * r2
+    let derivative = c.w1_norm * dr1_dt + c.w2_norm * dr2_dt
+    (
+        std.f32.fma(retention, 1.0 - 2e-5, 1e-5),
+        derivative * (1.0 - 2e-5),
+    )
+}
+
 priv fn stability_for_set(
     w: [f32; 34],
     last_s: f32,
@@ -198,55 +274,31 @@ priv fn stability_for_set(
     start: u64,
 ) -> f32 {
     let r = if rating < 1 { 1 } else if rating > 4 { 4 } else { rating }
-    let hard_penalty: f32 = if r == 2 { w[start + 6] } else { 1.0 }
-    let easy_bonus: f32 = if r == 4 { w[start + 7] } else { 1.0 }
+    let one_minus_r = 1.0 - retrievability
     let new_s_fail = w[start + 3]
         * (std.f32.pow(last_s + 1.0, w[start + 4]) - 1.0)
-        * std.f32.exp((1.0 - retrievability) * w[start + 5])
+        * std.f32.exp(one_minus_r * w[start + 5])
     let pls = std.f32.min(last_s, new_s_fail)
+    if r == 1 {
+        return clamp_f32(pls, FSRS7_S_MIN, FSRS7_S_MAX)
+    }
+    let hard_penalty: f32 = if r == 2 { w[start + 6] } else { 1.0 }
+    let easy_bonus: f32 = if r == 4 { w[start + 7] } else { 1.0 }
     let sinc = std.f32.exp(w[start] - 1.5)
         * (11.0 - last_d)
         * std.f32.pow(last_s, -w[start + 1])
-        * (std.f32.exp((1.0 - retrievability) * w[start + 2]) - 1.0)
+        * (std.f32.exp(one_minus_r * w[start + 2]) - 1.0)
         * hard_penalty
         * easy_bonus
         + 1.0
     let new_s_success = std.f32.max(pls, last_s * sinc)
-    let chosen = if r > 1 { new_s_success } else { pls }
-    clamp_f32(chosen, FSRS7_S_MIN, FSRS7_S_MAX)
-}
-
-priv fn fast_component_recall(w: [f32; 34], t_days: f32, s_fast_in: f32) -> f32 {
-    let t = std.f32.max(t_days, 0.0)
-    let s_fast = clamp_f32(s_fast_in, FSRS7_S_MIN, FSRS7_S_MAX)
-    let decay1_mag = clamp_f32(w[23] * std.f32.pow(s_fast, w[33] - 0.3), 0.01, 0.95)
-    let decay1 = -decay1_mag
-    let factor1 = std.f32.exp(std.f32.min(std.f32.ln(w[25]) / decay1, 60.0)) - 1.0
-    std.f32.pow(1.0 + factor1 * (t / s_fast), decay1)
+    clamp_f32(new_s_success, FSRS7_S_MIN, FSRS7_S_MAX)
 }
 
 /// Evaluates the dual-trace FSRS-7 forgetting curve `R(t | state)` for elapsed time `t_days >= 0`.
 pub fn fsrs7_forgetting_curve(model: Fsrs7Model, t_days: f32, state: Fsrs7State) -> f32 {
-    let w = model.params
-    let t = std.f32.max(t_days, 0.0)
-    let s = std.f32.max(state.stability, FSRS7_S_MIN)
-    let s_fast = std.f32.max(state.stability_fast, FSRS7_S_MIN)
-    let d = clamp_f32(state.difficulty, FSRS7_D_MIN, FSRS7_D_MAX)
-
-    let decay1_mag = clamp_f32(w[23] * std.f32.pow(s_fast, w[33] - 0.3), 0.01, 0.95)
-    let decay1 = -decay1_mag
-    let factor1 = std.f32.exp(std.f32.min(std.f32.ln(w[25]) / decay1, 60.0)) - 1.0
-    let r1 = std.f32.pow(1.0 + factor1 * (t / s_fast), decay1)
-
-    let decay2 = -clamp_f32(w[24], 0.01, 0.95)
-    let factor2 = std.f32.pow(w[26], 1.0 / decay2) - 1.0
-    let d_timescale = std.f32.exp((d - 5.0) * (w[32] - 0.3))
-    let r2 = std.f32.pow(1.0 + factor2 * d_timescale * (t / s), decay2)
-
-    let weight1 = w[27] * std.f32.pow(s_fast, -w[29])
-    let weight2 = w[28] * std.f32.pow(s, w[30]) * std.f32.exp((d - 5.0) * (w[31] - 0.5))
-    let retention = (weight1 * r1 + weight2 * r2) / (weight1 + weight2)
-    std.f32.fma(retention, 1.0 - 2e-5, 1e-5)
+    let coeffs = fsrs7_curve_coeffs(model.params, state)
+    fsrs7_eval_curve_with_coeffs(coeffs, t_days)
 }
 
 /// Evaluates `(R(t), dR/dt)` for FSRS-7 log-space Newton interval inversion.
@@ -255,35 +307,8 @@ pub fn fsrs7_forgetting_curve_and_derivative(
     t_days: f32,
     state: Fsrs7State,
 ) -> (f32, f32) {
-    let w = model.params
-    let t = std.f32.max(t_days, 0.0)
-    let s = std.f32.max(state.stability, FSRS7_S_MIN)
-    let s_fast = std.f32.max(state.stability_fast, FSRS7_S_MIN)
-    let d = clamp_f32(state.difficulty, FSRS7_D_MIN, FSRS7_D_MAX)
-
-    let decay1_mag = clamp_f32(w[23] * std.f32.pow(s_fast, w[33] - 0.3), 0.01, 0.95)
-    let decay1 = -decay1_mag
-    let factor1 = std.f32.exp(std.f32.min(std.f32.ln(w[25]) / decay1, 60.0)) - 1.0
-    let b1 = 1.0 + factor1 * (t / s_fast)
-    let r1 = std.f32.pow(b1, decay1)
-    let dr1_dt = decay1 * std.f32.pow(b1, decay1 - 1.0) * factor1 / s_fast
-
-    let decay2 = -clamp_f32(w[24], 0.01, 0.95)
-    let factor2 = std.f32.pow(w[26], 1.0 / decay2) - 1.0
-    let d_timescale = std.f32.exp((d - 5.0) * (w[32] - 0.3))
-    let b2 = 1.0 + factor2 * d_timescale * (t / s)
-    let r2 = std.f32.pow(b2, decay2)
-    let dr2_dt = decay2 * std.f32.pow(b2, decay2 - 1.0) * factor2 * d_timescale / s
-
-    let weight1 = w[27] * std.f32.pow(s_fast, -w[29])
-    let weight2 = w[28] * std.f32.pow(s, w[30]) * std.f32.exp((d - 5.0) * (w[31] - 0.5))
-    let weight_sum = std.f32.max(weight1 + weight2, 1e-9)
-    let retention = (weight1 * r1 + weight2 * r2) / weight_sum
-    let derivative = (weight1 * dr1_dt + weight2 * dr2_dt) / weight_sum
-    (
-        std.f32.fma(retention, 1.0 - 2e-5, 1e-5),
-        derivative * (1.0 - 2e-5),
-    )
+    let coeffs = fsrs7_curve_coeffs(model.params, state)
+    fsrs7_eval_curve_and_deriv_with_coeffs(coeffs, t_days)
 }
 
 /// Initializes a new FSRS-7 dual-trace state on first review (`prev == .None`).
@@ -300,24 +325,15 @@ pub fn fsrs7_init_state(model: Fsrs7Model, rating: recolo.domain.Rating) -> Fsrs
     }
 }
 
-/// Advances an existing FSRS-7 dual-trace state by non-negative `delta_t_days` (including fractional same-day intervals).
-pub fn fsrs7_next_state(
-    model: Fsrs7Model,
-    prev: Fsrs7State,
-    delta_t_days: f32,
+priv fn fsrs7_next_state_with_recall(
+    w: [f32; 34],
+    st: Fsrs7State,
+    retrievability: f32,
+    r_fast: f32,
     rating: recolo.domain.Rating,
 ) -> Fsrs7State {
-    let w = model.params
-    let dt = std.f32.max(delta_t_days, 0.0)
     let r_int = rating.to_i64()
-    let st = Fsrs7State {
-        stability: clamp_f32(prev.stability, FSRS7_S_MIN, FSRS7_S_MAX),
-        stability_fast: clamp_f32(prev.stability_fast, FSRS7_S_MIN, FSRS7_S_MAX),
-        difficulty: clamp_f32(prev.difficulty, FSRS7_D_MIN, FSRS7_D_MAX),
-    }
-    let retrievability = fsrs7_forgetting_curve(model, dt, st)
     let new_s_slow = stability_for_set(w, st.stability, st.difficulty, retrievability, r_int, 7)
-    let r_fast = fast_component_recall(w, dt, st.stability_fast)
     let raw_s_fast = stability_for_set(w, st.stability_fast, st.difficulty, r_fast, r_int, 15)
     let new_s_fast = if r_int == 1 {
         std.f32.min(raw_s_fast, new_s_slow * 0.8)
@@ -332,24 +348,42 @@ pub fn fsrs7_next_state(
     }
 }
 
-priv fn fsrs7_next_interval_bisection(
+/// Advances an existing FSRS-7 dual-trace state by non-negative `delta_t_days` (including fractional same-day intervals).
+pub fn fsrs7_next_state(
     model: Fsrs7Model,
+    prev: Fsrs7State,
+    delta_t_days: f32,
+    rating: recolo.domain.Rating,
+) -> Fsrs7State {
+    let w = model.params
+    let dt = std.f32.max(delta_t_days, 0.0)
+    let st = Fsrs7State {
+        stability: clamp_f32(prev.stability, FSRS7_S_MIN, FSRS7_S_MAX),
+        stability_fast: clamp_f32(prev.stability_fast, FSRS7_S_MIN, FSRS7_S_MAX),
+        difficulty: clamp_f32(prev.difficulty, FSRS7_D_MIN, FSRS7_D_MAX),
+    }
+    let coeffs = fsrs7_curve_coeffs(w, st)
+    let (retrievability, r_fast) = fsrs7_eval_curve_components(coeffs, dt)
+    fsrs7_next_state_with_recall(w, st, retrievability, r_fast, rating)
+}
+
+priv fn fsrs7_next_interval_bisection_with_coeffs(
+    coeffs: Fsrs7CurveCoeffs,
     state: Fsrs7State,
-    desired_retention_in: f32,
+    desired_retention: f32,
 ) -> f32 {
-    let desired_retention = clamp_f32(desired_retention_in, FSRS7_DR_MIN, FSRS7_DR_MAX)
     if desired_retention >= FSRS7_DR_MAX {
         return 0.0
     }
     let low: f32 = 0.0
     let high = std.f32.max(std.f32.max(state.stability, state.stability_fast), 1.0)
-    while fsrs7_forgetting_curve(model, high, state) > desired_retention && high < FSRS7_S_MAX {
+    while fsrs7_eval_curve_with_coeffs(coeffs, high) > desired_retention && high < FSRS7_S_MAX {
         high = std.f32.min(high * 2.0, FSRS7_S_MAX)
     }
     let iter: u64 = 0
     while iter < FSRS7_BISECTION_ITERS {
         let mid = (low + high) * 0.5
-        if fsrs7_forgetting_curve(model, mid, state) > desired_retention {
+        if fsrs7_eval_curve_with_coeffs(coeffs, mid) > desired_retention {
             low = mid
         } else {
             high = mid
@@ -375,32 +409,36 @@ pub fn fsrs7_next_interval_detailed(
         stability_fast: clamp_f32(state_in.stability_fast, FSRS7_S_MIN, FSRS7_S_MAX),
         difficulty: clamp_f32(state_in.difficulty, FSRS7_D_MIN, FSRS7_D_MAX),
     }
-    let min_log_t = std.f32.ln(FSRS7_MIN_T)
-    let max_log_t = std.f32.ln(FSRS7_S_MAX)
+    let coeffs = fsrs7_curve_coeffs(model.params, state)
     let log_t = std.f32.ln(std.f32.max(std.f32.max(state.stability, state.stability_fast), FSRS7_MIN_T))
     let iter: u64 = 0
     while iter < FSRS7_INTERVAL_NEWTON_ITERS {
-        log_t = clamp_f32(log_t, min_log_t, max_log_t)
+        log_t = clamp_f32(log_t, FSRS7_MIN_LOG_T, FSRS7_MAX_LOG_T)
         let t = clamp_f32(std.f32.exp(log_t), FSRS7_MIN_T, FSRS7_S_MAX)
-        let (retrievability, derivative) = fsrs7_forgetting_curve_and_derivative(model, t, state)
+        let (retrievability, derivative) = fsrs7_eval_curve_and_deriv_with_coeffs(coeffs, t)
+        let diff = retrievability - desired_retention
         let df_du = std.f32.min(derivative * t, -1e-12)
-        let step = clamp_f32((retrievability - desired_retention) / df_du, -4.0, 4.0)
+        let step = clamp_f32(diff / df_du, -4.0, 4.0)
         log_t = log_t - step
         if !std.f32.is_finite(log_t) {
             return Fsrs7IntervalSolution {
-                interval_days: fsrs7_next_interval_bisection(model, state, desired_retention),
+                interval_days: fsrs7_next_interval_bisection_with_coeffs(coeffs, state, desired_retention),
                 used_bisection: true,
             }
+        }
+        if std.f32.abs(step) < 1e-5f32 && std.f32.abs(diff) <= 1e-5f32 {
+            let interval = clamp_f32(std.f32.exp(log_t), 0.0, FSRS7_S_MAX)
+            return Fsrs7IntervalSolution { interval_days: interval, used_bisection: false }
         }
         iter = iter + 1
     }
     let interval = clamp_f32(std.f32.exp(log_t), 0.0, FSRS7_S_MAX)
-    let retrievability = fsrs7_forgetting_curve(model, interval, state)
+    let retrievability = fsrs7_eval_curve_with_coeffs(coeffs, interval)
     if std.f32.is_finite(retrievability) && std.f32.abs(retrievability - desired_retention) <= 1e-3 {
         Fsrs7IntervalSolution { interval_days: interval, used_bisection: false }
     } else {
         Fsrs7IntervalSolution {
-            interval_days: fsrs7_next_interval_bisection(model, state, desired_retention),
+            interval_days: fsrs7_next_interval_bisection_with_coeffs(coeffs, state, desired_retention),
             used_bisection: true,
         }
     }
@@ -469,14 +507,26 @@ priv fn eval_fsrs7_rating(
 ) -> Fsrs7EvalOutput {
     let (r_before, next_st): (f32, Fsrs7State) = match (prev, elapsed) {
         (.None, _) => (1.0, fsrs7_init_state(model, rating)),
-        (.Some(st), ElapsedKind.Subsequent { seconds, .. }) => {
-            let delta_t = seconds / SECONDS_PER_DAY_F32
-            let r = fsrs7_forgetting_curve(model, delta_t, st)
-            (r, fsrs7_next_state(model, st, delta_t, rating))
+        (.Some(raw_st), ElapsedKind.Subsequent { seconds, .. }) => {
+            let delta_t = std.f32.max(seconds / SECONDS_PER_DAY_F32, 0.0)
+            let st = Fsrs7State {
+                stability: clamp_f32(raw_st.stability, FSRS7_S_MIN, FSRS7_S_MAX),
+                stability_fast: clamp_f32(raw_st.stability_fast, FSRS7_S_MIN, FSRS7_S_MAX),
+                difficulty: clamp_f32(raw_st.difficulty, FSRS7_D_MIN, FSRS7_D_MAX),
+            }
+            let coeffs = fsrs7_curve_coeffs(model.params, st)
+            let (r, r_fast) = fsrs7_eval_curve_components(coeffs, delta_t)
+            (r, fsrs7_next_state_with_recall(model.params, st, r, r_fast, rating))
         }
-        (.Some(st), ElapsedKind.FirstReview) => {
-            let r = fsrs7_forgetting_curve(model, 0.0, st)
-            (r, fsrs7_next_state(model, st, 0.0, rating))
+        (.Some(raw_st), ElapsedKind.FirstReview) => {
+            let st = Fsrs7State {
+                stability: clamp_f32(raw_st.stability, FSRS7_S_MIN, FSRS7_S_MAX),
+                stability_fast: clamp_f32(raw_st.stability_fast, FSRS7_S_MIN, FSRS7_S_MAX),
+                difficulty: clamp_f32(raw_st.difficulty, FSRS7_D_MIN, FSRS7_D_MAX),
+            }
+            let coeffs = fsrs7_curve_coeffs(model.params, st)
+            let (r, r_fast) = fsrs7_eval_curve_components(coeffs, 0.0)
+            (r, fsrs7_next_state_with_recall(model.params, st, r, r_fast, rating))
         }
     }
     let sol = fsrs7_next_interval_detailed(model, next_st, desired_retention)
@@ -499,33 +549,69 @@ pub fn fsrs7_preview_all(
     estimated_ms: u32,
     desired_retention: f32,
 ) -> Vec<Fsrs7PreviewRow> fails { Error } {
+    // Validate common inputs once across all 4 rating previews.
+    let probe = ReviewInput {
+        card_uid: target.card_uid.clone(),
+        note_uid: target.note_uid.clone(),
+        deck_uid: target.deck_uid.clone(),
+        preset_uid: target.preset_uid.clone(),
+        state_before,
+        elapsed,
+        mode: EvalMode.CounterfactualPreview {
+            rating: .Good,
+            duration: DurationPolicy.EstimatedMs { ms: estimated_ms },
+        },
+    }
+    ReviewInput.validate(probe)?
+    if !std.f32.is_finite(desired_retention) || desired_retention <= 0.0 || desired_retention >= 1.0 {
+        fail Error.InvalidRetention
+    }
+    match prev {
+        .Some(st) => Fsrs7State.validate(st)?,
+        .None => (),
+    }
+    match (prev, elapsed) {
+        (.None, ElapsedKind.FirstReview) => (),
+        (.Some(_), ElapsedKind.Subsequent { .. }) => (),
+        _ => fail Error.InvalidInput,
+    }
+
     let ratings: [recolo.domain.Rating; 4] = [.Again, .Hard, .Good, .Easy]
     let out: Vec<Fsrs7PreviewRow> = Vec.with_capacity(4)
-    for rating in ratings {
-        let input = ReviewInput {
-            card_uid: target.card_uid.clone(),
-            note_uid: target.note_uid.clone(),
-            deck_uid: target.deck_uid.clone(),
-            preset_uid: target.preset_uid.clone(),
-            state_before,
-            elapsed,
-            mode: EvalMode.CounterfactualPreview {
-                rating,
-                duration: DurationPolicy.EstimatedMs { ms: estimated_ms },
-            },
-        }
-        let res = fsrs7_evaluate(model, prev, input, desired_retention)?
-        match res.next_state {
-            .Some(st) => {
+    match (prev, elapsed) {
+        (.None, _) => {
+            for rating in ratings {
+                let next_st = fsrs7_init_state(model, rating)
+                let sol = fsrs7_next_interval_detailed(model, next_st, desired_retention)
                 out.push(Fsrs7PreviewRow {
                     rating,
-                    next_state: st,
-                    interval_days: res.interval_days,
-                    used_bisection: res.used_bisection,
+                    next_state: next_st,
+                    interval_days: sol.interval_days,
+                    used_bisection: sol.used_bisection,
                 })
             }
-            .None => fail Error.InvalidState,
         }
+        (.Some(raw_st), ElapsedKind.Subsequent { seconds, .. }) => {
+            let delta_t = std.f32.max(seconds / SECONDS_PER_DAY_F32, 0.0)
+            let st = Fsrs7State {
+                stability: clamp_f32(raw_st.stability, FSRS7_S_MIN, FSRS7_S_MAX),
+                stability_fast: clamp_f32(raw_st.stability_fast, FSRS7_S_MIN, FSRS7_S_MAX),
+                difficulty: clamp_f32(raw_st.difficulty, FSRS7_D_MIN, FSRS7_D_MAX),
+            }
+            let coeffs = fsrs7_curve_coeffs(model.params, st)
+            let (r, r_fast) = fsrs7_eval_curve_components(coeffs, delta_t)
+            for rating in ratings {
+                let next_st = fsrs7_next_state_with_recall(model.params, st, r, r_fast, rating)
+                let sol = fsrs7_next_interval_detailed(model, next_st, desired_retention)
+                out.push(Fsrs7PreviewRow {
+                    rating,
+                    next_state: next_st,
+                    interval_days: sol.interval_days,
+                    used_bisection: sol.used_bisection,
+                })
+            }
+        }
+        (.Some(_), ElapsedKind.FirstReview) => fail Error.InvalidInput,
     }
     out
 }

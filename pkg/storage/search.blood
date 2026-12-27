@@ -15,18 +15,14 @@ pub struct SearchHit {
     pub deck_full_path: str,
 }
 
-priv fn note_has_all_tags(tags_json: str, required: [str]) -> bool {
-    if required.is_empty() {
+priv fn note_has_all_norm_tags(tags_json: str, req_norms: [str]) -> bool {
+    if req_norms.is_empty() {
         return true
     }
     let note_tags = try { decode_str_list_json(tags_json)? } catch {
         std.json.Bad { .. } => return false,
     }
-    for req in required {
-        let req_norm = recolo.domain.normalize_search(req)
-        if req_norm.is_empty() {
-            continue
-        }
+    for req_norm in req_norms {
         let found = for t in note_tags {
             if recolo.domain.normalize_search(t) == req_norm {
                 break true
@@ -41,49 +37,74 @@ priv fn note_has_all_tags(tags_json: str, required: [str]) -> bool {
     true
 }
 
-/// Evaluates Phase 1 search using the same-transaction `notes.search_norm` column,
-/// materialized `decks.full_path` prefix filtering (no `WITH RECURSIVE`), and tag intersection.
+/// Evaluates Phase 1 search using SQL pushdown for materialized `decks.full_path` prefix
+/// range (`full_path = ? OR (full_path >= ? AND full_path < ?)`) and `INSTR(n.search_norm, ?) > 0`
+/// for pre-normalized AND terms, plus pre-normalized tag intersection.
 pub fn search_notes(mut db: bsqlite.Database, query: SearchQuery) -> Vec<SearchHit>
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
-    let sql = if query.include_deleted {
-        r#"SELECT
-            n.uid, n.deck_uid, n.note_kind, n.front_md, n.back_md, n.extra_md,
-            n.tags_json, n.media_refs_json, n.search_norm,
-            n.created_at_ms, n.updated_at_ms, n.deleted_at_ms,
-            d.full_path
-           FROM notes n
-           JOIN decks d ON n.deck_uid = d.uid
-           ORDER BY n.created_at_ms ASC, n.uid ASC"#
-    } else {
-        r#"SELECT
-            n.uid, n.deck_uid, n.note_kind, n.front_md, n.back_md, n.extra_md,
-            n.tags_json, n.media_refs_json, n.search_norm,
-            n.created_at_ms, n.updated_at_ms, n.deleted_at_ms,
-            d.full_path
-           FROM notes n
-           JOIN decks d ON n.deck_uid = d.uid
-           WHERE n.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL
-           ORDER BY n.created_at_ms ASC, n.uid ASC"#
-    }
-    let rows = db.query(sql)?
-    let out: Vec<SearchHit> = Vec.new()
-    let i: u64 = 0
-    while i < rows.len() {
-        let deck_full_path = cell_str(rows, i, 12)
-        let prefix_ok = match query.deck_prefix {
-            .Some(pref) => deck_matches_prefix(deck_full_path, pref),
-            .None => true,
+    let terms = recolo.domain.search_terms(query.text)
+    let req_norms: Vec<str> = Vec.new()
+    for req in query.tags {
+        let rn = recolo.domain.normalize_search(req)
+        if !rn.is_empty() {
+            req_norms.push(rn)
         }
-        if prefix_ok {
-            let note = row_to_note(rows, i)
-            let tags_ok = note_has_all_tags(note.tags_json, query.tags.view_of())
-            if tags_ok && recolo.domain.matches_search_norm(note.search_norm, query.text) {
-                out.push(SearchHit { note, deck_full_path })
+    }
+
+    let sql = std.text.with_capacity(512)
+    sql.push(
+        r#"SELECT
+            n.uid, n.deck_uid, n.note_kind, n.front_md, n.back_md, n.extra_md,
+            n.tags_json, n.media_refs_json, n.search_norm,
+            n.created_at_ms, n.updated_at_ms, n.deleted_at_ms,
+            d.full_path
+           FROM notes n
+           JOIN decks d ON n.deck_uid = d.uid
+           WHERE 1 = 1"#,
+    )
+    let params: Vec<bsqlite.OwnedVal> = Vec.new()
+
+    if !query.include_deleted {
+        sql.push(" AND n.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL")
+    }
+
+    match query.deck_prefix {
+        .Some(pref) => {
+            if !pref.is_empty() {
+                sql.push(" AND (d.full_path = ? OR (d.full_path >= ? AND d.full_path < ?))")
+                let lo = "${pref}::"
+                let hi = "${pref}:;"
+                params.push(bsqlite.OwnedVal.text(pref))
+                params.push(bsqlite.OwnedVal.text(lo))
+                params.push(bsqlite.OwnedVal.text(hi))
             }
         }
-        i = i + 1
+        .None => ()
+    }
+
+    for term in terms {
+        sql.push(" AND INSTR(n.search_norm, ?) > 0")
+        params.push(bsqlite.OwnedVal.text(term))
+    }
+
+    if !req_norms.is_empty() {
+        sql.push(" AND n.tags_json != '[]'")
+    }
+
+    sql.push(" ORDER BY n.created_at_ms ASC, n.uid ASC")
+
+    let rows = db.query_params(sql, params.view_of())?
+    let out: Vec<SearchHit> = Vec.with_capacity(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let note = row_to_note(rows, i)
+        if note_has_all_norm_tags(note.tags_json, req_norms.view_of()) {
+            let deck_full_path = cell_str(rows, i, 12u64)
+            out.push(SearchHit { note, deck_full_path })
+        }
+        i = i + 1u64
     }
     out
 }

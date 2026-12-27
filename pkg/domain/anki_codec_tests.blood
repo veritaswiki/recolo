@@ -1,0 +1,615 @@
+namespace recolo.domain
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let bytes: [u8] = s
+    bytes.to_vec()
+}
+
+priv fn append_unknown_fields(base: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.raw(base)
+    w.uint64(99u32, 123456789u64)
+    w.fixed64(100u32, 0x0123_4567_89ab_cdefu64)
+    w.string(101u32, "unknown-future-field")
+    w.fixed32(102u32, 0xdead_beefu32)
+    let group_inner = proto.Writer.new()
+    group_inner.int32(1u32, 42)
+    let group_bytes = group_inner.finish()
+    w.group(103u32, group_bytes.view_of())
+    w.finish()
+}
+
+priv fn make_raw_apkg_with_media(
+    db_bytes: [u8],
+    manifest: AnkiMediaEntries,
+    raw_blobs: [(str, Vec<u8>)],
+    compress_media_manifest: bool,
+) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    let meta_bytes = encode_anki_package_metadata(AnkiPackageMetadata { version: ANKI_PACKAGE_VERSION_V3 })
+    let compressed_db = std.compress.zstd.compress(db_bytes)
+    let manifest_proto = encode_anki_media_entries(manifest)
+    let manifest_payload = if compress_media_manifest {
+        std.compress.zstd.compress(manifest_proto.view_of())
+    } else {
+        manifest_proto
+    }
+    archive.put("meta", meta_bytes.view_of(), zip.Method.Stored)?
+    archive.put("collection.anki21b", compressed_db.view_of(), zip.Method.Stored)?
+    archive.put("media", manifest_payload.view_of(), zip.Method.Stored)?
+    let i: u64 = 0
+    while i < raw_blobs.len() {
+        archive.put(raw_blobs[i].0, raw_blobs[i].1.view_of(), zip.Method.Stored)?
+        i = i + 1
+    }
+    archive.to_bytes()
+}
+
+test "anki_codec constants and zstd_has_magic" {
+    assert ANKI_MAX_PACKAGE_BYTES == 268_435_456u64
+    assert ANKI_MAX_DB_BYTES == 268_435_456u64
+    assert ANKI_MAX_MEDIA_FILE_BYTES == 67_108_864u64
+    assert ANKI_MAX_ZIP_ENTRIES == 16_384u64
+    assert ANKI_PACKAGE_VERSION_V3 == 3
+    assert ANKI_NOTETYPE_KIND_NORMAL == 0
+    assert ANKI_NOTETYPE_KIND_CLOZE == 1
+
+    let compressed = std.compress.zstd.compress(str_to_vec("hello zstd").view_of())
+    assert zstd_has_magic(compressed.view_of())
+
+    let short: [u8; 3] = [0x28u8, 0xB5u8, 0x2Fu8]
+    assert !zstd_has_magic(short)
+
+    let wrong: [u8; 4] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFCu8]
+    assert !zstd_has_magic(wrong)
+
+    let empty: Vec<u8> = Vec.new<u8>()
+    assert !zstd_has_magic(empty.view_of())
+}
+
+test "anki_codec field checksum matches SHA-1 first 4 bytes big-endian" {
+    // SHA-1("")      = da39a3ee 5e6b4b0d 3255bfef 95601890 afd80709
+    assert anki_field_checksum("") == 0xda39_a3eeu32
+    // SHA-1("abc")   = a9993e36 4706816a ba3e2571 7850c26c 9cd0d89d
+    assert anki_field_checksum("abc") == 0xa999_3e36u32
+    // SHA-1("hello") = aaf4c61d dcc5e8a2 dabede0f 3b482cd9 aea9434d
+    assert anki_field_checksum("hello") == 0xaaf4_c61du32
+}
+
+test "anki_codec deck path conversion roundtrips unit separator and double colon" {
+    assert anki_deck_name_to_full_path("") == ""
+    assert full_path_to_anki_deck_name("") == ""
+
+    assert anki_deck_name_to_full_path("Default") == "Default"
+    assert full_path_to_anki_deck_name("Default") == "Default"
+
+    let anki_nested = "Languages\u{001f}Japanese\u{001f}Core 2k"
+    let recolo_nested = "Languages::Japanese::Core 2k"
+    assert anki_deck_name_to_full_path(anki_nested) == recolo_nested
+    assert full_path_to_anki_deck_name(recolo_nested) == anki_nested
+
+    // Single colons inside segment names must remain untouched.
+    let anki_colon = "CS 101: Intro\u{001f}Week 1: Basics"
+    let recolo_colon = "CS 101: Intro::Week 1: Basics"
+    assert anki_deck_name_to_full_path(anki_colon) == recolo_colon
+    assert full_path_to_anki_deck_name(recolo_colon) == anki_colon
+
+    // Multi-byte UTF-8 segments roundtrip cleanly.
+    let anki_utf8 = "日本語\u{001f}漢字\u{001f}N1"
+    let recolo_utf8 = "日本語::漢字::N1"
+    assert anki_deck_name_to_full_path(anki_utf8) == recolo_utf8
+    assert full_path_to_anki_deck_name(recolo_utf8) == anki_utf8
+}
+
+test "anki_codec protobuf roundtrips and unknown field skipping" {
+    // 1. PackageMetadata
+    let meta = AnkiPackageMetadata { version: ANKI_PACKAGE_VERSION_V3 }
+    let meta_bytes = encode_anki_package_metadata(meta)
+    assert decode_anki_package_metadata(meta_bytes.view_of())? == meta
+    let meta_ext = append_unknown_fields(meta_bytes.view_of())
+    assert decode_anki_package_metadata(meta_ext.view_of())? == meta
+
+    // 2. MediaEntry & MediaEntries
+    let sha_a: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8]
+    let sha_b: Vec<u8> = [0xAAu8, 0xBBu8, 0xCCu8]
+    let entry_a = AnkiMediaEntry { name: "clip.mp3", size: 4096u32, sha1: sha_a }
+    let entry_a_bytes = encode_anki_media_entry(entry_a)
+    assert decode_anki_media_entry(entry_a_bytes.view_of())? == entry_a
+    let entry_a_ext = append_unknown_fields(entry_a_bytes.view_of())
+    assert decode_anki_media_entry(entry_a_ext.view_of())? == entry_a
+
+    let entries = AnkiMediaEntries {
+        entries: [
+            AnkiMediaEntry { name: "clip.mp3", size: 4096u32, sha1: [1u8, 2u8, 3u8] },
+            AnkiMediaEntry { name: "img.png", size: 128u32, sha1: sha_b },
+        ],
+    }
+    let entries_bytes = encode_anki_media_entries(entries)
+    assert decode_anki_media_entries(entries_bytes.view_of())? == entries
+    let entries_ext = append_unknown_fields(entries_bytes.view_of())
+    assert decode_anki_media_entries(entries_ext.view_of())? == entries
+
+    // 3. NotetypeConfig
+    let nt = AnkiNotetypeConfig {
+        kind: ANKI_NOTETYPE_KIND_CLOZE,
+        sort_field_idx: 2,
+        css: ".card { font-size: 20px; }",
+    }
+    let nt_bytes = encode_anki_notetype_config(nt)
+    assert decode_anki_notetype_config(nt_bytes.view_of())? == nt
+    let nt_ext = append_unknown_fields(nt_bytes.view_of())
+    assert decode_anki_notetype_config(nt_ext.view_of())? == nt
+
+    // 4. FieldConfig
+    let fld = AnkiFieldConfig {
+        sticky: true,
+        rtl: true,
+        font_name: "Noto Sans",
+        font_size: 24,
+        plain_text: true,
+    }
+    let fld_bytes = encode_anki_field_config(fld)
+    assert decode_anki_field_config(fld_bytes.view_of())? == fld
+    let fld_ext = append_unknown_fields(fld_bytes.view_of())
+    assert decode_anki_field_config(fld_ext.view_of())? == fld
+
+    // 5. TemplateConfig
+    let tmpl = AnkiTemplateConfig {
+        qfmt: "{{cloze:Text}}",
+        afmt: "{{cloze:Text}}<br>{{Back Extra}}",
+    }
+    let tmpl_bytes = encode_anki_template_config(tmpl)
+    assert decode_anki_template_config(tmpl_bytes.view_of())? == tmpl
+    let tmpl_ext = append_unknown_fields(tmpl_bytes.view_of())
+    assert decode_anki_template_config(tmpl_ext.view_of())? == tmpl
+
+    // 6. DeckCommon
+    let dc = AnkiDeckCommon { study_collapsed: true, browser_collapsed: false }
+    let dc_bytes = encode_anki_deck_common(dc)
+    assert decode_anki_deck_common(dc_bytes.view_of())? == dc
+    let dc_ext = append_unknown_fields(dc_bytes.view_of())
+    assert decode_anki_deck_common(dc_ext.view_of())? == dc
+
+    // 7. DeckKindNormal (unknown fields both inside Normal and on outer DeckKind)
+    let dkn = AnkiDeckKindNormal {
+        config_id: 42,
+        extend_new: 10u32,
+        extend_review: 50u32,
+        description: "Japanese vocabulary deck",
+        markdown_description: true,
+    }
+    let dkn_bytes = encode_anki_deck_kind_normal(dkn)
+    assert decode_anki_deck_kind_normal(dkn_bytes.view_of())? == dkn
+    let dkn_ext = append_unknown_fields(dkn_bytes.view_of())
+    assert decode_anki_deck_kind_normal(dkn_ext.view_of())? == dkn
+
+    // Also test unknown fields inside inner Normal submessage.
+    let inner_w = proto.Writer.new()
+    inner_w.int64(1u32, 7)
+    inner_w.string(4u32, "inner-desc")
+    inner_w.uint32(77u32, 999u32)
+    let inner_bytes = inner_w.finish()
+    let outer_w = proto.Writer.new()
+    outer_w.message(1u32, inner_bytes.view_of())
+    outer_w.string(2u32, "unknown-filtered-arm")
+    let outer_bytes = outer_w.finish()
+    let decoded_inner = decode_anki_deck_kind_normal(outer_bytes.view_of())?
+    assert decoded_inner.config_id == 7
+    assert decoded_inner.description == "inner-desc"
+
+    // 8. DeckConfig
+    let dcfg = AnkiDeckConfig {
+        new_per_day: 25u32,
+        reviews_per_day: 250u32,
+        maximum_review_interval: 3650u32,
+        desired_retention: 0.875f32,
+    }
+    let dcfg_bytes = encode_anki_deck_config(dcfg)
+    assert decode_anki_deck_config(dcfg_bytes.view_of())? == dcfg
+    let dcfg_ext = append_unknown_fields(dcfg_bytes.view_of())
+    assert decode_anki_deck_config(dcfg_ext.view_of())? == dcfg
+}
+
+test "anki_codec malformed protobuf returns ProtoError" {
+    // Truncated varint: 0x08 (field 1 varint), 0x80 (incomplete varint)
+    let truncated: [u8; 2] = [0x08u8, 0x80u8]
+    let got_trunc = try {
+        let _ = decode_anki_package_metadata(truncated)?
+        false
+    } catch {
+        AnkiCodecError.ProtoError => true,
+        e => fail e,
+    }
+    assert got_trunc
+
+    // Wrong wire type for field 1 (LengthDelimited instead of Varint).
+    let w = proto.Writer.new()
+    w.string(1u32, "not-an-int")
+    let bad_wire = w.finish()
+    let got_wire = try {
+        let _ = decode_anki_notetype_config(bad_wire.view_of())?
+        false
+    } catch {
+        AnkiCodecError.ProtoError => true,
+        e => fail e,
+    }
+    assert got_wire
+}
+
+test "anki_codec pack and unpack roundtrip verifies v3 wire layout" {
+    let db_bytes = str_to_vec("SQLite format 3\u{0000}synthetic-anki-db-payload-0123456789")
+    let media_0 = str_to_vec("PNG-HEADER-SYNTHETIC-IMAGE-DATA")
+    let media_1 = str_to_vec("ID3-SYNTHETIC-MP3-AUDIO-PAYLOAD")
+
+    let packed = pack_anki_package(
+        db_bytes.view_of(),
+        [
+            AnkiMediaFile { name: "diagram_1.png", bytes: media_0 },
+            AnkiMediaFile { name: "pronunciation 日本語.mp3", bytes: media_1 },
+        ],
+    )?
+
+    // Inspect raw ZIP container to verify v3 format invariants.
+    let archive = zip.Archive.from_bytes(packed.view_of())?
+    let entries = archive.entries()
+    assert entries.len() == 5u64
+    let idx: u64 = 0
+    while idx < entries.len() {
+        assert entries[idx].method == zip.Method.Stored
+        idx = idx + 1
+    }
+    let meta_raw = archive.bytes("meta", zip.Options.default())?
+    assert decode_anki_package_metadata(meta_raw.view_of())? == AnkiPackageMetadata { version: 3 }
+
+    let db_raw = archive.bytes("collection.anki21b", zip.Options.default())?
+    assert zstd_has_magic(db_raw.view_of())
+
+    let media_raw = archive.bytes("media", zip.Options.default())?
+    assert zstd_has_magic(media_raw.view_of())
+    let media_proto = std.compress.zstd.decompress(media_raw.view_of(), ANKI_MAX_MEDIA_FILE_BYTES)?
+    let manifest = decode_anki_media_entries(media_proto.view_of())?
+    assert manifest.entries.len() == 2u64
+    assert manifest.entries[0].name == "diagram_1.png"
+    assert manifest.entries[0].size == 31u32
+    assert manifest.entries[0].sha1.len() == 20u64
+    assert manifest.entries[1].name == "pronunciation 日本語.mp3"
+    assert manifest.entries[1].sha1.len() == 20u64
+
+    let blob0_raw = archive.bytes("0", zip.Options.default())?
+    let blob1_raw = archive.bytes("1", zip.Options.default())?
+    assert zstd_has_magic(blob0_raw.view_of())
+    assert zstd_has_magic(blob1_raw.view_of())
+
+    // Full unpack roundtrip.
+    let unpacked = unpack_anki_package(packed.view_of())?
+    assert unpacked.db_sqlite_bytes == db_bytes
+    assert unpacked.media_files.len() == 2u64
+    assert unpacked.media_files[0].name == "diagram_1.png"
+    assert unpacked.media_files[0].bytes == str_to_vec("PNG-HEADER-SYNTHETIC-IMAGE-DATA")
+    assert unpacked.media_files[1].name == "pronunciation 日本語.mp3"
+    assert unpacked.media_files[1].bytes == str_to_vec("ID3-SYNTHETIC-MP3-AUDIO-PAYLOAD")
+}
+
+test "anki_codec unpack supports zero media, raw media blobs, and stub collection.anki2" {
+    // 1. Pack & unpack with zero media files.
+    let db_bytes = str_to_vec("SQLite format 3\u{0000}empty-media-db")
+    let empty_media: Vec<AnkiMediaFile> = Vec.new<AnkiMediaFile>()
+    let packed_empty = pack_anki_package(db_bytes.view_of(), empty_media.view_of())?
+    let unpacked_empty = unpack_anki_package(packed_empty.view_of())?
+    assert unpacked_empty.db_sqlite_bytes == db_bytes
+    assert unpacked_empty.media_files.len() == 0u64
+
+    // 2. Unpack package containing raw (non-Zstd) media blob + legacy collection.anki2 stub alongside collection.anki21b.
+    let raw_png = str_to_vec("RAW-UNCOMPRESSED-PNG-BYTES")
+    let archive = zip.Archive.new()
+    let zdb = std.compress.zstd.compress(db_bytes.view_of())
+    let manifest_proto = encode_anki_media_entries(AnkiMediaEntries {
+        entries: [AnkiMediaEntry { name: "raw.png", size: raw_png.len().to_u32(), sha1: [] }],
+    })
+    let zmanifest = std.compress.zstd.compress(manifest_proto.view_of())
+    let stub = str_to_vec("Please update to the latest Anki version")
+    archive.put("collection.anki2", stub.view_of(), zip.Method.Stored)?
+    archive.put("collection.anki21b", zdb.view_of(), zip.Method.Stored)?
+    archive.put("media", zmanifest.view_of(), zip.Method.Stored)?
+    archive.put("0", raw_png.view_of(), zip.Method.Stored)?
+    let pkg = archive.to_bytes()
+
+    let unpacked = unpack_anki_package(pkg.view_of())?
+    assert unpacked.db_sqlite_bytes == db_bytes
+    assert unpacked.media_files.len() == 1u64
+    assert unpacked.media_files[0].name == "raw.png"
+    assert unpacked.media_files[0].bytes == raw_png
+}
+
+test "anki_codec rejects legacy-only anki2 and anki21 packages and missing db" {
+    // Legacy collection.anki2 only -> UnsupportedLegacyFormat
+    let a2 = zip.Archive.new()
+    let payload = str_to_vec("legacy-sqlite-bytes")
+    a2.put("collection.anki2", payload.view_of(), zip.Method.Stored)?
+    a2.put("media", str_to_vec("{}").view_of(), zip.Method.Stored)?
+    let a2_bytes = a2.to_bytes()
+    let rejected_a2 = try {
+        let _ = unpack_anki_package(a2_bytes.view_of())?
+        false
+    } catch {
+        AnkiCodecError.UnsupportedLegacyFormat => true,
+        e => fail e,
+    }
+    assert rejected_a2
+
+    // Legacy collection.anki21 only -> UnsupportedLegacyFormat
+    let a21 = zip.Archive.new()
+    a21.put("collection.anki21", payload.view_of(), zip.Method.Stored)?
+    a21.put("media", str_to_vec("{}").view_of(), zip.Method.Stored)?
+    let a21_bytes = a21.to_bytes()
+    let rejected_a21 = try {
+        let _ = unpack_anki_package(a21_bytes.view_of())?
+        false
+    } catch {
+        AnkiCodecError.UnsupportedLegacyFormat => true,
+        e => fail e,
+    }
+    assert rejected_a21
+
+    // Neither modern nor legacy DB -> MissingCollectionDb
+    let empty_zip = zip.Archive.new()
+    empty_zip.put("media", str_to_vec("").view_of(), zip.Method.Stored)?
+    let empty_zip_bytes = empty_zip.to_bytes()
+    let rejected_missing = try {
+        let _ = unpack_anki_package(empty_zip_bytes.view_of())?
+        false
+    } catch {
+        AnkiCodecError.MissingCollectionDb => true,
+        e => fail e,
+    }
+    assert rejected_missing
+
+    // Invalid ZIP bytes -> ZipError
+    let garbage: [u8; 8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+    let rejected_zip = try {
+        let _ = unpack_anki_package(garbage)?
+        false
+    } catch {
+        AnkiCodecError.ZipError => true,
+        e => fail e,
+    }
+    assert rejected_zip
+
+    // Uncompressed collection.anki21b (missing zstd magic) -> ZstdError
+    let bad_zstd = zip.Archive.new()
+    bad_zstd.put("collection.anki21b", payload.view_of(), zip.Method.Stored)?
+    let bad_zstd_bytes = bad_zstd.to_bytes()
+    let rejected_zstd = try {
+        let _ = unpack_anki_package(bad_zstd_bytes.view_of())?
+        false
+    } catch {
+        AnkiCodecError.ZstdError => true,
+        e => fail e,
+    }
+    assert rejected_zstd
+}
+
+test "anki_codec rejects path-traversal and invalid media filenames on pack and unpack" {
+    let db_bytes = str_to_vec("SQLite format 3\u{0000}db")
+    let bad_names: [str; 15] = [
+        "",
+        "   ",
+        ".",
+        "..",
+        "../evil.png",
+        "sub/dir.png",
+        "sub\\dir.png",
+        "C:drive.png",
+        "bad..name.png",
+        "nul\u{0000}byte.png",
+        "ctrl\nchar.png",
+        "encoded%2fslash.png",
+        "encoded%2Fupper.png",
+        "query?x=1.png",
+        "frag#hash.png",
+    ]
+
+    let i: u64 = 0
+    while i < 15 {
+        let bad = bad_names[i]
+        // Reject on pack_anki_package
+        let pack_rejected = try {
+            let _ = pack_anki_package(
+                db_bytes.view_of(),
+                [AnkiMediaFile { name: bad.clone(), bytes: str_to_vec("x") }],
+            )?
+            false
+        } catch {
+            AnkiCodecError.InvalidMediaEntry => true,
+            e => fail e,
+        }
+        assert pack_rejected
+
+        // Reject on unpack_anki_package
+        let crafted = make_raw_apkg_with_media(
+            db_bytes.view_of(),
+            AnkiMediaEntries {
+                entries: [AnkiMediaEntry { name: bad.clone(), size: 1u32, sha1: [] }],
+            },
+            [("0", str_to_vec("x"))],
+            true,
+        )?
+        let unpack_rejected = try {
+            let _ = unpack_anki_package(crafted.view_of())?
+            false
+        } catch {
+            AnkiCodecError.InvalidMediaEntry => true,
+            e => fail e,
+        }
+        assert unpack_rejected
+        i = i + 1
+    }
+
+    // Reject missing numbered media blob referenced by manifest.
+    let missing_blob = make_raw_apkg_with_media(
+        db_bytes.view_of(),
+        AnkiMediaEntries {
+            entries: [AnkiMediaEntry { name: "valid.png", size: 4u32, sha1: [] }],
+        },
+        [],
+        true,
+    )?
+    let missing_rejected = try {
+        let _ = unpack_anki_package(missing_blob.view_of())?
+        false
+    } catch {
+        AnkiCodecError.InvalidMediaEntry => true,
+        e => fail e,
+    }
+    assert missing_rejected
+
+    // Reject declared media size exceeding 64 MiB limit without allocating.
+    let oversize_manifest = make_raw_apkg_with_media(
+        db_bytes.view_of(),
+        AnkiMediaEntries {
+            entries: [AnkiMediaEntry { name: "huge.bin", size: 67_108_865u32, sha1: [] }],
+        },
+        [("0", str_to_vec("x"))],
+        true,
+    )?
+    let oversize_rejected = try {
+        let _ = unpack_anki_package(oversize_manifest.view_of())?
+        false
+    } catch {
+        AnkiCodecError.SizeLimitExceeded => true,
+        e => fail e,
+    }
+    assert oversize_rejected
+}
+
+test "anki_codec rejects duplicate or case-colliding media names and sha1 or size mismatches" {
+    let db_bytes = str_to_vec("SQLite format 3\u{0000}media-integrity-db")
+    let blob_a = str_to_vec("MEDIA-PAYLOAD-ALPHA")
+    let blob_b = str_to_vec("MEDIA-PAYLOAD-BETA")
+    let sha_a_arr: [u8; 20] = std.crypto.sha1(blob_a.view_of())
+    let sha_a: Vec<u8> = Vec.with_capacity<u8>(20)
+    let k: u64 = 0
+    while k < 20 {
+        sha_a.push(sha_a_arr[k])
+        k = k + 1
+    }
+
+    // 1. Exact duplicate media name rejected on pack & unpack.
+    let pack_dup_rejected = try {
+        let _ = pack_anki_package(
+            db_bytes.view_of(),
+            [
+                AnkiMediaFile { name: "dup.png", bytes: blob_a.clone() },
+                AnkiMediaFile { name: "dup.png", bytes: blob_b.clone() },
+            ],
+        )?
+        false
+    } catch {
+        AnkiCodecError.InvalidMediaEntry => true,
+        e => fail e,
+    }
+    assert pack_dup_rejected
+
+    // 2. ASCII case-colliding media names (`Photo.PNG` vs `photo.png`) rejected on pack & unpack.
+    let pack_case_rejected = try {
+        let _ = pack_anki_package(
+            db_bytes.view_of(),
+            [
+                AnkiMediaFile { name: "Photo.PNG", bytes: blob_a.clone() },
+                AnkiMediaFile { name: "photo.png", bytes: blob_b.clone() },
+            ],
+        )?
+        false
+    } catch {
+        AnkiCodecError.InvalidMediaEntry => true,
+        e => fail e,
+    }
+    assert pack_case_rejected
+
+    let crafted_case = make_raw_apkg_with_media(
+        db_bytes.view_of(),
+        AnkiMediaEntries {
+            entries: [
+                AnkiMediaEntry { name: "Photo.PNG", size: blob_a.len().to_u32(), sha1: [] },
+                AnkiMediaEntry { name: "photo.png", size: blob_b.len().to_u32(), sha1: [] },
+            ],
+        },
+        [
+            ("0", std.compress.zstd.compress(blob_a.view_of())),
+            ("1", std.compress.zstd.compress(blob_b.view_of())),
+        ],
+        true,
+    )?
+    let unpack_case_rejected = try {
+        let _ = unpack_anki_package(crafted_case.view_of())?
+        false
+    } catch {
+        AnkiCodecError.InvalidMediaEntry => true,
+        e => fail e,
+    }
+    assert unpack_case_rejected
+
+    // 3. Declared size mismatch rejected with InvalidMediaEntry.
+    let crafted_bad_size = make_raw_apkg_with_media(
+        db_bytes.view_of(),
+        AnkiMediaEntries {
+            entries: [
+                AnkiMediaEntry { name: "clip.png", size: blob_a.len().to_u32() + 5u32, sha1: sha_a.clone() },
+            ],
+        },
+        [("0", std.compress.zstd.compress(blob_a.view_of()))],
+        true,
+    )?
+    let bad_size_rejected = try {
+        let _ = unpack_anki_package(crafted_bad_size.view_of())?
+        false
+    } catch {
+        AnkiCodecError.InvalidMediaEntry => true,
+        e => fail e,
+    }
+    assert bad_size_rejected
+
+    // 4. Declared SHA-1 mismatch (1 bit flipped, matching size) rejected with InvalidMediaEntry.
+    let bad_sha = sha_a.clone()
+    bad_sha[0] = bad_sha[0] ^ 0x01u8
+    let crafted_bad_sha = make_raw_apkg_with_media(
+        db_bytes.view_of(),
+        AnkiMediaEntries {
+            entries: [
+                AnkiMediaEntry { name: "clip.png", size: blob_a.len().to_u32(), sha1: bad_sha },
+            ],
+        },
+        [("0", std.compress.zstd.compress(blob_a.view_of()))],
+        true,
+    )?
+    let bad_sha_rejected = try {
+        let _ = unpack_anki_package(crafted_bad_sha.view_of())?
+        false
+    } catch {
+        AnkiCodecError.InvalidMediaEntry => true,
+        e => fail e,
+    }
+    assert bad_sha_rejected
+
+    // 5. Truncated (non-20-byte) SHA-1 digest rejected with InvalidMediaEntry.
+    let short_sha: Vec<u8> = [0x01u8, 0x02u8, 0x03u8]
+    let crafted_short_sha = make_raw_apkg_with_media(
+        db_bytes.view_of(),
+        AnkiMediaEntries {
+            entries: [
+                AnkiMediaEntry { name: "clip.png", size: blob_a.len().to_u32(), sha1: short_sha },
+            ],
+        },
+        [("0", std.compress.zstd.compress(blob_a.view_of()))],
+        true,
+    )?
+    let short_sha_rejected = try {
+        let _ = unpack_anki_package(crafted_short_sha.view_of())?
+        false
+    } catch {
+        AnkiCodecError.InvalidMediaEntry => true,
+        e => fail e,
+    }
+    assert short_sha_rejected
+}
+

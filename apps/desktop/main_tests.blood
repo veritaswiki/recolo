@@ -116,3 +116,580 @@ test "DesktopSession polls RecoloKeyBridge events and gates them on modal state"
         assert recolo.storage.count_effective_events(mut session.db)? == 0
     }
 }
+
+priv const TEST_BAD_GGUF_PATH: str = "/mem-bad-model.gguf"
+priv const TEST_APKG_PATH: str = "/mem-apkg-export/deck.apkg"
+
+/// Deterministic in-memory `FileDialog` layer for end-to-end command tests.
+priv layer FileDialog.TestRoundtrip: recolo.ui.FileDialog {
+    fn pick_gguf_file(_start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
+        .Some(TEST_BAD_GGUF_PATH)
+    }
+
+    fn pick_export_dir(_start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
+        .None
+    }
+
+    fn pick_anki_package(_start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
+        .Some(TEST_APKG_PATH)
+    }
+
+    fn pick_save_anki_package(_start_dir: Option<str>, _default_name: str) -> Option<str> fails { recolo.ui.PlatformError } {
+        .Some(TEST_APKG_PATH)
+    }
+}
+
+test "parse_cli_args detects macOS .app bundle and -psn_* LaunchServices args while honoring explicit flags" {
+    // Plain CLI invocation preserves headless smoke default.
+    let (m0, v0) = parse_cli_args(["recolo"])
+    assert m0 == .Smoke
+    assert v0 == .None
+
+    // Double-clicked Recolo.app bundle defaults to .Gui.
+    let (m1, v1) = parse_cli_args(["/Applications/Recolo.app/Contents/MacOS/recolo"])
+    assert m1 == .Gui
+    assert v1 == .None
+
+    // macOS LaunchServices -psn_* argument defaults to .Gui even without bundle path.
+    let (m2, v2) = parse_cli_args(["recolo", "-psn_0_123456"])
+    assert m2 == .Gui
+    assert v2 == .None
+
+    // Bundle path + -psn_* + --vault selects .Gui with custom vault.
+    let (m3, v3) = parse_cli_args([
+        "/Users/alice/Recolo.app/Contents/MacOS/recolo",
+        "-psn_0_987654",
+        "--vault",
+        "/tmp/custom-vault",
+    ])
+    assert m3 == .Gui
+    assert v3 == .Some("/tmp/custom-vault")
+
+    // Explicit --smoke or --bench-rwkv always overrides bundle / -psn_* detection.
+    let (m4, _) = parse_cli_args(["/Applications/Recolo.app/Contents/MacOS/recolo", "--smoke"])
+    assert m4 == .Smoke
+    let (m5, _) = parse_cli_args(["/Applications/Recolo.app/Contents/MacOS/recolo", "-psn_0_1", "--bench-rwkv"])
+    assert m5 == .BenchRwkv
+}
+
+test "DesktopSession v0.5 handles subdecks, multi-cloze, templates, Card Browser bulk ops, and Suspend/Bury" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        blas.Ref,
+        ui.desktop.Host.Memory,
+        recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive,
+        AudioPlayer.Memory,
+        recolo.platform.mac.FileDialogLive,
+    } {
+        let vault_dir = "/mem-v5-session-vault"
+        let session = DesktopSession.open(vault_dir, 0)?
+        defer session.close()
+
+        // Built-in note types hydrated in UI state.
+        assert session.ui.note_types.len() >= 3u64
+
+        // Create nested deck hierarchy `Science::Biology::Cell` and sibling `History`.
+        session.dispatch(.NewDeckNameChanged { value: "Science::Biology::Cell" })?
+        session.dispatch(.CreateDeck)?
+        session.dispatch(.NewDeckNameChanged { value: "History" })?
+        session.dispatch(.CreateDeck)?
+
+        let sci_uid = ""
+        let cell_uid = ""
+        let hist_uid = ""
+        for d in session.ui.decks {
+            if d.full_path == "Science" {
+                assert d.has_children
+                assert d.depth == 0
+                sci_uid = d.uid.clone()
+            } else if d.full_path == "Science::Biology::Cell" {
+                assert d.depth == 2
+                cell_uid = d.uid.clone()
+            } else if d.full_path == "History" {
+                hist_uid = d.uid.clone()
+            }
+        }
+        assert !sci_uid.is_empty() && !cell_uid.is_empty() && !hist_uid.is_empty()
+
+        // Toggle collapse on `Science` -> hides descendants, bumps deck_cache_revision, and persists to SQLite.
+        let rev_before_toggle = session.ui.deck_cache_revision
+        session.dispatch(.ToggleDeckCollapse { deck_uid: sci_uid.clone() })?
+        assert session.ui.deck_cache_revision > rev_before_toggle
+        let vis = recolo.ui.visible_decks(session.ui.decks.view_of())
+        assert vis.len() == 2u64
+        let sci_db = recolo.storage.get_deck(mut session.db, sci_uid)?
+        assert sci_db is .Some(_)
+        if sci_db is .Some(sd) {
+            assert sd.collapsed
+        }
+        session.dispatch(.ToggleDeckCollapse { deck_uid: sci_uid.clone() })?
+
+        // Create a multi-cloze note with `[sound:cell.wav]` inside `Science::Biology::Cell`.
+        session.dispatch(.SelectDeck { deck_uid: .Some(cell_uid.clone()) })?
+        session.dispatch(.Navigate { route: .CardEditor })?
+        session.dispatch(.NewEditorCard)?
+        session.dispatch(.EditorSelectNoteType { note_type_uid: recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID })?
+        session.dispatch(.EditorFieldChanged {
+            index: 0u64,
+            value: "{{c1::DNA}} encodes {{c2::RNA}} [sound:cell.wav]",
+        })?
+        session.dispatch(.EditorFieldChanged { index: 1u64, value: "Molecular biology" })?
+        session.dispatch(.EditorTagsChanged { value: "bio" })?
+        session.dispatch(.SaveEditorCard)?
+
+        // Verify O(D) bottom-up rolled-up subtree totals on both `Science` and `Science::Biology` (own=0, subtree=2).
+        let sci_rolled = false
+        let bio_rolled = false
+        for d in session.ui.decks {
+            if d.uid == sci_uid && d.total_count == 2u64 && d.own_total_count == 0u64 && d.new_count == 2u64 && d.has_children {
+                sci_rolled = true
+            } else if d.full_path == "Science::Biology" && d.total_count == 2u64 && d.own_total_count == 0u64 && d.new_count == 2u64 && d.has_children {
+                bio_rolled = true
+            }
+        }
+        assert sci_rolled
+        assert bio_rolled
+
+        // Customize template CSS and save via `SaveNoteTypeTemplate`.
+        session.dispatch(.EditorTemplateCssChanged { value: ".card { color: #222; }" })?
+        session.dispatch(.SaveNoteTypeTemplate)?
+        let updated_nt = recolo.storage.get_note_type_bundle(mut session.db, recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID)?
+        assert updated_nt is .Some(_)
+        if updated_nt is .Some(b) {
+            assert b.note_type.css.contains("#222")
+        }
+
+        // Start deck-scoped review on `Science::Biology::Cell`: verify rendered HTML & audio wiring.
+        session.dispatch(.SelectDeck { deck_uid: .Some(cell_uid.clone()) })?
+        session.dispatch(.StartReview)?
+        assert session.ui.current_card is .Some(_)
+        let first_card_uid = ""
+        let first_note_uid = ""
+        if session.ui.current_card is .Some(cv) {
+            first_card_uid = cv.card_uid.clone()
+            first_note_uid = cv.note_uid.clone()
+            assert cv.audio_rel_path == .Some("media/cell.wav")
+            assert cv.front_html.contains("recolo-note-scope")
+            assert !cv.front_html.contains("[sound:cell.wav]")
+        }
+
+        // Suspend first card via `@` surface key (code 9) -> advances to second cloze card.
+        assert recolo.platform.mac.SurfaceSys.inject_key(9) == 0
+        session.poll_surface_keys()?
+        assert session.ui.current_card is .Some(_)
+        if session.ui.current_card is .Some(cv2) {
+            assert cv2.card_uid != first_card_uid
+        }
+
+        // Bury second card via `-` surface key (code 10) -> queue becomes empty for this deck.
+        assert recolo.platform.mac.SurfaceSys.inject_key(10) == 0
+        session.poll_surface_keys()?
+        assert session.ui.current_card is .None
+
+        // Load note back into CardEditor via `BrowserOpenInEditor`.
+        session.dispatch(.BrowserOpenInEditor { note_uid: first_note_uid.clone() })?
+        assert session.ui.editor.editing_note_uid == .Some(first_note_uid.clone())
+        assert session.ui.editor.note_type_uid == recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID
+        assert session.ui.editor.cloze_ordinals_preview.len() == 2u64
+
+        // Card Browser: verify suspended & buried filters, bulk unsuspend/unbury, bulk tags, move, delete.
+        session.dispatch(.Navigate { route: .CardBrowser })?
+        session.dispatch(.BrowserStateFilterChanged { filter: .Suspended })?
+        assert session.ui.browser.total_matching == 1u64
+        session.dispatch(.BrowserSelectAll)?
+        session.dispatch(.BrowserBulkSuspend { suspended: false })?
+        assert session.ui.browser.total_matching == 0u64
+
+        session.dispatch(.BrowserStateFilterChanged { filter: .Buried })?
+        assert session.ui.browser.total_matching == 1u64
+        session.dispatch(.BrowserSelectAll)?
+        session.dispatch(.BrowserBulkBury { buried: false })?
+        assert session.ui.browser.total_matching == 0u64
+
+        session.dispatch(.BrowserStateFilterChanged { filter: .All })?
+        assert session.ui.browser.total_matching == 2u64
+        session.dispatch(.BrowserSelectAll)?
+        session.dispatch(.BrowserBulkTagInputChanged { value: "exam, high-yield" })?
+        session.dispatch(.BrowserBulkModifyTags { remove: false })?
+        session.dispatch(.BrowserTagFilterChanged { value: "exam" })?
+        assert session.ui.browser.total_matching == 2u64
+        session.dispatch(.BrowserSelectAll)?
+        session.dispatch(.BrowserBulkTagInputChanged { value: "exam" })?
+        session.dispatch(.BrowserBulkModifyTags { remove: true })?
+        assert session.ui.browser.total_matching == 0u64
+
+        session.dispatch(.BrowserTagFilterChanged { value: "" })?
+        session.dispatch(.BrowserSelectAll)?
+        session.dispatch(.BrowserMoveTargetChanged { deck_uid: hist_uid.clone() })?
+        session.dispatch(.BrowserBulkMoveDeck)?
+        session.dispatch(.BrowserDeckPrefixChanged { deck_prefix: .Some("History") })?
+        assert session.ui.browser.total_matching == 2u64
+
+        session.dispatch(.BrowserSelectAll)?
+        session.dispatch(.BrowserBulkSoftDelete)?
+        assert session.ui.browser.total_matching == 0u64
+    }
+}
+
+test "DesktopSession v0.5 handles .apkg export/import commands and RWKV GGUF diagnostics + missing fallback" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        blas.Ref,
+        ui.desktop.Host.Memory,
+        recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive,
+        AudioPlayer.Memory,
+        FileDialog.TestRoundtrip,
+    } {
+        let src_vault = "/mem-apkg-src"
+        let dst_vault = "/mem-apkg-dst"
+        let pkg_path = TEST_APKG_PATH
+        let bad_gguf = TEST_BAD_GGUF_PATH
+
+        std.sys.Fs.write(bad_gguf, [0u8, 1u8, 2u8, 3u8])?
+
+        let src = DesktopSession.open(src_vault, 0)?
+        defer src.close()
+
+        // Invalid GGUF surfaces detailed rejection reason instead of generic message.
+        src.dispatch(.ImportModel)?
+        assert src.ui.status_notice.contains("GGUF import rejected:")
+        assert src.rwkv_model is .None
+
+        // Seed a deck + note + card, then export via `Msg.ExportAnkiPackage`.
+        src.dispatch(.NewDeckNameChanged { value: "Languages::French" })?
+        src.dispatch(.CreateDeck)?
+        let fr_uid = ""
+        for d in src.ui.decks {
+            if d.full_path == "Languages::French" {
+                fr_uid = d.uid.clone()
+            }
+        }
+        assert !fr_uid.is_empty()
+        src.dispatch(.SelectDeck { deck_uid: .Some(fr_uid.clone()) })?
+        src.dispatch(.Navigate { route: .CardEditor })?
+        src.dispatch(.NewEditorCard)?
+        src.dispatch(.EditorSelectNoteType { note_type_uid: recolo.storage.BUILTIN_NOTETYPE_BASIC_UID })?
+        src.dispatch(.EditorFieldChanged { index: 0u64, value: "Bonjour" })?
+        src.dispatch(.EditorFieldChanged { index: 1u64, value: "Hello" })?
+        src.dispatch(.SaveEditorCard)?
+
+        src.dispatch(.ExportAnkiPackage { include_scheduling: true })?
+        assert src.ui.last_anki_status.contains("Exported Anki package:")
+        assert std.sys.Fs.exists(pkg_path)?
+
+        // Import into a clean second vault via `Msg.ImportAnkiPackage`, then persist a missing RWKV path.
+        {
+            let dst = DesktopSession.open(dst_vault, 0)?
+            defer dst.close()
+            dst.dispatch(.ImportAnkiPackage)?
+            assert dst.ui.last_anki_status.contains("Imported Anki package:")
+            assert dst.ui.stats.total_cards == 1u64
+            assert dst.ui.stats.total_notes == 1u64
+
+            recolo.storage.set_meta(mut dst.db, "last_rwkv_gguf_path", "/mem-does-not-exist.gguf")?
+            recolo.storage.set_meta(mut dst.db, "active_scheduler_json", "{\"kind\":\"rwkv_curve\"}")?
+        }
+
+        let reopened = DesktopSession.open(dst_vault, 0)?
+        defer reopened.close()
+        assert reopened.ui.scheduler == .Fsrs7
+        assert reopened.ui.status_notice.contains("fell back to FSRS-7")
+    }
+}
+
+test "DesktopSession bury hides card today and unburies on current_day + 1" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        blas.Ref,
+        ui.desktop.Host.Memory,
+        recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive,
+        AudioPlayer.Memory,
+        recolo.platform.mac.FileDialogLive,
+    } {
+        let vault_dir = "/mem-bury-tomorrow-vault"
+        let session = DesktopSession.open(vault_dir, 0)?
+        defer session.close()
+
+        let ts = now_unix_ms()
+        let meta = recolo.storage.read_vault_meta(mut session.db)?
+        let today_day = recolo.domain.day_offset_since_epoch(
+            ts,
+            meta.epoch_day_utc,
+            0,
+            meta.day_rollover_hour,
+        )
+        let deck = recolo.storage.ensure_deck_path(
+            mut session.db,
+            "BuryDeck",
+            session.default_preset_uid.clone(),
+            ts,
+        )?
+        let outcome = recolo.storage.create_typed_note_with_cards(
+            mut session.db,
+            recolo.storage.NewTypedNote {
+                deck_uid: deck.uid.clone(),
+                note_type_uid: recolo.storage.BUILTIN_NOTETYPE_BASIC_UID,
+                fields: ["Question", "Answer", ""],
+                created_at_ms: ts,
+            },
+        )?
+        let card_uid = outcome.cards[0u64].uid.clone()
+
+        session.dispatch(.StartReview)?
+        assert session.ui.current_card is .Some(_)
+
+        // Bury via `-` (BuryCurrentCard): card must be buried today (`buried_until_day == today_day`).
+        session.dispatch(.BuryCurrentCard)?
+        assert session.ui.current_card is .None
+        let stored = recolo.storage.get_card(mut session.db, card_uid)?
+        assert stored is .Some(_)
+        if stored is .Some(c) {
+            assert c.buried_until_day == today_day
+        }
+
+        // Hidden from today's queue and visible under `.Buried` filter on `today_day`.
+        let pol_today = recolo.sched.QueuePolicy.default(ts, today_day)
+        let snap_today = recolo.storage.queue_snapshot_from_db_for_deck(mut session.db, pol_today, .None)?
+        assert recolo.sched.next_fair_card(snap_today, pol_today, recolo.sched.QueueHistory.empty(), 0u64) is .None
+        let buried_today = recolo.storage.query_card_browser(mut session.db, recolo.storage.CardBrowserFilter {
+            state_filter: .Buried,
+            now_ms: ts,
+            current_day: today_day,
+        })?
+        assert buried_today.len() == 1u64
+
+        // Tomorrow (`today_day + 1`): card is automatically unburied and re-enters the queue.
+        let tomorrow_ms = ts + 86_400_000
+        let tomorrow_day = today_day + 1
+        let pol_tomorrow = recolo.sched.QueuePolicy.default(tomorrow_ms, tomorrow_day)
+        let snap_tomorrow = recolo.storage.queue_snapshot_from_db_for_deck(mut session.db, pol_tomorrow, .None)?
+        let picked_tomorrow = recolo.sched.next_fair_card(snap_tomorrow, pol_tomorrow, recolo.sched.QueueHistory.empty(), 0u64)
+        assert picked_tomorrow is .Some(_)
+        if picked_tomorrow is .Some(qc) {
+            assert qc.card_uid == card_uid
+        }
+        let buried_tomorrow = recolo.storage.query_card_browser(mut session.db, recolo.storage.CardBrowserFilter {
+            state_filter: .Buried,
+            now_ms: tomorrow_ms,
+            current_day: tomorrow_day,
+        })?
+        assert buried_tomorrow.is_empty()
+    }
+}
+
+test "DesktopSession switches review audio_rel_path between front and back [sound:...] tags on reveal" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        blas.Ref,
+        ui.desktop.Host.Memory,
+        recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive,
+        AudioPlayer.Memory,
+        recolo.platform.mac.FileDialogLive,
+    } {
+        let vault_dir = "/mem-flip-sound-vault"
+        let session = DesktopSession.open(vault_dir, 0)?
+        defer session.close()
+
+        let ts = now_unix_ms()
+        let deck = recolo.storage.ensure_deck_path(
+            mut session.db,
+            "AudioDeck",
+            session.default_preset_uid.clone(),
+            ts,
+        )?
+        let _ = recolo.storage.create_typed_note_with_cards(
+            mut session.db,
+            recolo.storage.NewTypedNote {
+                deck_uid: deck.uid.clone(),
+                note_type_uid: recolo.storage.BUILTIN_NOTETYPE_BASIC_UID,
+                fields: ["Front prompt [sound:front.wav]", "Back answer [sound:back.wav]", ""],
+                created_at_ms: ts,
+            },
+        )?
+
+        session.dispatch(.StartReview)?
+        assert !session.ui.card_revealed
+        if session.ui.current_card is .Some(cv_front) {
+            assert !cv_front.has_type_answer
+            assert cv_front.audio_rel_path == .Some("media/front.wav")
+        } else {
+            assert false
+        }
+
+        // Flip to answer side -> switches unconditionally to `media/back.wav` and ReplayAudio succeeds.
+        session.dispatch(.ToggleCard)?
+        assert session.ui.card_revealed
+        if session.ui.current_card is .Some(cv_back) {
+            assert cv_back.audio_rel_path == .Some("media/back.wav")
+        } else {
+            assert false
+        }
+        session.dispatch(.ReplayAudio)?
+        assert recolo.ui.AudioPlayer.poll_state() == .Playing
+
+        // Flip back to question side -> restores `media/front.wav`.
+        session.dispatch(.ToggleCard)?
+        assert !session.ui.card_revealed
+        if session.ui.current_card is .Some(cv_front2) {
+            assert cv_front2.audio_rel_path == .Some("media/front.wav")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "DesktopSession ImportAnkiPackage catches corrupt collection.anki21b bsqlite.Error cleanly" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        blas.Ref,
+        ui.desktop.Host.Memory,
+        recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive,
+        AudioPlayer.Memory,
+        FileDialog.TestRoundtrip,
+    } {
+        let vault_dir = "/mem-corrupt-apkg-vault"
+        let corrupt_db: [u8] = "this is not a valid sqlite3 file at all"
+        let empty_media: Vec<recolo.domain.AnkiMediaFile> = Vec.new()
+        let corrupt_pkg = recolo.domain.pack_anki_package(corrupt_db, empty_media.view_of())?
+        std.sys.Fs.make_dir_all("/mem-apkg-export")?
+        std.sys.Fs.write(TEST_APKG_PATH, corrupt_pkg)?
+
+        let session = DesktopSession.open(vault_dir, 0)?
+        defer session.close()
+
+        // Must NOT fail `dispatch`; must surface SQLite error cleanly in `last_anki_status` and `status_notice`.
+        session.dispatch(.ImportAnkiPackage)?
+        assert session.ui.last_anki_status.contains("Anki import failed:")
+        assert session.ui.status_notice.contains("Anki import failed:")
+        assert session.ui.stats.total_cards == 0u64
+    }
+}
+
+test "DesktopSession ImportAnkiPackage while RWKV is active reconciles StateStore for subsequent CommitRating" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        blas.Ref,
+        ui.desktop.Host.Memory,
+        recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive,
+        AudioPlayer.Memory,
+        FileDialog.TestRoundtrip,
+    } {
+        let src_vault = "/mem-rwkv-apkg-src"
+        let dst_vault = "/mem-rwkv-apkg-dst"
+
+        // 1. Export a real .apkg containing 1 card + 1 review event (revlog_count = 1).
+        {
+            let src = DesktopSession.open(src_vault, 0)?
+            defer src.close()
+            let ts = now_unix_ms()
+            let d = recolo.storage.ensure_deck_path(
+                mut src.db,
+                "ImportedDeck",
+                src.default_preset_uid.clone(),
+                ts,
+            )?
+            let _ = recolo.storage.create_typed_note_with_cards(
+                mut src.db,
+                recolo.storage.NewTypedNote {
+                    deck_uid: d.uid.clone(),
+                    note_type_uid: recolo.storage.BUILTIN_NOTETYPE_BASIC_UID,
+                    fields: ["Imported Q", "Imported A", ""],
+                    created_at_ms: ts,
+                },
+            )?
+            src.dispatch(.StartReview)?
+            src.dispatch(.Rate { rating: .Good })?
+            assert recolo.storage.count_effective_events(mut src.db)? == 1
+            src.dispatch(.ExportAnkiPackage { include_scheduling: true })?
+            assert src.ui.last_anki_status.contains("Exported Anki package:")
+        }
+
+        // 2. Open target vault, enable active RWKV-Curve, and commit 1 local RWKV review.
+        let dst = DesktopSession.open(dst_vault, 0)?
+        defer dst.close()
+        let ts = now_unix_ms()
+        let local_deck = recolo.storage.ensure_deck_path(
+            mut dst.db,
+            "LocalDeck",
+            dst.default_preset_uid.clone(),
+            ts,
+        )?
+        let _ = recolo.storage.create_typed_note_with_cards(
+            mut dst.db,
+            recolo.storage.NewTypedNote {
+                deck_uid: local_deck.uid.clone(),
+                note_type_uid: recolo.storage.BUILTIN_NOTETYPE_BASIC_UID,
+                fields: ["Local Q1", "Local A1", ""],
+                created_at_ms: ts,
+            },
+        )?
+        let _ = recolo.storage.create_typed_note_with_cards(
+            mut dst.db,
+            recolo.storage.NewTypedNote {
+                deck_uid: local_deck.uid.clone(),
+                note_type_uid: recolo.storage.BUILTIN_NOTETYPE_BASIC_UID,
+                fields: ["Local Q2", "Local A2", ""],
+                created_at_ms: ts + 1,
+            },
+        )?
+
+        let model = bench_synthetic_rwkv_model()
+        let (store, _act) = recolo.storage.open_and_reconcile_state_store(
+            mut dst.db,
+            dst_vault,
+            model,
+            .SimdF32x4,
+            recolo.storage.StateLruConfig {},
+        )?
+        dst.rwkv_model = .Some(model)
+        dst.rwkv_store = .Some(store)
+        dst.dispatch(.SwitchRwkvCurve)?
+        if dst.ui.scheduler is .RebuildingFallback {
+            dst.dispatch(.StepRebuild { amount: 100u64 })?
+        }
+        assert dst.ui.scheduler == .RwkvCurve
+
+        dst.dispatch(.StartReview)?
+        dst.dispatch(.Rate { rating: .Good })?
+        assert recolo.storage.count_effective_events(mut dst.db)? == 1
+
+        // 3. Import the .apkg (with revlog) while RWKV-Curve is active.
+        dst.dispatch(.ImportAnkiPackage)?
+        assert dst.ui.last_anki_status.contains("Imported Anki package:")
+        assert recolo.storage.count_effective_events(mut dst.db)? == 2
+        assert dst.ui.scheduler == .RwkvCurve
+
+        // 4. Subsequent CommitRating under RWKV must succeed without StateStoreError.CorruptManifest!
+        dst.dispatch(.StartReview)?
+        assert dst.ui.current_card is .Some(_)
+        dst.dispatch(.Rate { rating: .Good })?
+        assert recolo.storage.count_effective_events(mut dst.db)? == 3
+    }
+}
+
+
+

@@ -27,6 +27,7 @@ pub struct DeckRecord {
     pub daily_review_limit: i64,
     pub updated_at_ms: i64,
     pub deleted_at_ms: Option<i64>,
+    pub collapsed: bool = false,
 }
 
 /// Note record with same-transaction `search_norm` (`notes` table, RFC v2 §3.2).
@@ -44,6 +45,9 @@ pub struct NoteRecord {
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub deleted_at_ms: Option<i64>,
+    pub note_type_uid: Option<str> = .None,
+    pub fields_json: str = "[]",
+    pub anki_guid: Option<str> = .None,
 }
 
 /// Card projection record (`cards` table, RFC v2 §3.2).
@@ -117,6 +121,7 @@ pub struct NewDeck {
     pub preset_uid: str,
     pub daily_new_limit: i64 = 20,
     pub daily_review_limit: i64 = 200,
+    pub collapsed: bool = false,
     pub updated_at_ms: i64,
 }
 
@@ -140,6 +145,9 @@ pub struct NewNote {
     pub extra_md: str = "",
     pub tags: Vec<str> = Vec.new(),
     pub media_refs: Vec<str> = Vec.new(),
+    pub note_type_uid: Option<str> = .None,
+    pub fields_json: Option<str> = .None,
+    pub anki_guid: Option<str> = .None,
     pub created_at_ms: i64,
 }
 
@@ -152,6 +160,9 @@ pub struct UpdateNote {
     pub extra_md: str,
     pub tags: Vec<str>,
     pub media_refs: Vec<str>,
+    pub note_type_uid: Option<str> = .None,
+    pub fields_json: Option<str> = .None,
+    pub anki_guid: Option<str> = .None,
     pub updated_at_ms: i64,
 }
 
@@ -230,6 +241,32 @@ pub fn compute_note_search_norm(
     recolo.domain.normalize_search(combined)
 }
 
+/// Builds the canonical `search_norm` column from arbitrary note field values and tags.
+pub fn compute_note_fields_search_norm(fields: [str], tags: [str]) -> str {
+    let cap: u64 = 32
+    for f in fields {
+        cap = cap + f.len() + 1
+    }
+    let combined = std.text.with_capacity(cap)
+    for f in fields {
+        if !f.is_empty() {
+            if !combined.is_empty() {
+                combined.push(" ")
+            }
+            combined.push(f)
+        }
+    }
+    for tag in tags {
+        if !tag.is_empty() {
+            if !combined.is_empty() {
+                combined.push(" ")
+            }
+            combined.push(tag)
+        }
+    }
+    recolo.domain.normalize_search(combined)
+}
+
 /// Returns `true` when `deck_full_path` equals `prefix` or is a descendant under `prefix::`.
 pub fn deck_matches_prefix(deck_full_path: str, prefix: str) -> bool {
     if prefix.is_empty() {
@@ -275,9 +312,11 @@ priv fn row_to_deck(rows: bsqlite.RowSet, row: u64) -> DeckRecord {
         daily_review_limit: cell_i64(rows, row, 7),
         updated_at_ms: cell_i64(rows, row, 8),
         deleted_at_ms: cell_opt_i64(rows, row, 9),
+        collapsed: cell_i64(rows, row, 10) != 0,
     }
 }
 
+/// Legacy 12-column projection decoder kept intact for `search.blood` (col 12 is `d.full_path`).
 priv fn row_to_note(rows: bsqlite.RowSet, row: u64) -> NoteRecord {
     NoteRecord {
         uid: cell_str(rows, row, 0),
@@ -292,6 +331,27 @@ priv fn row_to_note(rows: bsqlite.RowSet, row: u64) -> NoteRecord {
         created_at_ms: cell_i64(rows, row, 9),
         updated_at_ms: cell_i64(rows, row, 10),
         deleted_at_ms: cell_opt_i64(rows, row, 11),
+    }
+}
+
+/// Full v2 15-column projection decoder including `note_type_uid`, `fields_json`, and `anki_guid`.
+priv fn row_to_note_v2(rows: bsqlite.RowSet, row: u64) -> NoteRecord {
+    NoteRecord {
+        uid: cell_str(rows, row, 0),
+        deck_uid: cell_str(rows, row, 1),
+        note_kind: cell_str(rows, row, 2),
+        front_md: cell_str(rows, row, 3),
+        back_md: cell_str(rows, row, 4),
+        extra_md: cell_str(rows, row, 5),
+        tags_json: cell_str(rows, row, 6),
+        media_refs_json: cell_str(rows, row, 7),
+        search_norm: cell_str(rows, row, 8),
+        created_at_ms: cell_i64(rows, row, 9),
+        updated_at_ms: cell_i64(rows, row, 10),
+        deleted_at_ms: cell_opt_i64(rows, row, 11),
+        note_type_uid: cell_opt_str(rows, row, 12),
+        fields_json: cell_str(rows, row, 13),
+        anki_guid: cell_opt_str(rows, row, 14),
     }
 }
 
@@ -520,14 +580,15 @@ pub fn create_deck(mut db: bsqlite.Database, input: NewDeck) -> DeckRecord
         bsqlite.OwnedVal.text(input.preset_uid),
         bsqlite.OwnedVal.Int(input.daily_new_limit),
         bsqlite.OwnedVal.Int(input.daily_review_limit),
+        bsqlite.OwnedVal.bool(input.collapsed),
         bsqlite.OwnedVal.Int(input.updated_at_ms),
     ]
     let _ = exec_returning_i64(
         mut db,
         r#"INSERT INTO decks (
             uid, parent_uid, full_path, name, depth, preset_uid,
-            daily_new_limit, daily_review_limit, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"#,
+            daily_new_limit, daily_review_limit, collapsed, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"#,
         params.view_of(),
     )?
     DeckRecord {
@@ -541,6 +602,7 @@ pub fn create_deck(mut db: bsqlite.Database, input: NewDeck) -> DeckRecord
         daily_review_limit: input.daily_review_limit,
         updated_at_ms: input.updated_at_ms,
         deleted_at_ms: .None,
+        collapsed: input.collapsed,
     }
 }
 
@@ -552,7 +614,7 @@ pub fn get_deck(mut db: bsqlite.Database, uid: str) -> Option<DeckRecord>
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(uid)]
     let rows = db.query_params(
         r#"SELECT uid, parent_uid, full_path, name, depth, preset_uid,
-                  daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms
+                  daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms, collapsed
            FROM decks WHERE uid = ?"#,
         params.view_of(),
     )?
@@ -568,7 +630,7 @@ pub fn get_deck_by_path(mut db: bsqlite.Database, full_path: str) -> Option<Deck
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(full_path)]
     let rows = db.query_params(
         r#"SELECT uid, parent_uid, full_path, name, depth, preset_uid,
-                  daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms
+                  daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms, collapsed
            FROM decks WHERE full_path = ?"#,
         params.view_of(),
     )?
@@ -583,11 +645,11 @@ pub fn list_decks(mut db: bsqlite.Database, include_deleted: bool) -> Vec<DeckRe
 {
     let sql = if include_deleted {
         r#"SELECT uid, parent_uid, full_path, name, depth, preset_uid,
-                  daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms
+                  daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms, collapsed
            FROM decks ORDER BY full_path ASC"#
     } else {
         r#"SELECT uid, parent_uid, full_path, name, depth, preset_uid,
-                  daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms
+                  daily_new_limit, daily_review_limit, updated_at_ms, deleted_at_ms, collapsed
            FROM decks WHERE deleted_at_ms IS NULL ORDER BY full_path ASC"#
     }
     let rows = db.query(sql)?
@@ -749,6 +811,21 @@ pub fn create_note(mut db: bsqlite.Database, input: NewNote) -> NoteRecord
         input.extra_md,
         input.tags.view_of(),
     )
+    let resolved_nt: Option<str> = match input.note_type_uid {
+        .Some(u) => .Some(u.clone()),
+        .None => if input.note_kind == "cloze" {
+            .Some(BUILTIN_NOTETYPE_CLOZE_UID)
+        } else {
+            .Some(BUILTIN_NOTETYPE_BASIC_UID)
+        },
+    }
+    let resolved_fields_json = match input.fields_json {
+        .Some(fj) => fj.clone(),
+        .None => {
+            let fvals: Vec<str> = [input.front_md.clone(), input.back_md.clone(), input.extra_md.clone()]
+            encode_str_list_json(fvals.view_of())
+        }
+    }
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(uid),
         bsqlite.OwnedVal.text(input.deck_uid),
@@ -759,6 +836,9 @@ pub fn create_note(mut db: bsqlite.Database, input: NewNote) -> NoteRecord
         bsqlite.OwnedVal.text(tags_json),
         bsqlite.OwnedVal.text(media_refs_json),
         bsqlite.OwnedVal.text(search_norm),
+        opt_str_param(resolved_nt),
+        bsqlite.OwnedVal.text(resolved_fields_json),
+        opt_str_param(input.anki_guid),
         bsqlite.OwnedVal.Int(input.created_at_ms),
         bsqlite.OwnedVal.Int(input.created_at_ms),
     ]
@@ -766,8 +846,10 @@ pub fn create_note(mut db: bsqlite.Database, input: NewNote) -> NoteRecord
         mut db,
         r#"INSERT INTO notes (
             uid, deck_uid, note_kind, front_md, back_md, extra_md,
-            tags_json, media_refs_json, search_norm, created_at_ms, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"#,
+            tags_json, media_refs_json, search_norm,
+            note_type_uid, fields_json, anki_guid,
+            created_at_ms, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"#,
         params.view_of(),
     )?
     NoteRecord {
@@ -783,6 +865,9 @@ pub fn create_note(mut db: bsqlite.Database, input: NewNote) -> NoteRecord
         created_at_ms: input.created_at_ms,
         updated_at_ms: input.created_at_ms,
         deleted_at_ms: .None,
+        note_type_uid: resolved_nt,
+        fields_json: resolved_fields_json,
+        anki_guid: input.anki_guid.clone(),
     }
 }
 
@@ -795,12 +880,13 @@ pub fn get_note(mut db: bsqlite.Database, uid: str) -> Option<NoteRecord>
     let rows = db.query_params(
         r#"SELECT uid, deck_uid, note_kind, front_md, back_md, extra_md,
                   tags_json, media_refs_json, search_norm,
-                  created_at_ms, updated_at_ms, deleted_at_ms
+                  created_at_ms, updated_at_ms, deleted_at_ms,
+                  note_type_uid, fields_json, anki_guid
            FROM notes WHERE uid = ?"#,
         params.view_of(),
     )?
     if rows.is_empty() { return .None }
-    .Some(row_to_note(rows, 0))
+    .Some(row_to_note_v2(rows, 0))
 }
 
 /// Lists all notes ordered by `created_at_ms ASC, uid ASC`.
@@ -811,19 +897,21 @@ pub fn list_notes(mut db: bsqlite.Database, include_deleted: bool) -> Vec<NoteRe
     let sql = if include_deleted {
         r#"SELECT uid, deck_uid, note_kind, front_md, back_md, extra_md,
                   tags_json, media_refs_json, search_norm,
-                  created_at_ms, updated_at_ms, deleted_at_ms
+                  created_at_ms, updated_at_ms, deleted_at_ms,
+                  note_type_uid, fields_json, anki_guid
            FROM notes ORDER BY created_at_ms ASC, uid ASC"#
     } else {
         r#"SELECT uid, deck_uid, note_kind, front_md, back_md, extra_md,
                   tags_json, media_refs_json, search_norm,
-                  created_at_ms, updated_at_ms, deleted_at_ms
+                  created_at_ms, updated_at_ms, deleted_at_ms,
+                  note_type_uid, fields_json, anki_guid
            FROM notes WHERE deleted_at_ms IS NULL ORDER BY created_at_ms ASC, uid ASC"#
     }
     let rows = db.query(sql)?
     let out: Vec<NoteRecord> = Vec.with_capacity(rows.len())
     let i: u64 = 0
     while i < rows.len() {
-        out.push(row_to_note(rows, i))
+        out.push(row_to_note_v2(rows, i))
         i = i + 1
     }
     out
@@ -849,7 +937,38 @@ pub fn update_note(mut db: bsqlite.Database, uid: str, upd: UpdateNote) -> NoteR
         upd.extra_md,
         upd.tags.view_of(),
     )
+    let resolved_fields_json = match upd.fields_json {
+        .Some(fj) => fj.clone(),
+        .None => {
+            let fvals: Vec<str> = [upd.front_md.clone(), upd.back_md.clone(), upd.extra_md.clone()]
+            encode_str_list_json(fvals.view_of())
+        }
+    }
     db.transaction_immediate(|mut tx: bsqlite.Database| -> NoteRecord {
+        let existing = match get_note(mut tx, uid.clone())? {
+            .Some(n) => {
+                if n.deleted_at_ms is .Some(_) {
+                    fail Error.NotFound { entity: "note", uid: uid.clone() }
+                }
+                n
+            }
+            .None => fail Error.NotFound { entity: "note", uid: uid.clone() },
+        }
+        let next_nt: Option<str> = match upd.note_type_uid.clone() {
+            .Some(u) => .Some(u),
+            .None => match existing.note_type_uid {
+                .Some(u) => .Some(u),
+                .None => if upd.note_kind == "cloze" {
+                    .Some(BUILTIN_NOTETYPE_CLOZE_UID)
+                } else {
+                    .Some(BUILTIN_NOTETYPE_BASIC_UID)
+                },
+            },
+        }
+        let next_guid: Option<str> = match upd.anki_guid.clone() {
+            .Some(g) => .Some(g),
+            .None => existing.anki_guid,
+        }
         let params: Vec<bsqlite.OwnedVal> = [
             bsqlite.OwnedVal.text(upd.deck_uid.clone()),
             bsqlite.OwnedVal.text(upd.note_kind.clone()),
@@ -859,13 +978,18 @@ pub fn update_note(mut db: bsqlite.Database, uid: str, upd: UpdateNote) -> NoteR
             bsqlite.OwnedVal.text(tags_json.clone()),
             bsqlite.OwnedVal.text(media_refs_json.clone()),
             bsqlite.OwnedVal.text(search_norm.clone()),
+            opt_str_param(next_nt),
+            bsqlite.OwnedVal.text(resolved_fields_json.clone()),
+            opt_str_param(next_guid),
             bsqlite.OwnedVal.Int(upd.updated_at_ms),
             bsqlite.OwnedVal.text(uid.clone()),
         ]
         let changed = tx.exec_params(
             r#"UPDATE notes
                SET deck_uid = ?, note_kind = ?, front_md = ?, back_md = ?, extra_md = ?,
-                   tags_json = ?, media_refs_json = ?, search_norm = ?, updated_at_ms = ?
+                   tags_json = ?, media_refs_json = ?, search_norm = ?,
+                   note_type_uid = ?, fields_json = ?, anki_guid = ?,
+                   updated_at_ms = ?
                WHERE uid = ? AND deleted_at_ms IS NULL"#,
             params.view_of(),
         )?
@@ -1057,3 +1181,238 @@ pub fn list_daily_counters(mut db: bsqlite.Database) -> Vec<DailyCounterRecord>
     }
     out
 }
+
+// ============================================================================
+// Fast SQL Aggregate Helpers
+// ============================================================================
+
+/// Per-deck active (non-deleted, non-suspended, non-buried) card counts aggregated in SQL.
+@derive(Eq, Show, std.Json)
+pub struct DeckCardCounts {
+    pub deck_uid: str,
+    pub due_count: u64,
+    pub new_count: u64,
+    pub total_count: u64,
+}
+
+priv fn nonneg_i64_to_u64(v: i64) -> u64 {
+    if v <= 0 { 0u64 } else { v.to_u64() }
+}
+
+/// Aggregates active (`deleted_at_ms IS NULL`, `suspended = 0`, not buried on `current_day`)
+/// per-deck `due_count`, `new_count`, and `total_count` in a single `GROUP BY deck_uid` query.
+pub fn deck_card_counts(
+    mut db: bsqlite.Database,
+    now_ms: i64,
+    current_day: i64,
+) -> Vec<DeckCardCounts>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(now_ms),
+        bsqlite.OwnedVal.Int(current_day),
+    ]
+    let rows = db.query_params(
+        r#"SELECT deck_uid,
+                  COUNT(*),
+                  COALESCE(SUM(CASE WHEN state = 0 THEN 1 ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN state != 0 AND due_at_ms <= ? THEN 1 ELSE 0 END), 0)
+           FROM cards
+           WHERE deleted_at_ms IS NULL
+             AND suspended = 0
+             AND (buried_until_day < 0 OR buried_until_day < ?)
+           GROUP BY deck_uid"#,
+        params.view_of(),
+    )?
+    let out: Vec<DeckCardCounts> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(DeckCardCounts {
+            deck_uid: cell_str(rows, i, 0),
+            due_count: nonneg_i64_to_u64(cell_i64(rows, i, 3)),
+            new_count: nonneg_i64_to_u64(cell_i64(rows, i, 2)),
+            total_count: nonneg_i64_to_u64(cell_i64(rows, i, 1)),
+        })
+        i = i + 1
+    }
+    out
+}
+
+/// Counts live (non-deleted) notes without materializing note rows.
+pub fn count_live_notes(mut db: bsqlite.Database) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = db.query("SELECT COUNT(*) FROM notes WHERE deleted_at_ms IS NULL")?
+    if rows.is_empty() { return 0u64 }
+    nonneg_i64_to_u64(cell_i64(rows, 0, 0))
+}
+
+/// Counts live (non-deleted) cards without materializing card rows.
+pub fn count_live_cards(mut db: bsqlite.Database) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = db.query("SELECT COUNT(*) FROM cards WHERE deleted_at_ms IS NULL")?
+    if rows.is_empty() { return 0u64 }
+    nonneg_i64_to_u64(cell_i64(rows, 0, 0))
+}
+
+/// Fast `u64` count of effective (non-retracted) review events without loading the event log into RAM.
+/// Avoids scanning `review_events` with a correlated `NOT EXISTS` subquery when `event_retractions` is empty.
+/// (The existing `count_effective_events(mut db) -> i64` in `schema.blood` remains unchanged for compatibility.)
+pub fn count_effective_events_u64(mut db: bsqlite.Database) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let total_rows = db.query("SELECT COUNT(*) FROM review_events")?
+    let total = if total_rows.is_empty() { 0i64 } else { cell_i64(total_rows, 0, 0) }
+    if total <= 0 {
+        return 0u64
+    }
+    let ret_rows = db.query("SELECT COUNT(*) FROM event_retractions")?
+    let ret_total = if ret_rows.is_empty() { 0i64 } else { cell_i64(ret_rows, 0, 0) }
+    if ret_total <= 0 {
+        return total.to_u64()
+    }
+    let matched_rows = db.query(
+        r#"SELECT COUNT(*) FROM event_retractions r
+           WHERE EXISTS (
+               SELECT 1 FROM review_events e
+               WHERE e.event_uid = r.target_event_uid
+           )"#,
+    )?
+    let retracted = if matched_rows.is_empty() { 0i64 } else { cell_i64(matched_rows, 0, 0) }
+    if total <= retracted { 0u64 } else { (total - retracted).to_u64() }
+}
+
+test "crud SQL aggregate helpers match active deck counts, live counts, and effective events" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/vault-agg/recolo.sqlite3")?
+        defer bsqlite.Database.close(move db)
+
+        let now_ms: i64 = 1_700_000_100_000
+        assert count_live_notes(mut db)? == 0u64
+        assert count_live_cards(mut db)? == 0u64
+        assert count_effective_events_u64(mut db)? == 0u64
+        assert deck_card_counts(mut db, now_ms, 10)?.is_empty()
+
+        let _ = db.exec(r#"
+            INSERT INTO presets(uid, name, fsrs7_params_json, updated_at_ms)
+            VALUES ('p1', 'Default', '[]', 1700000000000);
+            INSERT INTO decks(uid, full_path, name, depth, preset_uid, updated_at_ms)
+            VALUES ('d1', 'DeckA', 'DeckA', 0, 'p1', 1700000000000),
+                   ('d2', 'DeckB', 'DeckB', 0, 'p1', 1700000000000);
+            INSERT INTO notes(uid, deck_uid, note_kind, front_md, back_md, search_norm, created_at_ms, updated_at_ms, deleted_at_ms)
+            VALUES ('n1', 'd1', 'basic', 'Q1', 'A1', 'q1 a1', 1700000000000, 1700000000000, NULL),
+                   ('n2', 'd2', 'basic', 'Q2', 'A2', 'q2 a2', 1700000000000, 1700000000000, NULL),
+                   ('n3', 'd1', 'basic', 'Q3', 'A3', 'q3 a3', 1700000000000, 1700000000000, 1700000005000);
+            INSERT INTO cards(uid, note_uid, deck_uid, ordinal, state, due_at_ms, suspended, buried_until_day, updated_at_ms, deleted_at_ms)
+            VALUES ('c1', 'n1', 'd1', 0, 0, 0, 0, -1, 1700000000000, NULL),
+                   ('c2', 'n1', 'd1', 1, 2, 1700000050000, 0, -1, 1700000000000, NULL),
+                   ('c3', 'n1', 'd1', 2, 2, 1700000900000, 0, -1, 1700000000000, NULL),
+                   ('c4', 'n1', 'd1', 3, 0, 0, 1, -1, 1700000000000, NULL),
+                   ('c5', 'n1', 'd1', 4, 0, 0, 0, 10, 1700000000000, NULL),
+                   ('c6', 'n1', 'd1', 5, 0, 0, 0, -1, 1700000000000, 1700000005000),
+                   ('c7', 'n2', 'd2', 0, 1, 1700000100000, 0, -1, 1700000000000, NULL);
+        "#)?
+
+        assert count_live_notes(mut db)? == 2u64
+        assert count_live_cards(mut db)? == 6u64
+
+        // On current_day = 10: c5 is buried, c4 suspended, c6 deleted -> d1 has {c1(new), c2(due), c3(future)}.
+        let counts_d10 = deck_card_counts(mut db, now_ms, 10)?
+        assert counts_d10.len() == 2u64
+        for row in counts_d10 {
+            if row.deck_uid == "d1" {
+                assert row.total_count == 3u64
+                assert row.new_count == 1u64
+                assert row.due_count == 1u64
+            } else if row.deck_uid == "d2" {
+                assert row.total_count == 1u64
+                assert row.new_count == 0u64
+                assert row.due_count == 1u64
+            } else {
+                assert false
+            }
+        }
+
+        // On current_day = 11: c5 unburies -> d1 has 4 active, 2 new, 1 due.
+        let counts_d11 = deck_card_counts(mut db, now_ms, 11)?
+        for row in counts_d11 {
+            if row.deck_uid == "d1" {
+                assert row.total_count == 4u64
+                assert row.new_count == 2u64
+                assert row.due_count == 1u64
+            }
+        }
+
+        // Negative current_day: buried_until_day = -1 remains unburied while buried_until_day = 10 stays buried.
+        let counts_neg = deck_card_counts(mut db, now_ms, -5)?
+        for row in counts_neg {
+            if row.deck_uid == "d1" {
+                assert row.total_count == 3u64
+                assert row.new_count == 1u64
+                assert row.due_count == 1u64
+            } else if row.deck_uid == "d2" {
+                assert row.total_count == 1u64
+                assert row.due_count == 1u64
+            }
+        }
+
+        // Effective events: 0 -> 2 -> retract 1 -> 1.
+        let ev1 = ReviewEventRecord {
+            event_uid: "ev-agg-1",
+            device_uid: "dev-1",
+            hlc_ms: 1_700_000_010_000,
+            hlc_counter: 0,
+            card_uid: "c2",
+            note_uid: "n1",
+            deck_uid: "d1",
+            preset_uid: "p1",
+            reviewed_at_ms: 1_700_000_010_000,
+            day_offset: 1,
+            duration_ms: 1500,
+            rating: 3,
+            state_before: 0,
+            is_first_review: true,
+            elapsed_seconds: .None,
+            elapsed_days: .None,
+            scheduler_kind: "fsrs7",
+            model_sha256: .None,
+            feature_schema_ver: 1,
+        }
+        let ev2 = ReviewEventRecord {
+            event_uid: "ev-agg-2",
+            device_uid: "dev-1",
+            hlc_ms: 1_700_000_020_000,
+            hlc_counter: 0,
+            card_uid: "c3",
+            note_uid: "n1",
+            deck_uid: "d1",
+            preset_uid: "p1",
+            reviewed_at_ms: 1_700_000_020_000,
+            day_offset: 1,
+            duration_ms: 1800,
+            rating: 3,
+            state_before: 0,
+            is_first_review: true,
+            elapsed_seconds: .None,
+            elapsed_days: .None,
+            scheduler_kind: "fsrs7",
+            model_sha256: .None,
+            feature_schema_ver: 1,
+        }
+        append_review_event(mut db, ev1)?
+        append_review_event(mut db, ev2)?
+        assert count_effective_events_u64(mut db)? == 2u64
+        assert count_effective_events(mut db)? == 2
+
+        let _ = retract_review_event(mut db, "ev-agg-2", "undo", 1_700_000_030_000, 0, .Some("ret-agg-1"))?
+        assert count_effective_events_u64(mut db)? == 1u64
+        assert count_effective_events(mut db)? == 1
+    }
+}
+
+

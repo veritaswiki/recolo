@@ -65,13 +65,20 @@ priv struct LruCacheEntry {
     pub last_access: u64,
 }
 
-/// Bounded in-memory LRU cache for hot RWKV-7 entity hidden states.
+/// Bounded in-memory LRU cache for hot RWKV-7 entity hidden states with O(1) `Map` lookup,
+/// in-place `last_access` touch (1 state clone per hit instead of 2), and O(1) swap-remove eviction.
 pub struct StateLruCache {
     pub config: StateLruConfig,
     pub clock: u64,
     pub hits: u64,
     pub misses: u64,
     priv entries: Vec<LruCacheEntry>,
+    priv index: Map<str, u64>,
+    priv card_count: u64,
+    priv note_count: u64,
+    priv deck_count: u64,
+    priv preset_count: u64,
+    priv user_count: u64,
 }
 
 pub fn StateLruCache.new(config: StateLruConfig) -> StateLruCache {
@@ -81,6 +88,22 @@ pub fn StateLruCache.new(config: StateLruConfig) -> StateLruCache {
         hits: 0,
         misses: 0,
         entries: Vec.new(),
+        index: Map.new(),
+        card_count: 0,
+        note_count: 0,
+        deck_count: 0,
+        preset_count: 0,
+        user_count: 0,
+    }
+}
+
+priv fn lru_cache_key(kind: EntityKind, uid: str) -> str {
+    match kind {
+        EntityKind.Card => "0:${uid}",
+        EntityKind.Note => "1:${uid}",
+        EntityKind.Deck => "2:${uid}",
+        EntityKind.Preset => "3:${uid}",
+        EntityKind.User => "4:${uid}",
     }
 }
 
@@ -94,52 +117,76 @@ priv fn StateLruCache.cap_for(c: StateLruCache, kind: EntityKind) -> u64 {
     }
 }
 
+priv fn StateLruCache.count_for(c: StateLruCache, kind: EntityKind) -> u64 {
+    match kind {
+        EntityKind.Card => c.card_count,
+        EntityKind.Note => c.note_count,
+        EntityKind.Deck => c.deck_count,
+        EntityKind.Preset => c.preset_count,
+        EntityKind.User => c.user_count,
+    }
+}
+
+priv fn StateLruCache.inc_count(mut c: StateLruCache, kind: EntityKind) {
+    match kind {
+        EntityKind.Card => c.card_count = c.card_count + 1u64,
+        EntityKind.Note => c.note_count = c.note_count + 1u64,
+        EntityKind.Deck => c.deck_count = c.deck_count + 1u64,
+        EntityKind.Preset => c.preset_count = c.preset_count + 1u64,
+        EntityKind.User => c.user_count = c.user_count + 1u64,
+    }
+}
+
+priv fn StateLruCache.dec_count(mut c: StateLruCache, kind: EntityKind) {
+    match kind {
+        EntityKind.Card => if c.card_count > 0u64 { c.card_count = c.card_count - 1u64 },
+        EntityKind.Note => if c.note_count > 0u64 { c.note_count = c.note_count - 1u64 },
+        EntityKind.Deck => if c.deck_count > 0u64 { c.deck_count = c.deck_count - 1u64 },
+        EntityKind.Preset => if c.preset_count > 0u64 { c.preset_count = c.preset_count - 1u64 },
+        EntityKind.User => if c.user_count > 0u64 { c.user_count = c.user_count - 1u64 },
+    }
+}
+
 pub fn StateLruCache.len(c: StateLruCache) -> u64 {
     c.entries.len()
 }
 
 pub fn StateLruCache.clear(mut c: StateLruCache) {
     c.entries = Vec.new()
+    c.index = Map.new()
+    c.card_count = 0u64
+    c.note_count = 0u64
+    c.deck_count = 0u64
+    c.preset_count = 0u64
+    c.user_count = 0u64
 }
 
 pub fn StateLruCache.evict(mut c: StateLruCache, kind: EntityKind, uid: str) {
-    let kept: Vec<LruCacheEntry> = Vec.with_capacity(c.entries.len())
-    for i in 0u64..c.entries.len() {
-        let e = c.entries[i]
-        if !(e.kind == kind && e.uid == uid) {
-            kept.push(LruCacheEntry {
-                kind: e.kind,
-                uid: e.uid.clone(),
-                state: recolo.sched.RwkvEntityState.clone_state(e.state),
-                last_access: e.last_access,
-            })
-        }
+    let key = lru_cache_key(kind, uid)
+    let pos = match c.index.remove(key) {
+        .Some(i) => i,
+        .None => return,
     }
-    c.entries = kept
+    StateLruCache.dec_count(mut c, kind)
+    let last_idx = c.entries.len() - 1u64
+    let last_entry = try { c.entries.pop()? } catch {
+        std.NotFound { .. } => return,
+    }
+    if pos < last_idx {
+        let moved_key = lru_cache_key(last_entry.kind, last_entry.uid)
+        c.entries[pos] = move last_entry
+        c.index.insert(moved_key, pos)
+    }
 }
 
 pub fn StateLruCache.get(mut c: StateLruCache, kind: EntityKind, uid: str) -> Option<recolo.sched.RwkvEntityState> {
-    let found_idx: Option<u64> = .None
-    for i in 0u64..c.entries.len() {
-        if c.entries[i].kind == kind && c.entries[i].uid == uid {
-            found_idx = .Some(i)
-            break
-        }
-    }
-    match found_idx {
+    let key = lru_cache_key(kind, uid)
+    match c.index.lookup(key) {
         .Some(i) => {
             c.clock = c.clock + 1u64
             c.hits = c.hits + 1u64
-            let cloned_uid = c.entries[i].uid.clone()
-            let cloned_state = recolo.sched.RwkvEntityState.clone_state(c.entries[i].state)
-            let ret_state = recolo.sched.RwkvEntityState.clone_state(cloned_state)
-            c.entries[i] = LruCacheEntry {
-                kind,
-                uid: cloned_uid,
-                state: cloned_state,
-                last_access: c.clock,
-            }
-            .Some(ret_state)
+            c.entries[i].last_access = c.clock
+            .Some(recolo.sched.RwkvEntityState.clone_state(c.entries[i].state))
         }
         .None => {
             c.misses = c.misses + 1u64
@@ -155,17 +202,31 @@ pub fn StateLruCache.put(mut c: StateLruCache, kind: EntityKind, uid: str, state
     }
     c.clock = c.clock + 1u64
     let tick = c.clock
-    let existing_pos: Option<u64> = .None
-    let same_kind_count: u64 = 0
+    let key = lru_cache_key(kind, uid)
+    if c.index.lookup(key) is .Some(pos) {
+        c.entries[pos].state = recolo.sched.RwkvEntityState.clone_state(state)
+        c.entries[pos].last_access = tick
+        return
+    }
+    if StateLruCache.count_for(c, kind) < cap {
+        let pos = c.entries.len()
+        c.entries.push(LruCacheEntry {
+            kind,
+            uid: uid.clone(),
+            state: recolo.sched.RwkvEntityState.clone_state(state),
+            last_access: tick,
+        })
+        c.index.insert(key, pos)
+        StateLruCache.inc_count(mut c, kind)
+        return
+    }
+
+    // At capacity for `kind`: replace oldest entry of `kind` in-place.
     let oldest_pos: Option<u64> = .None
-    let oldest_tick: u64 = 0
-    for i in 0u64..c.entries.len() {
-        if c.entries[i].kind == kind && c.entries[i].uid == uid {
-            existing_pos = .Some(i)
-            break
-        }
+    let oldest_tick: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.entries.len() {
         if c.entries[i].kind == kind {
-            same_kind_count = same_kind_count + 1u64
             let access_t = c.entries[i].last_access
             match oldest_pos {
                 .None => {
@@ -180,33 +241,29 @@ pub fn StateLruCache.put(mut c: StateLruCache, kind: EntityKind, uid: str, state
                 }
             }
         }
+        i = i + 1u64
     }
-    if existing_pos is .Some(pos) {
+    if oldest_pos is .Some(pos) {
+        let old_key = lru_cache_key(c.entries[pos].kind, c.entries[pos].uid)
+        let _ = c.index.remove(old_key)
         c.entries[pos] = LruCacheEntry {
             kind,
             uid: uid.clone(),
             state: recolo.sched.RwkvEntityState.clone_state(state),
             last_access: tick,
         }
+        c.index.insert(key, pos)
         return
     }
-    if same_kind_count >= cap {
-        if oldest_pos is .Some(pos) {
-            c.entries[pos] = LruCacheEntry {
-                kind,
-                uid: uid.clone(),
-                state: recolo.sched.RwkvEntityState.clone_state(state),
-                last_access: tick,
-            }
-            return
-        }
-    }
+    let pos = c.entries.len()
     c.entries.push(LruCacheEntry {
         kind,
         uid: uid.clone(),
         state: recolo.sched.RwkvEntityState.clone_state(state),
         last_access: tick,
     })
+    c.index.insert(key, pos)
+    StateLruCache.inc_count(mut c, kind)
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,511 @@
+namespace recolo.domain
+
+test "render_v5 sanitize_anki_media_filename validates safe names and blocks traversal" {
+    assert sanitize_anki_media_filename("foo.png") == .Some("foo.png")
+    assert sanitize_anki_media_filename("_audio 01.mp3") == .Some("_audio 01.mp3")
+    assert sanitize_anki_media_filename("日本語_発音.ogg") == .Some("日本語_発音.ogg")
+    assert sanitize_anki_media_filename("  diagram.webp  ") == .Some("diagram.webp")
+
+    // Empty / dot / traversal / separators / schemes / controls / percent-encoded attacks
+    assert sanitize_anki_media_filename("") is .None
+    assert sanitize_anki_media_filename("   ") is .None
+    assert sanitize_anki_media_filename(".") is .None
+    assert sanitize_anki_media_filename("..") is .None
+    assert sanitize_anki_media_filename("../secret.png") is .None
+    assert sanitize_anki_media_filename("a..b.png") is .None
+    assert sanitize_anki_media_filename("sub/file.png") is .None
+    assert sanitize_anki_media_filename("sub\\file.png") is .None
+    assert sanitize_anki_media_filename("http:evil.png") is .None
+    assert sanitize_anki_media_filename("C:file.png") is .None
+    assert sanitize_anki_media_filename("bad\u{0000}name.png") is .None
+    assert sanitize_anki_media_filename("bad\nname.png") is .None
+    assert sanitize_anki_media_filename("bad\tname.png") is .None
+    assert sanitize_anki_media_filename("bad%2fname.png") is .None
+    assert sanitize_anki_media_filename("bad%2e%2e.png") is .None
+    assert sanitize_anki_media_filename("bad%00.png") is .None
+    assert sanitize_anki_media_filename("foo.png?x=1") is .None
+    assert sanitize_anki_media_filename("foo.png#frag") is .None
+}
+
+test "render_v5 extract_sound_tags strips sound tokens and deduplicates valid filenames" {
+    let input = "Hello [sound:a.mp3] world [SOUND:b.ogg] again [sound:a.mp3] bad [sound:../etc/passwd] [sound:http://evil/x.mp3] tail"
+    let res = extract_sound_tags(input)
+    assert res.text_without_sounds == "Hello  world  again  bad   tail"
+    assert res.sound_files.len() == 2
+    assert res.sound_files[0] == "a.mp3"
+    assert res.sound_files[1] == "b.ogg"
+
+    // Unclosed bracket is preserved literally.
+    let unclosed = "Keep [sound:unclosed.mp3 text"
+    let r2 = extract_sound_tags(unclosed)
+    assert r2.text_without_sounds == unclosed
+    assert r2.sound_files.is_empty()
+}
+
+test "render_v5 sanitize_anki_html drops active tags, event handlers, and obfuscated URLs" {
+    // All 15 dangerous drop-content tags must have tags and inner payloads dropped completely.
+    let nasty = concat_nasty_payload()
+    let clean = sanitize_anki_html(nasty)
+    assert clean.contains("KEEP_BEFORE")
+    assert clean.contains("KEEP_AFTER")
+    assert !clean.contains("EVIL_")
+    assert !clean.contains("<script")
+    assert !clean.contains("<style")
+    assert !clean.contains("<iframe")
+    assert !clean.contains("<object")
+    assert !clean.contains("<embed")
+    assert !clean.contains("<svg")
+    assert !clean.contains("<math")
+    assert !clean.contains("<form")
+    assert !clean.contains("<input")
+    assert !clean.contains("<button")
+    assert !clean.contains("<audio")
+    assert !clean.contains("<video")
+    assert !clean.contains("<meta")
+    assert !clean.contains("<link")
+    assert !clean.contains("<base")
+
+    // Event handlers on allowed tags are stripped regardless of case or quoting.
+    let ev = "<div onclick=\"alert(1)\" ONMOUSEOVER='evil()' onload=bad() class=\"ok\">Hi</div>"
+    let ev_clean = sanitize_anki_html(ev)
+    assert ev_clean == "<div class=\"ok\">Hi</div>"
+
+    // img[src]: bare safe filename rewritten, recolo-asset://media/<safe> preserved, all external/obfuscated blocked.
+    let img_ok = sanitize_anki_html("<img src=\"pic_1.png\" alt=\"diagram\" onerror=\"alert(1)\">")
+    assert img_ok == "<img src=\"recolo-asset://media/pic_1.png\" alt=\"diagram\">"
+
+    let img_prefixed = sanitize_anki_html("<img src=\"recolo-asset://media/ok.jpg\" width=\"120\">")
+    assert img_prefixed == "<img src=\"recolo-asset://media/ok.jpg\" width=\"120\">"
+
+    let bad_srcs: [str; 10] = [
+        "<img src=\"http://evil.com/t.png\">",
+        "<img src=\"https://evil.com/t.png\">",
+        "<img src=\"data:image/svg+xml,<svg onload=alert(1)>\">",
+        "<img src=\"javascript:alert(1)\">",
+        "<img src=\"file:///etc/passwd\">",
+        "<img src=\"//evil.com/t.png\">",
+        "<img src=\"../escape.png\">",
+        "<img src=\"&#106;avascript:alert(1)\">",
+        "<img src=\"java&#x09;script&#58;alert(1)\">",
+        "<img src=\"&amp;#106;avascript:alert(1)\">",
+    ]
+    for sample in bad_srcs {
+        let out = sanitize_anki_html(sample)
+        assert !out.contains("src=")
+        assert !out.contains("evil.com")
+        assert !out.contains("javascript")
+        assert !out.contains("passwd")
+    }
+
+    // a[href]: allows #fragment only.
+    assert sanitize_anki_html("<a href=\"#note-1\" onclick=\"x()\">Jump</a>") == "<a href=\"#note-1\">Jump</a>"
+    assert sanitize_anki_html("<a href=\"https://evil.com\">Ext</a>") == "<a>Ext</a>"
+    assert sanitize_anki_html("<a href=\"javascript:alert(1)\">JS</a>") == "<a>JS</a>"
+    assert sanitize_anki_html("<a href=\"&#106;avascript:alert(1)\">Obf</a>") == "<a>Obf</a>"
+
+    // Safe Anki HTML: tables, ruby, details, inline styles, data-latex preserved without double-escaping.
+    let rich = "<ruby><rb>漢字</rb><rt>かんじ</rt></ruby><table><tr><td colspan=\"2\" style=\"color: #2563eb; background: url(https://evil.com/x.png); position: fixed\">Cell</td></tr></table><span class=\"recolo-math-inline\" data-latex=\"x &lt; y\">x &lt; y</span>"
+    let rich_clean = sanitize_anki_html(rich)
+    assert rich_clean.contains("<ruby><rb>漢字</rb><rt>かんじ</rt></ruby>")
+    assert rich_clean.contains("<td colspan=\"2\" style=\"color: #2563eb\">Cell</td>")
+    assert !rich_clean.contains("url(")
+    assert !rich_clean.contains("position")
+    assert rich_clean.contains("data-latex=\"x &lt; y\">x &lt; y</span>")
+}
+
+priv fn concat_nasty_payload() -> str {
+    let out = std.text.with_capacity(512)
+    out.push("KEEP_BEFORE")
+    out.push("<script>EVIL_SCRIPT()</script>")
+    out.push("<SCRIPT type='text/javascript'>if (a < b) EVIL_UPPER()</SCRIPT>")
+    out.push("<style>body { background: url(EVIL_STYLE); }</style>")
+    out.push("<iframe src='https://evil.com'>EVIL_IFRAME</iframe>")
+    out.push("<object data='evil.swf'>EVIL_OBJ</object>")
+    out.push("<embed src='evil.swf'>")
+    out.push("<svg onload='EVIL_SVG'><script>EVIL_SVG_INNER</script></svg>")
+    out.push("<math><mtext>EVIL_MATH</mtext></math>")
+    out.push("<form action='https://evil.com'><input value='EVIL_IN'><button>EVIL_BTN</button></form>")
+    out.push("<audio src='x.mp3'>EVIL_AUDIO</audio>")
+    out.push("<video src='x.mp4'>EVIL_VIDEO</video>")
+    out.push("<meta http-equiv='refresh' content='0;url=https://evil.com'>")
+    out.push("<link rel='stylesheet' href='https://evil.com/a.css'>")
+    out.push("<base href='https://evil.com/'>")
+    out.push("<!-- EVIL_COMMENT -->")
+    out.push("KEEP_AFTER")
+    out
+}
+
+test "render_v5 sanitize_inline_style and sanitize_and_scope_css strip dangerous constructs and scope selectors" {
+    let st = sanitize_inline_style("color: red; /* c */ background-image: url(https://evil); width: expression(alert(1)); font-weight: bold; background: u\\72l(evil); position: fixed")
+    assert st == "color: red; font-weight: bold"
+
+    let raw_css = concat_test_css()
+    let scoped = sanitize_and_scope_css(raw_css, ".recolo-note-scope")
+    assert !scoped.contains("@import")
+    assert !scoped.contains("@font-face")
+    assert !scoped.contains("url(")
+    assert !scoped.contains("expression(")
+    assert !scoped.contains("evil.com")
+    assert !scoped.contains("/*")
+    assert !scoped.contains("</style")
+    assert !scoped.contains("<script")
+
+    assert scoped.contains(".recolo-note-scope { font-size: 20px; text-align: center; }")
+    assert scoped.contains(":root[data-theme='dark'] .recolo-note-scope { color: #f5f5f5; }")
+    assert scoped.contains(":root[data-theme='dark'] .recolo-note-scope .cloze { color: #93c5fd; }")
+    assert scoped.contains(".recolo-note-scope .cloze { font-weight: bold; }")
+    assert scoped.contains("@media (max-width: 600px) { .recolo-note-scope .note { font-size: 14px; } }")
+}
+
+priv fn concat_test_css() -> str {
+    let out = std.text.with_capacity(512)
+    out.push("/* strip comment */\n")
+    out.push("@import url('https://evil.com/leak.css');\n")
+    out.push("@font-face { font-family: Evil; src: url('https://evil.com/f.woff2'); }\n")
+    out.push(".card { font-size: 20px; background: url(https://evil.com/bg.png); width: expression(alert(1)); text-align: center; }\n")
+    out.push(".nightMode { color: #f5f5f5; background: u\\72l(https://evil.com/x); }\n")
+    out.push(".card.night_mode .cloze { color: #93c5fd; }\n")
+    out.push(".cloze { font-weight: bold; }\n")
+    out.push("@media (max-width: 600px) { .note { font-size: 14px; } }\n")
+    out.push("</style><script>alert(1)</script>\n")
+    out
+}
+
+test "render_v5 strip_html_to_plain_text removes tags, scripts, and decodes entities" {
+    let html = "<script>alert(1)</script><style>.a{}</style><div><b>Hello</b> &amp; <i>World</i></div><p>a &lt; b &nbsp; &#x3042; &#39;ok&#39;</p><!-- hidden -->"
+    let plain = strip_html_to_plain_text(html)
+    assert plain == "Hello & World a < b あ 'ok'"
+}
+
+test "render_v5 render_mustache supports sections, conditionals, filters, and metadata" {
+    let fields: Vec<TemplateField> = Vec.new()
+    fields.push(TemplateField { name: "Front", value: "<b>Capital</b> of France?" })
+    fields.push(TemplateField { name: "Back", value: "Paris" })
+    fields.push(TemplateField { name: "Hint", value: "Starts with P" })
+    fields.push(TemplateField { name: "EmptyField", value: "   " })
+
+    let tags: Vec<str> = Vec.new()
+    tags.push("geo")
+    tags.push("europe")
+
+    let ctx = TemplateContext {
+        fields,
+        tags,
+        deck_full_path: "World::Europe::Capitals",
+        note_type_name: "Basic <Geo>",
+        card_template_name: "Card 1",
+        front_side_html: "<div>FrontRendered</div>",
+        cloze_ordinal: 0u32,
+        is_answer: true,
+        typed_answer: .Some("Parix"),
+    }
+
+    let tmpl = "{{FrontSide}} | {{#Back}}Has:{{Back}}{{/Back}} | {{^EmptyField}}NoEmpty{{/EmptyField}} | {{#EmptyField}}SHOULD_HIDE{{/EmptyField}} | {{text:Front}} | {{hint:Hint}} | {{Tags}} | {{Type}} | {{Card}} | {{Deck}} | {{Subdeck}} | {{type:Back}}"
+    let out = render_mustache(tmpl, ctx)
+
+    assert out.contains("<div>FrontRendered</div>")
+    assert out.contains("Has:Paris")
+    assert out.contains("NoEmpty")
+    assert !out.contains("SHOULD_HIDE")
+    assert out.contains("Capital of France?")
+    assert out.contains("<details class=\"recolo-hint\"><summary>Show Hint</summary><div class=\"recolo-hint-body\">Starts with P</div></details>")
+    assert out.contains("geo europe")
+    assert out.contains("Basic &lt;Geo&gt;")
+    assert out.contains("Card 1")
+    assert out.contains("World::Europe::Capitals")
+    assert out.contains("Capitals")
+    assert out.contains("<span class=\"typeGood\">Pari</span>")
+    assert out.contains("<span class=\"typeBad\">x</span>")
+    assert out.contains("<span class=\"typeMissed\">s</span>")
+
+    // Verify nested section depth cap (depth 35 must not crash and stops after 32).
+    let deep = std.text.with_capacity(512)
+    let d: u32 = 0
+    while d < 35 {
+        deep.push("{{#Back}}")
+        d = d + 1
+    }
+    deep.push("DEEP_PAYLOAD")
+    let d2: u32 = 0
+    while d2 < 35 {
+        deep.push("{{/Back}}")
+        d2 = d2 + 1
+    }
+    let deep_out = render_mustache(deep, ctx)
+    assert !deep_out.contains("DEEP_PAYLOAD")
+}
+
+test "render_v5 multi-cloze rendering and compute_note_card_ordinals" {
+    let cloze_fields: Vec<TemplateField> = Vec.new()
+    cloze_fields.push(TemplateField {
+        name: "Text",
+        value: "The {{c2::mitochondria::organelle}} produces {{c1::ATP}} and {{c1::energy}} with {{c3::\\(\\frac{1}{2}\\)}}.",
+    })
+    cloze_fields.push(TemplateField {
+        name: "Back Extra",
+        value: "Extra note {{c9::not_a_cloze_field}}",
+    })
+    let cloze_tmpls: Vec<(u32, str)> = Vec.new()
+    cloze_tmpls.push((0u32, "{{cloze:Text}}"))
+
+    let ords = compute_note_card_ordinals("cloze", cloze_fields.view_of(), cloze_tmpls.view_of())
+    assert ords.len() == 3
+    assert ords[0] == 1u32
+    assert ords[1] == 2u32
+    assert ords[2] == 3u32
+
+    // Render cloze ordinal 2 (question shows [organelle], reveals c1/c3 unmasked; answer reveals mitochondria).
+    let card2 = render_note_card(
+        "{{cloze:Text}}<br>{{type:cloze:Text}}",
+        "{{cloze:Text}}<br>{{type:cloze:Text}}<hr>{{Back Extra}}",
+        ".card { font-size: 18px; } .cloze { color: #2563eb; }",
+        cloze_fields.view_of(),
+        [],
+        "Biology::Cell",
+        "Cloze",
+        "Cloze",
+        2u32,
+        .Some("mitochondria"),
+    )
+    assert card2.has_type_answer
+    assert card2.type_answer_expected == .Some("mitochondria")
+    assert card2.front_html.contains("[organelle]")
+    assert !card2.front_html.contains("mitochondria")
+    assert card2.front_html.contains("ATP")
+    assert card2.front_html.contains("recolo-math-inline")
+    assert card2.back_html.contains("recolo-cloze-reveal")
+    assert card2.back_html.contains("mitochondria")
+    assert card2.back_html.contains("<span class=\"typeGood\">mitochondria</span>")
+    assert card2.back_html.contains("recolo-note-scope")
+    assert card2.front_html.contains("<style>")
+
+    // Normal note type ordinal computation (Basic & Reversed).
+    let norm_fields: Vec<TemplateField> = Vec.new()
+    norm_fields.push(TemplateField { name: "Front", value: "Question" })
+    norm_fields.push(TemplateField { name: "Back", value: "" })
+    let norm_tmpls: Vec<(u32, str)> = Vec.new()
+    norm_tmpls.push((0u32, "{{Front}}"))
+    norm_tmpls.push((1u32, "Reverse: {{Back}}"))
+    let norm_ords = compute_note_card_ordinals("normal", norm_fields.view_of(), norm_tmpls.view_of())
+    assert norm_ords.len() == 1
+    assert norm_ords[0] == 0u32
+
+    let norm_fields2: Vec<TemplateField> = Vec.new()
+    norm_fields2.push(TemplateField { name: "Front", value: "Question" })
+    norm_fields2.push(TemplateField { name: "Back", value: "Answer" })
+    let norm_ords2 = compute_note_card_ordinals("normal", norm_fields2.view_of(), norm_tmpls.view_of())
+    assert norm_ords2.len() == 2
+    assert norm_ords2[0] == 0u32
+    assert norm_ords2[1] == 1u32
+}
+
+test "render_v5 render_note_card integrates MathJax, KaTeX, sounds, XSS defense, and FrontSide" {
+    let fields: Vec<TemplateField> = Vec.new()
+    fields.push(TemplateField {
+        name: "Front",
+        value: r#"Inline \(x < y\) and $a^2 + b^2$ [sound:front.mp3] <img src="fig.png" onerror="alert(1)"> <code>\(literal_code\)</code> <script>\(evil_math\)</script>"#,
+    })
+    fields.push(TemplateField {
+        name: "Back",
+        value: r#"Display \[\sum_{i=1}^n i\] and $$E = mc^2$$ [sound:back.ogg] [sound:../bad.mp3]"#,
+    })
+
+    let card = render_note_card(
+        "{{Front}}",
+        "{{FrontSide}}<hr>{{Back}}",
+        ".card { color: #111; } @import url(https://evil.com/x.css);",
+        fields.view_of(),
+        ["math", "physics"],
+        "STEM::Physics",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+
+    // Sounds: front_sounds has front.mp3 only; back_sounds has back.ogg only (no replay of front.mp3 via FrontSide, bad.mp3 rejected).
+    assert card.front_sounds.len() == 1
+    assert card.front_sounds[0] == "front.mp3"
+    assert card.back_sounds.len() == 1
+    assert card.back_sounds[0] == "back.ogg"
+    assert !card.front_html.contains("[sound:")
+    assert !card.back_html.contains("[sound:")
+
+    // MathJax + KaTeX tokenization with lossless escaping and code/script exclusion.
+    assert card.front_html.contains("<span class=\"recolo-math-inline\" data-latex=\"x &lt; y\">x &lt; y</span>")
+    assert card.front_html.contains("<span class=\"recolo-math-inline\" data-latex=\"a^2 + b^2\">a^2 + b^2</span>")
+    assert card.front_html.contains("<code>\\(literal_code\\)</code>")
+    assert !card.front_html.contains("evil_math")
+    assert !card.front_html.contains("<script")
+    assert !card.front_html.contains("onerror")
+    assert card.front_html.contains("<img src=\"recolo-asset://media/fig.png\">")
+
+    assert card.back_html.contains("<div class=\"recolo-math-display\" data-latex=\"\\sum_{i=1}^n i\">\\sum_{i=1}^n i</div>")
+    assert card.back_html.contains("<div class=\"recolo-math-display\" data-latex=\"E = mc^2\">E = mc^2</div>")
+    assert card.back_html.contains("data-latex=\"x &lt; y\"")
+
+    // CSS scoping & stripping
+    assert card.front_html.contains("<style>.recolo-note-scope { color: #111; }</style><div class=\"recolo-note-scope\">")
+    assert !card.front_html.contains("@import")
+    assert !card.front_html.contains("evil.com")
+    assert !card.has_type_answer
+    assert card.type_answer_expected is .None
+}
+
+test "render_v5 adversarial comment boundaries, spliced tags, and cloze audio isolation" {
+    // Single-character tail after CSS comment must not be truncated.
+    assert sanitize_inline_style("color:/*c*/red") == "color: red"
+    assert sanitize_and_scope_css("/**/a{color:red}", ".recolo-note-scope") == ".recolo-note-scope a { color: red; }"
+    assert sanitize_and_scope_css("/* unclosed comment .card { color: red; }", ".recolo-note-scope") == ""
+
+    // Single-character tail after HTML comments and abruptly-closed comments.
+    assert sanitize_anki_html("<!--a-->x") == "x"
+    assert sanitize_anki_html("<!-->y") == "y"
+    assert sanitize_anki_html("<!--->z") == "z"
+    assert sanitize_anki_html("ok<!--unclosed") == "ok"
+
+    // Spliced / slash-separated XSS payloads.
+    let spliced = sanitize_anki_html("<scr<script>ipt>alert(1)</scr</script>ipt><<script>evil()</script><img/src=\"ok.png\"/onerror=\"alert(1)\">")
+    assert !spliced.contains("<script")
+    assert !spliced.contains("evil()")
+    assert !spliced.contains("onerror")
+    assert spliced.contains("<img src=\"recolo-asset://media/ok.png\">")
+
+    // Active cloze audio must not leak on front and must extract on back.
+    let fields: Vec<TemplateField> = Vec.new()
+    fields.push(TemplateField {
+        name: "Text",
+        value: "Say {{c1::Bonjour [sound:bonjour.mp3]::greeting}}!",
+    })
+    let card = render_note_card(
+        "{{cloze:Text}}",
+        "{{cloze:Text}}",
+        "",
+        fields.view_of(),
+        [],
+        "French",
+        "Cloze",
+        "Cloze",
+        1u32,
+        .None,
+    )
+    assert card.front_sounds.is_empty()
+    assert card.back_sounds.len() == 1
+    assert card.back_sounds[0] == "bonjour.mp3"
+    assert !card.front_html.contains("<style>")
+    assert card.front_html.contains("[greeting]")
+    assert card.back_html.contains("Bonjour")
+}
+
+priv fn repeat_str(piece: str, count: u64) -> str {
+    let out = std.text.with_capacity(piece.len() * count)
+    let i: u64 = 0
+    while i < count {
+        out.push(piece)
+        i = i + 1
+    }
+    out
+}
+
+test "render_v5 linear-time defense against pathological unclosed Mustache, cloze, and math inputs" {
+    let fields: Vec<TemplateField> = Vec.new()
+    fields.push(TemplateField { name: "Front", value: "OK_VAL" })
+
+    // 1. Unclosed Mustache `{{a}` x 10,000 must complete in linear time and emit literally.
+    let bad_must = repeat_str("{{a}", 10_000u64)
+    let ctx = TemplateContext {
+        fields: [TemplateField { name: "Front", value: "OK_VAL" }],
+        tags: [],
+        deck_full_path: "Deck",
+        note_type_name: "Basic",
+        card_template_name: "Card 1",
+        front_side_html: "",
+        cloze_ordinal: 0u32,
+        is_answer: false,
+        typed_answer: .None,
+    }
+    let expanded_must = render_mustache(bad_must, ctx)
+    assert expanded_must.len() == bad_must.len()
+    assert expanded_must == bad_must
+
+    // Unclosed triple-brace `{{{a}}` x 5,000 followed by valid `{{Front}}` still expands `{{Front}}`
+    // (each `{{{a}}` cannot close as triple-brace, leaves its leading `{`, and expands `{{a}}` to `""`).
+    let triple_then_ok = repeat_str("{{{a}}", 5_000u64)
+    triple_then_ok.push("{{Front}}")
+    let expanded_triple = render_mustache(triple_then_ok, ctx)
+    assert expanded_triple.contains("OK_VAL")
+    assert expanded_triple.len() == 5_000u64 + 6u64
+
+    // 2. Unclosed Cloze `{{c1::x` x 10,000 in render_note_card, compute_note_card_ordinals, and normalize_search.
+    let bad_cloze = repeat_str("{{c1::x", 10_000u64)
+    let cloze_fields: Vec<TemplateField> = [TemplateField { name: "Text", value: bad_cloze.clone() }]
+    let cloze_tmpls: Vec<(u32, str)> = [(0u32, "{{cloze:Text}}")]
+    let ords = compute_note_card_ordinals("cloze", cloze_fields.view_of(), cloze_tmpls.view_of())
+    assert ords.is_empty()
+
+    let cloze_card = render_note_card(
+        "{{cloze:Text}}",
+        "{{cloze:Text}}",
+        "",
+        cloze_fields.view_of(),
+        [],
+        "Deck",
+        "Cloze",
+        "Cloze",
+        1u32,
+        .None,
+    )
+    assert cloze_card.front_html.contains("{{c1::x")
+    let norm_bad_cloze = normalize_search(bad_cloze)
+    assert norm_bad_cloze.len() == 10_000u64 * 7u64
+
+    // Unclosed `{{c1::x` x 2,000 followed by a real `{{c1::ok}}` still matches the real cloze.
+    let cloze_tail = repeat_str("{{c1::x", 2_000u64)
+    cloze_tail.push("{{c1::ok}}")
+    let tail_fields: Vec<TemplateField> = [TemplateField { name: "Text", value: cloze_tail }]
+    let tail_ords = compute_note_card_ordinals("cloze", tail_fields.view_of(), cloze_tmpls.view_of())
+    assert tail_ords.len() == 1u64
+    assert tail_ords[0] == 1u32
+
+    // 3. Unclosed MathJax `\(` x 10,000 and `\[` x 10,000 must complete in linear time.
+    let bad_paren_math = repeat_str(r#"\("#, 10_000u64)
+    let bad_bracket_math = repeat_str(r#"\["#, 10_000u64)
+    let math_fields: Vec<TemplateField> = [
+        TemplateField { name: "Front", value: bad_paren_math },
+        TemplateField { name: "Back", value: bad_bracket_math },
+    ]
+    let math_card = render_note_card(
+        "{{Front}}",
+        "{{Back}}",
+        "",
+        math_fields.view_of(),
+        [],
+        "Math",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert !math_card.front_html.contains("recolo-math-")
+    assert !math_card.back_html.contains("recolo-math-")
+
+    // Empty `\(\)` followed by valid `\(x^2\)` must still tokenize `\(x^2\)`.
+    let empty_then_valid: Vec<TemplateField> = [
+        TemplateField { name: "Front", value: r#"\(\) \(x^2\)"# },
+    ]
+    let valid_math_card = render_note_card(
+        "{{Front}}",
+        "{{Front}}",
+        "",
+        empty_then_valid.view_of(),
+        [],
+        "Math",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert valid_math_card.front_html.contains("data-latex=\"x^2\"")
+}
+
+

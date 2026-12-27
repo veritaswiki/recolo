@@ -1,0 +1,984 @@
+namespace recolo.storage
+
+/// Deterministic UUIDv7 for the built-in "Basic" note type (`Front`, `Back`, `Extra`).
+pub const BUILTIN_NOTETYPE_BASIC_UID: str = "01900000-0000-7000-8000-000000000001"
+/// Deterministic UUIDv7 for the built-in "Basic (and reversed card)" note type (`Front`, `Back`).
+pub const BUILTIN_NOTETYPE_BASIC_REVERSED_UID: str = "01900000-0000-7000-8000-000000000002"
+/// Deterministic UUIDv7 for the built-in "Cloze" note type (`Text`, `Back Extra`).
+pub const BUILTIN_NOTETYPE_CLOZE_UID: str = "01900000-0000-7000-8000-000000000003"
+
+/// Note type metadata row (`note_types` table, schema v2).
+@derive(Eq, Show, std.Json)
+pub struct NoteTypeRecord {
+    pub uid: str,
+    pub name: str,
+    pub kind: str,
+    pub css: str = "",
+    pub sort_field_ord: i64 = 0,
+    pub anki_mid: Option<i64> = .None,
+    pub updated_at_ms: i64,
+    pub deleted_at_ms: Option<i64> = .None,
+}
+
+/// Ordered field definition belonging to a note type (`note_type_fields` table).
+@derive(Eq, Show, std.Json)
+pub struct NoteTypeFieldRecord {
+    pub note_type_uid: str,
+    pub ord: i64,
+    pub name: str,
+    pub sticky: bool = false,
+    pub rtl: bool = false,
+    pub plain_text: bool = false,
+}
+
+/// Ordered card template belonging to a note type (`note_type_templates` table).
+@derive(Eq, Show, std.Json)
+pub struct NoteTypeTemplateRecord {
+    pub note_type_uid: str,
+    pub ord: i64,
+    pub name: str,
+    pub qfmt: str,
+    pub afmt: str,
+}
+
+/// Complete note type definition with its ordered fields and card templates.
+@derive(Eq, Show, std.Json)
+pub struct NoteTypeBundle {
+    pub note_type: NoteTypeRecord,
+    pub fields: Vec<NoteTypeFieldRecord>,
+    pub templates: Vec<NoteTypeTemplateRecord>,
+}
+
+/// Input field specification for `create_note_type`.
+pub struct NewNoteTypeField {
+    pub ord: i64,
+    pub name: str,
+    pub sticky: bool = false,
+    pub rtl: bool = false,
+    pub plain_text: bool = false,
+}
+
+/// Input template specification for `create_note_type`.
+pub struct NewNoteTypeTemplate {
+    pub ord: i64,
+    pub name: str,
+    pub qfmt: str,
+    pub afmt: str,
+}
+
+/// Input specification for creating a custom note type.
+pub struct NewNoteType {
+    pub uid: Option<str> = .None,
+    pub name: str,
+    pub kind: str = "normal",
+    pub css: str = "",
+    pub sort_field_ord: i64 = 0,
+    pub anki_mid: Option<i64> = .None,
+    pub fields: Vec<NewNoteTypeField>,
+    pub templates: Vec<NewNoteTypeTemplate>,
+    pub updated_at_ms: i64,
+}
+
+/// Input specification for creating a typed note and generating all its cards atomically.
+pub struct NewTypedNote {
+    pub uid: Option<str> = .None,
+    pub deck_uid: str,
+    pub note_type_uid: str,
+    pub fields: Vec<str>,
+    pub tags: Vec<str> = Vec.new(),
+    pub media_refs: Vec<str> = Vec.new(),
+    pub anki_guid: Option<str> = .None,
+    pub created_at_ms: i64,
+}
+
+/// Input specification for updating a typed note and synchronizing its cards atomically.
+pub struct UpdateTypedNote {
+    pub deck_uid: str,
+    pub note_type_uid: str,
+    pub fields: Vec<str>,
+    pub tags: Vec<str>,
+    pub media_refs: Vec<str>,
+    pub updated_at_ms: i64,
+}
+
+/// Output of creating or updating a typed note together with its active synchronized cards.
+@derive(Eq, Show)
+pub struct TypedNoteOutcome {
+    pub note: NoteRecord,
+    pub cards: Vec<CardRecord>,
+}
+
+priv fn row_to_note_type(rows: bsqlite.RowSet, row: u64) -> NoteTypeRecord {
+    NoteTypeRecord {
+        uid: cell_str(rows, row, 0),
+        name: cell_str(rows, row, 1),
+        kind: cell_str(rows, row, 2),
+        css: cell_str(rows, row, 3),
+        sort_field_ord: cell_i64(rows, row, 4),
+        anki_mid: cell_opt_i64(rows, row, 5),
+        updated_at_ms: cell_i64(rows, row, 6),
+        deleted_at_ms: cell_opt_i64(rows, row, 7),
+    }
+}
+
+priv fn row_to_note_type_field(rows: bsqlite.RowSet, row: u64) -> NoteTypeFieldRecord {
+    NoteTypeFieldRecord {
+        note_type_uid: cell_str(rows, row, 0),
+        ord: cell_i64(rows, row, 1),
+        name: cell_str(rows, row, 2),
+        sticky: cell_i64(rows, row, 3) != 0,
+        rtl: cell_i64(rows, row, 4) != 0,
+        plain_text: cell_i64(rows, row, 5) != 0,
+    }
+}
+
+priv fn row_to_note_type_template(rows: bsqlite.RowSet, row: u64) -> NoteTypeTemplateRecord {
+    NoteTypeTemplateRecord {
+        note_type_uid: cell_str(rows, row, 0),
+        ord: cell_i64(rows, row, 1),
+        name: cell_str(rows, row, 2),
+        qfmt: cell_str(rows, row, 3),
+        afmt: cell_str(rows, row, 4),
+    }
+}
+
+priv struct BuiltinNoteTypeSeed {
+    uid: str,
+    name: str,
+    kind: str,
+    css: str,
+    sort_field_ord: i64,
+    now_ms: i64,
+}
+
+priv fn seed_note_type_if_absent(
+    mut tx: bsqlite.Database,
+    seed: BuiltinNoteTypeSeed,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(seed.uid),
+        bsqlite.OwnedVal.text(seed.name),
+        bsqlite.OwnedVal.text(seed.kind),
+        bsqlite.OwnedVal.text(seed.css),
+        bsqlite.OwnedVal.Int(seed.sort_field_ord),
+        bsqlite.OwnedVal.Null,
+        bsqlite.OwnedVal.Int(seed.now_ms),
+    ]
+    let _ = tx.exec_params(
+        r#"INSERT OR IGNORE INTO note_types (
+            uid, name, kind, css, sort_field_ord, anki_mid, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+        p.view_of(),
+    )?
+}
+
+priv fn seed_note_type_field_if_absent(
+    mut tx: bsqlite.Database,
+    note_type_uid: str,
+    ord: i64,
+    name: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(note_type_uid),
+        bsqlite.OwnedVal.Int(ord),
+        bsqlite.OwnedVal.text(name),
+    ]
+    let _ = tx.exec_params(
+        r#"INSERT OR IGNORE INTO note_type_fields (
+            note_type_uid, ord, name, sticky, rtl, plain_text
+        ) VALUES (?, ?, ?, 0, 0, 0)"#,
+        p.view_of(),
+    )?
+}
+
+priv fn seed_note_type_template_if_absent(
+    mut tx: bsqlite.Database,
+    note_type_uid: str,
+    ord: i64,
+    name: str,
+    qfmt: str,
+    afmt: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(note_type_uid),
+        bsqlite.OwnedVal.Int(ord),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(qfmt),
+        bsqlite.OwnedVal.text(afmt),
+    ]
+    let _ = tx.exec_params(
+        r#"INSERT OR IGNORE INTO note_type_templates (
+            note_type_uid, ord, name, qfmt, afmt
+        ) VALUES (?, ?, ?, ?, ?)"#,
+        p.view_of(),
+    )?
+}
+
+/// Idempotently seeds the 3 built-in Note Types (`Basic`, `Basic (and reversed card)`, `Cloze`)
+/// inside an already-open transaction.
+priv fn ensure_builtin_note_types_in_tx(mut tx: bsqlite.Database, now_ms: i64)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    // 1. Basic: Front, Back, Extra
+    seed_note_type_if_absent(
+        mut tx,
+        BuiltinNoteTypeSeed {
+            uid: BUILTIN_NOTETYPE_BASIC_UID,
+            name: "Basic",
+            kind: "normal",
+            css: "",
+            sort_field_ord: 0,
+            now_ms,
+        },
+    )?
+    seed_note_type_field_if_absent(mut tx, BUILTIN_NOTETYPE_BASIC_UID, 0, "Front")?
+    seed_note_type_field_if_absent(mut tx, BUILTIN_NOTETYPE_BASIC_UID, 1, "Back")?
+    seed_note_type_field_if_absent(mut tx, BUILTIN_NOTETYPE_BASIC_UID, 2, "Extra")?
+    seed_note_type_template_if_absent(
+        mut tx,
+        BUILTIN_NOTETYPE_BASIC_UID,
+        0,
+        "Card 1",
+        "{{Front}}",
+        "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}{{#Extra}}<div class=\"extra\">{{Extra}}</div>{{/Extra}}",
+    )?
+
+    // 2. Basic (and reversed card): Front, Back -> Card 1 (Front->Back), Card 2 (Back->Front)
+    seed_note_type_if_absent(
+        mut tx,
+        BuiltinNoteTypeSeed {
+            uid: BUILTIN_NOTETYPE_BASIC_REVERSED_UID,
+            name: "Basic (and reversed card)",
+            kind: "normal",
+            css: "",
+            sort_field_ord: 0,
+            now_ms,
+        },
+    )?
+    seed_note_type_field_if_absent(mut tx, BUILTIN_NOTETYPE_BASIC_REVERSED_UID, 0, "Front")?
+    seed_note_type_field_if_absent(mut tx, BUILTIN_NOTETYPE_BASIC_REVERSED_UID, 1, "Back")?
+    seed_note_type_template_if_absent(
+        mut tx,
+        BUILTIN_NOTETYPE_BASIC_REVERSED_UID,
+        0,
+        "Card 1",
+        "{{Front}}",
+        "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}",
+    )?
+    seed_note_type_template_if_absent(
+        mut tx,
+        BUILTIN_NOTETYPE_BASIC_REVERSED_UID,
+        1,
+        "Card 2",
+        "{{Back}}",
+        "{{FrontSide}}\n\n<hr id=answer>\n\n{{Front}}",
+    )?
+
+    // 3. Cloze: Text, Back Extra -> Cloze ({{cloze:Text}})
+    seed_note_type_if_absent(
+        mut tx,
+        BuiltinNoteTypeSeed {
+            uid: BUILTIN_NOTETYPE_CLOZE_UID,
+            name: "Cloze",
+            kind: "cloze",
+            css: "",
+            sort_field_ord: 0,
+            now_ms,
+        },
+    )?
+    seed_note_type_field_if_absent(mut tx, BUILTIN_NOTETYPE_CLOZE_UID, 0, "Text")?
+    seed_note_type_field_if_absent(mut tx, BUILTIN_NOTETYPE_CLOZE_UID, 1, "Back Extra")?
+    seed_note_type_template_if_absent(
+        mut tx,
+        BUILTIN_NOTETYPE_CLOZE_UID,
+        0,
+        "Cloze",
+        "{{cloze:Text}}",
+        "{{cloze:Text}}<br>{{Back Extra}}",
+    )?
+}
+
+/// Idempotently seeds the 3 built-in Note Types (`Basic`, `Basic (and reversed card)`, `Cloze`).
+pub fn ensure_builtin_note_types(mut db: bsqlite.Database, now_ms: i64)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        ensure_builtin_note_types_in_tx(mut tx, now_ms)?
+    })?
+}
+
+/// Upserts a complete `NoteTypeBundle` (note type + fields + templates) inside an active transaction.
+priv fn upsert_note_type_bundle_in_tx(mut tx: bsqlite.Database, bundle: NoteTypeBundle)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let nt = bundle.note_type
+    let p_nt: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(nt.uid),
+        bsqlite.OwnedVal.text(nt.name),
+        bsqlite.OwnedVal.text(nt.kind),
+        bsqlite.OwnedVal.text(nt.css),
+        bsqlite.OwnedVal.Int(nt.sort_field_ord),
+        opt_i64_param(nt.anki_mid),
+        bsqlite.OwnedVal.Int(nt.updated_at_ms),
+        opt_i64_param(nt.deleted_at_ms),
+    ]
+    let _ = tx.exec_params(
+        r#"INSERT INTO note_types (
+            uid, name, kind, css, sort_field_ord, anki_mid, updated_at_ms, deleted_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(uid) DO UPDATE SET
+            name = excluded.name,
+            kind = excluded.kind,
+            css = excluded.css,
+            sort_field_ord = excluded.sort_field_ord,
+            anki_mid = excluded.anki_mid,
+            updated_at_ms = excluded.updated_at_ms,
+            deleted_at_ms = excluded.deleted_at_ms"#,
+        p_nt.view_of(),
+    )?
+
+    let del_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(nt.uid)]
+    let _ = tx.exec_params("DELETE FROM note_type_fields WHERE note_type_uid = ?", del_p.view_of())?
+    let _ = tx.exec_params("DELETE FROM note_type_templates WHERE note_type_uid = ?", del_p.view_of())?
+
+    for f in bundle.fields {
+        let p_f: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(nt.uid),
+            bsqlite.OwnedVal.Int(f.ord),
+            bsqlite.OwnedVal.text(f.name),
+            bsqlite.OwnedVal.bool(f.sticky),
+            bsqlite.OwnedVal.bool(f.rtl),
+            bsqlite.OwnedVal.bool(f.plain_text),
+        ]
+        let _ = tx.exec_params(
+            r#"INSERT INTO note_type_fields (
+                note_type_uid, ord, name, sticky, rtl, plain_text
+            ) VALUES (?, ?, ?, ?, ?, ?)"#,
+            p_f.view_of(),
+        )?
+    }
+
+    for t in bundle.templates {
+        let p_t: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(nt.uid),
+            bsqlite.OwnedVal.Int(t.ord),
+            bsqlite.OwnedVal.text(t.name),
+            bsqlite.OwnedVal.text(t.qfmt),
+            bsqlite.OwnedVal.text(t.afmt),
+        ]
+        let _ = tx.exec_params(
+            r#"INSERT INTO note_type_templates (
+                note_type_uid, ord, name, qfmt, afmt
+            ) VALUES (?, ?, ?, ?, ?)"#,
+            p_t.view_of(),
+        )?
+    }
+}
+
+priv fn load_note_type_fields(mut db: bsqlite.Database, note_type_uid: str) -> Vec<NoteTypeFieldRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(note_type_uid)]
+    let rows = db.query_params(
+        r#"SELECT note_type_uid, ord, name, sticky, rtl, plain_text
+           FROM note_type_fields
+           WHERE note_type_uid = ?
+           ORDER BY ord ASC"#,
+        p.view_of(),
+    )?
+    let out: Vec<NoteTypeFieldRecord> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(row_to_note_type_field(rows, i))
+        i = i + 1
+    }
+    out
+}
+
+priv fn load_note_type_templates(mut db: bsqlite.Database, note_type_uid: str) -> Vec<NoteTypeTemplateRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(note_type_uid)]
+    let rows = db.query_params(
+        r#"SELECT note_type_uid, ord, name, qfmt, afmt
+           FROM note_type_templates
+           WHERE note_type_uid = ?
+           ORDER BY ord ASC"#,
+        p.view_of(),
+    )?
+    let out: Vec<NoteTypeTemplateRecord> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(row_to_note_type_template(rows, i))
+        i = i + 1
+    }
+    out
+}
+
+/// Fetches a note type bundle (record + ordered fields + ordered templates) by `uid`.
+pub fn get_note_type_bundle(mut db: bsqlite.Database, uid: str) -> Option<NoteTypeBundle>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(uid)]
+    let rows = db.query_params(
+        r#"SELECT uid, name, kind, css, sort_field_ord, anki_mid, updated_at_ms, deleted_at_ms
+           FROM note_types WHERE uid = ?"#,
+        p.view_of(),
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let note_type = row_to_note_type(rows, 0)
+    let fields = load_note_type_fields(mut db, note_type.uid)?
+    let templates = load_note_type_templates(mut db, note_type.uid)?
+    .Some(NoteTypeBundle { note_type, fields, templates })
+}
+
+/// Lists all note type bundles ordered by `uid ASC` using 3 SQL queries total
+/// (`note_types`, `note_type_fields`, `note_type_templates`) grouped in O(N + F + T).
+pub fn list_note_type_bundles(mut db: bsqlite.Database, include_deleted: bool) -> Vec<NoteTypeBundle>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let sql = if include_deleted {
+        r#"SELECT uid, name, kind, css, sort_field_ord, anki_mid, updated_at_ms, deleted_at_ms
+           FROM note_types ORDER BY uid ASC"#
+    } else {
+        r#"SELECT uid, name, kind, css, sort_field_ord, anki_mid, updated_at_ms, deleted_at_ms
+           FROM note_types WHERE deleted_at_ms IS NULL ORDER BY uid ASC"#
+    }
+    let rows = db.query(sql)?
+    if rows.is_empty() {
+        return Vec.new()
+    }
+    let out: Vec<NoteTypeBundle> = Vec.with_capacity(rows.len())
+    let idx_by_uid: Map<str, u64> = Map.new()
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let note_type = row_to_note_type(rows, i)
+        idx_by_uid.insert(note_type.uid.clone(), i)
+        out.push(NoteTypeBundle {
+            note_type,
+            fields: Vec.new(),
+            templates: Vec.new(),
+        })
+        i = i + 1u64
+    }
+
+    let field_rows = db.query(
+        r#"SELECT note_type_uid, ord, name, sticky, rtl, plain_text
+           FROM note_type_fields
+           ORDER BY note_type_uid ASC, ord ASC"#,
+    )?
+    let fi: u64 = 0u64
+    while fi < field_rows.len() {
+        let rec = row_to_note_type_field(field_rows, fi)
+        match idx_by_uid.lookup(rec.note_type_uid) {
+            .Some(idx) => out[idx].fields.push(rec),
+            .None => ()
+        }
+        fi = fi + 1u64
+    }
+
+    let tpl_rows = db.query(
+        r#"SELECT note_type_uid, ord, name, qfmt, afmt
+           FROM note_type_templates
+           ORDER BY note_type_uid ASC, ord ASC"#,
+    )?
+    let ti: u64 = 0u64
+    while ti < tpl_rows.len() {
+        let rec = row_to_note_type_template(tpl_rows, ti)
+        match idx_by_uid.lookup(rec.note_type_uid) {
+            .Some(idx) => out[idx].templates.push(rec),
+            .None => ()
+        }
+        ti = ti + 1u64
+    }
+
+    out
+}
+
+/// Creates a custom note type with ordered fields and card templates in one transaction.
+pub fn create_note_type(mut db: bsqlite.Database, input: NewNoteType) -> NoteTypeBundle
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error }
+{
+    let clean_name = input.name.trim()
+    if clean_name.is_empty() {
+        fail Error.InvalidArgument { msg: "note type name must be non-empty" }
+    }
+    if input.kind != "normal" && input.kind != "cloze" {
+        fail Error.InvalidArgument { msg: "note type kind must be 'normal' or 'cloze'" }
+    }
+    if input.fields.is_empty() {
+        fail Error.InvalidArgument { msg: "note type must define at least one field" }
+    }
+    if input.templates.is_empty() {
+        fail Error.InvalidArgument { msg: "note type must define at least one template" }
+    }
+    let uid = match input.uid {
+        .Some(u) => u.clone(),
+        .None => generate_uuid_v7(input.updated_at_ms)?,
+    }
+    let sort_ord = if input.sort_field_ord < 0 { 0 } else { input.sort_field_ord }
+
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> NoteTypeBundle {
+        let p_nt: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(uid.clone()),
+            bsqlite.OwnedVal.text(clean_name.clone()),
+            bsqlite.OwnedVal.text(input.kind.clone()),
+            bsqlite.OwnedVal.text(input.css.clone()),
+            bsqlite.OwnedVal.Int(sort_ord),
+            opt_i64_param(input.anki_mid),
+            bsqlite.OwnedVal.Int(input.updated_at_ms),
+        ]
+        let _ = exec_returning_i64(
+            mut tx,
+            r#"INSERT INTO note_types (
+                uid, name, kind, css, sort_field_ord, anki_mid, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id"#,
+            p_nt.view_of(),
+        )?
+
+        for f in input.fields {
+            if f.ord < 0 || f.name.trim().is_empty() {
+                fail Error.InvalidArgument { msg: "note type field must have ord >= 0 and non-empty name" }
+            }
+            let p_f: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(uid.clone()),
+                bsqlite.OwnedVal.Int(f.ord),
+                bsqlite.OwnedVal.text(f.name.trim()),
+                bsqlite.OwnedVal.bool(f.sticky),
+                bsqlite.OwnedVal.bool(f.rtl),
+                bsqlite.OwnedVal.bool(f.plain_text),
+            ]
+            let _ = exec_returning_i64(
+                mut tx,
+                r#"INSERT INTO note_type_fields (
+                    note_type_uid, ord, name, sticky, rtl, plain_text
+                ) VALUES (?, ?, ?, ?, ?, ?) RETURNING id"#,
+                p_f.view_of(),
+            )?
+        }
+
+        for t in input.templates {
+            if t.ord < 0 || t.name.trim().is_empty() {
+                fail Error.InvalidArgument { msg: "note type template must have ord >= 0 and non-empty name" }
+            }
+            let p_t: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(uid.clone()),
+                bsqlite.OwnedVal.Int(t.ord),
+                bsqlite.OwnedVal.text(t.name.trim()),
+                bsqlite.OwnedVal.text(t.qfmt.clone()),
+                bsqlite.OwnedVal.text(t.afmt.clone()),
+            ]
+            let _ = exec_returning_i64(
+                mut tx,
+                r#"INSERT INTO note_type_templates (
+                    note_type_uid, ord, name, qfmt, afmt
+                ) VALUES (?, ?, ?, ?, ?) RETURNING id"#,
+                p_t.view_of(),
+            )?
+        }
+
+        match get_note_type_bundle(mut tx, uid.clone())? {
+            .Some(b) => b,
+            .None => fail Error.NotFound { entity: "note_type", uid: uid.clone() },
+        }
+    })?
+}
+
+/// Updates a template's `qfmt`/`afmt` and the parent note type's shared `css` atomically.
+pub fn update_note_type_template(
+    mut db: bsqlite.Database,
+    note_type_uid: str,
+    template_ord: i64,
+    qfmt: str,
+    afmt: str,
+    css: str,
+    updated_at_ms: i64,
+) -> NoteTypeBundle
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> NoteTypeBundle {
+        let p_nt: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(css.clone()),
+            bsqlite.OwnedVal.Int(updated_at_ms),
+            bsqlite.OwnedVal.text(note_type_uid.clone()),
+        ]
+        let nt_changed = tx.exec_params(
+            "UPDATE note_types SET css = ?, updated_at_ms = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+            p_nt.view_of(),
+        )?
+        if nt_changed == 0 {
+            fail Error.NotFound { entity: "note_type", uid: note_type_uid.clone() }
+        }
+
+        let p_t: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(qfmt.clone()),
+            bsqlite.OwnedVal.text(afmt.clone()),
+            bsqlite.OwnedVal.text(note_type_uid.clone()),
+            bsqlite.OwnedVal.Int(template_ord),
+        ]
+        let t_changed = tx.exec_params(
+            "UPDATE note_type_templates SET qfmt = ?, afmt = ? WHERE note_type_uid = ? AND ord = ?",
+            p_t.view_of(),
+        )?
+        if t_changed == 0 {
+            fail Error.NotFound { entity: "note_type_template", uid: "${note_type_uid}#${template_ord}" }
+        }
+
+        match get_note_type_bundle(mut tx, note_type_uid.clone())? {
+            .Some(b) => b,
+            .None => fail Error.NotFound { entity: "note_type", uid: note_type_uid.clone() },
+        }
+    })?
+}
+
+/// Soft-deletes a custom note type (rejects deleting the 3 built-in note types).
+pub fn soft_delete_note_type(mut db: bsqlite.Database, uid: str, deleted_at_ms: i64)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    if uid == BUILTIN_NOTETYPE_BASIC_UID
+        || uid == BUILTIN_NOTETYPE_BASIC_REVERSED_UID
+        || uid == BUILTIN_NOTETYPE_CLOZE_UID
+    {
+        fail Error.InvalidArgument { msg: "cannot delete built-in note type" }
+    }
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(deleted_at_ms),
+        bsqlite.OwnedVal.Int(deleted_at_ms),
+        bsqlite.OwnedVal.text(uid),
+    ]
+    let changed = db.exec_params(
+        "UPDATE note_types SET deleted_at_ms = ?, updated_at_ms = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+        p.view_of(),
+    )?
+    if changed == 0 {
+        fail Error.NotFound { entity: "note_type", uid: uid.clone() }
+    }
+}
+
+/// Decodes a note's ordered field values from `fields_json`, falling back to `[front_md, back_md, extra_md]`.
+pub fn note_field_values(note: NoteRecord) -> Vec<str> {
+    let decoded = try { decode_str_list_json(note.fields_json)? } catch {
+        std.json.Bad { .. } => Vec.new(),
+    }
+    if !decoded.is_empty() {
+        return decoded
+    }
+    [note.front_md.clone(), note.back_md.clone(), note.extra_md.clone()]
+}
+
+priv fn list_cards_for_note_in_tx(
+    mut tx: bsqlite.Database,
+    note_uid: str,
+    include_deleted: bool,
+) -> Vec<CardRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(note_uid)]
+    let sql = if include_deleted {
+        r#"SELECT uid, note_uid, deck_uid, ordinal, state, due_at_ms, due_day,
+                  first_review_day, last_review_ms, last_review_day,
+                  cum_elapsed_days, cum_elapsed_seconds,
+                  last_global_new_seen, last_global_rev_seen,
+                  review_count, lapses, suspended, buried_until_day,
+                  fsrs_s, fsrs_s_fast, fsrs_d, fsrs_due_at_ms, rwkv_due_at_ms,
+                  updated_at_ms, deleted_at_ms
+           FROM cards WHERE note_uid = ? ORDER BY ordinal ASC"#
+    } else {
+        r#"SELECT uid, note_uid, deck_uid, ordinal, state, due_at_ms, due_day,
+                  first_review_day, last_review_ms, last_review_day,
+                  cum_elapsed_days, cum_elapsed_seconds,
+                  last_global_new_seen, last_global_rev_seen,
+                  review_count, lapses, suspended, buried_until_day,
+                  fsrs_s, fsrs_s_fast, fsrs_d, fsrs_due_at_ms, rwkv_due_at_ms,
+                  updated_at_ms, deleted_at_ms
+           FROM cards WHERE note_uid = ? AND deleted_at_ms IS NULL ORDER BY ordinal ASC"#
+    }
+    let rows = tx.query_params(sql, p.view_of())?
+    let out: Vec<CardRecord> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(row_to_card(rows, i))
+        i = i + 1
+    }
+    out
+}
+
+priv fn sync_note_cards_in_tx(
+    mut tx: bsqlite.Database,
+    note_uid: str,
+    now_ms: i64,
+) -> Vec<CardRecord>
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error }
+{
+    let note = match get_note(mut tx, note_uid)? {
+        .Some(n) => {
+            if n.deleted_at_ms is .Some(_) {
+                fail Error.NotFound { entity: "note", uid: note_uid.clone() }
+            }
+            n
+        }
+        .None => fail Error.NotFound { entity: "note", uid: note_uid.clone() },
+    }
+    let nt_uid: str = match note.note_type_uid {
+        .Some(u) => if u.is_empty() {
+            if note.note_kind == "cloze" { BUILTIN_NOTETYPE_CLOZE_UID } else { BUILTIN_NOTETYPE_BASIC_UID }
+        } else {
+            u.clone()
+        },
+        .None => if note.note_kind == "cloze" { BUILTIN_NOTETYPE_CLOZE_UID } else { BUILTIN_NOTETYPE_BASIC_UID },
+    }
+    let bundle = match get_note_type_bundle(mut tx, nt_uid)? {
+        .Some(b) => b,
+        .None => fail Error.NotFound { entity: "note_type", uid: nt_uid },
+    }
+
+    let values = note_field_values(note)
+    let t_fields: Vec<recolo.domain.TemplateField> = Vec.with_capacity(bundle.fields.len())
+    let fi: u64 = 0
+    while fi < bundle.fields.len() {
+        let f_val = if fi < values.len() { values[fi].clone() } else { "" }
+        t_fields.push(recolo.domain.TemplateField {
+            name: bundle.fields[fi].name.clone(),
+            value: f_val,
+        })
+        fi = fi + 1
+    }
+    let t_specs: Vec<(u32, str)> = Vec.with_capacity(bundle.templates.len())
+    for t in bundle.templates {
+        t_specs.push((t.ord.to_u32(), t.qfmt.clone()))
+    }
+
+    let desired_u32 = recolo.domain.compute_note_card_ordinals(
+        bundle.note_type.kind,
+        t_fields.view_of(),
+        t_specs.view_of(),
+    )
+    let desired_map: Map<i64, bool> = Map.new()
+    for ord_u in desired_u32 {
+        desired_map.insert(ord_u.to_i64(), true)
+    }
+
+    let existing_all = list_cards_for_note_in_tx(mut tx, note_uid, true)?
+    let existing_by_ord: Map<i64, CardRecord> = Map.new()
+    for c in existing_all {
+        existing_by_ord.insert(c.ordinal, c.clone())
+    }
+
+    // Create missing cards or restore previously soft-deleted cards matching desired ordinals.
+    for ord_u in desired_u32 {
+        let ord = ord_u.to_i64()
+        match existing_by_ord.lookup(ord) {
+            .Some(existing_card) => {
+                if existing_card.deleted_at_ms is .Some(_) {
+                    let p_res: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.text(note.deck_uid),
+                        bsqlite.OwnedVal.Int(now_ms),
+                        bsqlite.OwnedVal.text(existing_card.uid),
+                    ]
+                    let _ = tx.exec_params(
+                        "UPDATE cards SET deleted_at_ms = NULL, deck_uid = ?, updated_at_ms = ? WHERE uid = ?",
+                        p_res.view_of(),
+                    )?
+                }
+            }
+            .None => {
+                let card_uid = generate_uuid_v7_salted(now_ms, fnv1a_64_str("card:${note.uid}#${ord}"))?
+                let p_ins: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(card_uid),
+                    bsqlite.OwnedVal.text(note.uid),
+                    bsqlite.OwnedVal.text(note.deck_uid),
+                    bsqlite.OwnedVal.Int(ord),
+                    bsqlite.OwnedVal.Int(now_ms),
+                ]
+                let _ = exec_returning_i64(
+                    mut tx,
+                    r#"INSERT INTO cards (
+                        uid, note_uid, deck_uid, ordinal, updated_at_ms
+                    ) VALUES (?, ?, ?, ?, ?) RETURNING id"#,
+                    p_ins.view_of(),
+                )?
+            }
+        }
+    }
+
+    // Soft-delete any active card whose ordinal is no longer produced by the note.
+    for c in existing_all {
+        if c.deleted_at_ms is .None && !desired_map.contains(c.ordinal) {
+            let p_del: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(now_ms),
+                bsqlite.OwnedVal.Int(now_ms),
+                bsqlite.OwnedVal.text(c.uid),
+            ]
+            let _ = tx.exec_params(
+                "UPDATE cards SET deleted_at_ms = ?, updated_at_ms = ? WHERE uid = ?",
+                p_del.view_of(),
+            )?
+        }
+    }
+
+    list_cards_for_note_in_tx(mut tx, note_uid, false)?
+}
+
+/// Synchronizes a note's active cards against `recolo.domain.compute_note_card_ordinals`
+/// (creating missing cards, restoring soft-deleted ordinals, and soft-deleting obsolete ones).
+pub fn sync_note_cards(mut db: bsqlite.Database, note_uid: str, now_ms: i64) -> Vec<CardRecord>
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error }
+{
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Vec<CardRecord> {
+        sync_note_cards_in_tx(mut tx, note_uid.clone(), now_ms)?
+    })?
+}
+
+/// Creates a typed note and generates all its cards (multi-template or multi-cloze `c1..cN`)
+/// in a single transaction.
+pub fn create_typed_note_with_cards(
+    mut db: bsqlite.Database,
+    input: NewTypedNote,
+) -> TypedNoteOutcome
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error }
+{
+    let clean_media_refs: Vec<str> = Vec.with_capacity(input.media_refs.len())
+    for r in input.media_refs {
+        clean_media_refs.push(validate_media_rel_path(r)?)
+    }
+    let note_uid = match input.uid {
+        .Some(u) => u.clone(),
+        .None => generate_uuid_v7(input.created_at_ms)?,
+    }
+    let front_md = if input.fields.len() > 0 { input.fields[0].clone() } else { "" }
+    let back_md = if input.fields.len() > 1 { input.fields[1].clone() } else { "" }
+    let extra_md = if input.fields.len() > 2 { input.fields[2].clone() } else { "" }
+    let fields_json = encode_str_list_json(input.fields.view_of())
+    let tags_json = encode_str_list_json(input.tags.view_of())
+    let media_refs_json = encode_str_list_json(clean_media_refs.view_of())
+    let search_norm = compute_note_fields_search_norm(input.fields.view_of(), input.tags.view_of())
+
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> TypedNoteOutcome {
+        let bundle = match get_note_type_bundle(mut tx, input.note_type_uid.clone())? {
+            .Some(b) => {
+                if b.note_type.deleted_at_ms is .Some(_) {
+                    fail Error.NotFound { entity: "note_type", uid: input.note_type_uid.clone() }
+                }
+                b
+            }
+            .None => fail Error.NotFound { entity: "note_type", uid: input.note_type_uid.clone() },
+        }
+        let note_kind = if bundle.note_type.kind == "cloze" { "cloze" } else { "basic" }
+        let p_ins: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(note_uid.clone()),
+            bsqlite.OwnedVal.text(input.deck_uid.clone()),
+            bsqlite.OwnedVal.text(note_kind),
+            bsqlite.OwnedVal.text(front_md.clone()),
+            bsqlite.OwnedVal.text(back_md.clone()),
+            bsqlite.OwnedVal.text(extra_md.clone()),
+            bsqlite.OwnedVal.text(tags_json.clone()),
+            bsqlite.OwnedVal.text(media_refs_json.clone()),
+            bsqlite.OwnedVal.text(search_norm.clone()),
+            bsqlite.OwnedVal.text(input.note_type_uid.clone()),
+            bsqlite.OwnedVal.text(fields_json.clone()),
+            opt_str_param(input.anki_guid.clone()),
+            bsqlite.OwnedVal.Int(input.created_at_ms),
+            bsqlite.OwnedVal.Int(input.created_at_ms),
+        ]
+        let _ = exec_returning_i64(
+            mut tx,
+            r#"INSERT INTO notes (
+                uid, deck_uid, note_kind, front_md, back_md, extra_md,
+                tags_json, media_refs_json, search_norm,
+                note_type_uid, fields_json, anki_guid,
+                created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"#,
+            p_ins.view_of(),
+        )?
+
+        let cards = sync_note_cards_in_tx(mut tx, note_uid.clone(), input.created_at_ms)?
+        let note = match get_note(mut tx, note_uid.clone())? {
+            .Some(n) => n,
+            .None => fail Error.NotFound { entity: "note", uid: note_uid.clone() },
+        }
+        TypedNoteOutcome { note, cards }
+    })?
+}
+
+/// Updates a typed note's fields, note type, deck, tags, media refs, and synchronizes its cards
+/// in a single transaction.
+pub fn update_typed_note_with_cards(
+    mut db: bsqlite.Database,
+    note_uid: str,
+    upd: UpdateTypedNote,
+) -> TypedNoteOutcome
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error }
+{
+    let clean_media_refs: Vec<str> = Vec.with_capacity(upd.media_refs.len())
+    for r in upd.media_refs {
+        clean_media_refs.push(validate_media_rel_path(r)?)
+    }
+    let front_md = if upd.fields.len() > 0 { upd.fields[0].clone() } else { "" }
+    let back_md = if upd.fields.len() > 1 { upd.fields[1].clone() } else { "" }
+    let extra_md = if upd.fields.len() > 2 { upd.fields[2].clone() } else { "" }
+    let fields_json = encode_str_list_json(upd.fields.view_of())
+    let tags_json = encode_str_list_json(upd.tags.view_of())
+    let media_refs_json = encode_str_list_json(clean_media_refs.view_of())
+    let search_norm = compute_note_fields_search_norm(upd.fields.view_of(), upd.tags.view_of())
+
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> TypedNoteOutcome {
+        let bundle = match get_note_type_bundle(mut tx, upd.note_type_uid.clone())? {
+            .Some(b) => {
+                if b.note_type.deleted_at_ms is .Some(_) {
+                    fail Error.NotFound { entity: "note_type", uid: upd.note_type_uid.clone() }
+                }
+                b
+            }
+            .None => fail Error.NotFound { entity: "note_type", uid: upd.note_type_uid.clone() },
+        }
+        let note_kind = if bundle.note_type.kind == "cloze" { "cloze" } else { "basic" }
+        let p_upd: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(upd.deck_uid.clone()),
+            bsqlite.OwnedVal.text(note_kind),
+            bsqlite.OwnedVal.text(front_md.clone()),
+            bsqlite.OwnedVal.text(back_md.clone()),
+            bsqlite.OwnedVal.text(extra_md.clone()),
+            bsqlite.OwnedVal.text(tags_json.clone()),
+            bsqlite.OwnedVal.text(media_refs_json.clone()),
+            bsqlite.OwnedVal.text(search_norm.clone()),
+            bsqlite.OwnedVal.text(upd.note_type_uid.clone()),
+            bsqlite.OwnedVal.text(fields_json.clone()),
+            bsqlite.OwnedVal.Int(upd.updated_at_ms),
+            bsqlite.OwnedVal.text(note_uid.clone()),
+        ]
+        let changed = tx.exec_params(
+            r#"UPDATE notes
+               SET deck_uid = ?, note_kind = ?, front_md = ?, back_md = ?, extra_md = ?,
+                   tags_json = ?, media_refs_json = ?, search_norm = ?,
+                   note_type_uid = ?, fields_json = ?, updated_at_ms = ?
+               WHERE uid = ? AND deleted_at_ms IS NULL"#,
+            p_upd.view_of(),
+        )?
+        if changed == 0 {
+            fail Error.NotFound { entity: "note", uid: note_uid.clone() }
+        }
+        let cards = sync_note_cards_in_tx(mut tx, note_uid.clone(), upd.updated_at_ms)?
+        let note = match get_note(mut tx, note_uid.clone())? {
+            .Some(n) => n,
+            .None => fail Error.NotFound { entity: "note", uid: note_uid.clone() },
+        }
+        TypedNoteOutcome { note, cards }
+    })?
+}

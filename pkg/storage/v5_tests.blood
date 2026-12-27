@@ -1,0 +1,1364 @@
+namespace recolo.storage
+
+priv fn push_u16_le(mut dst: Vec<u8>, v: u16) {
+    dst.push((v & 0xFFu16).to_u8())
+    dst.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xFFu32).to_u8())
+    dst.push(((v >> 8u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 16u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Builds a minimal valid Stored ZIP archive with a single entry (for testing legacy `.anki2` rejection).
+priv fn build_single_entry_stored_zip(name: str, payload: [u8]) -> Vec<u8> {
+    let name_bytes: [u8] = name
+    let name_len = name_bytes.len().to_u16()
+    let data_len = payload.len().to_u32()
+    let out: Vec<u8> = Vec.with_capacity(128 + name_bytes.len() + payload.len())
+
+    // Local file header (signature 0x04034b50)
+    push_u32_le(mut out, 0x04034B50u32)
+    push_u16_le(mut out, 20u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16) // Stored
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, 0u32) // CRC32 (ignored for empty payload)
+    push_u32_le(mut out, data_len)
+    push_u32_le(mut out, data_len)
+    push_u16_le(mut out, name_len)
+    push_u16_le(mut out, 0u16)
+    for b in name_bytes {
+        out.push(b)
+    }
+    for b in payload {
+        out.push(b)
+    }
+
+    let cd_offset = out.len().to_u32()
+    // Central directory header (signature 0x02014b50)
+    push_u32_le(mut out, 0x02014B50u32)
+    push_u16_le(mut out, 20u16)
+    push_u16_le(mut out, 20u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, data_len)
+    push_u32_le(mut out, data_len)
+    push_u16_le(mut out, name_len)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32) // local header offset
+    for b in name_bytes {
+        out.push(b)
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+
+    // End of central directory (signature 0x06054b50)
+    push_u32_le(mut out, 0x06054B50u32)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, 1u16)
+    push_u32_le(mut out, cd_size)
+    push_u32_le(mut out, cd_offset)
+    push_u16_le(mut out, 0u16)
+    out
+}
+
+test "v5: schema v1 to v2 migration is idempotent and backfills legacy decks, notes, and built-in note types" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db_path = "/v5-mig/recolo.sqlite3"
+        let base_ms: i64 = 1_700_000_000_000
+
+        // 1. Hand-craft a genuine v1 database lacking v2 tables and additive columns.
+        {
+            let key = random_sip_key()?
+            let v1_db = bsqlite.Database.open_rw_with_key(db_path, key)?
+            defer close_vault_db(move v1_db)
+            apply_startup_pragmas(mut v1_db)?
+            let _ = v1_db.exec(r#"
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+CREATE TABLE presets (
+    id INTEGER PRIMARY KEY,
+    uid TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    desired_retention REAL NOT NULL DEFAULT 0.90 CHECK (desired_retention > 0.5 AND desired_retention < 0.99),
+    fsrs7_params_json TEXT NOT NULL,
+    rwkv_instant_on INTEGER NOT NULL DEFAULT 1 CHECK (rwkv_instant_on IN (0, 1)),
+    instant_pool_size INTEGER NOT NULL DEFAULT 48 CHECK (instant_pool_size BETWEEN 8 AND 128),
+    max_interval_days INTEGER NOT NULL DEFAULT 36500,
+    updated_at_ms INTEGER NOT NULL,
+    deleted_at_ms INTEGER
+) STRICT;
+CREATE TABLE decks (
+    id INTEGER PRIMARY KEY,
+    uid TEXT NOT NULL UNIQUE,
+    parent_uid TEXT,
+    full_path TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    depth INTEGER NOT NULL DEFAULT 0,
+    preset_uid TEXT NOT NULL REFERENCES presets(uid),
+    daily_new_limit INTEGER NOT NULL DEFAULT 20,
+    daily_review_limit INTEGER NOT NULL DEFAULT 200,
+    updated_at_ms INTEGER NOT NULL,
+    deleted_at_ms INTEGER
+) STRICT;
+CREATE TABLE notes (
+    id INTEGER PRIMARY KEY,
+    uid TEXT NOT NULL UNIQUE,
+    deck_uid TEXT NOT NULL REFERENCES decks(uid),
+    note_kind TEXT NOT NULL CHECK (note_kind IN ('basic', 'cloze')),
+    front_md TEXT NOT NULL,
+    back_md TEXT NOT NULL,
+    extra_md TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    media_refs_json TEXT NOT NULL DEFAULT '[]',
+    search_norm TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    deleted_at_ms INTEGER
+) STRICT;
+CREATE TABLE cards (
+    id INTEGER PRIMARY KEY,
+    uid TEXT NOT NULL UNIQUE,
+    note_uid TEXT NOT NULL REFERENCES notes(uid),
+    deck_uid TEXT NOT NULL REFERENCES decks(uid),
+    ordinal INTEGER NOT NULL DEFAULT 0,
+    state INTEGER NOT NULL DEFAULT 0 CHECK (state BETWEEN 0 AND 3),
+    due_at_ms INTEGER NOT NULL DEFAULT 0,
+    due_day INTEGER NOT NULL DEFAULT 0,
+    first_review_day INTEGER,
+    last_review_ms INTEGER,
+    last_review_day INTEGER,
+    cum_elapsed_days REAL NOT NULL DEFAULT 0.0,
+    cum_elapsed_seconds REAL NOT NULL DEFAULT 0.0,
+    last_global_new_seen INTEGER NOT NULL DEFAULT 0,
+    last_global_rev_seen INTEGER NOT NULL DEFAULT 0,
+    review_count INTEGER NOT NULL DEFAULT 0,
+    lapses INTEGER NOT NULL DEFAULT 0,
+    suspended INTEGER NOT NULL DEFAULT 0 CHECK (suspended IN (0, 1)),
+    buried_until_day INTEGER NOT NULL DEFAULT -1,
+    fsrs_s REAL,
+    fsrs_s_fast REAL,
+    fsrs_d REAL,
+    fsrs_due_at_ms INTEGER NOT NULL DEFAULT 0,
+    rwkv_due_at_ms INTEGER,
+    updated_at_ms INTEGER NOT NULL,
+    deleted_at_ms INTEGER,
+    UNIQUE(note_uid, ordinal)
+) STRICT;
+INSERT INTO meta(key, value) VALUES ('schema_version', '1');
+INSERT INTO meta(key, value) VALUES ('vault_uid', 'v1-vault');
+INSERT INTO meta(key, value) VALUES ('device_uid', 'v1-dev');
+INSERT INTO meta(key, value) VALUES ('epoch_day_utc', '19675');
+INSERT INTO meta(key, value) VALUES ('day_rollover_hour', '4');
+INSERT INTO meta(key, value) VALUES ('active_scheduler_json', '{"kind":"fsrs7"}');
+INSERT INTO meta(key, value) VALUES ('hlc_last_ms', '0');
+INSERT INTO meta(key, value) VALUES ('hlc_last_counter', '0');
+INSERT INTO presets(uid, name, fsrs7_params_json, updated_at_ms)
+VALUES ('p-v1', 'Default', '[]', 1700000000000);
+INSERT INTO decks(uid, full_path, name, depth, preset_uid, updated_at_ms)
+VALUES ('d-v1', 'Legacy', 'Legacy', 0, 'p-v1', 1700000000000);
+INSERT INTO notes(uid, deck_uid, note_kind, front_md, back_md, extra_md, created_at_ms, updated_at_ms)
+VALUES ('n-v1-basic', 'd-v1', 'basic', 'Hello', 'World', 'Note extra', 1700000000000, 1700000000000);
+INSERT INTO notes(uid, deck_uid, note_kind, front_md, back_md, extra_md, created_at_ms, updated_at_ms)
+VALUES ('n-v1-cloze', 'd-v1', 'cloze', '{{c1::Tokyo}} is in Japan', 'Capital', '', 1700000000001, 1700000000001);
+INSERT INTO cards(uid, note_uid, deck_uid, ordinal, updated_at_ms)
+VALUES ('c-v1-1', 'n-v1-basic', 'd-v1', 0, 1700000000000);
+INSERT INTO cards(uid, note_uid, deck_uid, ordinal, updated_at_ms)
+VALUES ('c-v1-2', 'n-v1-cloze', 'd-v1', 1, 1700000000001);
+"#)?
+        }
+
+        // 2. Open via `open_vault_db` -> triggers v1 -> v2 migration.
+        let db = open_vault_db(db_path)?
+        defer close_vault_db(move db)
+
+        let meta = read_vault_meta(mut db)?
+        assert meta.schema_version == 2
+        assert meta.vault_uid == "v1-vault"
+
+        // All 3 built-in note types must exist.
+        let nts = list_note_type_bundles(mut db, false)?
+        assert nts.len() == 3
+        let basic_b = get_note_type_bundle(mut db, BUILTIN_NOTETYPE_BASIC_UID)?
+        assert basic_b is .Some(_)
+        match basic_b {
+            .Some(b) => {
+                assert b.note_type.kind == "normal"
+                assert b.fields.len() == 3
+                assert b.templates.len() == 1
+            }
+            .None => assert false,
+        }
+        let rev_b = get_note_type_bundle(mut db, BUILTIN_NOTETYPE_BASIC_REVERSED_UID)?
+        match rev_b {
+            .Some(b) => {
+                assert b.note_type.kind == "normal"
+                assert b.fields.len() == 2
+                assert b.templates.len() == 2
+            }
+            .None => assert false,
+        }
+        let cloze_b = get_note_type_bundle(mut db, BUILTIN_NOTETYPE_CLOZE_UID)?
+        match cloze_b {
+            .Some(b) => {
+                assert b.note_type.kind == "cloze"
+                assert b.fields.len() == 2
+                assert b.templates.len() == 1
+            }
+            .None => assert false,
+        }
+
+        // Legacy deck and notes backfilled cleanly.
+        match get_deck(mut db, "d-v1")? {
+            .Some(d) => assert !d.collapsed,
+            .None => assert false,
+        }
+        match get_note(mut db, "n-v1-basic")? {
+            .Some(n) => {
+                assert n.note_type_uid == .Some(BUILTIN_NOTETYPE_BASIC_UID)
+                let fvals = decode_str_list_json(n.fields_json)?
+                assert fvals == ["Hello", "World", "Note extra"]
+            }
+            .None => assert false,
+        }
+        match get_note(mut db, "n-v1-cloze")? {
+            .Some(n) => {
+                assert n.note_type_uid == .Some(BUILTIN_NOTETYPE_CLOZE_UID)
+                let fvals = decode_str_list_json(n.fields_json)?
+                assert fvals == ["{{c1::Tokyo}} is in Japan", "Capital", ""]
+            }
+            .None => assert false,
+        }
+
+        // Index `idx_cards_state_flags` exists.
+        let idx_rows = db.query("SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = 'idx_cards_state_flags'")?
+        assert cell_i64(idx_rows, 0, 0) == 1
+
+        // Re-running `migrate_schema_to_current` is completely idempotent.
+        migrate_schema_to_current(mut db, base_ms + 5000)?
+        assert list_note_type_bundles(mut db, false)?.len() == 3
+        assert read_vault_meta(mut db)?.schema_version == 2
+    }
+}
+
+test "v5: v1 JSON snapshot import upgrades cleanly and v2 export/import preserves custom note types and collapsed decks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+
+        // Part A: Synthesize a v1 JSON snapshot (missing v2 fields) and import into a fresh v2 DB.
+        let v1_dir = "/v5-snap/v1-bundle"
+        std.sys.Fs.make_dir_all("${v1_dir}/media")?
+        let v1_snap_json = r#"{
+            "schema_version": 1,
+            "meta": {
+                "schema_version": 1,
+                "vault_uid": "snap-v1-vault",
+                "device_uid": "snap-v1-dev",
+                "epoch_day_utc": 19675,
+                "day_rollover_hour": 4,
+                "active_scheduler_json": "{\"kind\":\"fsrs7\"}",
+                "hlc_last_ms": 0,
+                "hlc_last_counter": 0
+            },
+            "presets": [{
+                "uid": "p1",
+                "name": "Default",
+                "desired_retention": 0.9,
+                "fsrs7_params_json": "[]",
+                "rwkv_instant_on": true,
+                "instant_pool_size": 48,
+                "max_interval_days": 36500,
+                "updated_at_ms": 1700000000000,
+                "deleted_at_ms": null
+            }],
+            "decks": [{
+                "uid": "d1",
+                "parent_uid": null,
+                "full_path": "Root",
+                "name": "Root",
+                "depth": 0,
+                "preset_uid": "p1",
+                "daily_new_limit": 20,
+                "daily_review_limit": 200,
+                "updated_at_ms": 1700000000000,
+                "deleted_at_ms": null
+            }],
+            "notes": [{
+                "uid": "n1",
+                "deck_uid": "d1",
+                "note_kind": "cloze",
+                "front_md": "{{c1::Water}} is H2O",
+                "back_md": "Chemistry",
+                "extra_md": "",
+                "tags_json": "[\"chem\"]",
+                "media_refs_json": "[]",
+                "search_norm": "",
+                "created_at_ms": 1700000000000,
+                "updated_at_ms": 1700000000000,
+                "deleted_at_ms": null
+            }],
+            "cards": [{
+                "uid": "c1",
+                "note_uid": "n1",
+                "deck_uid": "d1",
+                "ordinal": 1,
+                "state": 0,
+                "due_at_ms": 0,
+                "due_day": 0,
+                "first_review_day": null,
+                "last_review_ms": null,
+                "last_review_day": null,
+                "cum_elapsed_days": 0.0,
+                "cum_elapsed_seconds": 0.0,
+                "last_global_new_seen": 0,
+                "last_global_rev_seen": 0,
+                "review_count": 0,
+                "lapses": 0,
+                "suspended": false,
+                "buried_until_day": -1,
+                "fsrs_s": null,
+                "fsrs_s_fast": null,
+                "fsrs_d": null,
+                "fsrs_due_at_ms": 0,
+                "rwkv_due_at_ms": null,
+                "updated_at_ms": 1700000000000,
+                "deleted_at_ms": null
+            }],
+            "daily_counters": []
+        }"#
+        std.sys.write_text("${v1_dir}/snapshot.json", v1_snap_json)?
+        std.sys.write_text("${v1_dir}/review_events.jsonl", "")?
+        std.sys.write_text("${v1_dir}/event_retractions.jsonl", "")?
+        std.sys.write_text("${v1_dir}/rwkv_manifest_ref.json", std.json.encode<RwkvManifestRef>(default_rwkv_manifest_ref()))?
+        std.sys.write_text("${v1_dir}/media/manifest.json", "{\"entries\":[]}")?
+
+        let dst_v1 = open_vault_db("/v5-snap/dst-v1.sqlite3")?
+        defer close_vault_db(move dst_v1)
+        let rep1 = import_vault_into_db(mut dst_v1, v1_dir, 0)?
+        assert rep1.note_count == 1
+        assert read_vault_meta(mut dst_v1)?.schema_version == 2
+        match get_note(mut dst_v1, "n1")? {
+            .Some(n) => {
+                assert n.note_type_uid == .Some(BUILTIN_NOTETYPE_CLOZE_UID)
+                assert decode_str_list_json(n.fields_json)? == ["{{c1::Water}} is H2O", "Chemistry", ""]
+            }
+            .None => assert false,
+        }
+
+        // Part B: v2 lossless export -> import preserves custom note type and collapsed flag.
+        let src = open_vault_db("/v5-snap/src-v2.sqlite3")?
+        defer close_vault_db(move src)
+        let p = create_preset(mut src, NewPreset { uid: .Some("p-v2"), name: "Def", updated_at_ms: base_ms })?
+        let d = create_deck(mut src, NewDeck { uid: .Some("d-v2"), name: "Math", preset_uid: p.uid.clone(), collapsed: true, updated_at_ms: base_ms })?
+        let custom_nt = create_note_type(mut src, NewNoteType {
+            uid: .Some("nt-vocab"),
+            name: "Vocab 3-Field",
+            kind: "normal",
+            css: ".card { font-size: 22px; }",
+            sort_field_ord: 0,
+            fields: [
+                NewNoteTypeField { ord: 0, name: "Word" },
+                NewNoteTypeField { ord: 1, name: "Reading" },
+                NewNoteTypeField { ord: 2, name: "Meaning" },
+            ],
+            templates: [
+                NewNoteTypeTemplate { ord: 0, name: "Recognition", qfmt: "{{Word}}", afmt: "{{FrontSide}}<hr>{{Reading}} — {{Meaning}}" },
+            ],
+            updated_at_ms: base_ms,
+        })?
+        let _ = create_typed_note_with_cards(mut src, NewTypedNote {
+            uid: .Some("n-vocab-1"),
+            deck_uid: d.uid.clone(),
+            note_type_uid: custom_nt.note_type.uid.clone(),
+            fields: ["猫", "ねこ", "cat"],
+            tags: ["jp"],
+            created_at_ms: base_ms,
+        })?
+
+        let exp_dir = "/v5-snap/v2-bundle"
+        let _ = export_vault(mut src, exp_dir, .None)?
+        let dst_v2 = open_vault_db("/v5-snap/dst-v2.sqlite3")?
+        defer close_vault_db(move dst_v2)
+        let _ = import_vault_into_db(mut dst_v2, exp_dir, 0)?
+        assert get_note_type_bundle(mut dst_v2, "nt-vocab")? == .Some(custom_nt)
+        match get_deck(mut dst_v2, "d-v2")? {
+            .Some(got_d) => assert got_d.collapsed,
+            .None => assert false,
+        }
+        assert list_notes(mut dst_v2, true)? == list_notes(mut src, true)?
+    }
+}
+
+test "v5: Basic Reversed 2-card generation, multi-cloze c1..cN sync/restore, custom note type, and template edit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+        let db = open_vault_db("/v5-nt/recolo.sqlite3")?
+        defer close_vault_db(move db)
+
+        let preset = create_preset(mut db, NewPreset { uid: .Some("p1"), name: "Default", updated_at_ms: base_ms })?
+        let deck = create_deck(mut db, NewDeck { uid: .Some("d1"), name: "Cards", preset_uid: preset.uid.clone(), updated_at_ms: base_ms })?
+
+        // 1. Basic (and reversed card) -> generates 2 cards (ord 0 and ord 1).
+        let rev_out = create_typed_note_with_cards(mut db, NewTypedNote {
+            uid: .Some("n-rev"),
+            deck_uid: deck.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_BASIC_REVERSED_UID,
+            fields: ["Bonjour", "Hello"],
+            tags: ["french"],
+            created_at_ms: base_ms,
+        })?
+        assert rev_out.cards.len() == 2
+        assert rev_out.cards[0].ordinal == 0
+        assert rev_out.cards[1].ordinal == 1
+
+        // 2. Multi-cloze c1..c3 -> generates 3 cards (ord 1, 2, 3).
+        let cloze_out = create_typed_note_with_cards(mut db, NewTypedNote {
+            uid: .Some("n-cloze"),
+            deck_uid: deck.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+            fields: ["{{c1::Alpha}} + {{c2::Beta}} = {{c3::Gamma}}", "Math"],
+            tags: ["cloze-test"],
+            created_at_ms: base_ms + 10,
+        })?
+        assert cloze_out.cards.len() == 3
+        assert cloze_out.cards[0].ordinal == 1
+        assert cloze_out.cards[1].ordinal == 2
+        assert cloze_out.cards[2].ordinal == 3
+        let orig_c2_uid = cloze_out.cards[1].uid.clone()
+
+        // 3. Edit cloze note: remove c2, add c4 -> active ordinals [1, 3, 4], c2 soft-deleted.
+        let upd1 = update_typed_note_with_cards(mut db, "n-cloze", UpdateTypedNote {
+            deck_uid: deck.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+            fields: ["{{c1::Alpha}} + Beta = {{c3::Gamma}} ({{c4::Delta}})", "Math"],
+            tags: ["cloze-test"],
+            media_refs: Vec.new(),
+            updated_at_ms: base_ms + 20,
+        })?
+        assert upd1.cards.len() == 3
+        assert upd1.cards[0].ordinal == 1
+        assert upd1.cards[1].ordinal == 3
+        assert upd1.cards[2].ordinal == 4
+        match get_card(mut db, orig_c2_uid)? {
+            .Some(c2) => assert c2.deleted_at_ms is .Some(_),
+            .None => assert false,
+        }
+
+        // 4. Re-add c2 -> restores existing card row cleanly without UNIQUE conflict.
+        let upd2 = update_typed_note_with_cards(mut db, "n-cloze", UpdateTypedNote {
+            deck_uid: deck.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+            fields: ["{{c1::Alpha}} + {{c2::Beta}} = {{c3::Gamma}}", "Math"],
+            tags: ["cloze-test"],
+            media_refs: Vec.new(),
+            updated_at_ms: base_ms + 30,
+        })?
+        assert upd2.cards.len() == 3
+        assert upd2.cards[1].ordinal == 2
+        assert upd2.cards[1].uid == orig_c2_uid
+        assert upd2.cards[1].deleted_at_ms is .None
+
+        // 5. Update template & CSS atomically.
+        let custom = create_note_type(mut db, NewNoteType {
+            uid: .Some("nt-custom"),
+            name: "Custom Q/A",
+            kind: "normal",
+            css: ".card { color: black; }",
+            fields: [
+                NewNoteTypeField { ord: 0, name: "Question" },
+                NewNoteTypeField { ord: 1, name: "Answer" },
+            ],
+            templates: [
+                NewNoteTypeTemplate { ord: 0, name: "Main", qfmt: "{{Question}}", afmt: "{{Answer}}" },
+            ],
+            updated_at_ms: base_ms + 40,
+        })?
+        let edited = update_note_type_template(
+            mut db,
+            custom.note_type.uid,
+            0,
+            "<b>{{Question}}</b>",
+            "{{FrontSide}}<hr>{{Answer}}",
+            ".card { color: navy; }",
+            base_ms + 50,
+        )?
+        assert edited.note_type.css == ".card { color: navy; }"
+        assert edited.templates[0].qfmt == "<b>{{Question}}</b>"
+        assert edited.templates[0].afmt == "{{FrontSide}}<hr>{{Answer}}"
+
+        // Built-in note types cannot be deleted; custom note type can be soft-deleted.
+        let builtin_blocked = try {
+            soft_delete_note_type(mut db, BUILTIN_NOTETYPE_BASIC_UID, base_ms + 60)?
+            false
+        } catch {
+            Error.InvalidArgument { .. } => true,
+            e => fail e,
+        }
+        assert builtin_blocked
+        soft_delete_note_type(mut db, "nt-custom", base_ms + 60)?
+        assert list_note_type_bundles(mut db, false)?.len() == 3
+    }
+}
+
+test "v5: ensure_deck_path auto-creates hierarchy, restores soft-deleted segments, and persists collapse" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+        let db = open_vault_db("/v5-decks/recolo.sqlite3")?
+        defer close_vault_db(move db)
+
+        let p = create_preset(mut db, NewPreset { uid: .Some("p1"), name: "Default", updated_at_ms: base_ms })?
+        let leaf = ensure_deck_path(mut db, "Languages::Japanese::JLPT::N3", p.uid, base_ms)?
+        assert leaf.full_path == "Languages::Japanese::JLPT::N3"
+        assert leaf.name == "N3"
+        assert leaf.depth == 3
+
+        let all = list_decks(mut db, false)?
+        assert all.len() == 4
+        assert all[0].full_path == "Languages" && all[0].depth == 0 && all[0].parent_uid is .None
+        assert all[1].full_path == "Languages::Japanese" && all[1].depth == 1 && all[1].parent_uid == .Some(all[0].uid.clone())
+        assert all[2].full_path == "Languages::Japanese::JLPT" && all[2].depth == 2 && all[2].parent_uid == .Some(all[1].uid.clone())
+        assert all[3].full_path == "Languages::Japanese::JLPT::N3" && all[3].depth == 3 && all[3].parent_uid == .Some(all[2].uid.clone())
+
+        // Idempotent repeat call returns the exact same deck.
+        let leaf2 = ensure_deck_path(mut db, "Languages::Japanese::JLPT::N3", p.uid, base_ms + 10)?
+        assert leaf2.uid == leaf.uid
+        assert list_decks(mut db, false)?.len() == 4
+
+        // Persist collapse flag on parent deck.
+        let collapsed = set_deck_collapsed(mut db, all[0].uid.clone(), true, base_ms + 20)?
+        assert collapsed.collapsed
+        match get_deck(mut db, all[0].uid.clone())? {
+            .Some(d) => assert d.collapsed,
+            .None => assert false,
+        }
+        let expanded = set_deck_collapsed(mut db, all[0].uid.clone(), false, base_ms + 30)?
+        assert !expanded.collapsed
+
+        // Soft-deleting leaf and calling ensure_deck_path restores it.
+        soft_delete_deck(mut db, leaf.uid, base_ms + 40)?
+        assert list_decks(mut db, false)?.len() == 3
+        let restored = ensure_deck_path(mut db, "Languages::Japanese::JLPT::N3", p.uid, base_ms + 50)?
+        assert restored.uid == leaf.uid
+        assert restored.deleted_at_ms is .None
+        assert list_decks(mut db, false)?.len() == 4
+    }
+}
+
+test "v5: Card Browser filters and transactional bulk operations" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+        let day_ms: i64 = 86_400_000
+        let db = open_vault_db("/v5-browser/recolo.sqlite3")?
+        defer close_vault_db(move db)
+
+        let p = create_preset(mut db, NewPreset { uid: .Some("p1"), name: "Default", updated_at_ms: base_ms })?
+        let d_phys = ensure_deck_path(mut db, "Science::Physics", p.uid, base_ms)?
+        let d_bio = ensure_deck_path(mut db, "Science::Biology", p.uid, base_ms)?
+        let d_hist = ensure_deck_path(mut db, "History", p.uid, base_ms)?
+
+        let n_phys = create_typed_note_with_cards(mut db, NewTypedNote {
+            uid: .Some("n-phys"),
+            deck_uid: d_phys.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_BASIC_REVERSED_UID,
+            fields: ["<b>Force</b> = ma", "Newton's Second Law"],
+            tags: ["exam::midterm", "core"],
+            created_at_ms: base_ms,
+        })?
+        let n_bio = create_typed_note_with_cards(mut db, NewTypedNote {
+            uid: .Some("n-bio"),
+            deck_uid: d_bio.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+            fields: ["{{c1::Mitochondria}} is the powerhouse", "Cell"],
+            tags: ["core"],
+            created_at_ms: base_ms + 10,
+        })?
+        let n_hist = create_typed_note_with_cards(mut db, NewTypedNote {
+            uid: .Some("n-hist"),
+            deck_uid: d_hist.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_BASIC_UID,
+            fields: ["1066", "Battle of Hastings"],
+            tags: ["europe"],
+            created_at_ms: base_ms + 20,
+        })?
+
+        // Review the first Physics card so it transitions to Review state.
+        let rev_out = commit_review(mut db, CommitReviewRequest {
+            card_uid: n_phys.cards[0].uid.clone(),
+            rating: .Good,
+            duration_ms: 2500,
+            reviewed_at_ms: base_ms + 1000,
+            event_uid: .Some("ev-b1"),
+        })?
+        let due_check_ms = rev_out.card.due_at_ms + 1000
+
+        // All cards: 2 (Physics) + 1 (Biology) + 1 (History) = 4.
+        let all_rows = query_card_browser(mut db, CardBrowserFilter {})?
+        assert all_rows.len() == 4
+        // HTML tags stripped in sort_field_preview.
+        let found_phys = for r in all_rows {
+            if r.card_uid == n_phys.cards[0].uid {
+                assert r.sort_field_preview == "Force = ma"
+                assert r.template_name == "Card 1"
+                break true
+            }
+        } else {
+            false
+        }
+        assert found_phys
+
+        // Deck prefix filter ("Science" -> Physics + Biology = 3 cards).
+        let sci_rows = query_card_browser(mut db, CardBrowserFilter {
+            deck_prefix: .Some("Science"),
+        })?
+        assert sci_rows.len() == 3
+
+        // Hierarchical tag filter ("exam" matches "exam::midterm").
+        let exam_rows = query_card_browser(mut db, CardBrowserFilter {
+            tag_filter: .Some("exam"),
+        })?
+        assert exam_rows.len() == 2
+
+        // State filters: Review (1), New (3), Due (1 at due_check_ms).
+        assert query_card_browser(mut db, CardBrowserFilter { state_filter: .Review })?.len() == 1
+        assert query_card_browser(mut db, CardBrowserFilter { state_filter: .New })?.len() == 3
+        assert query_card_browser(mut db, CardBrowserFilter { state_filter: .Due, now_ms: due_check_ms, current_day: 1 })?.len() == 1
+
+        // Search filter (case-insensitive plain text).
+        let search_rows = query_card_browser(mut db, CardBrowserFilter { search_query: "mitochondria" })?
+        assert search_rows.len() == 1 && search_rows[0].card_uid == n_bio.cards[0].uid
+
+        // Bulk suspend + filter.
+        let susp_uids: Vec<str> = [n_phys.cards[1].uid.clone(), n_hist.cards[0].uid.clone()]
+        assert bulk_set_suspended(mut db, susp_uids.view_of(), true, base_ms + 100)? == 2
+        assert query_card_browser(mut db, CardBrowserFilter { state_filter: .Suspended })?.len() == 2
+        assert bulk_set_suspended(mut db, susp_uids.view_of(), false, base_ms + 110)? == 2
+        assert query_card_browser(mut db, CardBrowserFilter { state_filter: .Suspended })?.len() == 0
+
+        // Bulk bury + filter.
+        let bury_uids: Vec<str> = [n_bio.cards[0].uid.clone()]
+        assert bulk_set_buried(mut db, bury_uids.view_of(), 5, base_ms + 120)? == 1
+        assert query_card_browser(mut db, CardBrowserFilter { state_filter: .Buried, current_day: 5 })?.len() == 1
+        assert query_card_browser(mut db, CardBrowserFilter { state_filter: .Buried, current_day: 6 })?.len() == 0
+        assert bulk_set_buried(mut db, bury_uids.view_of(), -1, base_ms + 130)? == 1
+
+        // Bulk move deck.
+        let move_uids: Vec<str> = [n_hist.cards[0].uid.clone()]
+        assert bulk_move_cards_to_deck(mut db, move_uids.view_of(), d_bio.uid, base_ms + 140)? == 1
+        assert query_card_browser(mut db, CardBrowserFilter { deck_prefix: .Some("Science") })?.len() == 4
+        assert query_card_browser(mut db, CardBrowserFilter { deck_prefix: .Some("History") })?.len() == 0
+
+        // Bulk add/remove note tags + search_norm recomputation.
+        let tag_notes: Vec<str> = [n_bio.note.uid.clone()]
+        let add_t: Vec<str> = ["starred", "biology"]
+        let rem_t: Vec<str> = ["core"]
+        assert bulk_add_remove_note_tags(mut db, tag_notes.view_of(), add_t.view_of(), rem_t.view_of(), base_ms + 150)? == 1
+        let starred_rows = query_card_browser(mut db, CardBrowserFilter { search_query: "starred" })?
+        assert starred_rows.len() == 1 && starred_rows[0].note_uid == n_bio.note.uid
+        let core_bio_rows = query_card_browser(mut db, CardBrowserFilter { deck_prefix: .Some("Science::Biology"), tag_filter: .Some("core") })?
+        assert core_bio_rows.is_empty()
+
+        // Bulk soft-delete cards.
+        let del_uids: Vec<str> = [n_hist.cards[0].uid.clone()]
+        assert bulk_soft_delete_cards(mut db, del_uids.view_of(), base_ms + day_ms)? == 1
+        assert query_card_browser(mut db, CardBrowserFilter {})?.len() == 3
+    }
+}
+
+test "v5: queue_snapshot_from_db_for_deck scopes to deck and subdecks and excludes suspended/buried" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+        let db = open_vault_db("/v5-queue/recolo.sqlite3")?
+        defer close_vault_db(move db)
+
+        let p = create_preset(mut db, NewPreset { uid: .Some("p1"), name: "Default", updated_at_ms: base_ms })?
+        let d_jp = ensure_deck_path(mut db, "Lang::JP", p.uid, base_ms)?
+        let d_kanji = ensure_deck_path(mut db, "Lang::JP::Kanji", p.uid, base_ms)?
+        let d_math = ensure_deck_path(mut db, "Math::Algebra", p.uid, base_ms)?
+
+        let o_jp = create_typed_note_with_cards(mut db, NewTypedNote {
+            uid: .Some("nq-jp"),
+            deck_uid: d_jp.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_BASIC_UID,
+            fields: ["犬", "dog", ""],
+            created_at_ms: base_ms,
+        })?
+        let o_kanji = create_typed_note_with_cards(mut db, NewTypedNote {
+            uid: .Some("nq-kanji"),
+            deck_uid: d_kanji.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_BASIC_REVERSED_UID,
+            fields: ["山", "mountain"],
+            created_at_ms: base_ms + 10,
+        })?
+        let o_math = create_typed_note_with_cards(mut db, NewTypedNote {
+            uid: .Some("nq-math"),
+            deck_uid: d_math.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_BASIC_UID,
+            fields: ["x^2", "parabola", ""],
+            created_at_ms: base_ms + 20,
+        })?
+
+        // Suspend o_kanji.cards[1] and bury o_jp.cards[0] until day 3.
+        let s_uids: Vec<str> = [o_kanji.cards[1].uid.clone()]
+        let _ = bulk_set_suspended(mut db, s_uids.view_of(), true, base_ms + 30)?
+        let b_uids: Vec<str> = [o_jp.cards[0].uid.clone()]
+        let _ = bulk_set_buried(mut db, b_uids.view_of(), 3, base_ms + 30)?
+
+        let policy_day3 = recolo.sched.QueuePolicy {
+            now_ms: base_ms + 1000,
+            current_day: 3,
+            daily_new_limit: 20,
+            daily_review_limit: 200,
+            target_retention: 0.90f32,
+            interleave_reviews: 5,
+        }
+
+        // Scoped to "Lang::JP" on day 3: only o_kanji.cards[0] visible (o_jp buried, o_kanji[1] suspended, math excluded).
+        let snap_jp_d3 = queue_snapshot_from_db_for_deck(mut db, policy_day3, .Some("Lang::JP"))?
+        assert snap_jp_d3.new_cards.len() == 1
+        assert snap_jp_d3.new_cards[0].card_uid == o_kanji.cards[0].uid
+
+        // On day 4, o_jp unburies -> 2 visible cards under "Lang::JP".
+        let policy_day4 = recolo.sched.QueuePolicy {
+            now_ms: base_ms + 86_400_000,
+            current_day: 4,
+            daily_new_limit: 20,
+            daily_review_limit: 200,
+            target_retention: 0.90f32,
+            interleave_reviews: 5,
+        }
+        let snap_jp_d4 = queue_snapshot_from_db_for_deck(mut db, policy_day4, .Some("Lang::JP"))?
+        assert snap_jp_d4.new_cards.len() == 2
+
+        // Unscoped `queue_snapshot_from_db` on day 4 sees all 3 unburied unsuspended cards (Lang::JP + Math).
+        let snap_all = queue_snapshot_from_db(mut db, policy_day4)?
+        assert snap_all.new_cards.len() == 3
+        let has_math = for c in snap_all.new_cards {
+            if c.card_uid == o_math.cards[0].uid { break true }
+        } else {
+            false
+        }
+        assert has_math
+    }
+}
+
+test "v5: modern Anki .apkg/.colpkg export -> import roundtrip with media, note types, subdecks, revlog replay, and legacy rejection" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+        let day_ms: i64 = 86_400_000
+        let src_vault = "/v5-anki/src-vault"
+        std.sys.Fs.make_dir_all("${src_vault}/media")?
+
+        // Create two media files in source vault.
+        let png_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+        let mp3_bytes: Vec<u8> = [0x49u8, 0x44u8, 0x33u8, 0x03u8, 0x00u8, 0x00u8]
+        std.sys.Fs.write("${src_vault}/media/neko.png", png_bytes)?
+        std.sys.Fs.write("${src_vault}/media/neko.mp3", mp3_bytes)?
+
+        let src = open_vault_db("${src_vault}/recolo.sqlite3")?
+        defer close_vault_db(move src)
+
+        let meta_src = read_vault_meta(mut src)?
+        write_vault_meta(mut src, VaultMeta {
+            schema_version: SCHEMA_VERSION,
+            vault_uid: meta_src.vault_uid,
+            device_uid: meta_src.device_uid,
+            epoch_day_utc: recolo.domain.study_day_index(base_ms, 0, recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR),
+            day_rollover_hour: recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR,
+            active_scheduler_json: meta_src.active_scheduler_json,
+            hlc_last_ms: 0,
+            hlc_last_counter: 0,
+        })?
+
+        let p = create_preset(mut src, NewPreset { uid: .Some("p-anki"), name: "Anki Preset", desired_retention: 0.88, updated_at_ms: base_ms })?
+        let d_core = ensure_deck_path(mut src, "Study::Japanese::Core", p.uid, base_ms)?
+        let d_parent = match get_deck_by_path(mut src, "Study::Japanese")? {
+            .Some(d) => set_deck_collapsed(mut src, d.uid, true, base_ms + 1)?,
+            .None => { assert false; d_core.clone() }
+        }
+        assert d_parent.collapsed
+        let d_other = ensure_deck_path(mut src, "Other::Archive", p.uid, base_ms)?
+
+        // Custom note type + Cloze note (c1, c2) + Basic Reversed note.
+        let nt_custom = create_note_type(mut src, NewNoteType {
+            uid: .Some("nt-anki-custom"),
+            name: "Japanese Vocab",
+            kind: "normal",
+            css: ".card { font-size: 24px; }",
+            fields: [
+                NewNoteTypeField { ord: 0, name: "Kanji" },
+                NewNoteTypeField { ord: 1, name: "Meaning" },
+            ],
+            templates: [
+                NewNoteTypeTemplate { ord: 0, name: "Read", qfmt: "{{Kanji}}", afmt: "{{FrontSide}}<hr>{{Meaning}}" },
+            ],
+            updated_at_ms: base_ms,
+        })?
+
+        let out_vocab = create_typed_note_with_cards(mut src, NewTypedNote {
+            uid: .Some("n-anki-1"),
+            deck_uid: d_core.uid.clone(),
+            note_type_uid: nt_custom.note_type.uid.clone(),
+            fields: ["猫 <img src=\"neko.png\"> [sound:neko.mp3]", "cat"],
+            tags: ["jlpt::n5", "animals"],
+            media_refs: ["media/neko.png", "media/neko.mp3"],
+            created_at_ms: base_ms + 10,
+        })?
+        let out_cloze = create_typed_note_with_cards(mut src, NewTypedNote {
+            uid: .Some("n-anki-2"),
+            deck_uid: d_core.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+            fields: ["{{c1::東京}} is the capital of {{c2::Japan}}", "Geography"],
+            tags: ["geo"],
+            created_at_ms: base_ms + 20,
+        })?
+        let out_other = create_typed_note_with_cards(mut src, NewTypedNote {
+            uid: .Some("n-anki-3"),
+            deck_uid: d_other.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_BASIC_UID,
+            fields: ["Archived Q", "Archived A", ""],
+            tags: ["old"],
+            created_at_ms: base_ms + 30,
+        })?
+        assert out_cloze.cards.len() == 2
+        assert out_cloze.cards[0].ordinal == 1
+        assert out_cloze.cards[1].ordinal == 2
+
+        // Suspend the second cloze card and commit 2 reviews on vocab card.
+        let s_list: Vec<str> = [out_cloze.cards[1].uid.clone()]
+        let _ = bulk_set_suspended(mut src, s_list.view_of(), true, base_ms + 40)?
+
+        let _ = commit_review(mut src, CommitReviewRequest {
+            card_uid: out_vocab.cards[0].uid.clone(),
+            rating: .Good,
+            duration_ms: 3200,
+            reviewed_at_ms: base_ms + 10_000,
+            event_uid: .Some("ev-anki-1"),
+        })?
+        let _ = commit_review(mut src, CommitReviewRequest {
+            card_uid: out_vocab.cards[0].uid.clone(),
+            rating: .Hard,
+            duration_ms: 4100,
+            reviewed_at_ms: base_ms + 2 * day_ms + 20_000,
+            event_uid: .Some("ev-anki-2"),
+        })?
+
+        // 1. Full export (.colpkg) with scheduling + media.
+        let colpkg_path = "/v5-anki/exports/full.colpkg"
+        let exp_rep = export_anki_package(
+            mut src,
+            src_vault,
+            colpkg_path,
+            AnkiExportOptions { deck_prefix: .None, include_scheduling: true, include_media: true },
+            0,
+        )?
+        assert exp_rep.note_count == 3
+        assert exp_rep.card_count == 4
+        assert exp_rep.revlog_count == 2
+        assert exp_rep.media_files_exported == 2
+        assert exp_rep.package_bytes > 0
+
+        // Verify Anki schema 18 cloze ordinal mapping (0-based in Anki DB!) and `\x1f` deck separator.
+        let raw_pkg = std.sys.Fs.read(colpkg_path)?
+        let unpacked = recolo.domain.unpack_anki_package(raw_pkg.view_of())?
+        assert unpacked.media_files.len() == 2
+        {
+            let check_db = bsqlite.Database.open_memory_with_key(
+                unpacked.db_sqlite_bytes.view_of(),
+                .Reader,
+                random_sip_key()?,
+            )?
+            defer bsqlite.Database.close(move check_db)
+            let c_rows = check_db.query(
+                "SELECT c.ord, c.queue FROM cards c JOIN notes n ON c.nid = n.id WHERE n.guid = 'n-anki-2' ORDER BY c.ord ASC",
+            )?
+            assert c_rows.len() == 2
+            // Cloze note cards map to 0-based Anki ordinals [0, 1], with second suspended (-1).
+            assert cell_i64(c_rows, 0, 0) == 0
+            assert cell_i64(c_rows, 0, 1) == 0
+            assert cell_i64(c_rows, 1, 0) == 1
+            assert cell_i64(c_rows, 1, 1) == -1
+            let d_rows = check_db.query("SELECT id, name FROM decks ORDER BY id ASC")?
+            let saw_anki_sep = false
+            let di: u64 = 0
+            while di < d_rows.len() {
+                if cell_str(d_rows, di, 1) == recolo.domain.full_path_to_anki_deck_name("Study::Japanese::Core") {
+                    saw_anki_sep = true
+                }
+                di = di + 1
+            }
+            assert saw_anki_sep
+        }
+
+        // 2. Import `.colpkg` into a fresh destination vault.
+        let dst_vault = "/v5-anki/dst-vault"
+        std.sys.Fs.make_dir_all(dst_vault)?
+        let dst = open_vault_db("${dst_vault}/recolo.sqlite3")?
+        defer close_vault_db(move dst)
+
+        let imp_rep = import_anki_package(mut dst, dst_vault, colpkg_path, 0)?
+        assert imp_rep.note_count == 3
+        assert imp_rep.card_count == 4
+        assert imp_rep.revlog_count == 2
+        assert imp_rep.replayed_events == 2
+        assert imp_rep.media_files_imported == 2
+
+        // Media bytes copied safely under `<dst_vault>/media/`.
+        assert std.sys.Fs.read("${dst_vault}/media/neko.png")? == png_bytes
+        assert std.sys.Fs.read("${dst_vault}/media/neko.mp3")? == mp3_bytes
+
+        // Subdeck hierarchy + collapse preserved.
+        match get_deck_by_path(mut dst, "Study::Japanese")? {
+            .Some(d) => assert d.collapsed && d.depth == 1,
+            .None => assert false,
+        }
+        assert get_deck_by_path(mut dst, "Study::Japanese::Core")? is .Some(_)
+
+        // Cloze ordinals mapped back to 1-based [1, 2], suspended card preserved, revlog replayed!
+        let dst_cards = list_cards(mut dst, false)?
+        assert dst_cards.len() == 4
+        let saw_reviewed = false
+        let saw_cloze_1 = false
+        let saw_cloze_2_susp = false
+        for c in dst_cards {
+            if c.review_count == 2 {
+                assert c.state == 2
+                assert c.fsrs_s is .Some(_)
+                saw_reviewed = true
+            }
+            if c.ordinal == 1 && !c.suspended {
+                saw_cloze_1 = true
+            }
+            if c.ordinal == 2 && c.suspended {
+                saw_cloze_2_susp = true
+            }
+        }
+        assert saw_reviewed
+        assert saw_cloze_1
+        assert saw_cloze_2_susp
+        assert !list_daily_counters(mut dst)?.is_empty()
+
+        // 3. Subtree + scheduling-stripped `.apkg` export excludes `Other::Archive` and revlog.
+        let apkg_path = "/v5-anki/exports/study-clean.apkg"
+        let sub_rep = export_anki_package(
+            mut src,
+            src_vault,
+            apkg_path,
+            AnkiExportOptions { deck_prefix: .Some("Study"), include_scheduling: false, include_media: true },
+            0,
+        )?
+        assert sub_rep.note_count == 2
+        assert sub_rep.card_count == 3
+        assert sub_rep.revlog_count == 0
+        assert sub_rep.media_files_exported == 2
+
+        let dst2_vault = "/v5-anki/dst2-vault"
+        std.sys.Fs.make_dir_all(dst2_vault)?
+        let dst2 = open_vault_db("${dst2_vault}/recolo.sqlite3")?
+        defer close_vault_db(move dst2)
+        let imp2 = import_anki_package(mut dst2, dst2_vault, apkg_path, 0)?
+        assert imp2.note_count == 2
+        assert imp2.card_count == 3
+        assert imp2.revlog_count == 0
+        assert get_deck_by_path(mut dst2, "Other::Archive")? is .None
+        for c in list_cards(mut dst2, false)? {
+            assert c.review_count == 0 && c.state == 0 && !c.suspended
+        }
+
+        // 4. Legacy-only `.apkg` (`collection.anki2` without `collection.anki21b`) is rejected.
+        let legacy_path = "/v5-anki/exports/legacy.apkg"
+        let empty_payload: Vec<u8> = Vec.new()
+        let legacy_zip = build_single_entry_stored_zip("collection.anki2", empty_payload.view_of())
+        std.sys.Fs.write(legacy_path, legacy_zip)?
+
+        let legacy_rejected = try {
+            let _ = import_anki_package(mut dst2, dst2_vault, legacy_path, 0)?
+            false
+        } catch {
+            recolo.domain.AnkiCodecError.UnsupportedLegacyFormat => true,
+            e => fail e,
+        }
+        assert legacy_rejected
+        assert out_other.cards.len() == 1
+    }
+}
+
+/// Test helper: rewrites `"COLLATE NOCASE "` -> `"COLLATE unicase"` ONLY inside page 1
+/// (`sqlite_schema` root page) so tests can synthesize a genuine Anki 23.10+ `COLLATE unicase`
+/// SQLite image while leaving user table pages untouched.
+priv fn patch_page1_nocase_to_unicase(mut db_bytes: Vec<u8>) -> u64 {
+    let page_limit = if db_bytes.len() < 4096u64 { db_bytes.len() } else { 4096u64 }
+    let pat: str = "COLLATE NOCASE "
+    let rep: str = "COLLATE unicase"
+    let plen = pat.len()
+    let hits: u64 = 0u64
+    let i: u64 = 100u64
+    while i + plen <= page_limit {
+        let matched = true
+        let k: u64 = 0u64
+        while k < plen {
+            if db_bytes[i + k] != std.text.byte(pat, k) {
+                matched = false
+                break
+            }
+            k = k + 1u64
+        }
+        if matched {
+            let j: u64 = 0u64
+            while j < plen {
+                db_bytes[i + j] = std.text.byte(rep, j)
+                j = j + 1u64
+            }
+            hits = hits + 1u64
+            i = i + plen
+        } else {
+            i = i + 1u64
+        }
+    }
+    hits
+}
+
+test "v5: real Anki schema 18 COLLATE unicase + WITHOUT ROWID imports cleanly without touching user data pages" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let tmp_path = "/v5-unicase/raw-anki18.sqlite"
+        std.sys.Fs.make_dir_all("/v5-unicase")?
+
+        // Build an Anki schema 18 DB (including `WITHOUT ROWID` on `tags` and `COLLATE NOCASE `
+        // placeholders that we then patch to real `COLLATE unicase` in `sqlite_schema`).
+        {
+            let key = random_sip_key()?
+            let adb = bsqlite.Database.open_rw_with_key(tmp_path, key)?
+            defer bsqlite.Database.close(move adb)
+            let _ = adb.exec("PRAGMA journal_mode=DELETE;")?
+            let _ = adb.exec("PRAGMA synchronous=OFF;")?
+            let _ = adb.exec(r#"
+CREATE TABLE col (
+    id INTEGER PRIMARY KEY, crt INTEGER NOT NULL, mod INTEGER NOT NULL, scm INTEGER NOT NULL,
+    ver INTEGER NOT NULL, dty INTEGER NOT NULL, usn INTEGER NOT NULL, ls INTEGER NOT NULL,
+    conf TEXT NOT NULL, models TEXT NOT NULL, decks TEXT NOT NULL, dconf TEXT NOT NULL, tags TEXT NOT NULL
+);
+CREATE TABLE notetypes (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE ,
+    mtime_secs INTEGER NOT NULL,
+    usn INTEGER NOT NULL,
+    config BLOB NOT NULL
+);
+CREATE TABLE fields (
+    ntid INTEGER NOT NULL,
+    ord INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE NOCASE ,
+    config BLOB NOT NULL,
+    PRIMARY KEY (ntid, ord)
+) WITHOUT ROWID;
+CREATE TABLE templates (
+    ntid INTEGER NOT NULL,
+    ord INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE NOCASE ,
+    mtime_secs INTEGER NOT NULL,
+    usn INTEGER NOT NULL,
+    config BLOB NOT NULL,
+    PRIMARY KEY (ntid, ord)
+) WITHOUT ROWID;
+CREATE TABLE decks (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE ,
+    mtime_secs INTEGER NOT NULL,
+    usn INTEGER NOT NULL,
+    common BLOB NOT NULL,
+    kind BLOB NOT NULL
+);
+CREATE TABLE deck_config (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE ,
+    mtime_secs INTEGER NOT NULL,
+    usn INTEGER NOT NULL,
+    config BLOB NOT NULL
+);
+CREATE TABLE notes (
+    id INTEGER PRIMARY KEY, guid TEXT NOT NULL, mid INTEGER NOT NULL, mod INTEGER NOT NULL,
+    usn INTEGER NOT NULL, tags TEXT NOT NULL, flds TEXT NOT NULL, sfld INTEGER NOT NULL,
+    csum INTEGER NOT NULL, flags INTEGER NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE cards (
+    id INTEGER PRIMARY KEY, nid INTEGER NOT NULL, did INTEGER NOT NULL, ord INTEGER NOT NULL,
+    mod INTEGER NOT NULL, usn INTEGER NOT NULL, type INTEGER NOT NULL, queue INTEGER NOT NULL,
+    due INTEGER NOT NULL, ivl INTEGER NOT NULL, factor INTEGER NOT NULL, reps INTEGER NOT NULL,
+    lapses INTEGER NOT NULL, left INTEGER NOT NULL, odue INTEGER NOT NULL, odid INTEGER NOT NULL,
+    flags INTEGER NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE revlog (
+    id INTEGER PRIMARY KEY, cid INTEGER NOT NULL, usn INTEGER NOT NULL, ease INTEGER NOT NULL,
+    ivl INTEGER NOT NULL, lastIvl INTEGER NOT NULL, factor INTEGER NOT NULL, time INTEGER NOT NULL,
+    type INTEGER NOT NULL
+);
+CREATE TABLE tags (
+    tag TEXT NOT NULL PRIMARY KEY COLLATE NOCASE ,
+    usn INTEGER NOT NULL,
+    collapsed INTEGER NOT NULL
+) WITHOUT ROWID;
+"#)?
+            let nt_cfg = recolo.domain.encode_anki_notetype_config(recolo.domain.AnkiNotetypeConfig {
+                kind: recolo.domain.ANKI_NOTETYPE_KIND_NORMAL,
+                sort_field_idx: 0i32,
+                css: ".card { font-size: 18px; }",
+            })
+            let f_cfg = recolo.domain.encode_anki_field_config(recolo.domain.AnkiFieldConfig {})
+            let t_cfg = recolo.domain.encode_anki_template_config(recolo.domain.AnkiTemplateConfig {
+                qfmt: "{{Front}}",
+                afmt: "{{FrontSide}}<hr>{{Back}}",
+            })
+            let dc_cfg = recolo.domain.encode_anki_deck_config(recolo.domain.AnkiDeckConfig {
+                new_per_day: 25u32,
+                reviews_per_day: 150u32,
+                maximum_review_interval: 36500u32,
+                desired_retention: 0.90f32,
+            })
+            let d_common = recolo.domain.encode_anki_deck_common(recolo.domain.AnkiDeckCommon {
+                study_collapsed: false,
+                browser_collapsed: false,
+            })
+            let d_kind = recolo.domain.encode_anki_deck_kind_normal(recolo.domain.AnkiDeckKindNormal {
+                config_id: 1i64,
+            })
+
+            let _ = adb.exec("INSERT INTO col VALUES (1, 1700000000, 1700000000000, 1700000000000, 18, 0, 0, 0, '{}', '{}', '{}', '{}', '{}');")?
+            let p_dc: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.text("Default"),
+                bsqlite.OwnedVal.Int(1700000000),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Blob(dc_cfg),
+            ]
+            let _ = adb.exec_params("INSERT INTO deck_config VALUES (?, ?, ?, ?, ?)", p_dc.view_of())?
+            let p_nt: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(1001),
+                bsqlite.OwnedVal.text("Anki Basic"),
+                bsqlite.OwnedVal.Int(1700000000),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Blob(nt_cfg),
+            ]
+            let _ = adb.exec_params("INSERT INTO notetypes VALUES (?, ?, ?, ?, ?)", p_nt.view_of())?
+            let p_f0: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(1001),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.text("Front"),
+                bsqlite.OwnedVal.Blob(f_cfg.clone()),
+            ]
+            let _ = adb.exec_params("INSERT INTO fields VALUES (?, ?, ?, ?)", p_f0.view_of())?
+            let p_f1: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(1001),
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.text("Back"),
+                bsqlite.OwnedVal.Blob(f_cfg),
+            ]
+            let _ = adb.exec_params("INSERT INTO fields VALUES (?, ?, ?, ?)", p_f1.view_of())?
+            let p_t0: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(1001),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.text("Card 1"),
+                bsqlite.OwnedVal.Int(1700000000),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Blob(t_cfg),
+            ]
+            let _ = adb.exec_params("INSERT INTO templates VALUES (?, ?, ?, ?, ?, ?)", p_t0.view_of())?
+
+            let anki_deck_name = recolo.domain.full_path_to_anki_deck_name("AnkiReal::Sub")
+            let p_d: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(2001),
+                bsqlite.OwnedVal.text(anki_deck_name),
+                bsqlite.OwnedVal.Int(1700000000),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Blob(d_common),
+                bsqlite.OwnedVal.Blob(d_kind),
+            ]
+            let _ = adb.exec_params("INSERT INTO decks VALUES (?, ?, ?, ?, ?, ?)", p_d.view_of())?
+
+            // User note literally contains `"COLLATE unicase"` — must NOT be modified by schema normalizer!
+            let note_front = "SQL tip: COLLATE unicase stays untouched! <img src=\"ok.png\">"
+            let flds_val = join_anki_flds([note_front.clone(), "Answer body"])
+            let p_n: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(3001),
+                bsqlite.OwnedVal.text("guid-unicase-1"),
+                bsqlite.OwnedVal.Int(1001),
+                bsqlite.OwnedVal.Int(1700000000),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.text(" real_anki "),
+                bsqlite.OwnedVal.text(flds_val),
+                bsqlite.OwnedVal.text(note_front),
+                bsqlite.OwnedVal.Int(recolo.domain.anki_field_checksum(note_front).to_i64()),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.text(""),
+            ]
+            let _ = adb.exec_params("INSERT INTO notes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", p_n.view_of())?
+            let p_c: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(4001),
+                bsqlite.OwnedVal.Int(3001),
+                bsqlite.OwnedVal.Int(2001),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(1700000000),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.text(""),
+            ]
+            let _ = adb.exec_params("INSERT INTO cards VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", p_c.view_of())?
+        }
+
+        let raw_db = std.sys.Fs.read(tmp_path)?
+        let patched_count = patch_page1_nocase_to_unicase(mut raw_db)
+        // All 6 tables (`notetypes`, `fields`, `templates`, `decks`, `deck_config`, `tags`) patched!
+        assert patched_count == 6u64
+
+        // Confirm raw un-normalized `COLLATE unicase` DB fails directly in `bsqlite` with `Unsupported`.
+        let raw_fails_unsupported = {
+            let probe = bsqlite.Database.open_memory_with_key(raw_db.view_of(), .Reader, random_sip_key()?)?
+            defer bsqlite.Database.close(move probe)
+            try {
+                let _ = probe.query("SELECT id, name FROM notetypes ORDER BY id ASC")?
+                false
+            } catch {
+                bsqlite.Error.Unsupported => true,
+                e => fail e,
+            }
+        }
+        assert raw_fails_unsupported
+
+        // Pack into modern `.apkg` and import through `import_anki_package`.
+        let media_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8]
+        let media_files: Vec<recolo.domain.AnkiMediaFile> = [
+            recolo.domain.AnkiMediaFile { name: "ok.png", bytes: media_bytes.clone() },
+        ]
+        let pkg_bytes = recolo.domain.pack_anki_package(raw_db.view_of(), media_files.view_of())?
+        let pkg_path = "/v5-unicase/real-unicase.apkg"
+        std.sys.Fs.write(pkg_path, pkg_bytes)?
+
+        let dst_vault = "/v5-unicase/vault"
+        std.sys.Fs.make_dir_all(dst_vault)?
+        let dst = open_vault_db("${dst_vault}/recolo.sqlite3")?
+        defer close_vault_db(move dst)
+
+        let rep = import_anki_package(mut dst, dst_vault, pkg_path, 0)?
+        assert rep.note_type_count == 1
+        assert rep.deck_count == 1
+        assert rep.note_count == 1
+        assert rep.card_count == 1
+        assert rep.media_files_imported == 1
+
+        // Verify deck hierarchy, media, and untouched user text `"COLLATE unicase"`.
+        assert get_deck_by_path(mut dst, "AnkiReal::Sub")? is .Some(_)
+        assert std.sys.Fs.read("${dst_vault}/media/ok.png")? == media_bytes
+        let notes = list_notes(mut dst, false)?
+        assert notes.len() == 1
+        assert notes[0].front_md == "SQL tip: COLLATE unicase stays untouched! <img src=\"ok.png\">"
+        assert notes[0].anki_guid == .Some("guid-unicase-1")
+    }
+}
+
+test "v5: failed Anki import leaves zero orphan media files in vault" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let vault_dir = "/v5-orphan/vault"
+        std.sys.Fs.make_dir_all(vault_dir)?
+        let db = open_vault_db("${vault_dir}/recolo.sqlite3")?
+        defer close_vault_db(move db)
+
+        // Package a corrupt SQLite payload alongside a valid media asset `orphan.png`.
+        let corrupt_db: Vec<u8> = [0x4Eu8, 0x4Fu8, 0x54u8, 0x5Fu8, 0x53u8, 0x51u8, 0x4Cu8]
+        let orphan_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8]
+        let media: Vec<recolo.domain.AnkiMediaFile> = [
+            recolo.domain.AnkiMediaFile { name: "orphan.png", bytes: orphan_bytes },
+        ]
+        let bad_pkg = recolo.domain.pack_anki_package(corrupt_db.view_of(), media.view_of())?
+        let bad_path = "/v5-orphan/corrupt.apkg"
+        std.sys.Fs.write(bad_path, bad_pkg)?
+
+        let failed_as_expected = try {
+            let _ = import_anki_package(mut db, vault_dir, bad_path, 0)?
+            false
+        } catch {
+            bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Corrupt
+            | bsqlite.Error.Truncated
+            | bsqlite.Error.Unsupported => true,
+            e => fail e,
+        }
+        assert failed_as_expected
+        // Media file MUST NOT have been written to `<vault_dir>/media/orphan.png`.
+        assert !std.sys.Fs.exists("${vault_dir}/media/orphan.png")?
+    }
+}
+
+test "v5: Anki import preserves existing differing and case-colliding media files without overwriting" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        // Build a minimal valid schema-18 SQLite DB using `init_anki_schema18_export_db`.
+        let tmp_db_path = "/v5-media-protect/min-anki.sqlite"
+        std.sys.Fs.make_dir_all("/v5-media-protect")?
+        {
+            let adb = bsqlite.Database.open_rw_with_key(tmp_db_path, random_sip_key()?)?
+            defer bsqlite.Database.close(move adb)
+            init_anki_schema18_export_db(mut adb)?
+        }
+        let raw_db = std.sys.Fs.read(tmp_db_path)?
+
+        let existing_shared: Vec<u8> = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+        let incoming_shared_diff: Vec<u8> = [0x99u8, 0x88u8, 0x77u8, 0x66u8]
+        let identical_bytes: Vec<u8> = [0xAAu8, 0xBBu8, 0xCCu8]
+        let existing_lower: Vec<u8> = [0x55u8, 0x66u8]
+        let incoming_upper_collide: Vec<u8> = [0xDEu8, 0xADu8]
+        let fresh_bytes: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8]
+
+        let media_files: Vec<recolo.domain.AnkiMediaFile> = [
+            recolo.domain.AnkiMediaFile { name: "shared.png", bytes: incoming_shared_diff },
+            recolo.domain.AnkiMediaFile { name: "same.png", bytes: identical_bytes.clone() },
+            recolo.domain.AnkiMediaFile { name: "Photo.PNG", bytes: incoming_upper_collide },
+            recolo.domain.AnkiMediaFile { name: "fresh.png", bytes: fresh_bytes.clone() },
+        ]
+        let pkg_bytes = recolo.domain.pack_anki_package(raw_db.view_of(), media_files.view_of())?
+        let pkg_path = "/v5-media-protect/conflict.apkg"
+        std.sys.Fs.write(pkg_path, pkg_bytes)?
+
+        let vault_dir = "/v5-media-protect/vault"
+        let media_dir = "${vault_dir}/media"
+        std.sys.Fs.make_dir_all(media_dir)?
+        std.sys.Fs.write("${media_dir}/shared.png", existing_shared)?
+        std.sys.Fs.write("${media_dir}/same.png", identical_bytes)?
+        std.sys.Fs.write("${media_dir}/photo.png", existing_lower)?
+
+        let db = open_vault_db("${vault_dir}/recolo.sqlite3")?
+        defer close_vault_db(move db)
+
+        let rep = import_anki_package(mut db, vault_dir, pkg_path, 0)?
+        // `same.png` (identical) + `fresh.png` (new) = 2 imported;
+        // `shared.png` (differing bytes) + `Photo.PNG` (case collision with `photo.png`) = 2 skipped.
+        assert rep.media_files_imported == 2u64
+        assert rep.media_files_skipped == 2u64
+
+        // Existing files with different content or case collision MUST remain completely intact!
+        assert std.sys.Fs.read("${media_dir}/shared.png")? == existing_shared
+        assert std.sys.Fs.read("${media_dir}/same.png")? == identical_bytes
+        assert std.sys.Fs.read("${media_dir}/photo.png")? == existing_lower
+        assert !std.sys.Fs.exists("${media_dir}/Photo.PNG")?
+        assert std.sys.Fs.read("${media_dir}/fresh.png")? == fresh_bytes
+    }
+}
+
+

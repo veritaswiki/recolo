@@ -74,42 +74,49 @@ priv fn build_curve_grid_times_with_anchors(min_s: f32, max_s: f32, anchors: [f6
         }
         return times
     }
-    let knots: Vec<f64> = Vec.with_capacity(130)
-    knots.push(min_s.to_f64())
+    let knots: [f64; 130] = [0.0; 130]
+    let n_knots: u64 = 0u64
+    knots[n_knots] = min_s.to_f64()
+    n_knots = n_knots + 1u64
     for j in 0u64..128 {
         let a_f32 = anchors[j].to_f32()
         if a_f32 > min_s && a_f32 < max_s {
-            knots.push(anchors[j])
+            knots[n_knots] = anchors[j]
+            n_knots = n_knots + 1u64
         }
     }
-    knots.push(max_s.to_f64())
+    knots[n_knots] = max_s.to_f64()
+    n_knots = n_knots + 1u64
 
-    let segments = knots.len() - 1u64
+    let segments = n_knots - 1u64
     let base_steps = 511u64 / segments
     let extra_steps = 511u64 % segments
     let idx: u64 = 0
+    let ln_a = std.f64.ln(knots[0])
     for seg in 0u64..segments {
         let steps = base_steps + (if seg < extra_steps { 1u64 } else { 0u64 })
         let a = knots[seg]
         let b = knots[seg + 1u64]
-        let ln_a = std.f64.ln(a)
         let ln_b = std.f64.ln(b)
+        let inv_steps = 1.0 / steps.to_f64()
+        let ln_span = ln_b - ln_a
         for s in 0u64..steps {
             if s == 0u64 {
                 times[idx] = a.to_f32()
             } else {
-                let frac = s.to_f64() / steps.to_f64()
-                times[idx] = std.f64.exp(ln_a + (ln_b - ln_a) * frac).to_f32()
+                let frac = s.to_f64() * inv_steps
+                times[idx] = std.f64.exp(ln_a + ln_span * frac).to_f32()
             }
             idx = idx + 1u64
         }
+        ln_a = ln_b
     }
     times[511] = max_s
     times
 }
 
 priv fn build_curve_grid_times(min_s: f32, max_s: f32) -> [f32; 512] {
-    build_curve_grid_times_with_anchors(min_s, max_s, rwkv_anchor_grid())
+    build_curve_grid_times_with_anchors(min_s, max_s, RWKV_P_GRID_CONST)
 }
 
 priv fn curve_grid_from_times(times: [f32; 512], samples: [f32; 512]) -> CurveGrid {
@@ -218,27 +225,27 @@ pub fn curve_solve_samples(
     }
 }
 
-priv fn curve_refine_rwkv_crossing(
-    out_w: [f32; 128],
-    out_ahead_logits: [f32; 128],
+priv fn curve_refine_rwkv_crossing_prepared(
+    prep: RwkvPreparedCurve,
     left: f32,
+    left_r: f32,
     right: f32,
+    right_r: f32,
     target: f32,
-    s_grid: [f64; 128],
-    p_grid: [f64; 128],
+    p_hint: u64,
 ) -> f32 fails { RwkvError } {
     if right <= left { return left }
-    let left_r = rwkv_eval_curve_with_grids(out_w, out_ahead_logits, left, s_grid, p_grid)?
     if left_r <= target { return left }
-    let right_r = rwkv_eval_curve_with_grids(out_w, out_ahead_logits, right, s_grid, p_grid)?
     if right_r > target { return left }
     let lo = left
     let hi = right
+    let hint = p_hint
     for _ in 0u64..24 {
         let mid = (lo + hi) * 0.5
         // Re-evaluate the actual RWKV curve at every midpoint. Interpolating
         // sampled values would lose narrow valleys between log-grid points.
-        let r = rwkv_eval_curve_with_grids(out_w, out_ahead_logits, mid, s_grid, p_grid)?
+        let (r, next_hint) = rwkv_eval_prepared_curve(prep, mid, hint)?
+        hint = next_hint
         if r <= target { hi = mid } else { lo = mid }
     }
     hi
@@ -263,24 +270,156 @@ pub fn rwkv_solve_curve(
     {
         return .InvalidNumerical
     }
+    let nz_w: [f64; 128] = [0.0; 128]
+    let nz_c: [f64; 128] = [0.0; 128]
+    let ahead: [f64; 128] = [0.0; 128]
+    let nz_len: u64 = 0u64
     let weight_sum: f32 = 0.0
     for i in 0u64..128 {
-        if !std.f32.is_finite(out_w[i]) || !std.f32.is_finite(out_ahead_logits[i])
-            || out_w[i] < 0.0
-        {
+        let w = out_w[i]
+        let a = out_ahead_logits[i]
+        if !std.f32.is_finite(w) || !std.f32.is_finite(a) || w < 0.0 {
             return .InvalidNumerical
         }
-        weight_sum = weight_sum + out_w[i]
+        weight_sum = weight_sum + w
+        ahead[i] = a.to_f64()
+        if w > 0.0f32 {
+            nz_w[nz_len] = w.to_f64()
+            nz_c[nz_len] = RWKV_INV_S_LN09_CONST[i]
+            nz_len = nz_len + 1u64
+        }
     }
-    if !std.f32.is_finite(weight_sum) || weight_sum <= 0.0 {
+    if !std.f32.is_finite(weight_sum) || weight_sum <= 0.0 || nz_len == 0u64 {
         return .InvalidNumerical
     }
-    let s_grid = rwkv_stability_grid()
-    let p_grid = rwkv_anchor_grid()
-    let times = build_curve_grid_times_with_anchors(min_interval_s, max_interval_s, p_grid)
-    let samples: [f32; 512] = [0.0; 512]
-    for i in 0u64..512 {
-        let r = try { rwkv_eval_curve_with_grids(out_w, out_ahead_logits, times[i], s_grid, p_grid)? } catch {
+
+    let prep = RwkvPreparedCurve { nz_w, nz_c, nz_len, ahead }
+    let (r0, p_hint) = try { rwkv_eval_prepared_curve(prep, min_interval_s, 0u64)? } catch {
+        RwkvError.InvalidElapsed
+        | RwkvError.NonFiniteOutput
+        | RwkvError.InvalidModuleIndex
+        | RwkvError.InvalidStateLength
+        | RwkvError.NonFiniteState
+        | RwkvError.NonFiniteInput
+        | RwkvError.InvalidWeightBuffer
+        | RwkvError.BlasFailure { .. } => return .InvalidNumerical,
+    }
+    if !std.f32.is_finite(r0) || r0 < 0.0 || r0 > 1.0 {
+        return .InvalidNumerical
+    }
+    if target_retention == 0.0 {
+        return .ClampedMax { interval_seconds: max_interval_s }
+    }
+    if r0 <= target_retention {
+        return .ClampedMin { interval_seconds: min_interval_s }
+    }
+
+    // Build knot table using precomputed `RWKV_P_GRID_CONST` / `RWKV_LN_P_GRID_CONST` (only 2 `ln` calls).
+    let knots: [f64; 130] = [0.0; 130]
+    let ln_knots: [f64; 130] = [0.0; 130]
+    let n_knots: u64 = 0u64
+    knots[n_knots] = min_interval_s.to_f64()
+    ln_knots[n_knots] = std.f64.ln(knots[n_knots])
+    n_knots = n_knots + 1u64
+    for j in 0u64..128 {
+        let a_f32 = RWKV_P_GRID_CONST[j].to_f32()
+        if a_f32 > min_interval_s && a_f32 < max_interval_s {
+            knots[n_knots] = RWKV_P_GRID_CONST[j]
+            ln_knots[n_knots] = RWKV_LN_P_GRID_CONST[j]
+            n_knots = n_knots + 1u64
+        }
+    }
+    knots[n_knots] = max_interval_s.to_f64()
+    ln_knots[n_knots] = std.f64.ln(knots[n_knots])
+    n_knots = n_knots + 1u64
+
+    let segments = n_knots - 1u64
+    let base_steps = 511u64 / segments
+    let extra_steps = 511u64 % segments
+
+    let env = r0
+    let prev_t = min_interval_s
+    let prev_r = r0
+    let had_rebound = false
+    let hint = p_hint
+
+    // Lazily generate grid points in exact RFC v2 order and stop on the very first crossing.
+    let idx: u64 = 0u64
+    for seg in 0u64..segments {
+        let steps = base_steps + (if seg < extra_steps { 1u64 } else { 0u64 })
+        let a = knots[seg]
+        let ln_a = ln_knots[seg]
+        let ln_span = ln_knots[seg + 1u64] - ln_a
+        let inv_steps = 1.0 / steps.to_f64()
+        for s in 0u64..steps {
+            if idx > 0u64 {
+                let t_cur = if s == 0u64 {
+                    a.to_f32()
+                } else {
+                    std.f64.exp(ln_a + ln_span * (s.to_f64() * inv_steps)).to_f32()
+                }
+                let (r, next_hint) = try { rwkv_eval_prepared_curve(prep, t_cur, hint)? } catch {
+                    RwkvError.InvalidElapsed
+                    | RwkvError.NonFiniteOutput
+                    | RwkvError.InvalidModuleIndex
+                    | RwkvError.InvalidStateLength
+                    | RwkvError.NonFiniteState
+                    | RwkvError.NonFiniteInput
+                    | RwkvError.InvalidWeightBuffer
+                    | RwkvError.BlasFailure { .. } => return .InvalidNumerical,
+                }
+                if !std.f32.is_finite(r) || r < 0.0 || r > 1.0 {
+                    return .InvalidNumerical
+                }
+                hint = next_hint
+                if r > env + 1e-4 {
+                    had_rebound = true
+                }
+                env = std.f32.min(env, r)
+                if env <= target_retention {
+                    let refined = try {
+                        curve_refine_rwkv_crossing_prepared(prep, prev_t, prev_r, t_cur, r, target_retention, hint)?
+                    } catch {
+                        RwkvError.InvalidElapsed
+                        | RwkvError.NonFiniteOutput
+                        | RwkvError.InvalidModuleIndex
+                        | RwkvError.InvalidStateLength
+                        | RwkvError.NonFiniteState
+                        | RwkvError.NonFiniteInput
+                        | RwkvError.InvalidWeightBuffer
+                        | RwkvError.BlasFailure { .. } => return .InvalidNumerical,
+                    }
+                    return .ExactCrossing { interval_seconds: refined, had_rebound }
+                }
+                prev_t = t_cur
+                prev_r = r
+            }
+            idx = idx + 1u64
+        }
+    }
+
+    // Final grid endpoint `times[511] = max_interval_s`.
+    let (r_last, last_hint) = try { rwkv_eval_prepared_curve(prep, max_interval_s, hint)? } catch {
+        RwkvError.InvalidElapsed
+        | RwkvError.NonFiniteOutput
+        | RwkvError.InvalidModuleIndex
+        | RwkvError.InvalidStateLength
+        | RwkvError.NonFiniteState
+        | RwkvError.NonFiniteInput
+        | RwkvError.InvalidWeightBuffer
+        | RwkvError.BlasFailure { .. } => return .InvalidNumerical,
+    }
+    if !std.f32.is_finite(r_last) || r_last < 0.0 || r_last > 1.0 {
+        return .InvalidNumerical
+    }
+    if r_last > env + 1e-4 {
+        had_rebound = true
+    }
+    env = std.f32.min(env, r_last)
+    if env <= target_retention {
+        let refined = try {
+            curve_refine_rwkv_crossing_prepared(prep, prev_t, prev_r, max_interval_s, r_last, target_retention, last_hint)?
+        } catch {
             RwkvError.InvalidElapsed
             | RwkvError.NonFiniteOutput
             | RwkvError.InvalidModuleIndex
@@ -290,46 +429,9 @@ pub fn rwkv_solve_curve(
             | RwkvError.InvalidWeightBuffer
             | RwkvError.BlasFailure { .. } => return .InvalidNumerical,
         }
-        if !std.f32.is_finite(r) || r < 0.0 || r > 1.0 {
-            return .InvalidNumerical
-        }
-        samples[i] = r
+        return .ExactCrossing { interval_seconds: refined, had_rebound }
     }
-    if target_retention == 0.0 {
-        return .ClampedMax { interval_seconds: max_interval_s }
-    }
-    let grid = curve_grid_from_times(times, samples)
-    if grid.envelope[0] <= target_retention {
-        return .ClampedMin { interval_seconds: min_interval_s }
-    }
-    let crossing: Option<u64> = .None
-    for i in 1u64..512 {
-        if grid.envelope[i] <= target_retention {
-            crossing = .Some(i)
-            break
-        }
-    }
-    match crossing {
-        .None => .ClampedMax { interval_seconds: max_interval_s },
-        .Some(left_index) => {
-            let left = grid.times[left_index - 1]
-            let right = grid.times[left_index]
-            let refined = try { curve_refine_rwkv_crossing(out_w, out_ahead_logits, left, right, target_retention, s_grid, p_grid)? } catch {
-                RwkvError.InvalidElapsed
-                | RwkvError.NonFiniteOutput
-                | RwkvError.InvalidModuleIndex
-                | RwkvError.InvalidStateLength
-                | RwkvError.NonFiniteState
-                | RwkvError.NonFiniteInput
-                | RwkvError.InvalidWeightBuffer
-                | RwkvError.BlasFailure { .. } => return .InvalidNumerical,
-            }
-            // `refined` is the only returned crossing. Do not take a minimum
-            // with the sampled chord estimate: the chord can lie below a
-            // concave true curve and would make the answer spuriously early.
-            .ExactCrossing { interval_seconds: refined, had_rebound: grid.had_rebound }
-        }
-    }
+    .ClampedMax { interval_seconds: max_interval_s }
 }
 
 priv fn fsrs_fallback_preview(

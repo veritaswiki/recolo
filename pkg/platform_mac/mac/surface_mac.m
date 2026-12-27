@@ -4,7 +4,6 @@
  */
 #include "../platform_abi.h"
 
-#include <dlfcn.h>
 #include <math.h>
 #include <os/lock.h>
 #include <string.h>
@@ -22,13 +21,14 @@
 
 #define RECOLO_KEY_RING_CAP 64u
 
-typedef void *(*RecoloBloodNsWindowFn)(uint64_t host);
-typedef uint64_t (*RecoloBloodSetExternalTexFn)(
+extern __attribute__((weak_import)) void *blood_mac_nswindow(uint64_t host);
+extern __attribute__((weak_import)) uint64_t blood_mac_set_external_texture(
     uint64_t host, uint64_t slot, uint64_t kind, uint64_t object, uint64_t flags
 );
 
 @interface RecoloAssetScheme : NSObject <WKURLSchemeHandler>
 @property(nonatomic, strong, nullable) NSURL *vaultMediaRoot;
+@property(nonatomic, strong, nullable) NSURL *katexRoot;
 @end
 
 @interface RecoloNavigation : NSObject <WKNavigationDelegate>
@@ -50,6 +50,7 @@ static __weak NSView *g_overlay_metal_view = nil;
 static WKWebView *g_webview = nil;
 static WKContentRuleList *g_content_rule_list = nil;
 static NSURL *g_vault_media_root = nil;
+static NSURL *g_katex_root = nil;
 static uint32_t g_slot = 0u;
 static uint64_t g_doc_rev = 0uLL;
 static BOOL g_visible = NO;
@@ -75,8 +76,15 @@ static NSURL *recolo_copy_vault_media_root(void) {
     return root;
 }
 
+static NSURL *recolo_copy_katex_root(void) {
+    os_unfair_lock_lock(&g_surface_lock);
+    NSURL *root = g_katex_root;
+    os_unfair_lock_unlock(&g_surface_lock);
+    return root;
+}
+
 static void recolo_key_ring_push(int32_t key_code) {
-    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_CMD_K) {
+    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_BURY) {
         return;
     }
     os_unfair_lock_lock(&g_key_lock);
@@ -138,7 +146,109 @@ static NSString *recolo_mime_for_extension(NSString *ext) {
     if ([lower isEqualToString:@"css"]) return @"text/css";
     if ([lower isEqualToString:@"js"]) return @"application/javascript";
     if ([lower isEqualToString:@"woff2"]) return @"font/woff2";
+    if ([lower isEqualToString:@"woff"]) return @"font/woff";
+    if ([lower isEqualToString:@"ttf"]) return @"font/ttf";
     return @"application/octet-stream";
+}
+
+static NSURL *recolo_existing_dir_url(NSURL *candidate) {
+    if (candidate == nil) return nil;
+    NSURL *resolved = candidate.URLByStandardizingPath.URLByResolvingSymlinksInPath;
+    if (resolved == nil || resolved.path.length == 0) return nil;
+    BOOL isDir = NO;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:resolved.path isDirectory:&isDir] && isDir) {
+        return resolved;
+    }
+    return nil;
+}
+
+static NSURL *recolo_resolve_katex_root(NSURL *explicitRoot) {
+    NSURL *configured = explicitRoot ?: recolo_copy_katex_root();
+    if (configured != nil) {
+        return configured;
+    }
+
+    NSURL *bundleKatex = recolo_existing_dir_url([[NSBundle mainBundle] URLForResource:@"katex" withExtension:nil]);
+    if (bundleKatex != nil) {
+        return bundleKatex;
+    }
+
+    NSString *envDir = NSProcessInfo.processInfo.environment[@"RECOLO_KATEX_DIR"];
+    if (envDir != nil && envDir.length > 0) {
+        NSURL *envUrl = recolo_existing_dir_url([NSURL fileURLWithPath:envDir isDirectory:YES]);
+        if (envUrl != nil) {
+            return envUrl;
+        }
+    }
+
+    NSString *cwd = [[NSFileManager defaultManager] currentDirectoryPath];
+    if (cwd != nil && cwd.length > 0) {
+        NSURL *cwdUrl = [[NSURL fileURLWithPath:cwd isDirectory:YES] URLByAppendingPathComponent:@"assets/katex" isDirectory:YES];
+        NSURL *cwdKatex = recolo_existing_dir_url(cwdUrl);
+        if (cwdKatex != nil) {
+            return cwdKatex;
+        }
+    }
+
+    NSURL *exeUrl = [[NSBundle mainBundle] executableURL];
+    if (exeUrl == nil) {
+        NSString *arg0 = NSProcessInfo.processInfo.arguments.firstObject;
+        if (arg0 != nil && arg0.length > 0) {
+            exeUrl = [NSURL fileURLWithPath:arg0 isDirectory:NO];
+        }
+    }
+    if (exeUrl != nil) {
+        NSURL *exeResolved = exeUrl.URLByResolvingSymlinksInPath;
+        NSURL *exeDir = [exeResolved URLByDeletingLastPathComponent];
+        NSURL *parentDir = [exeDir URLByDeletingLastPathComponent];
+        NSURL *exeKatex = recolo_existing_dir_url([parentDir URLByAppendingPathComponent:@"assets/katex" isDirectory:YES]);
+        if (exeKatex != nil) {
+            return exeKatex;
+        }
+    }
+
+    return nil;
+}
+
+static NSData *recolo_read_confined_file(
+    NSURL *rootDir,
+    NSString *relPath,
+    NSString *__autoreleasing *outMime,
+    NSString *__autoreleasing *outEncoding,
+    NSInteger *outErrCode
+) {
+    if (!recolo_safe_relative_path(relPath) || rootDir == nil) {
+        if (outErrCode != NULL) *outErrCode = 3;
+        return nil;
+    }
+    NSURL *rootResolved = rootDir.URLByResolvingSymlinksInPath;
+    NSString *rootPath = rootResolved.path ?: @"";
+    if (rootPath.length == 0) {
+        if (outErrCode != NULL) *outErrCode = 4;
+        return nil;
+    }
+    NSString *rootPrefix = [rootPath hasSuffix:@"/"] ? rootPath : [rootPath stringByAppendingString:@"/"];
+    NSURL *candidate = [rootResolved URLByAppendingPathComponent:relPath isDirectory:NO];
+    NSURL *resolved = candidate.URLByResolvingSymlinksInPath;
+    if (resolved == nil || resolved.path == nil || ![resolved.path hasPrefix:rootPrefix]) {
+        if (outErrCode != NULL) *outErrCode = 4;
+        return nil;
+    }
+    NSData *data = [NSData dataWithContentsOfURL:resolved];
+    if (data == nil) {
+        if (outErrCode != NULL) *outErrCode = 5;
+        return nil;
+    }
+    NSString *mime = recolo_mime_for_extension(resolved.pathExtension);
+    if (outMime != NULL) *outMime = mime;
+    if (outEncoding != NULL) {
+        if ([mime isEqualToString:@"text/css"] || [mime isEqualToString:@"application/javascript"]) {
+            *outEncoding = @"utf-8";
+        } else {
+            *outEncoding = nil;
+        }
+    }
+    return data;
 }
 
 static NSString *recolo_bundle_css(void) {
@@ -146,49 +256,112 @@ static NSString *recolo_bundle_css(void) {
         @":root {\n"
         @"  color-scheme: light dark;\n"
         @"  --rc-bg: #ffffff;\n"
-        @"  --rc-fg: #1c2128;\n"
-        @"  --rc-muted: #57606a;\n"
-        @"  --rc-border: #d0d7de;\n"
-        @"  --rc-accent: #0969da;\n"
-        @"  --rc-code-bg: rgba(175, 184, 193, 0.22);\n"
-        @"  --rc-cloze-bg: rgba(9, 105, 218, 0.14);\n"
-        @"  --rc-cloze-fg: #0550ae;\n"
+        @"  --rc-fg: #1d1d1f;\n"
+        @"  --rc-muted: #6e6e73;\n"
+        @"  --rc-border: rgba(60, 60, 67, 0.18);\n"
+        @"  --rc-accent: #007aff;\n"
+        @"  --rc-code-bg: rgba(120, 120, 128, 0.12);\n"
+        @"  --rc-cloze-bg: rgba(0, 122, 255, 0.12);\n"
+        @"  --rc-cloze-fg: #0060df;\n"
+        @"  --rc-cloze-ring: rgba(0, 122, 255, 0.28);\n"
+        @"  --rc-hint-bg: rgba(0, 122, 255, 0.06);\n"
+        @"  --rc-good-bg: rgba(52, 199, 89, 0.16);\n"
+        @"  --rc-good-fg: #1d7a3a;\n"
+        @"  --rc-bad-bg: rgba(255, 59, 48, 0.14);\n"
+        @"  --rc-bad-fg: #c4271d;\n"
+        @"  --rc-missed-bg: rgba(120, 120, 128, 0.16);\n"
+        @"  --rc-missed-fg: #6e6e73;\n"
+        @"  --rc-selection: rgba(0, 122, 255, 0.22);\n"
         @"}\n"
         @":root[data-theme='dark'] {\n"
         @"  color-scheme: dark;\n"
-        @"  --rc-bg: #14171f;\n"
-        @"  --rc-fg: #edf1f7;\n"
-        @"  --rc-muted: #98a2b3;\n"
-        @"  --rc-border: #2a3140;\n"
-        @"  --rc-accent: #7aa2f7;\n"
-        @"  --rc-code-bg: rgba(148, 163, 184, 0.18);\n"
-        @"  --rc-cloze-bg: rgba(122, 162, 247, 0.22);\n"
-        @"  --rc-cloze-fg: #b4d0ff;\n"
+        @"  --rc-bg: #1c1c1e;\n"
+        @"  --rc-fg: #f5f5f7;\n"
+        @"  --rc-muted: #a1a1a6;\n"
+        @"  --rc-border: rgba(235, 235, 245, 0.16);\n"
+        @"  --rc-accent: #0a84ff;\n"
+        @"  --rc-code-bg: rgba(235, 235, 245, 0.10);\n"
+        @"  --rc-cloze-bg: rgba(10, 132, 255, 0.22);\n"
+        @"  --rc-cloze-fg: #8ec5ff;\n"
+        @"  --rc-cloze-ring: rgba(10, 132, 255, 0.45);\n"
+        @"  --rc-hint-bg: rgba(10, 132, 255, 0.10);\n"
+        @"  --rc-good-bg: rgba(48, 209, 88, 0.20);\n"
+        @"  --rc-good-fg: #6ee58c;\n"
+        @"  --rc-bad-bg: rgba(255, 69, 58, 0.22);\n"
+        @"  --rc-bad-fg: #ff8a80;\n"
+        @"  --rc-missed-bg: rgba(235, 235, 245, 0.14);\n"
+        @"  --rc-missed-fg: #a1a1a6;\n"
+        @"  --rc-selection: rgba(10, 132, 255, 0.35);\n"
         @"}\n"
+        @"html { background: transparent; -webkit-text-size-adjust: 100%; }\n"
         @"html, body {\n"
         @"  margin: 0; padding: 0; background: transparent; color: var(--rc-fg);\n"
-        @"  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif;\n"
-        @"  font-size: 16px; line-height: 1.65; -webkit-font-smoothing: antialiased;\n"
+        @"  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Helvetica Neue', sans-serif;\n"
+        @"  font-size: 18px; line-height: 1.7; letter-spacing: -0.003em;\n"
+        @"  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;\n"
         @"}\n"
-        @"main.recolo-card { padding: 24px 28px; box-sizing: border-box; }\n"
-        @"h1, h2, h3 { color: var(--rc-fg); margin: 0 0 12px 0; line-height: 1.3; }\n"
-        @"p { margin: 0 0 12px 0; }\n"
-        @"code, pre { font-family: 'SF Mono', ui-monospace, Menlo, monospace; background: var(--rc-code-bg); border-radius: 6px; }\n"
-        @"code { padding: 2px 6px; font-size: 0.92em; }\n"
-        @"pre { padding: 12px 14px; overflow-x: auto; border: 1px solid var(--rc-border); }\n"
-        @"blockquote { margin: 12px 0; padding: 6px 14px; border-left: 3px solid var(--rc-accent); color: var(--rc-muted); }\n"
+        @"::selection { background: var(--rc-selection); }\n"
+        @"main.recolo-card { max-width: 680px; margin: 0 auto; padding: 32px 32px 40px; box-sizing: border-box; }\n"
+        @".recolo-note-scope { color: var(--rc-fg); overflow-wrap: break-word; word-break: normal; }\n"
+        @".recolo-note-scope > :first-child { margin-top: 0; }\n"
+        @".recolo-note-scope > :last-child { margin-bottom: 0; }\n"
+        @".recolo-hint {\n"
+        @"  margin: 14px 0; padding: 10px 14px; border-radius: 10px;\n"
+        @"  background: var(--rc-hint-bg); border: 1px solid var(--rc-border);\n"
+        @"  color: var(--rc-muted); font-size: 0.94em;\n"
+        @"}\n"
+        @".recolo-hint[open] { color: var(--rc-fg); }\n"
+        @".recolo-hint > summary {\n"
+        @"  cursor: pointer; font-weight: 600; color: var(--rc-accent);\n"
+        @"  list-style: none; outline: none; user-select: none; -webkit-user-select: none;\n"
+        @"}\n"
+        @".recolo-hint > summary::-webkit-details-marker { display: none; }\n"
+        @".recolo-hint > summary::before { content: '\\25B8'; display: inline-block; width: 1.1em; transition: transform 0.12s ease; }\n"
+        @".recolo-hint[open] > summary::before { transform: rotate(90deg); }\n"
+        @".recolo-hint[open] > summary { margin-bottom: 6px; }\n"
+        @".typeGood, .typeBad, .typeMissed {\n"
+        @"  display: inline-block; padding: 1px 6px; margin: 0 1px; border-radius: 6px;\n"
+        @"  font-family: 'SF Mono', ui-monospace, Menlo, monospace; font-size: 0.92em; font-weight: 500;\n"
+        @"  line-height: 1.5; letter-spacing: 0;\n"
+        @"}\n"
+        @".typeGood { background: var(--rc-good-bg); color: var(--rc-good-fg); }\n"
+        @".typeBad { background: var(--rc-bad-bg); color: var(--rc-bad-fg); text-decoration: line-through; text-decoration-thickness: 1.5px; }\n"
+        @".typeMissed { background: var(--rc-missed-bg); color: var(--rc-missed-fg); }\n"
+        @"code#typeans { display: block; margin: 10px 0; padding: 8px 12px; text-align: center; }\n"
+        @"h1, h2, h3, h4 { color: var(--rc-fg); margin: 0 0 12px 0; line-height: 1.25; font-weight: 650; letter-spacing: -0.015em; }\n"
+        @"h1 { font-size: 1.7em; } h2 { font-size: 1.4em; } h3 { font-size: 1.15em; } h4 { font-size: 1em; }\n"
+        @"p { margin: 0 0 14px 0; }\n"
+        @"a { color: var(--rc-accent); text-decoration: none; }\n"
+        @"strong, b { font-weight: 650; }\n"
+        @"ul, ol { margin: 0 0 14px 0; padding-left: 1.5em; }\n"
+        @"li { margin: 2px 0; }\n"
+        @"table { border-collapse: collapse; margin: 12px 0; font-size: 0.95em; }\n"
+        @"th, td { border: 1px solid var(--rc-border); padding: 6px 12px; }\n"
+        @"th { background: var(--rc-code-bg); font-weight: 600; }\n"
+        @"code, pre, kbd { font-family: 'SF Mono', ui-monospace, Menlo, monospace; background: var(--rc-code-bg); border-radius: 6px; }\n"
+        @"code, kbd { padding: 2px 6px; font-size: 0.88em; letter-spacing: 0; }\n"
+        @"pre { padding: 14px 16px; overflow-x: auto; border: 1px solid var(--rc-border); font-size: 0.86em; line-height: 1.55; margin: 0 0 14px 0; }\n"
+        @"pre code { padding: 0; background: transparent; font-size: inherit; }\n"
+        @"blockquote { margin: 14px 0; padding: 4px 16px; border-left: 3px solid var(--rc-accent); color: var(--rc-muted); }\n"
         @".recolo-cloze, .recolo-cloze-active, .recolo-cloze-reveal, .cloze {\n"
-        @"  display: inline-block; padding: 1px 7px; border-radius: 5px;\n"
+        @"  display: inline-block; padding: 0 8px; margin: 0 1px; border-radius: 999px;\n"
         @"  background: var(--rc-cloze-bg); color: var(--rc-cloze-fg);\n"
-        @"  border: 1px solid var(--rc-accent); font-weight: 600;\n"
+        @"  box-shadow: inset 0 0 0 1px var(--rc-cloze-ring); font-weight: 600; line-height: 1.55;\n"
         @"}\n"
+        @".recolo-cloze-reveal { box-shadow: inset 0 0 0 1px var(--rc-good-fg); background: var(--rc-good-bg); color: var(--rc-good-fg); }\n"
         @".recolo-math-inline, .recolo-math-display, .math-inline, .math-display {\n"
         @"  font-family: 'STIX Two Math', 'Cambria Math', 'Times New Roman', serif;\n"
         @"  color: var(--rc-fg);\n"
         @"}\n"
-        @".recolo-math-display, .math-display { display: block; text-align: center; margin: 14px 0; font-size: 1.12em; }\n"
-        @"img { max-width: 100%; height: auto; border-radius: 8px; }\n"
-        @"hr { border: none; border-top: 1px solid var(--rc-border); margin: 16px 0; }\n";
+        @".recolo-math-display, .math-display, .katex-display {\n"
+        @"  display: block; text-align: center; margin: 1.1em 0; font-size: 1.1em;\n"
+        @"  overflow-x: auto; overflow-y: hidden; padding: 2px 0;\n"
+        @"}\n"
+        @".katex { font-size: 1.06em; text-rendering: auto; }\n"
+        @".katex-display > .katex { font-size: 1.12em; }\n"
+        @"img { max-width: 100%; height: auto; border-radius: 10px; }\n"
+        @"hr, hr.recolo-preview-sep { border: none; border-top: 1px solid var(--rc-border); margin: 22px 0; }\n"
+        @"@media (prefers-reduced-motion: reduce) { .recolo-hint > summary::before { transition: none; } }\n";
 }
 
 static NSString *recolo_bundle_math_js(void) {
@@ -205,10 +378,30 @@ static NSString *recolo_bundle_math_js(void) {
         @"    t = t.replace(/\\\\infty/g, '\\u221e').replace(/\\\\rightarrow/g, '\\u2192');\n"
         @"    el.textContent = t;\n"
         @"  }\n"
-        @"  document.addEventListener('DOMContentLoaded', function(){\n"
+        @"  function renderNode(el){\n"
+        @"    if(!el || el.getAttribute('data-recolo-math-rendered') === '1') return;\n"
+        @"    var latex = el.getAttribute('data-latex');\n"
+        @"    if (latex === null || latex === undefined) latex = el.textContent || '';\n"
+        @"    var displayMode = el.classList.contains('recolo-math-display') || el.classList.contains('math-display');\n"
+        @"    if (window.katex && typeof window.katex.render === 'function') {\n"
+        @"      try {\n"
+        @"        window.katex.render(latex, el, { displayMode: displayMode, throwOnError: false, strict: 'ignore' });\n"
+        @"        el.setAttribute('data-recolo-math-rendered', '1');\n"
+        @"        return;\n"
+        @"      } catch (_err) {}\n"
+        @"    }\n"
+        @"    normalizeMath(el);\n"
+        @"    el.setAttribute('data-recolo-math-rendered', '1');\n"
+        @"  }\n"
+        @"  function renderAll(){\n"
         @"    var nodes = document.querySelectorAll('.recolo-math-inline, .recolo-math-display, [data-latex], .math-inline, .math-display');\n"
-        @"    for (var i = 0; i < nodes.length; i++) normalizeMath(nodes[i]);\n"
-        @"  });\n"
+        @"    for (var i = 0; i < nodes.length; i++) renderNode(nodes[i]);\n"
+        @"  }\n"
+        @"  if (document.readyState === 'loading') {\n"
+        @"    document.addEventListener('DOMContentLoaded', renderAll);\n"
+        @"  } else {\n"
+        @"    renderAll();\n"
+        @"  }\n"
         @"})();\n";
 }
 
@@ -221,7 +414,7 @@ static NSString *recolo_bundle_math_js(void) {
     NSString *rawPath = request.URL.path ?: @"";
     NSString *relPath = [rawPath hasPrefix:@"/"] ? [rawPath substringFromIndex:1] : rawPath;
 
-    if (![host isEqualToString:@"bundle"] && ![host isEqualToString:@"media"]) {
+    if (![host isEqualToString:@"bundle"] && ![host isEqualToString:@"media"] && ![host isEqualToString:@"katex"]) {
         [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:2 userInfo:nil]];
         return;
     }
@@ -229,6 +422,7 @@ static NSString *recolo_bundle_math_js(void) {
     NSData *body = nil;
     NSString *mime = @"application/octet-stream";
     NSString *encoding = nil;
+    NSInteger errCode = 5;
 
     if ([host isEqualToString:@"bundle"]) {
         if ([relPath isEqualToString:@"recolo.css"] || relPath.length == 0) {
@@ -239,35 +433,24 @@ static NSString *recolo_bundle_math_js(void) {
             body = [recolo_bundle_math_js() dataUsingEncoding:NSUTF8StringEncoding];
             mime = @"application/javascript";
             encoding = @"utf-8";
+        } else if ([relPath hasPrefix:@"katex/"]) {
+            NSString *katexRel = [relPath substringFromIndex:6];
+            NSURL *katexRoot = recolo_resolve_katex_root(self.katexRoot);
+            body = recolo_read_confined_file(katexRoot, katexRel, &mime, &encoding, &errCode);
         } else {
             [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:6 userInfo:nil]];
             return;
         }
+    } else if ([host isEqualToString:@"katex"]) {
+        NSURL *katexRoot = recolo_resolve_katex_root(self.katexRoot);
+        body = recolo_read_confined_file(katexRoot, relPath, &mime, &encoding, &errCode);
     } else {
         NSURL *vaultRoot = self.vaultMediaRoot ?: recolo_copy_vault_media_root();
-        if (!recolo_safe_relative_path(relPath) || vaultRoot == nil) {
-            [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:3 userInfo:nil]];
-            return;
-        }
-        NSURL *rootResolved = vaultRoot.URLByResolvingSymlinksInPath;
-        NSString *rootPath = rootResolved.path ?: @"";
-        if (rootPath.length == 0) {
-            [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:4 userInfo:nil]];
-            return;
-        }
-        NSString *rootPrefix = [rootPath hasSuffix:@"/"] ? rootPath : [rootPath stringByAppendingString:@"/"];
-        NSURL *candidate = [rootResolved URLByAppendingPathComponent:relPath isDirectory:NO];
-        NSURL *resolved = candidate.URLByResolvingSymlinksInPath;
-        if (resolved == nil || resolved.path == nil || ![resolved.path hasPrefix:rootPrefix]) {
-            [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:4 userInfo:nil]];
-            return;
-        }
-        body = [NSData dataWithContentsOfURL:resolved];
-        mime = recolo_mime_for_extension(resolved.pathExtension);
+        body = recolo_read_confined_file(vaultRoot, relPath, &mime, &encoding, &errCode);
     }
 
     if (body == nil) {
-        [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:5 userInfo:nil]];
+        [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:errCode userInfo:nil]];
         return;
     }
 
@@ -346,6 +529,8 @@ static void recolo_return_focus_to_metal(void) {
     else if ([token isEqualToString:@"r"]) code = RECOLO_KEY_REPLAY_AUDIO;
     else if ([token isEqualToString:@"cmd+z"]) code = RECOLO_KEY_CMD_Z;
     else if ([token isEqualToString:@"cmd+k"]) code = RECOLO_KEY_CMD_K;
+    else if ([token isEqualToString:@"@"]) code = RECOLO_KEY_SUSPEND;
+    else if ([token isEqualToString:@"-"]) code = RECOLO_KEY_BURY;
 
     if (code != RECOLO_KEY_NONE) {
         recolo_key_ring_push(code);
@@ -452,12 +637,14 @@ static void recolo_prepare_webview_main(void) {
     if (g_webview != nil) {
         if (g_assets != nil) {
             g_assets.vaultMediaRoot = recolo_copy_vault_media_root();
+            g_assets.katexRoot = recolo_copy_katex_root();
         }
         return;
     }
     WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
     g_assets = [RecoloAssetScheme new];
     g_assets.vaultMediaRoot = recolo_copy_vault_media_root();
+    g_assets.katexRoot = recolo_copy_katex_root();
     [configuration setURLSchemeHandler:g_assets forURLScheme:@"recolo-asset"];
 
     WKUserContentController *controller = configuration.userContentController;
@@ -499,6 +686,10 @@ static void recolo_prepare_webview_main(void) {
         @"      clearSelection(); e.preventDefault(); postKey(e.key);\n"
         @"    } else if (k === 'r') {\n"
         @"      clearSelection(); e.preventDefault(); postKey('r');\n"
+        @"    } else if (e.key === '@') {\n"
+        @"      clearSelection(); e.preventDefault(); postKey('@');\n"
+        @"    } else if (e.key === '-') {\n"
+        @"      clearSelection(); e.preventDefault(); postKey('-');\n"
         @"    }\n"
         @"  }, true);\n"
         @"})();\n";
@@ -526,11 +717,10 @@ static void recolo_prepare_webview_main(void) {
 
 static NSWindow *recolo_resolve_nswindow(uint64_t win_handle) {
     if (win_handle == 0uLL) return nil;
-    RecoloBloodNsWindowFn fn = (RecoloBloodNsWindowFn)dlsym(RTLD_DEFAULT, "blood_mac_nswindow");
-    if (fn == NULL) {
+    if (blood_mac_nswindow == NULL) {
         return nil;
     }
-    void *ptr = fn(win_handle);
+    void *ptr = blood_mac_nswindow(win_handle);
     if (ptr == NULL) {
         return nil;
     }
@@ -562,6 +752,34 @@ int32_t recolo_mac_surface_set_vault_root(const char *path_utf8) {
         recolo_on_main_sync(^{
             if (g_assets != nil) {
                 g_assets.vaultMediaRoot = resolvedRoot;
+            }
+        });
+    }
+    return RECOLO_PLAT_OK;
+}
+
+int32_t recolo_mac_surface_set_katex_root(const char *path_utf8) {
+    if (path_utf8 == NULL || path_utf8[0] == '\0') {
+        return RECOLO_PLAT_ERR_INVALID_ARG;
+    }
+    NSString *rootStr = [NSString stringWithUTF8String:path_utf8];
+    if (rootStr == nil || rootStr.length == 0) {
+        return RECOLO_PLAT_ERR_INVALID_ARG;
+    }
+    NSURL *resolvedRoot = [[NSURL fileURLWithPath:rootStr isDirectory:YES] URLByStandardizingPath].URLByResolvingSymlinksInPath;
+    if (resolvedRoot == nil || resolvedRoot.path.length == 0) {
+        return RECOLO_PLAT_ERR_INVALID_ARG;
+    }
+
+    os_unfair_lock_lock(&g_surface_lock);
+    g_katex_root = resolvedRoot;
+    BOOL has_webview = (g_webview != nil);
+    os_unfair_lock_unlock(&g_surface_lock);
+
+    if (has_webview && NSApp != nil) {
+        recolo_on_main_sync(^{
+            if (g_assets != nil) {
+                g_assets.katexRoot = resolvedRoot;
             }
         });
     }
@@ -677,8 +895,10 @@ int32_t recolo_mac_surface_render_document(
             @"<html lang='en' data-theme='%@'>"
             @"<head>"
             @"<meta charset='utf-8'>"
-            @"<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline' recolo-asset:; script-src 'unsafe-inline' recolo-asset:; img-src recolo-asset:; media-src recolo-asset:; font-src recolo-asset:; connect-src 'none'; frame-src 'none'; object-src 'none';\">"
+            @"<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline' recolo-asset:; script-src recolo-asset://bundle recolo-asset://katex; img-src recolo-asset:; media-src recolo-asset:; font-src recolo-asset:; connect-src 'none'; frame-src 'none'; object-src 'none';\">"
+            @"<link rel='stylesheet' href='recolo-asset://katex/katex.min.css'>"
             @"<link rel='stylesheet' href='recolo-asset://bundle/recolo.css'>"
+            @"<script src='recolo-asset://katex/katex.min.js' defer></script>"
             @"<script src='recolo-asset://bundle/math-cloze.js' defer></script>"
             @"</head>"
             @"<body><main class='recolo-card'>%@</main></body>"
@@ -722,7 +942,7 @@ int32_t recolo_mac_surface_poll_key(void) {
 }
 
 int32_t recolo_mac_surface_inject_key(int32_t key_code) {
-    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_CMD_K) {
+    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_BURY) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
     recolo_key_ring_push(key_code);
@@ -785,11 +1005,9 @@ int32_t recolo_mac_surface_capture_snapshot(uint32_t external_slot) {
             CGColorSpaceRelease(cs);
             CVPixelBufferUnlockBaseAddress(px, 0);
 
-            RecoloBloodSetExternalTexFn bindFn =
-                (RecoloBloodSetExternalTexFn)dlsym(RTLD_DEFAULT, "blood_mac_set_external_texture");
-            if (bindFn != NULL && external_slot > 0u) {
+            if (blood_mac_set_external_texture != NULL && external_slot > 0u) {
                 /* kind = 2 (CVPixelBufferRef), flags = 1 (UI_EXT_PREMULTIPLIED) */
-                (void)bindFn(host, (uint64_t)external_slot, 2uLL, (uint64_t)(uintptr_t)px, 1uLL);
+                (void)blood_mac_set_external_texture(host, (uint64_t)external_slot, 2uLL, (uint64_t)(uintptr_t)px, 1uLL);
             }
             CVPixelBufferRelease(px);
         }];

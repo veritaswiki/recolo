@@ -1,0 +1,677 @@
+namespace recolo.app
+
+priv fn bench_sort_f64(mut xs: Vec<f64>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j = j - 1u64
+        }
+        xs[j] = key
+        i = i + 1u64
+    }
+}
+
+priv fn bench_median_ms(mut samples: Vec<f64>) -> f64 {
+    if samples.is_empty() {
+        return 0.0
+    }
+    bench_sort_f64(mut samples)
+    samples[samples.len() / 2u64]
+}
+
+priv fn bench_elapsed_ms(start_ns: u64, end_ns: u64) -> f64 {
+    let diff = if end_ns > start_ns { end_ns - start_ns } else { 0u64 }
+    diff.to_f64() / 1_000_000.0
+}
+
+priv fn bench_synthetic_rwkv_model() -> recolo.sched.RwkvModel {
+    let weights: Vec<f32> = Vec.with_capacity(recolo.sched.RWKV_TOTAL_PARAMS)
+    let state: u32 = 0x5245434Fu32
+    for _ in 0u64..recolo.sched.RWKV_TOTAL_PARAMS {
+        state = state ^ (state << 13u32)
+        state = state ^ (state >> 17u32)
+        state = state ^ (state << 5u32)
+        let centered = ((state & 0xFFFFu32).to_f32() / 32768.0f32) - 1.0f32
+        weights.push(centered * 0.02f32)
+    }
+    recolo.sched.RwkvModel {
+        weights,
+        identity: recolo.sched.ModelIdentity {
+            model_sha256: [0x11u8; 32],
+            feature_schema_sha256: [0x22u8; 32],
+            state_format_version: 1u16,
+        },
+        manifest_sha256: [0x33u8; 32],
+        converter_version: "recolo-bench-synthetic-v1",
+        sentinel_status: .PassedBasic,
+    }
+}
+
+/// Seeds a realistic vault with `num_groups * subs_per_group` hierarchical decks
+/// (`num_groups` top-level parents + `num_groups * (subs_per_group - 1)` children),
+/// `num_cards` notes/cards, and `num_events` historical review events inside one transaction.
+priv fn seed_bench_vault(
+    mut db: bsqlite.Database,
+    preset_uid: str,
+    num_groups: u64,
+    subs_per_group: u64,
+    num_cards: u64,
+    num_events: u64,
+    base_ms: i64,
+    with_media_sound: bool,
+)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let meta = recolo.storage.read_vault_meta(mut db)?
+    let current_day = recolo.domain.day_offset_since_epoch(
+        base_ms,
+        meta.epoch_day_utc,
+        0,
+        meta.day_rollover_hour,
+    )
+    let topics: [str; 5] = ["biology", "chemistry", "physics", "history", "linguistics"]
+    let tags_pool: [str; 4] = ["science", "exam", "core", "review"]
+
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let deck_uids: Vec<str> = Vec.with_capacity(num_groups * subs_per_group)
+        for g in 0u64..num_groups {
+            let parent_uid = "01910000-0000-7000-8000-00000001${g}000"
+            let parent_path = "Group${g}"
+            let p_parent: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(parent_uid),
+                bsqlite.OwnedVal.Null,
+                bsqlite.OwnedVal.text(parent_path),
+                bsqlite.OwnedVal.text(parent_path),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.text(preset_uid.clone()),
+                bsqlite.OwnedVal.Int(20),
+                bsqlite.OwnedVal.Int(200),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(base_ms),
+            ]
+            let _ = tx.exec_params(
+                r#"INSERT INTO decks (
+                    uid, parent_uid, full_path, name, depth, preset_uid,
+                    daily_new_limit, daily_review_limit, collapsed, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                p_parent.view_of(),
+            )?
+            deck_uids.push(parent_uid.clone())
+
+            for s in 1u64..subs_per_group {
+                let child_uid = "01910000-0000-7000-8000-00000001${g}00${s}"
+                let child_name = "Sub${s}"
+                let child_path = "${parent_path}::${child_name}"
+                let p_child: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(child_uid),
+                    bsqlite.OwnedVal.text(parent_uid),
+                    bsqlite.OwnedVal.text(child_path),
+                    bsqlite.OwnedVal.text(child_name),
+                    bsqlite.OwnedVal.Int(1),
+                    bsqlite.OwnedVal.text(preset_uid.clone()),
+                    bsqlite.OwnedVal.Int(20),
+                    bsqlite.OwnedVal.Int(200),
+                    bsqlite.OwnedVal.Int(0),
+                    bsqlite.OwnedVal.Int(base_ms),
+                ]
+                let _ = tx.exec_params(
+                    r#"INSERT INTO decks (
+                        uid, parent_uid, full_path, name, depth, preset_uid,
+                        daily_new_limit, daily_review_limit, collapsed, updated_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                    p_child.view_of(),
+                )?
+                deck_uids.push(child_uid)
+            }
+        }
+
+        let deck_count = deck_uids.len()
+        for i in 0u64..num_cards {
+            let d_uid = deck_uids[i % deck_count].clone()
+            let topic = topics[i % 5u64]
+            let tag0 = tags_pool[i % 4u64]
+            let tag1 = tags_pool[(i + 1u64) % 4u64]
+            let note_uid = "01920000-0000-7000-8000-${i + 100000000000u64}"
+            let card_uid = "01930000-0000-7000-8000-${i + 100000000000u64}"
+            let is_cloze = (i % 5u64) == 0u64
+            let nt_uid = if is_cloze {
+                recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID
+            } else {
+                recolo.storage.BUILTIN_NOTETYPE_BASIC_UID
+            }
+            let note_kind = if is_cloze { "cloze" } else { "basic" }
+            let sound_suffix = if with_media_sound && (i % 13u64) == 0u64 {
+                " [sound:clip_${i % 5u64}.wav]"
+            } else {
+                ""
+            }
+            let front = if is_cloze {
+                "Concept #${i} in ${topic}: {{c1::key term ${i}}} with math \\(x^2 + ${i}\\)${sound_suffix}"
+            } else {
+                "Question #${i} about <b>${topic}</b> concept \\(a_${i} = b + c\\)${sound_suffix}"
+            }
+            let back = "Detailed explanation #${i} for ${topic} (tags: ${tag0}, ${tag1})."
+            let extra = "Reference note #${i}"
+            let fields_vec: Vec<str> = if is_cloze {
+                [front.clone(), back.clone()]
+            } else {
+                [front.clone(), back.clone(), extra.clone()]
+            }
+            let tags_vec: Vec<str> = [tag0.clone(), tag1.clone()]
+            let fields_json = recolo.storage.encode_str_list_json(fields_vec.view_of())
+            let tags_json = recolo.storage.encode_str_list_json(tags_vec.view_of())
+            let media_refs_json = if with_media_sound && (i % 13u64) == 0u64 {
+                "[\"media/clip_${i % 5u64}.wav\"]"
+            } else {
+                "[]"
+            }
+            let search_norm = recolo.storage.compute_note_fields_search_norm(
+                fields_vec.view_of(),
+                tags_vec.view_of(),
+            )
+            let created_ms = base_ms - 86_400_000 * 10 + i.to_i64()
+
+            let p_note: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(note_uid),
+                bsqlite.OwnedVal.text(d_uid),
+                bsqlite.OwnedVal.text(note_kind),
+                bsqlite.OwnedVal.text(front),
+                bsqlite.OwnedVal.text(back),
+                bsqlite.OwnedVal.text(extra),
+                bsqlite.OwnedVal.text(tags_json),
+                bsqlite.OwnedVal.text(media_refs_json),
+                bsqlite.OwnedVal.text(search_norm),
+                bsqlite.OwnedVal.text(nt_uid),
+                bsqlite.OwnedVal.text(fields_json),
+                bsqlite.OwnedVal.Int(created_ms),
+                bsqlite.OwnedVal.Int(created_ms),
+            ]
+            let _ = tx.exec_params(
+                r#"INSERT INTO notes (
+                    uid, deck_uid, note_kind, front_md, back_md, extra_md,
+                    tags_json, media_refs_json, search_norm,
+                    note_type_uid, fields_json, created_at_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                p_note.view_of(),
+            )?
+
+            let has_ev = i < num_events
+            let state: i64 = if !has_ev {
+                0
+            } else if (i % 7u64) == 0u64 {
+                1
+            } else {
+                2
+            }
+            let ordinal: i64 = if is_cloze { 1 } else { 0 }
+            let due_at_ms: i64 = if !has_ev {
+                0
+            } else if (i % 3u64) == 0u64 {
+                base_ms - 3_600_000 * ((i % 24u64).to_i64() + 1)
+            } else {
+                base_ms + 86_400_000 * ((i % 7u64).to_i64() + 1)
+            }
+            let due_day = if state == 2 { current_day } else { 0 }
+            let last_rev_ms = base_ms - 86_400_000 * 2 + i.to_i64() * 10
+            let last_rev_day = if current_day > 2 { current_day - 2 } else { 0 }
+            let suspended: i64 = if (i % 40u64) == 39u64 { 1 } else { 0 }
+
+            let p_card: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(card_uid),
+                bsqlite.OwnedVal.text(note_uid),
+                bsqlite.OwnedVal.text(d_uid),
+                bsqlite.OwnedVal.Int(ordinal),
+                bsqlite.OwnedVal.Int(state),
+                bsqlite.OwnedVal.Int(due_at_ms),
+                bsqlite.OwnedVal.Int(due_day),
+                if has_ev { bsqlite.OwnedVal.Int(last_rev_day) } else { bsqlite.OwnedVal.Null },
+                if has_ev { bsqlite.OwnedVal.Int(last_rev_ms) } else { bsqlite.OwnedVal.Null },
+                if has_ev { bsqlite.OwnedVal.Int(last_rev_day) } else { bsqlite.OwnedVal.Null },
+                bsqlite.OwnedVal.Real(if has_ev { 2.0 } else { 0.0 }),
+                bsqlite.OwnedVal.Real(if has_ev { 172_800.0 } else { 0.0 }),
+                bsqlite.OwnedVal.Int(if has_ev { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(if has_ev && (i % 10u64) == 0u64 { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(suspended),
+                bsqlite.OwnedVal.Int(-1),
+                if has_ev { bsqlite.OwnedVal.Real(4.2) } else { bsqlite.OwnedVal.Null },
+                if has_ev { bsqlite.OwnedVal.Real(4.2) } else { bsqlite.OwnedVal.Null },
+                if has_ev { bsqlite.OwnedVal.Real(5.1) } else { bsqlite.OwnedVal.Null },
+                bsqlite.OwnedVal.Int(due_at_ms),
+                bsqlite.OwnedVal.Int(base_ms),
+            ]
+            let _ = tx.exec_params(
+                r#"INSERT INTO cards (
+                    uid, note_uid, deck_uid, ordinal, state, due_at_ms, due_day,
+                    first_review_day, last_review_ms, last_review_day,
+                    cum_elapsed_days, cum_elapsed_seconds,
+                    review_count, lapses, suspended, buried_until_day,
+                    fsrs_s, fsrs_s_fast, fsrs_d, fsrs_due_at_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                p_card.view_of(),
+            )?
+
+            if has_ev {
+                let ev_uid = "01940000-0000-7000-8000-${i + 100000000000u64}"
+                let rating: i64 = if (i % 10u64) == 0u64 { 1 } else { 3 }
+                let p_ev: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(ev_uid),
+                    bsqlite.OwnedVal.text(meta.device_uid.clone()),
+                    bsqlite.OwnedVal.Int(last_rev_ms),
+                    bsqlite.OwnedVal.Int(i.to_i64()),
+                    bsqlite.OwnedVal.text(card_uid),
+                    bsqlite.OwnedVal.text(note_uid),
+                    bsqlite.OwnedVal.text(d_uid),
+                    bsqlite.OwnedVal.text(preset_uid.clone()),
+                    bsqlite.OwnedVal.Int(last_rev_ms),
+                    bsqlite.OwnedVal.Int(last_rev_day),
+                    bsqlite.OwnedVal.Int(3500),
+                    bsqlite.OwnedVal.Int(rating),
+                    bsqlite.OwnedVal.Int(0),
+                    bsqlite.OwnedVal.Int(1),
+                    bsqlite.OwnedVal.Null,
+                    bsqlite.OwnedVal.Null,
+                    bsqlite.OwnedVal.text("fsrs7"),
+                    bsqlite.OwnedVal.Null,
+                    bsqlite.OwnedVal.Int(1),
+                ]
+                let _ = tx.exec_params(
+                    r#"INSERT INTO review_events (
+                        event_uid, device_uid, hlc_ms, hlc_counter,
+                        card_uid, note_uid, deck_uid, preset_uid,
+                        reviewed_at_ms, day_offset, duration_ms, rating, state_before,
+                        is_first_review, elapsed_seconds, elapsed_days,
+                        scheduler_kind, model_sha256, feature_schema_ver
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                    p_ev.view_of(),
+                )?
+            }
+        }
+    })?
+}
+
+/// Runs all 8 reproducible Recolo v0.5 performance benchmarks (wall-clock monotonic ms)
+/// inside an isolated temp directory and removes all temp artifacts before returning.
+pub fn run_all_benchmarks() -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+    }
+{
+    let pid = std.os.current_pid()
+    let wall_ns = std.sys.Clock.wall().ns
+    let rand_hex = try { random_hex_suffix()? } catch {
+        std.os.Errno { .. } => "00000000",
+    }
+    let bench_root = "/tmp/recolo-bench-${pid}-${wall_ns}-${rand_hex}"
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(bench_root)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("recolo.app: warning: failed to remove bench temp dir '$bench_root'")
+            }
+        }
+    }
+
+    let ok = try {
+        std.sys.Fs.make_dir_all(bench_root)?
+        std.sys.Stdio.write_out("=== Recolo v0.5 Reproducible Benchmark Suite ===\n")?
+
+        // -------------------------------------------------------------------
+        // Workloads 1, 2, 3: 2,000-card / 50-deck / 2,000-event real vault
+        // -------------------------------------------------------------------
+        let vault2k = std.path.join(bench_root, "vault-2k")
+        let session = DesktopSession.open(vault2k, 0)?
+        defer session.close()
+
+        let base_ms = now_unix_ms()
+        let seed_t0 = std.sys.Clock.now()
+        seed_bench_vault(
+            mut session.db,
+            session.default_preset_uid.clone(),
+            10u64,
+            5u64,
+            2_000u64,
+            2_000u64,
+            base_ms,
+            false,
+        )?
+        let seed_t1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("setup_vault_2k_ms=${bench_elapsed_ms(seed_t0, seed_t1)}\n")?
+
+        // 1. refresh_ui_state (2,000 cards, 50 hierarchical decks, 2,000 review events — median of 5)
+        refresh_ui_state(mut session)?
+        let refresh_samples: Vec<f64> = Vec.with_capacity(5u64)
+        for _ in 0u64..5u64 {
+            let t0 = std.sys.Clock.now()
+            refresh_ui_state(mut session)?
+            let t1 = std.sys.Clock.now()
+            refresh_samples.push(bench_elapsed_ms(t0, t1))
+        }
+        let refresh_med_ms = bench_median_ms(mut refresh_samples)
+        std.sys.Stdio.write_out(
+            "1_refresh_ui_state_2k_ms=${refresh_med_ms} (decks=${session.ui.decks.len()}, cards=${session.ui.stats.total_cards}, events=${session.ui.stats.total_effective_events})\n",
+        )?
+
+        // 2. query_card_browser (filtered search + deck prefix + state + tag on 2,000-card vault — median of 5)
+        let meta = recolo.storage.read_vault_meta(mut session.db)?
+        let current_day = recolo.domain.day_offset_since_epoch(
+            base_ms,
+            meta.epoch_day_utc,
+            0,
+            meta.day_rollover_hour,
+        )
+        let browser_filter = recolo.storage.CardBrowserFilter {
+            search_query: "biology",
+            deck_prefix: .Some("Group2"),
+            tag_filter: .Some("science"),
+            state_filter: .Review,
+            now_ms: base_ms,
+            current_day,
+            limit: 500u64,
+            offset: 0u64,
+        }
+        let warm_rows = recolo.storage.query_card_browser(mut session.db, browser_filter)?
+        let browser_samples: Vec<f64> = Vec.with_capacity(5u64)
+        let browser_rows_len = warm_rows.len()
+        for _ in 0u64..5u64 {
+            let t0 = std.sys.Clock.now()
+            let r = recolo.storage.query_card_browser(mut session.db, browser_filter)?
+            let t1 = std.sys.Clock.now()
+            browser_rows_len = r.len()
+            browser_samples.push(bench_elapsed_ms(t0, t1))
+        }
+        let browser_med_ms = bench_median_ms(mut browser_samples)
+        std.sys.Stdio.write_out(
+            "2_query_card_browser_2k_ms=${browser_med_ms} (matched=${browser_rows_len})\n",
+        )?
+
+        // 3. queue_snapshot_from_db_for_deck (2,000 cards, 2,000 events — median of 5)
+        let policy = recolo.sched.QueuePolicy.default(base_ms, current_day)
+        let warm_snap = recolo.storage.queue_snapshot_from_db_for_deck(mut session.db, policy, .None)?
+        let snap_samples: Vec<f64> = Vec.with_capacity(5u64)
+        let snap_total = warm_snap.candidate_pool.len() + warm_snap.new_cards.len()
+        for _ in 0u64..5u64 {
+            let t0 = std.sys.Clock.now()
+            let snap = recolo.storage.queue_snapshot_from_db_for_deck(mut session.db, policy, .None)?
+            let t1 = std.sys.Clock.now()
+            snap_total = snap.candidate_pool.len() + snap.new_cards.len()
+            snap_samples.push(bench_elapsed_ms(t0, t1))
+        }
+        let snap_med_ms = bench_median_ms(mut snap_samples)
+        std.sys.Stdio.write_out(
+            "3_queue_snapshot_2k_ms=${snap_med_ms} (queued=${snap_total})\n",
+        )?
+
+        // -------------------------------------------------------------------
+        // Workload 4: anki_apkg_roundtrip (500-card export + import with revlog & media)
+        // -------------------------------------------------------------------
+        let apkg_src = std.path.join(bench_root, "apkg-src")
+        let apkg_dst = std.path.join(bench_root, "apkg-dst")
+        let apkg_file = std.path.join(bench_root, "bench-500.apkg")
+        let src_sess = DesktopSession.open(apkg_src, 0)?
+        defer src_sess.close()
+
+        let wav_bytes = recolo.platform.mac.minimal_silent_wav_bytes()
+        let src_media = std.path.join(apkg_src, "media")
+        std.sys.Fs.make_dir_all(src_media)?
+        for m in 0u64..5u64 {
+            std.sys.Fs.write(std.path.join(src_media, "clip_${m}.wav"), wav_bytes)?
+        }
+        seed_bench_vault(
+            mut src_sess.db,
+            src_sess.default_preset_uid.clone(),
+            2u64,
+            5u64,
+            500u64,
+            500u64,
+            base_ms,
+            true,
+        )?
+
+        let exp_t0 = std.sys.Clock.now()
+        let exp_rep = recolo.storage.export_anki_package(
+            mut src_sess.db,
+            apkg_src,
+            apkg_file,
+            recolo.storage.AnkiExportOptions {
+                deck_prefix: .None,
+                include_scheduling: true,
+                include_media: true,
+            },
+            0,
+        )?
+        let exp_t1 = std.sys.Clock.now()
+        let export_ms = bench_elapsed_ms(exp_t0, exp_t1)
+
+        let dst_sess = DesktopSession.open(apkg_dst, 0)?
+        defer dst_sess.close()
+        let imp_t0 = std.sys.Clock.now()
+        let imp_rep = recolo.storage.import_anki_package(
+            mut dst_sess.db,
+            apkg_dst,
+            apkg_file,
+            0,
+        )?
+        let imp_t1 = std.sys.Clock.now()
+        let import_ms = bench_elapsed_ms(imp_t0, imp_t1)
+        let roundtrip_total_ms = export_ms + import_ms
+        std.sys.Stdio.write_out(
+            "4_anki_apkg_roundtrip_500_ms=${roundtrip_total_ms} (export_ms=${export_ms}, import_ms=${import_ms}, cards=${imp_rep.card_count}, revlog=${imp_rep.revlog_count}, media=${imp_rep.media_files_imported}, bytes=${exp_rep.package_bytes})\n",
+        )?
+
+        // -------------------------------------------------------------------
+        // Workload 5: domain_render_and_search (2,000x render_note_card + sanitize_anki_html + normalize_search)
+        // -------------------------------------------------------------------
+        let qfmt = "<div class=\"q\">{{cloze:Text}}</div>{{#Hint}}<div class=\"h\">{{hint:Hint}}</div>{{/Hint}}"
+        let afmt = "{{FrontSide}}<hr id=answer><div class=\"a\">{{Back Extra}}</div>"
+        let css = ".card { font-family: system-ui; font-size: 18px; color: #111; } .nightMode { color: #eee; }"
+        let sample_tags: Vec<str> = ["science", "biology::cell"]
+        let dirty_html = "<div class=\"x\" onclick=\"evil()\"><p>Hello <b>world</b> &amp; Café</p><script>alert(1)</script><img src=\"diagram.png\" onerror=\"x()\"><a href=\"javascript:void(0)\">bad</a></div>"
+        let search_sample = "Über Café Résumé — {{c1::Mitochondria}} 日本語 テスト #biology"
+
+        let dom_checksum: u64 = 0u64
+        let dom_t0 = std.sys.Clock.now()
+        for i in 0u64..2_000u64 {
+            let fields: Vec<recolo.domain.TemplateField> = [
+                recolo.domain.TemplateField {
+                    name: "Text",
+                    value: "Item #${i}: {{c1::mitochondria}} generates {{c2::ATP}} \\(E = mc^2\\) [sound:clip_${i % 5u64}.wav]",
+                },
+                recolo.domain.TemplateField {
+                    name: "Back Extra",
+                    value: "Oxidative phosphorylation in <b>eukaryotes</b> #${i}.",
+                },
+                recolo.domain.TemplateField {
+                    name: "Hint",
+                    value: "Powerhouse",
+                },
+            ]
+            let rc = recolo.domain.render_note_card(
+                qfmt,
+                afmt,
+                css,
+                fields.view_of(),
+                sample_tags.view_of(),
+                "Science::Biology",
+                "Cloze",
+                "Cloze 1",
+                1u32,
+                .None,
+            )
+            let san = recolo.domain.sanitize_anki_html(dirty_html)
+            let norm = recolo.domain.normalize_search(search_sample)
+            dom_checksum = dom_checksum + rc.front_html.len() + rc.back_html.len() + san.len() + norm.len()
+        }
+        let dom_t1 = std.sys.Clock.now()
+        let dom_ms = bench_elapsed_ms(dom_t0, dom_t1)
+        std.sys.Stdio.write_out(
+            "5_domain_render_and_search_2k_ms=${dom_ms} (checksum=${dom_checksum})\n",
+        )?
+
+        // -------------------------------------------------------------------
+        // Workload 6: fsrs7_and_queue_sort (2,000x fsrs7_evaluate + build_queue_snapshot)
+        // -------------------------------------------------------------------
+        let fsrs_model = recolo.sched.Fsrs7Model.default()
+        let prev_st = recolo.sched.Fsrs7State {
+            stability: 6.5f32,
+            stability_fast: 6.5f32,
+            difficulty: 5.2f32,
+        }
+        let fsrs_sum: f32 = 0.0f32
+        let fsrs_t0 = std.sys.Clock.now()
+        for i in 0u64..2_000u64 {
+            let rating = match i % 4u64 {
+                0u64 => recolo.domain.Rating.Again,
+                1u64 => recolo.domain.Rating.Hard,
+                2u64 => recolo.domain.Rating.Good,
+                _ => recolo.domain.Rating.Easy,
+            }
+            let days = 1.0f32 + (i % 30u64).to_f32() * 0.5f32
+            let input = recolo.sched.ReviewInput {
+                card_uid: "card-${i}",
+                note_uid: "note-${i}",
+                deck_uid: "deck-0",
+                preset_uid: "preset-0",
+                state_before: .Review,
+                elapsed: .Subsequent { seconds: days * recolo.sched.SECONDS_PER_DAY_F32, days },
+                mode: .CommittedReview { rating, duration: .ActualMs { ms: 4_000u32 } },
+            }
+            let out = recolo.sched.fsrs7_evaluate(fsrs_model, .Some(prev_st), input, 0.90f32)?
+            fsrs_sum = fsrs_sum + out.interval_days
+        }
+        let fsrs_t1 = std.sys.Clock.now()
+        let fsrs_ms = bench_elapsed_ms(fsrs_t0, fsrs_t1)
+
+        let q_cards: Vec<recolo.sched.QueueCard> = Vec.with_capacity(2_000u64)
+        for i in 0u64..2_000u64 {
+            let sev = ((i * 7919u64) % 1000u64).to_f32() / 100.0f32
+            q_cards.push(recolo.sched.QueueCard {
+                card_uid: "qcard-${i}",
+                note_uid: "qnote-${i}",
+                state: .Review,
+                due_at_ms: base_ms - 10_000 - (i * 1000u64).to_i64(),
+                suspended: false,
+                buried_until_day: -1,
+                overdue_severity: sev,
+                retention_now: .Some(0.75f32),
+                last_again_at_ms: .None,
+            })
+        }
+        let qsort_t0 = std.sys.Clock.now()
+        let qsnap = recolo.sched.build_queue_snapshot(q_cards.view_of(), policy)
+        let qsort_t1 = std.sys.Clock.now()
+        let qsort_ms = bench_elapsed_ms(qsort_t0, qsort_t1)
+        std.sys.Stdio.write_out(
+            "6_fsrs7_and_queue_sort_2k_ms=${fsrs_ms + qsort_ms} (fsrs7_ms=${fsrs_ms}, queue_sort_ms=${qsort_ms}, sorted=${qsnap.candidate_pool.len()}, sum=${fsrs_sum})\n",
+        )?
+
+        // -------------------------------------------------------------------
+        // Workload 7: rwkv_curve_solve (100x rwkv_solve_curve)
+        // -------------------------------------------------------------------
+        let model = bench_synthetic_rwkv_model()
+        let s1_feats = recolo.sched.rwkv_sentinel_s1_features()?
+        let step_state = recolo.sched.RwkvFiveState.fresh()
+        let step_out = recolo.sched.rwkv_step(model, .SimdF32x4, s1_feats, mut step_state, false)?
+        let curve_sum: f32 = 0.0f32
+        let curve_t0 = std.sys.Clock.now()
+        for _ in 0u64..100u64 {
+            match recolo.sched.rwkv_solve_curve(
+                step_out.out_w,
+                step_out.out_ahead_logits,
+                0.90f32,
+                60.0f32,
+                3_153_600_000.0f32,
+            ) {
+                .ExactCrossing { interval_seconds, .. } => {
+                    curve_sum = curve_sum + interval_seconds
+                }
+                .ClampedMin { interval_seconds } => {
+                    curve_sum = curve_sum + interval_seconds
+                }
+                .ClampedMax { interval_seconds } => {
+                    curve_sum = curve_sum + interval_seconds
+                }
+                .InvalidNumerical => (),
+            }
+        }
+        let curve_t1 = std.sys.Clock.now()
+        let curve_ms = bench_elapsed_ms(curve_t0, curve_t1)
+        std.sys.Stdio.write_out(
+            "7_rwkv_curve_solve_100_ms=${curve_ms} (per_solve_ms=${curve_ms / 100.0}, sum=${curve_sum})\n",
+        )?
+
+        // -------------------------------------------------------------------
+        // Workload 8: rwkv_step_and_pool48 (single_step Simd/Blas, pool48 Simd/Blas, run_instant_rerank_simd 48)
+        // -------------------------------------------------------------------
+        let rwkv_rep = recolo.platform.mac.run_rwkv_backend_bench(5u64)?
+        let cands: Vec<recolo.sched.InstantCandidate> = Vec.with_capacity(48u64)
+        for i in 0u64..48u64 {
+            cands.push(recolo.sched.InstantCandidate {
+                card_uid: "inst-card-${i}",
+                note_uid: "inst-note-${i}",
+                deck_uid: "inst-deck-0",
+                preset_uid: "inst-preset-0",
+                state_before: .Review,
+                elapsed: .Subsequent { seconds: 86_400.0f32, days: 1.0f32 },
+                feature_ctx: recolo.sched.RwkvFeatureContext {
+                    elapsed_days_cumulative: 5.0,
+                    elapsed_seconds_cumulative: 432_000.0,
+                    day_offset: 10,
+                    day_offset_diff: 1,
+                    first_review_day: .Some(5),
+                    diff_new_cards: 2u64,
+                    diff_reviews: 10u64,
+                    cum_new_cards_today: 5u64,
+                    cum_reviews_today: 20u64,
+                    note_id_is_nan: false,
+                    deck_id_is_nan: false,
+                    preset_id_is_nan: false,
+                },
+                five_state: recolo.sched.RwkvFiveState.fresh(),
+            })
+        }
+        let job = recolo.sched.InstantJobSnapshot {
+            epoch: recolo.sched.QueueEpoch {
+                session_generation: 1u64,
+                state_revision: 1u64,
+                pool_digest: [0x44u8; 32],
+            },
+            model_identity: model.identity.clone(),
+            candidates: move cands,
+        }
+        let cancel = std.sync.Atomic.new(false)
+        let _ = recolo.sched.run_instant_rerank_simd(model, job, cancel)?
+        let inst_samples: Vec<f64> = Vec.with_capacity(3u64)
+        for _ in 0u64..3u64 {
+            let it0 = std.sys.Clock.now()
+            let _ = recolo.sched.run_instant_rerank_simd(model, job, cancel)?
+            let it1 = std.sys.Clock.now()
+            inst_samples.push(bench_elapsed_ms(it0, it1))
+        }
+        let inst_med_ms = bench_median_ms(mut inst_samples)
+        std.sys.Stdio.write_out(
+            "8_rwkv_step_and_pool48: single_simd_p50_ms=${rwkv_rep.single_simd_p50_ms}, single_blas_p50_ms=${rwkv_rep.single_blas_p50_ms}, pool48_simd_p50_ms=${rwkv_rep.pool48_simd_p50_ms}, pool48_blas_p50_ms=${rwkv_rep.pool48_blas_p50_ms}, instant_rerank_48_ms=${inst_med_ms}, single_diff=${rwkv_rep.single_checksum_diff}, pool48_diff=${rwkv_rep.pool48_checksum_diff}\n",
+        )?
+
+        true
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("recolo.app: benchmark suite failed")
+            false
+        }
+    }
+
+    if !ok {
+        return 1u8
+    }
+    0u8
+}

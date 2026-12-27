@@ -1,0 +1,817 @@
+namespace recolo.storage
+
+/// State/status filter for the Card Browser query.
+@derive(Copy, Eq, Show)
+pub enum CardBrowserStateFilter {
+    All,
+    New,
+    Learning,
+    Review,
+    Relearning,
+    Suspended,
+    Buried,
+    Due,
+}
+
+/// Filter parameters for `query_card_browser` and `query_card_browser_with_total`.
+pub struct CardBrowserFilter {
+    pub search_query: str = "",
+    pub deck_prefix: Option<str> = .None,
+    pub tag_filter: Option<str> = .None,
+    pub state_filter: CardBrowserStateFilter = .All,
+    pub now_ms: i64 = 0,
+    pub current_day: i64 = 0,
+    /// Maximum rows to return (`0` means unlimited).
+    pub limit: u64 = 500,
+    pub offset: u64 = 0,
+}
+
+/// Single projected card row returned by `query_card_browser`.
+@derive(Eq, Show)
+pub struct CardBrowserRow {
+    pub card_uid: str,
+    pub note_uid: str,
+    pub deck_uid: str,
+    pub deck_full_path: str,
+    pub note_type_uid: str,
+    pub note_type_name: str,
+    pub template_name: str,
+    pub ordinal: i64,
+    pub sort_field_preview: str,
+    pub tags: Vec<str>,
+    pub state: i64,
+    pub due_at_ms: i64,
+    pub due_day: i64,
+    pub review_count: i64,
+    pub lapses: i64,
+    pub suspended: bool,
+    pub buried_until_day: i64,
+}
+
+/// Paginated Card Browser query result carrying both the visible slice and total matching count.
+@derive(Eq, Show)
+pub struct CardBrowserPage {
+    pub rows: Vec<CardBrowserRow>,
+    pub total_matching: u64,
+}
+
+priv fn card_is_buried_on_day(buried_until_day: i64, current_day: i64) -> bool {
+    buried_until_day >= 0 && buried_until_day >= current_day
+}
+
+priv fn browser_matches_tag_norm(tags: [str], req_norm: str, req_prefix: str) -> bool {
+    if req_norm.is_empty() {
+        return true
+    }
+    for t in tags {
+        let t_norm = recolo.domain.normalize_search(t)
+        if t_norm == req_norm || t_norm.starts_with(req_prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn browser_truncate_preview(plain: str, max_chars: u64) -> str {
+    let trimmed = plain.trim()
+    let n = trimmed.len()
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < n && count < max_chars {
+        let dec = std.text.decode_char(trimmed, i)
+        i = i + dec.len
+        count = count + 1u64
+    }
+    if i >= n {
+        return trimmed
+    }
+    let slice: view str = trimmed[0..i]
+    "${slice}..."
+}
+
+priv fn resolve_template_name(bundle_opt: Option<NoteTypeBundle>, ordinal: i64) -> str {
+    match bundle_opt {
+        .Some(b) => {
+            if b.note_type.kind == "cloze" {
+                return "Cloze ${ordinal}"
+            }
+            for t in b.templates {
+                if t.ord == ordinal {
+                    return t.name.clone()
+                }
+            }
+            "Card ${ordinal + 1}"
+        }
+        .None => "Card ${ordinal + 1}",
+    }
+}
+
+priv fn build_browser_where_clause(
+    filter: CardBrowserFilter,
+    search_terms: [str],
+    has_tag_filter: bool,
+) -> (str, Vec<bsqlite.OwnedVal>) {
+    let where_sql = std.text.with_capacity(384)
+    where_sql.push("c.deleted_at_ms IS NULL AND n.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL")
+    let params: Vec<bsqlite.OwnedVal> = Vec.new()
+
+    match filter.deck_prefix {
+        .Some(pref) => {
+            if !pref.is_empty() {
+                where_sql.push(" AND (d.full_path = ? OR (d.full_path >= ? AND d.full_path < ?))")
+                let lo = "${pref}::"
+                let hi = "${pref}:;"
+                params.push(bsqlite.OwnedVal.text(pref))
+                params.push(bsqlite.OwnedVal.text(lo))
+                params.push(bsqlite.OwnedVal.text(hi))
+            }
+        }
+        .None => ()
+    }
+
+    match filter.state_filter {
+        .All => ()
+        .New => where_sql.push(" AND c.state = 0"),
+        .Learning => where_sql.push(" AND c.state = 1"),
+        .Review => where_sql.push(" AND c.state = 2"),
+        .Relearning => where_sql.push(" AND c.state = 3"),
+        .Suspended => where_sql.push(" AND c.suspended = 1"),
+        .Buried => {
+            where_sql.push(" AND c.buried_until_day >= 0 AND c.buried_until_day >= ?")
+            params.push(bsqlite.OwnedVal.Int(filter.current_day))
+        }
+        .Due => {
+            where_sql.push(" AND c.suspended = 0 AND (c.buried_until_day < 0 OR c.buried_until_day < ?) AND c.state != 0 AND c.due_at_ms <= ?")
+            params.push(bsqlite.OwnedVal.Int(filter.current_day))
+            params.push(bsqlite.OwnedVal.Int(filter.now_ms))
+        }
+    }
+
+    for term in search_terms {
+        where_sql.push(" AND INSTR(n.search_norm, ?) > 0")
+        params.push(bsqlite.OwnedVal.text(term))
+    }
+
+    if has_tag_filter {
+        where_sql.push(" AND n.tags_json != '[]'")
+    }
+
+    (where_sql, params)
+}
+
+priv fn project_browser_row(
+    rows: bsqlite.RowSet,
+    row_idx: u64,
+    move tags: Vec<str>,
+    nt_map: Map<str, NoteTypeBundle>,
+) -> CardBrowserRow {
+    let deck_full_path = cell_str(rows, row_idx, 11u64)
+    let note_kind = cell_str(rows, row_idx, 12u64)
+    let front_md = cell_str(rows, row_idx, 13u64)
+    let nt_uid = match cell_opt_str(rows, row_idx, 15u64) {
+        .Some(u) => if u.is_empty() {
+            if note_kind == "cloze" { BUILTIN_NOTETYPE_CLOZE_UID } else { BUILTIN_NOTETYPE_BASIC_UID }
+        } else {
+            u
+        },
+        .None => if note_kind == "cloze" { BUILTIN_NOTETYPE_CLOZE_UID } else { BUILTIN_NOTETYPE_BASIC_UID },
+    }
+    let fields_json = cell_str(rows, row_idx, 16u64)
+    let field_vals: Vec<str> = try { decode_str_list_json(fields_json)? } catch {
+        std.json.Bad { .. } => Vec.new(),
+    }
+
+    let bundle_opt = nt_map.lookup(nt_uid)
+    let (note_type_name, sort_idx) = match bundle_opt {
+        .Some(b) => (
+            b.note_type.name.clone(),
+            if b.note_type.sort_field_ord < 0 { 0u64 } else { b.note_type.sort_field_ord.to_u64() },
+        ),
+        .None => (if note_kind == "cloze" { "Cloze" } else { "Basic" }, 0u64),
+    }
+    let raw_sort_field = if sort_idx < field_vals.len() {
+        field_vals[sort_idx].clone()
+    } else if !field_vals.is_empty() {
+        field_vals[0].clone()
+    } else {
+        front_md
+    }
+    let plain = recolo.domain.strip_html_to_plain_text(raw_sort_field)
+    let sort_field_preview = browser_truncate_preview(plain, 120u64)
+    let ordinal = cell_i64(rows, row_idx, 3u64)
+    let template_name = resolve_template_name(bundle_opt, ordinal)
+
+    CardBrowserRow {
+        card_uid: cell_str(rows, row_idx, 0u64),
+        note_uid: cell_str(rows, row_idx, 1u64),
+        deck_uid: cell_str(rows, row_idx, 2u64),
+        deck_full_path,
+        note_type_uid: nt_uid,
+        note_type_name,
+        template_name,
+        ordinal,
+        sort_field_preview,
+        tags,
+        state: cell_i64(rows, row_idx, 4u64),
+        due_at_ms: cell_i64(rows, row_idx, 5u64),
+        due_day: cell_i64(rows, row_idx, 6u64),
+        review_count: cell_i64(rows, row_idx, 7u64),
+        lapses: cell_i64(rows, row_idx, 8u64),
+        suspended: cell_i64(rows, row_idx, 9u64) != 0,
+        buried_until_day: cell_i64(rows, row_idx, 10u64),
+    }
+}
+
+/// Queries live (non-deleted) cards for the Card Browser with SQL pushdown for deck-prefix
+/// range, state/status, pre-normalized search terms, and `LIMIT`/`OFFSET`, returning both the
+/// paginated rows and `total_matching`. Decodes `fields_json` and strips HTML ONLY for the
+/// paginated slice returned.
+pub fn query_card_browser_with_total(
+    mut db: bsqlite.Database,
+    filter: CardBrowserFilter,
+) -> CardBrowserPage
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let terms = recolo.domain.search_terms(filter.search_query)
+    let tag_norm = match filter.tag_filter {
+        .Some(tf) => recolo.domain.normalize_search(tf),
+        .None => "",
+    }
+    let has_tag_filter = !tag_norm.is_empty()
+    let (where_sql, base_params) = build_browser_where_clause(filter, terms.view_of(), has_tag_filter)
+
+    // Fast path when no tag filter is active: push COUNT(*) and LIMIT/OFFSET completely into SQL.
+    if !has_tag_filter {
+        let count_sql = "SELECT COUNT(*) FROM cards c JOIN notes n ON c.note_uid = n.uid JOIN decks d ON c.deck_uid = d.uid WHERE ${where_sql}"
+        let count_rows = db.query_params(count_sql, base_params.view_of())?
+        let total_i64 = if count_rows.is_empty() { 0 } else { cell_i64(count_rows, 0u64, 0u64) }
+        let total_matching: u64 = if total_i64 > 0 { total_i64.to_u64() } else { 0u64 }
+        if total_matching == 0u64 || total_matching <= filter.offset {
+            return CardBrowserPage { rows: Vec.new(), total_matching }
+        }
+
+        let page_sql = std.text.with_capacity(where_sql.len() + 384u64)
+        page_sql.push(
+            r#"SELECT
+                c.uid, c.note_uid, c.deck_uid, c.ordinal, c.state,
+                c.due_at_ms, c.due_day, c.review_count, c.lapses,
+                c.suspended, c.buried_until_day,
+                d.full_path,
+                n.note_kind, n.front_md, n.tags_json,
+                n.note_type_uid, n.fields_json
+               FROM cards c
+               JOIN notes n ON c.note_uid = n.uid
+               JOIN decks d ON c.deck_uid = d.uid
+               WHERE "#,
+        )
+        page_sql.push(where_sql)
+        page_sql.push(" ORDER BY d.full_path ASC, n.created_at_ms ASC, c.ordinal ASC, c.uid ASC")
+
+        let page_params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(base_params.len() + 2u64)
+        for p in base_params {
+            page_params.push(p.clone())
+        }
+        if filter.limit > 0u64 {
+            page_sql.push(" LIMIT ? OFFSET ?")
+            page_params.push(bsqlite.OwnedVal.Int(filter.limit.to_i64()))
+            page_params.push(bsqlite.OwnedVal.Int(filter.offset.to_i64()))
+        } else if filter.offset > 0u64 {
+            page_sql.push(" LIMIT -1 OFFSET ?")
+            page_params.push(bsqlite.OwnedVal.Int(filter.offset.to_i64()))
+        }
+
+        let rows = db.query_params(page_sql, page_params.view_of())?
+        if rows.is_empty() {
+            return CardBrowserPage { rows: Vec.new(), total_matching }
+        }
+
+        let bundles = list_note_type_bundles(mut db, true)?
+        let nt_map: Map<str, NoteTypeBundle> = Map.new()
+        for b in bundles {
+            nt_map.insert(b.note_type.uid.clone(), b.clone())
+        }
+
+        let out: Vec<CardBrowserRow> = Vec.with_capacity(rows.len())
+        let i: u64 = 0u64
+        while i < rows.len() {
+            let tags_json = cell_str(rows, i, 14u64)
+            let tags: Vec<str> = try { decode_str_list_json(tags_json)? } catch {
+                std.json.Bad { .. } => Vec.new(),
+            }
+            out.push(project_browser_row(rows, i, move tags, nt_map))
+            i = i + 1u64
+        }
+        return CardBrowserPage { rows: out, total_matching }
+    }
+
+    // Tag-filtered path: all other filters are pushed into SQL; check pre-normalized tag once per
+    // candidate and decode `fields_json` / strip HTML ONLY for rows inside `[offset .. offset + limit]`.
+    let sql = std.text.with_capacity(where_sql.len() + 384u64)
+    sql.push(
+        r#"SELECT
+            c.uid, c.note_uid, c.deck_uid, c.ordinal, c.state,
+            c.due_at_ms, c.due_day, c.review_count, c.lapses,
+            c.suspended, c.buried_until_day,
+            d.full_path,
+            n.note_kind, n.front_md, n.tags_json,
+            n.note_type_uid, n.fields_json
+           FROM cards c
+           JOIN notes n ON c.note_uid = n.uid
+           JOIN decks d ON c.deck_uid = d.uid
+           WHERE "#,
+    )
+    sql.push(where_sql)
+    sql.push(" ORDER BY d.full_path ASC, n.created_at_ms ASC, c.ordinal ASC, c.uid ASC")
+
+    let rows = db.query_params(sql, base_params.view_of())?
+    if rows.is_empty() {
+        return CardBrowserPage { rows: Vec.new(), total_matching: 0u64 }
+    }
+
+    let tag_prefix = "${tag_norm}::"
+    let matched_indices: Vec<(u64, Vec<str>)> = Vec.new()
+    let total_matching: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let tags_json = cell_str(rows, i, 14u64)
+        let tags: Vec<str> = try { decode_str_list_json(tags_json)? } catch {
+            std.json.Bad { .. } => Vec.new(),
+        }
+        if browser_matches_tag_norm(tags.view_of(), tag_norm, tag_prefix) {
+            total_matching = total_matching + 1u64
+            if total_matching > filter.offset
+                && (filter.limit == 0u64 || matched_indices.len() < filter.limit)
+            {
+                matched_indices.push((i, move tags))
+            }
+        }
+        i = i + 1u64
+    }
+
+    if matched_indices.is_empty() {
+        return CardBrowserPage { rows: Vec.new(), total_matching }
+    }
+
+    let bundles = list_note_type_bundles(mut db, true)?
+    let nt_map: Map<str, NoteTypeBundle> = Map.new()
+    for b in bundles {
+        nt_map.insert(b.note_type.uid.clone(), b.clone())
+    }
+
+    let out: Vec<CardBrowserRow> = Vec.with_capacity(matched_indices.len())
+    for (row_idx, tags) in matched_indices {
+        out.push(project_browser_row(rows, row_idx, tags.clone(), nt_map))
+    }
+    CardBrowserPage { rows: out, total_matching }
+}
+
+/// Queries live (non-deleted) cards for the Card Browser with deck-prefix, tag, state/status,
+/// and normalized full-text search filtering, plus pagination.
+pub fn query_card_browser(
+    mut db: bsqlite.Database,
+    filter: CardBrowserFilter,
+) -> Vec<CardBrowserRow>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    query_card_browser_with_total(mut db, filter)?.rows
+}
+
+/// Persists the UI tree collapse flag (`decks.collapsed`) for a deck.
+pub fn set_deck_collapsed(
+    mut db: bsqlite.Database,
+    deck_uid: str,
+    collapsed: bool,
+    updated_at_ms: i64,
+) -> DeckRecord
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.bool(collapsed),
+        bsqlite.OwnedVal.Int(updated_at_ms),
+        bsqlite.OwnedVal.text(deck_uid),
+    ]
+    let changed = db.exec_params(
+        "UPDATE decks SET collapsed = ?, updated_at_ms = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+        params.view_of(),
+    )?
+    if changed == 0 {
+        fail Error.NotFound { entity: "deck", uid: deck_uid.clone() }
+    }
+    match get_deck(mut db, deck_uid)? {
+        .Some(d) => d,
+        .None => fail Error.NotFound { entity: "deck", uid: deck_uid.clone() },
+    }
+}
+
+/// Splits and validates a materialized deck path like `"Parent::Child::Leaf"` into trimmed segments.
+priv fn parse_deck_path_segments(full_path: str) -> Vec<str> fails { Error } {
+    if full_path.trim().is_empty() {
+        fail Error.InvalidArgument { msg: "deck path must be non-empty" }
+    }
+    let raw_parts = full_path.split("::")
+    let segs: Vec<str> = Vec.with_capacity(raw_parts.len())
+    for p in raw_parts {
+        let clean = p.trim()
+        if clean.is_empty() {
+            fail Error.InvalidArgument { msg: "deck path contains an empty segment" }
+        }
+        segs.push(clean)
+    }
+    segs
+}
+
+/// Ensures every deck along `full_path` (`Parent`, `Parent::Child`, `Parent::Child::Leaf`)
+/// exists and is active inside an open transaction, returning the leaf `DeckRecord`.
+priv fn ensure_deck_path_in_tx(
+    mut tx: bsqlite.Database,
+    full_path: str,
+    preset_uid: str,
+    now_ms: i64,
+) -> DeckRecord
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error }
+{
+    let segs = parse_deck_path_segments(full_path)?
+    let current_path = ""
+    let parent_uid: Option<str> = .None
+    let last_deck: Option<DeckRecord> = .None
+    let idx: u64 = 0
+    while idx < segs.len() {
+        let seg = segs[idx]
+        current_path = if idx == 0 { seg.clone() } else { "${current_path}::${seg}" }
+        let depth = idx.to_i64()
+        let deck = match get_deck_by_path(mut tx, current_path)? {
+            .Some(existing) => {
+                if existing.deleted_at_ms is .Some(_) {
+                    let p_res: Vec<bsqlite.OwnedVal> = [
+                        opt_str_param(parent_uid),
+                        bsqlite.OwnedVal.Int(depth),
+                        bsqlite.OwnedVal.text(preset_uid),
+                        bsqlite.OwnedVal.Int(now_ms),
+                        bsqlite.OwnedVal.text(existing.uid),
+                    ]
+                    let _ = tx.exec_params(
+                        "UPDATE decks SET deleted_at_ms = NULL, parent_uid = ?, depth = ?, preset_uid = ?, updated_at_ms = ? WHERE uid = ?",
+                        p_res.view_of(),
+                    )?
+                    match get_deck(mut tx, existing.uid)? {
+                        .Some(restored) => restored,
+                        .None => existing,
+                    }
+                } else {
+                    existing
+                }
+            }
+            .None => {
+                let new_uid = generate_uuid_v7_salted(now_ms, fnv1a_64_str("deck:${current_path}"))?
+                let p_ins: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(new_uid),
+                    opt_str_param(parent_uid),
+                    bsqlite.OwnedVal.text(current_path),
+                    bsqlite.OwnedVal.text(seg),
+                    bsqlite.OwnedVal.Int(depth),
+                    bsqlite.OwnedVal.text(preset_uid),
+                    bsqlite.OwnedVal.Int(20),
+                    bsqlite.OwnedVal.Int(200),
+                    bsqlite.OwnedVal.bool(false),
+                    bsqlite.OwnedVal.Int(now_ms),
+                ]
+                let _ = exec_returning_i64(
+                    mut tx,
+                    r#"INSERT INTO decks (
+                        uid, parent_uid, full_path, name, depth, preset_uid,
+                        daily_new_limit, daily_review_limit, collapsed, updated_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"#,
+                    p_ins.view_of(),
+                )?
+                DeckRecord {
+                    uid: new_uid,
+                    parent_uid: parent_uid.clone(),
+                    full_path: current_path.clone(),
+                    name: seg.clone(),
+                    depth,
+                    preset_uid: preset_uid.clone(),
+                    daily_new_limit: 20,
+                    daily_review_limit: 200,
+                    updated_at_ms: now_ms,
+                    deleted_at_ms: .None,
+                    collapsed: false,
+                }
+            }
+        }
+        parent_uid = .Some(deck.uid.clone())
+        last_deck = .Some(deck)
+        idx = idx + 1
+    }
+    match last_deck {
+        .Some(d) => d,
+        .None => fail Error.InvalidArgument { msg: "deck path must be non-empty" },
+    }
+}
+
+/// Auto-creates any missing intermediate parent decks along `full_path` (e.g. `Parent`,
+/// `Parent::Child`, `Parent::Child::Leaf`) in a single transaction and returns the leaf deck.
+pub fn ensure_deck_path(
+    mut db: bsqlite.Database,
+    full_path: str,
+    preset_uid: str,
+    now_ms: i64,
+) -> DeckRecord
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error }
+{
+    let _ = parse_deck_path_segments(full_path)?
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> DeckRecord {
+        ensure_deck_path_in_tx(mut tx, full_path.clone(), preset_uid.clone(), now_ms)?
+    })?
+}
+
+priv fn step_and_reset_prepared(mut st: bsqlite.Statement, mut tx: bsqlite.Database) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    while true {
+        match st.step(mut tx)? {
+            .Row => ()
+            .Done => break,
+        }
+    }
+    let ch = tx.changes()
+    st.reset(mut tx)?
+    if ch > 0 { ch.to_u64() } else { 0u64 }
+}
+
+priv fn finalize_prepared_u64(
+    move st: bsqlite.Statement,
+    mut tx: bsqlite.Database,
+    loop_res: Result<u64, bsqlite.Error>,
+) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    match finish_owned_statement(move st, mut tx) {
+        .Ok => ()
+        .SqlError(fin_err) => {
+            match loop_res {
+                .Err(e) => fail e,
+                .Ok(_) => fail fin_err,
+            }
+        }
+        .WrongOwner => {
+            match loop_res {
+                .Err(e) => fail e,
+                .Ok(_) => fail bsqlite.Error.Usage,
+            }
+        }
+    }
+    match loop_res {
+        .Ok(total) => total,
+        .Err(e) => fail e,
+    }
+}
+
+/// Bulk-sets `cards.suspended` on all specified live cards in a single transaction using a
+/// single prepared statement. Returns the number of rows updated.
+pub fn bulk_set_suspended(
+    mut db: bsqlite.Database,
+    card_uids: [str],
+    suspended: bool,
+    now_ms: i64,
+) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    if card_uids.is_empty() {
+        return 0
+    }
+    let owned: Vec<str> = Vec.with_capacity(card_uids.len())
+    for u in card_uids {
+        owned.push(u.clone())
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        let st = tx.prepare(
+            "UPDATE cards SET suspended = ?, updated_at_ms = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+        )?
+        let loop_res: Result<u64, bsqlite.Error> = try {
+            let total: u64 = 0u64
+            st.bind(1u32, bsqlite.OwnedVal.bool(suspended))?
+            st.bind(2u32, bsqlite.OwnedVal.Int(now_ms))?
+            for uid in owned {
+                st.bind(3u32, bsqlite.OwnedVal.text(uid))?
+                total = total + step_and_reset_prepared(mut st, mut tx)?
+            }
+            total
+        }
+        finalize_prepared_u64(move st, mut tx, loop_res)?
+    })?
+}
+
+/// Bulk-sets `cards.buried_until_day` (`-1` to unbury, or `current_day` to bury for today)
+/// on all specified live cards in a single transaction using a single prepared statement.
+/// Returns the number of rows updated.
+pub fn bulk_set_buried(
+    mut db: bsqlite.Database,
+    card_uids: [str],
+    buried_until_day: i64,
+    now_ms: i64,
+) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    if card_uids.is_empty() {
+        return 0
+    }
+    let owned: Vec<str> = Vec.with_capacity(card_uids.len())
+    for u in card_uids {
+        owned.push(u.clone())
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        let st = tx.prepare(
+            "UPDATE cards SET buried_until_day = ?, updated_at_ms = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+        )?
+        let loop_res: Result<u64, bsqlite.Error> = try {
+            let total: u64 = 0u64
+            st.bind(1u32, bsqlite.OwnedVal.Int(buried_until_day))?
+            st.bind(2u32, bsqlite.OwnedVal.Int(now_ms))?
+            for uid in owned {
+                st.bind(3u32, bsqlite.OwnedVal.text(uid))?
+                total = total + step_and_reset_prepared(mut st, mut tx)?
+            }
+            total
+        }
+        finalize_prepared_u64(move st, mut tx, loop_res)?
+    })?
+}
+
+/// Bulk-moves all specified live cards to `target_deck_uid` in a single transaction using a
+/// single prepared statement. Fails with `Error.NotFound` if `target_deck_uid` does not exist
+/// or is soft-deleted.
+pub fn bulk_move_cards_to_deck(
+    mut db: bsqlite.Database,
+    card_uids: [str],
+    target_deck_uid: str,
+    now_ms: i64,
+) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    let owned: Vec<str> = Vec.with_capacity(card_uids.len())
+    for u in card_uids {
+        owned.push(u.clone())
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        match get_deck(mut tx, target_deck_uid.clone())? {
+            .Some(d) => {
+                if d.deleted_at_ms is .Some(_) {
+                    fail Error.NotFound { entity: "deck", uid: target_deck_uid.clone() }
+                }
+            }
+            .None => fail Error.NotFound { entity: "deck", uid: target_deck_uid.clone() },
+        }
+        if owned.is_empty() {
+            return 0u64
+        }
+        let st = tx.prepare(
+            "UPDATE cards SET deck_uid = ?, updated_at_ms = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+        )?
+        let loop_res: Result<u64, bsqlite.Error> = try {
+            let total: u64 = 0u64
+            st.bind(1u32, bsqlite.OwnedVal.text(target_deck_uid.clone()))?
+            st.bind(2u32, bsqlite.OwnedVal.Int(now_ms))?
+            for uid in owned {
+                st.bind(3u32, bsqlite.OwnedVal.text(uid))?
+                total = total + step_and_reset_prepared(mut st, mut tx)?
+            }
+            total
+        }
+        finalize_prepared_u64(move st, mut tx, loop_res)?
+    })?
+}
+
+/// Bulk-adds and/or bulk-removes tags on all specified live notes in a single transaction,
+/// recomputing `notes.search_norm` atomically for each updated note via a prepared statement.
+pub fn bulk_add_remove_note_tags(
+    mut db: bsqlite.Database,
+    note_uids: [str],
+    add_tags: [str],
+    remove_tags: [str],
+    now_ms: i64,
+) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    if note_uids.is_empty() {
+        return 0
+    }
+    let unique_uids: Vec<str> = Vec.new()
+    let seen: Map<str, bool> = Map.new()
+    for u in note_uids {
+        if !seen.contains(u) {
+            seen.insert(u.clone(), true)
+            unique_uids.push(u.clone())
+        }
+    }
+    let clean_adds: Vec<str> = Vec.new()
+    for t in add_tags {
+        let tr = t.trim()
+        if !tr.is_empty() {
+            clean_adds.push(tr)
+        }
+    }
+    let remove_norms: Map<str, bool> = Map.new()
+    for t in remove_tags {
+        let norm = recolo.domain.normalize_search(t)
+        if !norm.is_empty() {
+            remove_norms.insert(norm, true)
+        }
+    }
+
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        let st_upd = tx.prepare(
+            "UPDATE notes SET tags_json = ?, search_norm = ?, updated_at_ms = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+        )?
+        let loop_res: Result<u64, bsqlite.Error> = try {
+            let updated: u64 = 0u64
+            st_upd.bind(3u32, bsqlite.OwnedVal.Int(now_ms))?
+            for uid in unique_uids {
+                let note = match get_note(mut tx, uid)? {
+                    .Some(n) => {
+                        if n.deleted_at_ms is .Some(_) {
+                            continue
+                        }
+                        n
+                    }
+                    .None => continue,
+                }
+                let cur_tags: Vec<str> = try { decode_str_list_json(note.tags_json)? } catch {
+                    std.json.Bad { .. } => Vec.new(),
+                }
+                let next_tags: Vec<str> = Vec.new()
+                let next_norms: Map<str, bool> = Map.new()
+                for t in cur_tags {
+                    let tn = recolo.domain.normalize_search(t)
+                    if tn.is_empty() || remove_norms.contains(tn) || next_norms.contains(tn) {
+                        continue
+                    }
+                    next_norms.insert(tn, true)
+                    next_tags.push(t.clone())
+                }
+                for t in clean_adds {
+                    let tn = recolo.domain.normalize_search(t)
+                    if tn.is_empty() || remove_norms.contains(tn) || next_norms.contains(tn) {
+                        continue
+                    }
+                    next_norms.insert(tn, true)
+                    next_tags.push(t.clone())
+                }
+
+                let next_tags_json = encode_str_list_json(next_tags.view_of())
+                let fields = note_field_values(note)
+                let next_norm = compute_note_fields_search_norm(fields.view_of(), next_tags.view_of())
+                st_upd.bind(1u32, bsqlite.OwnedVal.text(next_tags_json))?
+                st_upd.bind(2u32, bsqlite.OwnedVal.text(next_norm))?
+                st_upd.bind(4u32, bsqlite.OwnedVal.text(uid))?
+                updated = updated + step_and_reset_prepared(mut st_upd, mut tx)?
+            }
+            updated
+        }
+        finalize_prepared_u64(move st_upd, mut tx, loop_res)?
+    })?
+}
+
+/// Bulk soft-deletes all specified live cards in a single transaction using a single prepared statement.
+pub fn bulk_soft_delete_cards(
+    mut db: bsqlite.Database,
+    card_uids: [str],
+    deleted_at_ms: i64,
+) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    if card_uids.is_empty() {
+        return 0
+    }
+    let owned: Vec<str> = Vec.with_capacity(card_uids.len())
+    for u in card_uids {
+        owned.push(u.clone())
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        let st = tx.prepare(
+            "UPDATE cards SET deleted_at_ms = ?, updated_at_ms = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+        )?
+        let loop_res: Result<u64, bsqlite.Error> = try {
+            let total: u64 = 0u64
+            st.bind(1u32, bsqlite.OwnedVal.Int(deleted_at_ms))?
+            st.bind(2u32, bsqlite.OwnedVal.Int(deleted_at_ms))?
+            for uid in owned {
+                st.bind(3u32, bsqlite.OwnedVal.text(uid))?
+                total = total + step_and_reset_prepared(mut st, mut tx)?
+            }
+            total
+        }
+        finalize_prepared_u64(move st, mut tx, loop_res)?
+    })?
+}

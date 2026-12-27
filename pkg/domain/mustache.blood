@@ -1,0 +1,1327 @@
+namespace recolo.domain
+
+/// Single named field on a typed note (e.g. `Front`, `Back`, `Text`).
+@derive(Eq, Show)
+pub struct TemplateField {
+    pub name: str,
+    pub value: str,
+}
+
+/// Complete rendering context for Anki-compatible Mustache template expansion.
+@derive(Eq, Show)
+pub struct TemplateContext {
+    pub fields: Vec<TemplateField>,
+    pub tags: Vec<str>,
+    pub deck_full_path: str,
+    pub note_type_name: str,
+    pub card_template_name: str,
+    pub front_side_html: str,
+    pub cloze_ordinal: u32,
+    pub is_answer: bool,
+    pub typed_answer: Option<str>,
+}
+
+/// Sanitized, scoped HTML and extracted audio references for a rendered note card.
+@derive(Eq, Show)
+pub struct RenderedCard {
+    pub front_html: str,
+    pub back_html: str,
+    pub front_sounds: Vec<str>,
+    pub back_sounds: Vec<str>,
+    pub has_type_answer: bool,
+    pub type_answer_expected: Option<str>,
+}
+
+priv const MUST_MAX_SECTION_DEPTH: u32 = 32u32
+priv const MUST_MAX_LCS_LEN: u64 = 256u64
+
+priv fn must_subdeck_name(deck_full_path: str) -> str {
+    let n = deck_full_path.len()
+    let last_sep: Option<u64> = .None
+    let i: u64 = 0
+    while i + 1 < n {
+        if std.text.byte(deck_full_path, i) == 58 && std.text.byte(deck_full_path, i + 1) == 58 {
+            last_sep = .Some(i + 2)
+            i = i + 2
+            continue
+        }
+        i = i + 1
+    }
+    match last_sep {
+        .Some(pos) => {
+            let v: view str = deck_full_path[pos..n]
+            v.to_owned()
+        }
+        .None => deck_full_path.clone(),
+    }
+}
+
+priv fn must_join_tags(tags: [str]) -> str {
+    let out = std.text.with_capacity(64)
+    for t in tags {
+        let trimmed = san_trim_ascii_ws(t)
+        if trimmed.is_empty() {
+            continue
+        }
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        out.push(trimmed)
+    }
+    out
+}
+
+priv fn must_strip_prefix_ci(s: str, lower_prefix: str) -> Option<str> {
+    let pl = lower_prefix.len()
+    if s.len() < pl || !slice_matches_ci_at(s, 0, lower_prefix) {
+        return .None
+    }
+    let rest: view str = s[pl..s.len()]
+    .Some(san_trim_ascii_ws(rest.to_owned()))
+}
+
+priv fn must_has_non_ws(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if !is_html_space(std.text.byte(s, i)) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn must_field_has_cloze_ord(field_val: str, ord: u32) -> bool {
+    let n = field_val.len()
+    let i = std.text.find_byte_in(field_val, 0, n, 123)
+    while i < n {
+        match parse_cloze_open(field_val, i) {
+            .Some((c_ord, body_start)) => {
+                match scan_cloze_body_checked(field_val, body_start) {
+                    .Found { after_close, .. } => {
+                        if ord == 0 || c_ord == ord {
+                            return true
+                        }
+                        if after_close >= n {
+                            return false
+                        }
+                        i = std.text.find_byte_in(field_val, after_close, n, 123)
+                        continue
+                    }
+                    .NoCloseAnywhere => return false,
+                    .UnclosedHere => (),
+                }
+            }
+            .None => ()
+        }
+        i = std.text.find_byte_in(field_val, i + 1, n, 123)
+    }
+    false
+}
+
+/// Renders Anki `{{cN::answer[::hint]}}` deletions inside a field value.
+priv fn must_render_cloze_field(field_val: str, active_ordinal: u32, is_answer: bool) -> str {
+    let n = field_val.len()
+    let first_brace = std.text.find_byte_in(field_val, 0, n, 123)
+    if first_brace == n {
+        return field_val.clone()
+    }
+    let out = std.text.with_capacity(n + 64)
+    let seg_start: u64 = 0
+    let i = first_brace
+    while i < n {
+        match parse_cloze_open(field_val, i) {
+            .Some((ord, body_start)) => {
+                match scan_cloze_body_checked(field_val, body_start) {
+                    .Found { ans_end, hint_start, after_close } => {
+                        if i > seg_start {
+                            out.push(field_val[seg_start..i])
+                        }
+                        let ans_view: view str = field_val[body_start..ans_end]
+                        if active_ordinal == 0 {
+                            out.push("<span class=\"cloze recolo-cloze\" data-cloze=\"")
+                            std.text.push_u64(mut out, ord.to_u64())
+                            out.push("\">")
+                            out.push(ans_view)
+                            out.push("</span>")
+                        } else if ord == active_ordinal {
+                            if is_answer {
+                                out.push("<span class=\"cloze recolo-cloze recolo-cloze-reveal\" data-cloze=\"")
+                                std.text.push_u64(mut out, ord.to_u64())
+                                out.push("\">")
+                                out.push(ans_view)
+                                out.push("</span>")
+                            } else {
+                                out.push("<span class=\"cloze recolo-cloze recolo-cloze-active\" data-cloze=\"")
+                                std.text.push_u64(mut out, ord.to_u64())
+                                out.push("\">[")
+                                match hint_start {
+                                    .Some(h_start) => {
+                                        let h_end = after_close - 2
+                                        let hv: view str = field_val[h_start..h_end]
+                                        if must_has_non_ws(hv.to_owned()) {
+                                            out.push(hv)
+                                        } else {
+                                            out.push("...")
+                                        }
+                                    }
+                                    .None => out.push("..."),
+                                }
+                                out.push("]</span>")
+                            }
+                        } else {
+                            out.push(ans_view)
+                        }
+                        seg_start = after_close
+                        if seg_start >= n {
+                            break
+                        }
+                        i = std.text.find_byte_in(field_val, seg_start, n, 123)
+                        continue
+                    }
+                    .NoCloseAnywhere => break,
+                    .UnclosedHere => (),
+                }
+            }
+            .None => ()
+        }
+        i = std.text.find_byte_in(field_val, i + 1, n, 123)
+    }
+    if seg_start == 0 {
+        return field_val.clone()
+    }
+    if seg_start < n {
+        out.push(field_val[seg_start..n])
+    }
+    out
+}
+
+/// Extracts the expected plain-text answer from a `{{type:cloze:Field}}` value for `active_ordinal`.
+priv fn must_extract_cloze_expected(field_val: str, active_ordinal: u32) -> str {
+    let n = field_val.len()
+    let i = std.text.find_byte_in(field_val, 0, n, 123)
+    if i == n {
+        return ""
+    }
+    let out = std.text.with_capacity(64)
+    let target_ord = active_ordinal
+    while i < n {
+        match parse_cloze_open(field_val, i) {
+            .Some((ord, body_start)) => {
+                match scan_cloze_body_checked(field_val, body_start) {
+                    .Found { ans_end, after_close, .. } => {
+                        if target_ord == 0 {
+                            target_ord = ord
+                        }
+                        if ord == target_ord {
+                            let ans_view: view str = field_val[body_start..ans_end]
+                            let no_snd = extract_sound_tags(ans_view.to_owned()).text_without_sounds
+                            let plain = strip_html_to_plain_text(no_snd)
+                            if !plain.is_empty() {
+                                if !out.is_empty() {
+                                    out.push(", ")
+                                }
+                                out.push(plain)
+                            }
+                        }
+                        if after_close >= n {
+                            break
+                        }
+                        i = std.text.find_byte_in(field_val, after_close, n, 123)
+                        continue
+                    }
+                    .NoCloseAnywhere => break,
+                    .UnclosedHere => (),
+                }
+            }
+            .None => ()
+        }
+        i = std.text.find_byte_in(field_val, i + 1, n, 123)
+    }
+    out
+}
+
+priv fn must_to_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        out.push(std.text.scalar_at(s, i))
+        i = i + dec.len
+    }
+    out
+}
+
+priv fn must_push_escaped_scalar(mut out: str, cp: u32) {
+    if cp == 38u32 {
+        out.push("&amp;")
+    } else if cp == 60u32 {
+        out.push("&lt;")
+    } else if cp == 62u32 {
+        out.push("&gt;")
+    } else if cp == 34u32 {
+        out.push("&quot;")
+    } else if cp == 39u32 {
+        out.push("&#39;")
+    } else {
+        std.text.push_scalar(mut out, cp)
+    }
+}
+
+/// Renders Anki-compatible character-level type-answer diff using `.typeGood`, `.typeBad`, `.typeMissed`.
+priv fn must_render_type_diff(expected: str, typed_opt: Option<str>) -> str {
+    let typed = match typed_opt {
+        .Some(t) => san_trim_ascii_ws(t),
+        .None => "",
+    }
+    let exp = san_trim_ascii_ws(expected)
+    if typed.is_empty() {
+        return "<div class=\"recolo-type-diff\"><span class=\"typeMissed\">${html_escape(exp)}</span></div>"
+    }
+    if typed == exp {
+        return "<div class=\"recolo-type-diff\"><span class=\"typeGood\">${html_escape(exp)}</span></div>"
+    }
+    let a = must_to_scalars(typed)
+    let b = must_to_scalars(exp)
+    let m = a.len()
+    let n = b.len()
+
+    // Bounded LCS for clean character-level alignment.
+    let typed_good: Vec<bool> = Vec.new()
+    let exp_good: Vec<bool> = Vec.new()
+    let ti: u64 = 0
+    while ti < m {
+        typed_good.push(false)
+        ti = ti + 1
+    }
+    let ei: u64 = 0
+    while ei < n {
+        exp_good.push(false)
+        ei = ei + 1
+    }
+
+    if m <= MUST_MAX_LCS_LEN && n <= MUST_MAX_LCS_LEN {
+        let cols = n + 1
+        let dp: Vec<u32> = Vec.new()
+        let total = (m + 1) * cols
+        let z: u64 = 0
+        while z < total {
+            dp.push(0u32)
+            z = z + 1
+        }
+        let r = m
+        while r > 0 {
+            let ri = r - 1
+            let c = n
+            while c > 0 {
+                let ci = c - 1
+                if a[ri] == b[ci] {
+                    dp[ri * cols + ci] = dp[(ri + 1) * cols + (ci + 1)] + 1u32
+                } else {
+                    let down = dp[(ri + 1) * cols + ci]
+                    let right = dp[ri * cols + (ci + 1)]
+                    dp[ri * cols + ci] = if down >= right { down } else { right }
+                }
+                c = c - 1
+            }
+            r = r - 1
+        }
+        let pr: u64 = 0
+        let pc: u64 = 0
+        while pr < m && pc < n {
+            if a[pr] == b[pc] {
+                typed_good[pr] = true
+                exp_good[pc] = true
+                pr = pr + 1
+                pc = pc + 1
+            } else if dp[(pr + 1) * cols + pc] >= dp[pr * cols + (pc + 1)] {
+                pr = pr + 1
+            } else {
+                pc = pc + 1
+            }
+        }
+    } else {
+        // Fallback for very long inputs: common prefix + common suffix.
+        let pref: u64 = 0
+        while pref < m && pref < n && a[pref] == b[pref] {
+            typed_good[pref] = true
+            exp_good[pref] = true
+            pref = pref + 1
+        }
+        let suf: u64 = 0
+        while suf + pref < m && suf + pref < n && a[m - 1 - suf] == b[n - 1 - suf] {
+            typed_good[m - 1 - suf] = true
+            exp_good[n - 1 - suf] = true
+            suf = suf + 1
+        }
+    }
+
+    let out = std.text.with_capacity((typed.len() + exp.len()) * 2 + 128)
+    out.push("<div class=\"recolo-type-diff\">")
+    // Emit typed line (typeGood / typeBad)
+    let i: u64 = 0
+    while i < m {
+        let is_g = typed_good[i]
+        out.push(if is_g { "<span class=\"typeGood\">" } else { "<span class=\"typeBad\">" })
+        while i < m && typed_good[i] == is_g {
+            must_push_escaped_scalar(mut out, a[i])
+            i = i + 1
+        }
+        out.push("</span>")
+    }
+    out.push("<br>")
+    // Emit expected line (typeGood / typeMissed)
+    let j: u64 = 0
+    while j < n {
+        let is_g = exp_good[j]
+        out.push(if is_g { "<span class=\"typeGood\">" } else { "<span class=\"typeMissed\">" })
+        while j < n && exp_good[j] == is_g {
+            must_push_escaped_scalar(mut out, b[j])
+            j = j + 1
+        }
+        out.push("</span>")
+    }
+    out.push("</div>")
+    out
+}
+
+priv fn must_lookup_field_index(fields: [TemplateField], name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    let low = san_ascii_lowercase(name)
+    let j: u64 = 0
+    while j < fields.len() {
+        if san_ascii_lowercase(fields[j].name) == low {
+            return .Some(j)
+        }
+        j = j + 1
+    }
+    .None
+}
+
+priv struct MustacheMeta {
+    deck_full_path: str,
+    note_type_name: str,
+    card_template_name: str,
+    front_side_html: str,
+    cloze_ordinal: u32,
+    is_answer: bool,
+    typed_answer: Option<str>,
+}
+
+priv fn must_key_is_truthy_slices(
+    fields: [TemplateField],
+    tags: [str],
+    meta: MustacheMeta,
+    raw_key: str,
+) -> bool {
+    let key = san_trim_ascii_ws(raw_key)
+    if key.is_empty() {
+        return false
+    }
+    match must_strip_prefix_ci(key, "cloze:") {
+        .Some(fname) => match must_lookup_field_index(fields, fname) {
+            .Some(idx) => return must_field_has_cloze_ord(fields[idx].value, meta.cloze_ordinal),
+            .None => return false,
+        },
+        .None => ()
+    }
+    if ascii_eq_ci(key, "tags") {
+        for t in tags {
+            if must_has_non_ws(t) {
+                return true
+            }
+        }
+        return false
+    }
+    if ascii_eq_ci(key, "type") {
+        return must_has_non_ws(meta.note_type_name)
+    }
+    if ascii_eq_ci(key, "card") {
+        return must_has_non_ws(meta.card_template_name)
+    }
+    if ascii_eq_ci(key, "deck") {
+        return must_has_non_ws(meta.deck_full_path)
+    }
+    if ascii_eq_ci(key, "subdeck") {
+        return must_has_non_ws(must_subdeck_name(meta.deck_full_path))
+    }
+    if ascii_eq_ci(key, "frontside") {
+        return must_has_non_ws(meta.front_side_html)
+    }
+    match must_lookup_field_index(fields, key) {
+        .Some(idx) => must_has_non_ws(fields[idx].value),
+        .None => false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum MustTagScan {
+    Found { t0: u64, t1: u64, next_i: u64 },
+    NotHere,
+    NoDoubleClose,
+    NoTripleClose,
+}
+
+/// Finds the closing `}}` (or `}}}` for triple-brace) for a Mustache tag starting at `tag_start`.
+/// Distinguishes local mismatch (`.NotHere`) from reaching EOF without any closing delimiter
+/// (`.NoDoubleClose` / `.NoTripleClose`) so callers never rescan to EOF quadratically.
+priv fn must_parse_tag_bounds(template: str, tag_start: u64, no_triple_close: bool) -> MustTagScan {
+    let n = template.len()
+    if tag_start + 4 > n
+        || std.text.byte(template, tag_start) != 123
+        || std.text.byte(template, tag_start + 1) != 123
+    {
+        return .NotHere
+    }
+    // Do not hijack literal cloze syntax `{{cN::...}}` if present in a template.
+    if parse_cloze_open(template, tag_start) is .Some(_) {
+        return .NotHere
+    }
+    let is_triple = tag_start + 2 < n && std.text.byte(template, tag_start + 2) == 123
+    if is_triple && no_triple_close {
+        return .NotHere
+    }
+    let body_start = if is_triple { tag_start + 3 } else { tag_start + 2 }
+    let seen_double = false
+    let i = std.text.find_byte_in(template, body_start, n, 125)
+    while i + 1 < n {
+        if std.text.byte(template, i + 1) == 125 {
+            seen_double = true
+            if is_triple {
+                if i + 2 < n && std.text.byte(template, i + 2) == 125 {
+                    let (a, b) = san_trim_ws_bounds(template, body_start, i)
+                    return .Found { t0: a, t1: b, next_i: i + 3 }
+                }
+            } else {
+                let (a, b) = san_trim_ws_bounds(template, body_start, i)
+                return .Found { t0: a, t1: b, next_i: i + 2 }
+            }
+        }
+        i = std.text.find_byte_in(template, i + 1, n, 125)
+    }
+    if is_triple && seen_double {
+        .NoTripleClose
+    } else {
+        .NoDoubleClose
+    }
+}
+
+/// Finds the matching `{{/key}}` for a section opened right before `body_start`.
+/// Returns `(body_end, next_index_after_close_tag)`.
+priv fn must_find_section_close(template: str, body_start: u64, section_key: str) -> (u64, u64) {
+    let n = template.len()
+    let target_low = san_ascii_lowercase(section_key)
+    let nest: u64 = 1
+    let no_triple_close = false
+    let i = std.text.find_byte_in(template, body_start, n, 123)
+    while i < n {
+        if i + 1 < n && std.text.byte(template, i + 1) == 123 {
+            match must_parse_tag_bounds(template, i, no_triple_close) {
+                .Found { t0, t1, next_i } => {
+                    if t1 > t0 {
+                        let b0 = std.text.byte(template, t0)
+                        if b0 == 35 || b0 == 94 {
+                            let (k0, k1) = san_trim_ws_bounds(template, t0 + 1, t1)
+                            if ascii_eq_ci(template[k0..k1], target_low) {
+                                nest = nest + 1
+                            }
+                        } else if b0 == 47 {
+                            let (k0, k1) = san_trim_ws_bounds(template, t0 + 1, t1)
+                            if ascii_eq_ci(template[k0..k1], target_low) {
+                                nest = nest - 1
+                                if nest == 0 {
+                                    return (i, next_i)
+                                }
+                            }
+                        }
+                    }
+                    if next_i >= n {
+                        return (n, n)
+                    }
+                    i = std.text.find_byte_in(template, next_i, n, 123)
+                    continue
+                }
+                .NoDoubleClose => return (n, n),
+                .NoTripleClose => {
+                    no_triple_close = true
+                }
+                .NotHere => (),
+            }
+        }
+        i = std.text.find_byte_in(template, i + 1, n, 123)
+    }
+    (n, n)
+}
+
+priv fn must_eval_simple_tag_into(
+    tag: str,
+    fields: [TemplateField],
+    tags: [str],
+    meta: MustacheMeta,
+    mut out: str,
+) {
+    if tag.is_empty() {
+        return
+    }
+    // Comment `{{!...}}`
+    if std.text.byte(tag, 0) == 33 {
+        return
+    }
+    // Special built-in Anki replacements
+    if ascii_eq_ci(tag, "frontside") {
+        out.push(meta.front_side_html)
+        return
+    }
+    if ascii_eq_ci(tag, "tags") {
+        san_push_html_escaped(mut out, must_join_tags(tags))
+        return
+    }
+    if ascii_eq_ci(tag, "type") {
+        san_push_html_escaped(mut out, meta.note_type_name)
+        return
+    }
+    if ascii_eq_ci(tag, "card") {
+        san_push_html_escaped(mut out, meta.card_template_name)
+        return
+    }
+    if ascii_eq_ci(tag, "deck") {
+        san_push_html_escaped(mut out, meta.deck_full_path)
+        return
+    }
+    if ascii_eq_ci(tag, "subdeck") {
+        san_push_html_escaped(mut out, must_subdeck_name(meta.deck_full_path))
+        return
+    }
+
+    // Fast path: if tag contains no `:`, skip all filter-prefix checks and go straight to field lookup.
+    if std.text.find_byte_in(tag, 0, tag.len(), 58) != tag.len() {
+        // Filter prefixes: `type:cloze:`, `type:`, `cloze:`, `text:`, `hint:`
+        match must_strip_prefix_ci(tag, "type:cloze:") {
+            .Some(fname) => {
+                if !meta.is_answer {
+                    out.push("<div class=\"recolo-type-prompt\" data-type-answer=\"1\"></div>")
+                    return
+                }
+                let expected = match must_lookup_field_index(fields, fname) {
+                    .Some(idx) => must_extract_cloze_expected(fields[idx].value, meta.cloze_ordinal),
+                    .None => "",
+                }
+                out.push(must_render_type_diff(expected, meta.typed_answer))
+                return
+            }
+            .None => ()
+        }
+        match must_strip_prefix_ci(tag, "type:") {
+            .Some(rest) => {
+                if !meta.is_answer {
+                    out.push("<div class=\"recolo-type-prompt\" data-type-answer=\"1\"></div>")
+                    return
+                }
+                let fname = match must_strip_prefix_ci(rest, "text:") {
+                    .Some(inner_f) => inner_f,
+                    .None => rest,
+                }
+                let expected = match must_lookup_field_index(fields, fname) {
+                    .Some(idx) => strip_html_to_plain_text(extract_sound_tags(fields[idx].value).text_without_sounds),
+                    .None => "",
+                }
+                out.push(must_render_type_diff(expected, meta.typed_answer))
+                return
+            }
+            .None => ()
+        }
+        match must_strip_prefix_ci(tag, "cloze:") {
+            .Some(fname) => {
+                match must_lookup_field_index(fields, fname) {
+                    .Some(idx) => out.push(must_render_cloze_field(fields[idx].value, meta.cloze_ordinal, meta.is_answer)),
+                    .None => (),
+                }
+                return
+            }
+            .None => ()
+        }
+        match must_strip_prefix_ci(tag, "text:") {
+            .Some(fname) => {
+                match must_lookup_field_index(fields, fname) {
+                    .Some(idx) => san_push_html_escaped(mut out, strip_html_to_plain_text(fields[idx].value)),
+                    .None => (),
+                }
+                return
+            }
+            .None => ()
+        }
+        match must_strip_prefix_ci(tag, "hint:") {
+            .Some(fname) => {
+                match must_lookup_field_index(fields, fname) {
+                    .Some(idx) => {
+                        let v = fields[idx].value
+                        if must_has_non_ws(v) {
+                            out.push("<details class=\"recolo-hint\"><summary>Show ")
+                            san_push_html_escaped(mut out, fields[idx].name)
+                            out.push("</summary><div class=\"recolo-hint-body\">")
+                            out.push(v)
+                            out.push("</div></details>")
+                        }
+                    }
+                    .None => (),
+                }
+                return
+            }
+            .None => ()
+        }
+    }
+
+    // Plain field lookup `{{Field}}`
+    match must_lookup_field_index(fields, tag) {
+        .Some(idx) => out.push(fields[idx].value),
+        .None => (),
+    }
+}
+
+priv fn must_render_slices_into(
+    template: str,
+    fields: [TemplateField],
+    tags: [str],
+    meta: MustacheMeta,
+    depth: u32,
+    mut out: str,
+) {
+    let n = template.len()
+    let first_brace = std.text.find_byte_in(template, 0, n, 123)
+    if first_brace == n {
+        out.push(template)
+        return
+    }
+    let seg_start: u64 = 0
+    let no_triple_close = false
+    let i = first_brace
+    while i < n {
+        if i + 1 < n && std.text.byte(template, i + 1) == 123 {
+            match must_parse_tag_bounds(template, i, no_triple_close) {
+                .Found { t0, t1, next_i } => {
+                    if i > seg_start {
+                        out.push(template[seg_start..i])
+                    }
+                    if t1 > t0 {
+                        let b0 = std.text.byte(template, t0)
+                        if b0 == 35 || b0 == 94 {
+                            let is_inverted = b0 == 94
+                            let (k0, k1) = san_trim_ws_bounds(template, t0 + 1, t1)
+                            let key_view: view str = template[k0..k1]
+                            let (body_end, after_close) = must_find_section_close(template, next_i, key_view)
+                            if depth < MUST_MAX_SECTION_DEPTH {
+                                let truthy = must_key_is_truthy_slices(fields, tags, meta, key_view)
+                                let show = if is_inverted { !truthy } else { truthy }
+                                if show {
+                                    let body_view: view str = template[next_i..body_end]
+                                    must_render_slices_into(body_view, fields, tags, meta, depth + 1, mut out)
+                                }
+                            }
+                            seg_start = after_close
+                            if seg_start >= n {
+                                break
+                            }
+                            i = std.text.find_byte_in(template, seg_start, n, 123)
+                            continue
+                        }
+                        if b0 == 47 {
+                            // Stray closing section tag: ignore safely.
+                            seg_start = next_i
+                            if seg_start >= n {
+                                break
+                            }
+                            i = std.text.find_byte_in(template, seg_start, n, 123)
+                            continue
+                        }
+                        let inner_view: view str = template[t0..t1]
+                        must_eval_simple_tag_into(inner_view, fields, tags, meta, mut out)
+                    }
+                    seg_start = next_i
+                    if seg_start >= n {
+                        break
+                    }
+                    i = std.text.find_byte_in(template, seg_start, n, 123)
+                    continue
+                }
+                .NoDoubleClose => break,
+                .NoTripleClose => {
+                    no_triple_close = true
+                }
+                .NotHere => (),
+            }
+        }
+        i = std.text.find_byte_in(template, i + 1, n, 123)
+    }
+    if seg_start < n {
+        out.push(template[seg_start..n])
+    }
+}
+
+priv fn must_render_slices(
+    template: str,
+    fields: [TemplateField],
+    tags: [str],
+    meta: MustacheMeta,
+    depth: u32,
+) -> str {
+    let n = template.len()
+    if std.text.find_byte_in(template, 0, n, 123) == n {
+        return template.clone()
+    }
+    let out = std.text.with_capacity(n + 64)
+    must_render_slices_into(template, fields, tags, meta, depth, mut out)
+    out
+}
+
+/// Expands an Anki-compatible Mustache template with conditional sections (`{{#Field}}`,
+/// `{{^Field}}` nested up to depth 32), `{{FrontSide}}`, `{{cloze:Field}}`, `{{type:Field}}`,
+/// `{{type:cloze:Field}}`, `{{text:Field}}`, `{{hint:Field}}`, `{{Tags}}`, `{{Type}}`,
+/// `{{Card}}`, `{{Deck}}`, and `{{Subdeck}}`.
+pub fn render_mustache(template: str, ctx: TemplateContext) -> str {
+    let meta = MustacheMeta {
+        deck_full_path: ctx.deck_full_path.clone(),
+        note_type_name: ctx.note_type_name.clone(),
+        card_template_name: ctx.card_template_name.clone(),
+        front_side_html: ctx.front_side_html.clone(),
+        cloze_ordinal: ctx.cloze_ordinal,
+        is_answer: ctx.is_answer,
+        typed_answer: match ctx.typed_answer {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        },
+    }
+    must_render_slices(template, ctx.fields.view_of(), ctx.tags.view_of(), meta, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Anki MathJax (`\(...\)`, `\[...\]`) + KaTeX (`$...$`, `$$...$$`) tokenizer
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum MustMathScan {
+    Found { end_pos: u64 },
+    EmptyHere,
+    NoCloseAnywhere,
+}
+
+/// Finds closing `\)` or `\]` (`close_byte == 41` or `93`) starting at `content_start`.
+/// Distinguishes empty `\(\)`/`.EmptyHere` from EOF with no closing delimiter (`.NoCloseAnywhere`)
+/// so callers never rescan unclosed `\(` or `\[` to EOF quadratically.
+priv fn must_find_bs_math_end(s: str, content_start: u64, close_byte: u8) -> MustMathScan {
+    let n = s.len()
+    let i = std.text.find_byte_in(s, content_start, n, 92)
+    while i < n {
+        let bs_run = count_run(s, i, 92)
+        if (bs_run % 2) == 1 && i + bs_run < n && std.text.byte(s, i + bs_run) == close_byte {
+            let end_pos = i + bs_run - 1
+            if end_pos > content_start {
+                return .Found { end_pos }
+            }
+            return .EmptyHere
+        }
+        let next = i + bs_run
+        if next >= n {
+            return .NoCloseAnywhere
+        }
+        i = std.text.find_byte_in(s, next, n, 92)
+    }
+    .NoCloseAnywhere
+}
+
+priv fn must_emit_math_elem(mut out: str, raw_latex: str, display: bool) {
+    // Decode HTML entities stored inside Anki HTML math fields (e.g. `\(x &lt; y\)`)
+    // and re-escape cleanly once so `data-latex` and inner text are lossless and XSS-safe.
+    let has_amp = std.text.find_byte_in(raw_latex, 0, raw_latex.len(), 38) != raw_latex.len()
+    if !has_amp {
+        if display {
+            out.push("<div class=\"recolo-math-display\" data-latex=\"")
+            san_push_html_escaped(mut out, raw_latex)
+            out.push("\">")
+            san_push_html_escaped(mut out, raw_latex)
+            out.push("</div>")
+        } else {
+            out.push("<span class=\"recolo-math-inline\" data-latex=\"")
+            san_push_html_escaped(mut out, raw_latex)
+            out.push("\">")
+            san_push_html_escaped(mut out, raw_latex)
+            out.push("</span>")
+        }
+        return
+    }
+    let decoded = san_decode_html_entities(raw_latex)
+    if display {
+        out.push("<div class=\"recolo-math-display\" data-latex=\"")
+        san_push_html_escaped(mut out, decoded)
+        out.push("\">")
+        san_push_html_escaped(mut out, decoded)
+        out.push("</div>")
+    } else {
+        out.push("<span class=\"recolo-math-inline\" data-latex=\"")
+        san_push_html_escaped(mut out, decoded)
+        out.push("\">")
+        san_push_html_escaped(mut out, decoded)
+        out.push("</span>")
+    }
+}
+
+/// Tokenizes Anki MathJax (`\(...\)`, `\[...\]`) and Recolo KaTeX (`$...$`, `$$...$$`)
+/// delimiters in HTML text nodes into `.recolo-math-inline` / `.recolo-math-display` elements,
+/// skipping HTML tags/attributes, comments, `<script>`/`<style>`, and `<code>`/`<pre>` blocks.
+priv fn must_tokenize_math_html(html: str) -> str {
+    let n = html.len()
+    if std.text.find_byte_in(html, 0, n, 92) == n && std.text.find_byte_in(html, 0, n, 36) == n {
+        return html.clone()
+    }
+    let out = std.text.with_capacity(n + 64)
+    let i: u64 = 0
+    let code_depth: u64 = 0
+    let no_bs_paren_close = false
+    let no_bs_bracket_close = false
+    let no_display_dollar_close = false
+    while i < n {
+        let b = std.text.byte(html, i)
+        if b == 60 {
+            // Comments: copy verbatim for sanitizer to drop.
+            if slice_matches_at(html, i, "<!--") {
+                let end = san_skip_html_comment(html, i)
+                let slice: view str = html[i..end]
+                out.push(slice)
+                i = end
+                continue
+            }
+            // Check for an actual HTML tag (`<alpha`, `</alpha`, `<!`, `<?`).
+            let starts_tag = false
+            if i + 1 < n {
+                let b1 = std.text.byte(html, i + 1)
+                if std.text.is_ascii_alpha(b1) || b1 == 33 || b1 == 63 {
+                    starts_tag = true
+                } else if b1 == 47 && i + 2 < n && std.text.is_ascii_alpha(std.text.byte(html, i + 2)) {
+                    starts_tag = true
+                }
+            }
+            if starts_tag {
+                let (is_close, tag_name, _, _, next_i, closed_ok) = san_parse_tag(html, i, false)
+                if san_is_raw_drop_tag(tag_name) && !is_close {
+                    let end = if closed_ok { san_skip_raw_drop_body(html, next_i, tag_name) } else { n }
+                    let slice: view str = html[i..end]
+                    out.push(slice)
+                    i = end
+                    continue
+                }
+                if tag_name == "code" || tag_name == "pre" {
+                    if is_close {
+                        if code_depth > 0 {
+                            code_depth = code_depth - 1
+                        }
+                    } else {
+                        code_depth = code_depth + 1
+                    }
+                }
+                let slice: view str = html[i..next_i]
+                out.push(slice)
+                i = next_i
+                continue
+            }
+        }
+
+        if code_depth == 0 {
+            if b == 92 {
+                let bs_run = count_run(html, i, 92)
+                if bs_run == 1 && i + 1 < n {
+                    let next_b = std.text.byte(html, i + 1)
+                    if next_b == 40 && !no_bs_paren_close {
+                        // Anki inline math `\(...\)`
+                        match must_find_bs_math_end(html, i + 2, 41) {
+                            .Found { end_pos } => {
+                                must_emit_math_elem(mut out, html[i + 2..end_pos], false)
+                                i = end_pos + 2
+                                continue
+                            }
+                            .NoCloseAnywhere => {
+                                no_bs_paren_close = true
+                            }
+                            .EmptyHere => (),
+                        }
+                    } else if next_b == 91 && !no_bs_bracket_close {
+                        // Anki display math `\[...\]`
+                        match must_find_bs_math_end(html, i + 2, 93) {
+                            .Found { end_pos } => {
+                                must_emit_math_elem(mut out, html[i + 2..end_pos], true)
+                                i = end_pos + 2
+                                continue
+                            }
+                            .NoCloseAnywhere => {
+                                no_bs_bracket_close = true
+                            }
+                            .EmptyHere => (),
+                        }
+                    }
+                }
+                if (bs_run % 2) == 1 && i + bs_run < n && std.text.byte(html, i + bs_run) == 36 {
+                    // Escaped `\$`
+                    let slice: view str = html[i..i + bs_run + 1]
+                    out.push(slice)
+                    i = i + bs_run + 1
+                    continue
+                }
+                let slice: view str = html[i..i + bs_run]
+                out.push(slice)
+                i = i + bs_run
+                continue
+            }
+            if b == 36 {
+                if i + 1 < n && std.text.byte(html, i + 1) == 36 {
+                    if !no_display_dollar_close {
+                        match find_display_math_end(html, i + 2) {
+                            .Some(end_pos) => {
+                                must_emit_math_elem(mut out, html[i + 2..end_pos], true)
+                                i = end_pos + 2
+                                continue
+                            }
+                            .None => {
+                                no_display_dollar_close = true
+                            }
+                        }
+                    }
+                } else {
+                    match find_inline_math_end(html, i + 1) {
+                        .Some(end_pos) => {
+                            must_emit_math_elem(mut out, html[i + 1..end_pos], false)
+                            i = end_pos + 1
+                            continue
+                        }
+                        .None => ()
+                    }
+                }
+            }
+        }
+
+        // Bulk span-copy safe text up to next `<`, `\`, or `$`.
+        let seg_start = i
+        i = i + 1
+        while i < n {
+            let c = std.text.byte(html, i)
+            if c == 60 || c == 92 || c == 36 {
+                break
+            }
+            i = i + 1
+        }
+        let span: view str = html[seg_start..i]
+        out.push(span)
+    }
+    out
+}
+
+/// Scans a template for `{{type:Field}}` or `{{type:cloze:Field}}` and returns
+/// `(found, expected_answer)` for the first type-answer tag.
+priv fn must_find_type_answer_info(
+    template: str,
+    fields: [TemplateField],
+    cloze_ordinal: u32,
+) -> (bool, Option<str>) {
+    let n = template.len()
+    let no_triple_close = false
+    let i = std.text.find_byte_in(template, 0, n, 123)
+    while i < n {
+        if i + 1 < n && std.text.byte(template, i + 1) == 123 {
+            match must_parse_tag_bounds(template, i, no_triple_close) {
+                .Found { t0, t1, next_i } => {
+                    if std.text.find_byte_in(template, t0, t1, 58) != t1 {
+                        let inner: view str = template[t0..t1]
+                        match must_strip_prefix_ci(inner, "type:cloze:") {
+                            .Some(fname) => {
+                                let exp = match must_lookup_field_index(fields, fname) {
+                                    .Some(idx) => must_extract_cloze_expected(fields[idx].value, cloze_ordinal),
+                                    .None => "",
+                                }
+                                return (true, .Some(exp))
+                            }
+                            .None => ()
+                        }
+                        match must_strip_prefix_ci(inner, "type:") {
+                            .Some(rest) => {
+                                let fname = match must_strip_prefix_ci(rest, "text:") {
+                                    .Some(inner_f) => inner_f,
+                                    .None => rest,
+                                }
+                                let exp = match must_lookup_field_index(fields, fname) {
+                                    .Some(idx) => strip_html_to_plain_text(extract_sound_tags(fields[idx].value).text_without_sounds),
+                                    .None => "",
+                                }
+                                return (true, .Some(exp))
+                            }
+                            .None => ()
+                        }
+                    }
+                    if next_i >= n {
+                        return (false, .None)
+                    }
+                    i = std.text.find_byte_in(template, next_i, n, 123)
+                    continue
+                }
+                .NoDoubleClose => return (false, .None),
+                .NoTripleClose => {
+                    no_triple_close = true
+                }
+                .NotHere => (),
+            }
+        }
+        i = std.text.find_byte_in(template, i + 1, n, 123)
+    }
+    (false, .None)
+}
+
+priv fn must_wrap_scoped_card(scoped_css: str, inner_html: str) -> str {
+    if scoped_css.is_empty() {
+        let out = std.text.with_capacity(inner_html.len() + 36)
+        out.push("<div class=\"recolo-note-scope\">")
+        out.push(inner_html)
+        out.push("</div>")
+        return out
+    }
+    let out = std.text.with_capacity(scoped_css.len() + inner_html.len() + 52)
+    out.push("<style>")
+    out.push(scoped_css)
+    out.push("</style><div class=\"recolo-note-scope\">")
+    out.push(inner_html)
+    out.push("</div>")
+    out
+}
+
+/// Full v0.5 typed-note card rendering pipeline:
+/// 1. Expands front and back Mustache templates (`{{FrontSide}}` receives sanitized front body).
+/// 2. Extracts `[sound:...]` tags into `front_sounds` / `back_sounds`.
+/// 3. Tokenizes Anki `\(...\)`/`\[...\]` and Recolo `$...$`/`$$...$$` math into
+///    `.recolo-math-inline` / `.recolo-math-display` elements with `data-latex`.
+/// 4. Sanitizes HTML via `sanitize_anki_html` and scopes CSS via `sanitize_and_scope_css`.
+/// 5. Wraps each side with `<style>scoped_css</style><div class="recolo-note-scope">...</div>`.
+pub fn render_note_card(
+    qfmt: str,
+    afmt: str,
+    css: str,
+    fields: [TemplateField],
+    tags: [str],
+    deck_full_path: str,
+    note_type_name: str,
+    card_template_name: str,
+    cloze_ordinal: u32,
+    typed_answer: Option<str>,
+) -> RenderedCard {
+    let (front_has_type, front_expected) = must_find_type_answer_info(qfmt, fields, cloze_ordinal)
+    let (has_type_answer, type_answer_expected) = if front_has_type {
+        (true, front_expected)
+    } else {
+        must_find_type_answer_info(afmt, fields, cloze_ordinal)
+    }
+
+    let meta = MustacheMeta {
+        deck_full_path: deck_full_path.clone(),
+        note_type_name: note_type_name.clone(),
+        card_template_name: card_template_name.clone(),
+        front_side_html: "",
+        cloze_ordinal,
+        is_answer: false,
+        typed_answer: match typed_answer {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        },
+    }
+    let front_expanded = must_render_slices(qfmt, fields, tags, meta, 0u32)
+    let front_extracted = extract_sound_tags(front_expanded)
+    let front_math = must_tokenize_math_html(front_extracted.text_without_sounds)
+    let front_sanitized = sanitize_anki_html(front_math)
+
+    let scoped_css = if css.is_empty() { "" } else { sanitize_and_scope_css(css, ".recolo-note-scope") }
+    let front_html = must_wrap_scoped_card(scoped_css, front_sanitized)
+
+    meta.front_side_html = front_sanitized
+    meta.is_answer = true
+    let back_expanded = must_render_slices(afmt, fields, tags, meta, 0u32)
+    let back_extracted = extract_sound_tags(back_expanded)
+    let back_math = must_tokenize_math_html(back_extracted.text_without_sounds)
+    let back_sanitized = sanitize_anki_html(back_math)
+
+    let back_html = must_wrap_scoped_card(scoped_css, back_sanitized)
+
+    RenderedCard {
+        front_html,
+        back_html,
+        front_sounds: front_extracted.sound_files,
+        back_sounds: back_extracted.sound_files,
+        has_type_answer,
+        type_answer_expected,
+    }
+}
+
+/// Collects field names referenced by `{{cloze:Field}}` or `{{type:cloze:Field}}` in `templates`.
+priv fn must_collect_cloze_field_names(templates: [(u32, str)]) -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    for (_, qfmt) in templates {
+        let n = qfmt.len()
+        let no_triple_close = false
+        let i = std.text.find_byte_in(qfmt, 0, n, 123)
+        while i < n {
+            if i + 1 < n && std.text.byte(qfmt, i + 1) == 123 {
+                match must_parse_tag_bounds(qfmt, i, no_triple_close) {
+                    .Found { t0, t1, next_i } => {
+                        let inner: view str = qfmt[t0..t1]
+                        match must_strip_prefix_ci(inner, "cloze:") {
+                            .Some(fname) => {
+                                if !fname.is_empty() && !san_vec_contains(names.view_of(), fname) {
+                                    names.push(fname)
+                                }
+                            }
+                            .None => {
+                                match must_strip_prefix_ci(inner, "type:cloze:") {
+                                    .Some(fname) => {
+                                        if !fname.is_empty() && !san_vec_contains(names.view_of(), fname) {
+                                            names.push(fname)
+                                        }
+                                    }
+                                    .None => ()
+                                }
+                            }
+                        }
+                        if next_i >= n {
+                            break
+                        }
+                        i = std.text.find_byte_in(qfmt, next_i, n, 123)
+                        continue
+                    }
+                    .NoDoubleClose => break,
+                    .NoTripleClose => {
+                        no_triple_close = true
+                    }
+                    .NotHere => (),
+                }
+            }
+            i = std.text.find_byte_in(qfmt, i + 1, n, 123)
+        }
+    }
+    names
+}
+
+/// Extracts all positive cloze ordinals from `s` (for Anki HTML fields where cloze syntax
+/// can appear anywhere, including inside `<code>` elements).
+priv fn must_extract_anki_cloze_ords(s: str, mut dst: Vec<u32>) {
+    let n = s.len()
+    let i = std.text.find_byte_in(s, 0, n, 123)
+    while i < n {
+        match parse_cloze_open(s, i) {
+            .Some((ord, body_start)) => {
+                match scan_cloze_body_checked(s, body_start) {
+                    .Found { after_close, .. } => {
+                        dst.push(ord)
+                        if after_close >= n {
+                            break
+                        }
+                        i = std.text.find_byte_in(s, after_close, n, 123)
+                        continue
+                    }
+                    .NoCloseAnywhere => break,
+                    .UnclosedHere => (),
+                }
+            }
+            .None => ()
+        }
+        i = std.text.find_byte_in(s, i + 1, n, 123)
+    }
+}
+
+priv fn must_sort_dedup_u32(mut vals: Vec<u32>) -> Vec<u32> {
+    if vals.is_empty() {
+        return Vec.new()
+    }
+    std.slice.sort_u32(mut vals.slice_mut(0, vals.len()))
+    let out: Vec<u32> = Vec.new()
+    for v in vals {
+        if out.is_empty() || out[out.len() - 1] != v {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Computes the sorted, deduplicated card ordinals for a note:
+/// - `kind == "cloze"`: returns 1-based cloze numbers (`1..N`) present in cloze-referenced fields
+///   (or across all fields if no `{{cloze:...}}` tag appears in `templates`).
+/// - `kind == "normal"` (default): returns 0-based template ordinals whose `qfmt` produces
+///   non-empty content driven by non-empty fields.
+pub fn compute_note_card_ordinals(
+    kind: str,
+    fields: [TemplateField],
+    templates: [(u32, str)],
+) -> Vec<u32> {
+    if ascii_eq_ci(san_trim_ascii_ws(kind), "cloze") {
+        let ords: Vec<u32> = Vec.new()
+        let cloze_field_names = must_collect_cloze_field_names(templates)
+        if !cloze_field_names.is_empty() {
+            for fname in cloze_field_names {
+                match must_lookup_field_index(fields, fname) {
+                    .Some(idx) => must_extract_anki_cloze_ords(fields[idx].value, mut ords),
+                    .None => ()
+                }
+            }
+        } else {
+            for f in fields {
+                must_extract_anki_cloze_ords(f.value, mut ords)
+            }
+        }
+        return must_sort_dedup_u32(mut ords)
+    }
+
+    // Normal note type: check each template `(ord, qfmt)` for non-empty expansion.
+    let empty_fields: Vec<TemplateField> = Vec.with_capacity(fields.len())
+    for f in fields {
+        empty_fields.push(TemplateField {
+            name: f.name.clone(),
+            value: "",
+        })
+    }
+    let no_tags: [str; 0] = []
+    let empty_meta = MustacheMeta {
+        deck_full_path: "",
+        note_type_name: "",
+        card_template_name: "",
+        front_side_html: "",
+        cloze_ordinal: 0u32,
+        is_answer: false,
+        typed_answer: .None,
+    }
+    let active_ords: Vec<u32> = Vec.new()
+    for (ord, qfmt) in templates {
+        let rendered_real = san_trim_ascii_ws(must_render_slices(
+            qfmt,
+            fields,
+            no_tags,
+            empty_meta,
+            0u32,
+        ))
+        if rendered_real.is_empty() {
+            continue
+        }
+        if !qfmt.contains("{{") {
+            active_ords.push(ord)
+            continue
+        }
+        let rendered_empty = san_trim_ascii_ws(must_render_slices(
+            qfmt,
+            empty_fields.view_of(),
+            no_tags,
+            empty_meta,
+            0u32,
+        ))
+        if rendered_real != rendered_empty {
+            active_ords.push(ord)
+        }
+    }
+    must_sort_dedup_u32(mut active_ords)
+}

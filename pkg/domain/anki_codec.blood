@@ -1,0 +1,951 @@
+namespace recolo.domain
+
+/// Maximum accepted `.apkg`/`.colpkg` archive byte size (256 MiB).
+pub const ANKI_MAX_PACKAGE_BYTES: u64 = 268_435_456
+/// Maximum accepted uncompressed `collection.anki21b` SQLite byte size (256 MiB).
+pub const ANKI_MAX_DB_BYTES: u64 = 268_435_456
+/// Maximum accepted uncompressed byte size per media file or media manifest (64 MiB).
+pub const ANKI_MAX_MEDIA_FILE_BYTES: u64 = 67_108_864
+/// Maximum accepted ZIP central-directory entries.
+pub const ANKI_MAX_ZIP_ENTRIES: u64 = 16_384
+
+/// Anki 23.10+ modern package metadata version (`PackageMetadata.version = 3`).
+pub const ANKI_PACKAGE_VERSION_V3: i32 = 3
+/// Anki `Notetype.Config.Kind`: standard note type.
+pub const ANKI_NOTETYPE_KIND_NORMAL: i32 = 0
+/// Anki `Notetype.Config.Kind`: cloze note type.
+pub const ANKI_NOTETYPE_KIND_CLOZE: i32 = 1
+
+priv const ANKI_CONFIG_PROTO_MAX_BYTES: u64 = 16_777_216
+priv const ANKI_SHA1_MAX_INPUT_BYTES: u64 = 1u64 << 61
+
+/// Typed errors returned by the pure Anki 23.10+ package and protobuf wire codec.
+@derive(Copy, Eq, Show)
+pub enum AnkiCodecError {
+    UnsupportedLegacyFormat,
+    MissingCollectionDb,
+    ZipError,
+    ZstdError,
+    ProtoError,
+    SizeLimitExceeded,
+    InvalidMediaEntry,
+}
+
+/// One entry in Anki 23.10+ protobuf `MediaEntries` (`media` manifest).
+@derive(Eq, Show)
+pub struct AnkiMediaEntry {
+    pub name: str = "",
+    pub size: u32 = 0,
+    pub sha1: Vec<u8> = [],
+}
+
+/// Top-level Anki 23.10+ protobuf `MediaEntries` (`media` ZIP entry).
+@derive(Eq, Show)
+pub struct AnkiMediaEntries {
+    pub entries: Vec<AnkiMediaEntry> = [],
+}
+
+/// Anki 23.10+ `PackageMetadata` (`meta` ZIP entry).
+@derive(Copy, Eq, Show)
+pub struct AnkiPackageMetadata {
+    pub version: i32 = ANKI_PACKAGE_VERSION_V3,
+}
+
+/// Anki schema 18 `Notetype.Config` (`notetypes.config` BLOB).
+@derive(Eq, Show)
+pub struct AnkiNotetypeConfig {
+    pub kind: i32 = ANKI_NOTETYPE_KIND_NORMAL,
+    pub sort_field_idx: i32 = 0,
+    pub css: str = "",
+}
+
+/// Anki schema 18 `Notetype.Field.Config` (`fields.config` BLOB).
+@derive(Eq, Show)
+pub struct AnkiFieldConfig {
+    pub sticky: bool = false,
+    pub rtl: bool = false,
+    pub font_name: str = "Arial",
+    pub font_size: i32 = 20,
+    pub plain_text: bool = false,
+}
+
+/// Anki schema 18 `Notetype.Template.Config` (`templates.config` BLOB).
+@derive(Eq, Show)
+pub struct AnkiTemplateConfig {
+    pub qfmt: str = "",
+    pub afmt: str = "",
+}
+
+/// Anki schema 18 `DeckCommon` (`decks.common` BLOB).
+@derive(Copy, Eq, Show)
+pub struct AnkiDeckCommon {
+    pub study_collapsed: bool = false,
+    pub browser_collapsed: bool = false,
+}
+
+/// Anki schema 18 `DeckKind` normal deck configuration (`decks.kind` BLOB, oneof field 1).
+@derive(Eq, Show)
+pub struct AnkiDeckKindNormal {
+    pub config_id: i64 = 1,
+    pub extend_new: u32 = 0,
+    pub extend_review: u32 = 0,
+    pub description: str = "",
+    pub markdown_description: bool = false,
+}
+
+/// Anki schema 18 `DeckConfig.Config` (`deck_config.config` BLOB).
+@derive(Copy, Eq, Show)
+pub struct AnkiDeckConfig {
+    pub new_per_day: u32 = 20,
+    pub reviews_per_day: u32 = 200,
+    pub maximum_review_interval: u32 = 36500,
+    pub desired_retention: f32 = 0.9f32,
+}
+
+/// One unpacked or to-be-packed Anki media asset with a validated flat basename.
+@derive(Eq, Show)
+pub struct AnkiMediaFile {
+    pub name: str,
+    pub bytes: Vec<u8>,
+}
+
+/// Unpacked modern Anki 23.10+ package contents (decompressed SQLite DB + decompressed media).
+@derive(Eq, Show)
+pub struct AnkiPackageUnpacked {
+    pub db_sqlite_bytes: Vec<u8>,
+    pub media_files: Vec<AnkiMediaFile>,
+}
+
+/// Returns `true` when `bytes` begins with the RFC 8878 Zstd frame magic (`0x28 0xB5 0x2F 0xFD`).
+pub fn zstd_has_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 4
+        && bytes[0] == 0x28u8
+        && bytes[1] == 0xB5u8
+        && bytes[2] == 0x2Fu8
+        && bytes[3] == 0xFDu8
+}
+
+/// Computes Anki's `notes.csum` field checksum: first 4 bytes of SHA-1(UTF-8) as big-endian `u32`.
+pub fn anki_field_checksum(first_field_plain: str) -> u32 {
+    let bytes: [u8] = first_field_plain
+    if bytes.len >= ANKI_SHA1_MAX_INPUT_BYTES {
+        return 0u32
+    }
+    let digest: [u8; 20] = std.crypto.sha1(bytes)
+    (digest[0].to_u32() << 24u32)
+        | (digest[1].to_u32() << 16u32)
+        | (digest[2].to_u32() << 8u32)
+        | digest[3].to_u32()
+}
+
+/// Converts an Anki schema 18 deck name (`\x1f`-delimited) into a Recolo full path (`::`-delimited).
+pub fn anki_deck_name_to_full_path(anki_name: str) -> str {
+    let n = anki_name.len()
+    let first = std.text.find_byte_in(anki_name, 0, n, 0x1Fu8)
+    if first == n {
+        return anki_name.clone()
+    }
+    let out = std.text.with_capacity(n + 8)
+    let seg_start: u64 = 0
+    let i = first
+    while i < n {
+        if i > seg_start {
+            let seg: view str = anki_name[seg_start..i]
+            out.push(seg)
+        }
+        out.push("::")
+        seg_start = i + 1
+        if seg_start >= n {
+            break
+        }
+        i = std.text.find_byte_in(anki_name, seg_start, n, 0x1Fu8)
+    }
+    if seg_start < n {
+        let tail: view str = anki_name[seg_start..n]
+        out.push(tail)
+    }
+    out
+}
+
+/// Converts a Recolo full deck path (`::`-delimited) into an Anki schema 18 deck name (`\x1f`-delimited).
+pub fn full_path_to_anki_deck_name(full_path: str) -> str {
+    let n = full_path.len()
+    let first = std.text.find_byte_in(full_path, 0, n, 58u8)
+    if first == n {
+        return full_path.clone()
+    }
+    let out = std.text.with_capacity(n)
+    let seg_start: u64 = 0
+    let i = first
+    while i < n {
+        if i + 1 < n && std.text.byte(full_path, i + 1) == 58u8 {
+            if i > seg_start {
+                let seg: view str = full_path[seg_start..i]
+                out.push(seg)
+            }
+            std.text.push_byte(mut out, 0x1Fu8)
+            seg_start = i + 2
+            if seg_start >= n {
+                break
+            }
+            i = std.text.find_byte_in(full_path, seg_start, n, 58u8)
+        } else {
+            i = std.text.find_byte_in(full_path, i + 1, n, 58u8)
+        }
+    }
+    if seg_start == 0 {
+        return full_path.clone()
+    }
+    if seg_start < n {
+        let tail: view str = full_path[seg_start..n]
+        out.push(tail)
+    }
+    out
+}
+
+priv fn u64_to_decimal(v: u64) -> str {
+    if v == 0 {
+        return "0"
+    }
+    let rev: [u8; 20] = [0u8; 20]
+    let count: u64 = 0
+    let cur = v
+    while cur > 0 {
+        let digit = (cur % 10u64).to_u8()
+        rev[count] = 48u8 + digit
+        count = count + 1
+        cur = cur / 10u64
+    }
+    let out = std.text.with_capacity(count)
+    let i = count
+    while i > 0 {
+        i = i - 1
+        std.text.push_byte(mut out, rev[i] & 0x7Fu8)
+    }
+    out
+}
+
+priv fn map_zip_error(err: zip.Error) -> AnkiCodecError {
+    match err {
+        zip.Error.TooManyEntries { .. }
+        | zip.Error.ArchiveTooLarge { .. }
+        | zip.Error.EntryTooLarge { .. }
+        | zip.Error.AggregateTooLarge { .. }
+        | zip.Error.InflatedTooLarge { .. } => AnkiCodecError.SizeLimitExceeded,
+        _ => AnkiCodecError.ZipError,
+    }
+}
+
+priv fn map_zstd_error(err: std.compress.zstd.Error) -> AnkiCodecError {
+    match err {
+        std.compress.zstd.Error.OutputTooLarge
+        | std.compress.zstd.Error.WindowTooLarge => AnkiCodecError.SizeLimitExceeded,
+        _ => AnkiCodecError.ZstdError,
+    }
+}
+
+priv fn map_proto_error(err: proto.Error) -> AnkiCodecError {
+    match err.fault {
+        proto.Fault.MessageTooLarge { .. } => AnkiCodecError.SizeLimitExceeded,
+        _ => AnkiCodecError.ProtoError,
+    }
+}
+
+priv fn proto_options(max_bytes: u64) -> proto.Options {
+    proto.Options {
+        max_message_bytes: max_bytes,
+        max_depth: 32,
+        max_fields: 1_048_576,
+        max_unknown_bytes: max_bytes,
+        discard_unknown: true,
+    }
+}
+
+priv fn anki_archive_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: ANKI_MAX_ZIP_ENTRIES,
+        max_archive_bytes: ANKI_MAX_PACKAGE_BYTES,
+        max_entry_bytes: ANKI_MAX_DB_BYTES,
+        max_inflated_bytes: ANKI_MAX_PACKAGE_BYTES,
+        max_inflate_bytes: ANKI_MAX_DB_BYTES,
+    }
+}
+
+priv fn anki_db_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: ANKI_MAX_ZIP_ENTRIES,
+        max_archive_bytes: ANKI_MAX_PACKAGE_BYTES,
+        max_entry_bytes: ANKI_MAX_DB_BYTES,
+        max_inflated_bytes: ANKI_MAX_DB_BYTES,
+        max_inflate_bytes: ANKI_MAX_DB_BYTES,
+    }
+}
+
+priv fn anki_media_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: ANKI_MAX_ZIP_ENTRIES,
+        max_archive_bytes: ANKI_MAX_PACKAGE_BYTES,
+        max_entry_bytes: ANKI_MAX_MEDIA_FILE_BYTES,
+        max_inflated_bytes: ANKI_MAX_MEDIA_FILE_BYTES,
+        max_inflate_bytes: ANKI_MAX_MEDIA_FILE_BYTES,
+    }
+}
+
+priv fn zstd_decompress_bounded(raw: [u8], max_out: u64) -> Vec<u8> fails { AnkiCodecError } {
+    try {
+        std.compress.zstd.decompress(raw, max_out)?
+    } catch {
+        e => fail map_zstd_error(e),
+    }
+}
+
+priv fn sha1_to_vec(bytes: [u8]) -> Vec<u8> fails { AnkiCodecError } {
+    if bytes.len >= ANKI_SHA1_MAX_INPUT_BYTES {
+        fail AnkiCodecError.SizeLimitExceeded
+    }
+    let digest: [u8; 20] = std.crypto.sha1(bytes)
+    let out: Vec<u8> = Vec.with_capacity<u8>(20)
+    let i: u64 = 0
+    while i < 20 {
+        out.push(digest[i])
+        i = i + 1
+    }
+    out
+}
+
+/// Encodes an `AnkiMediaEntry` protobuf message (`1=name`, `2=size`, `3=sha1`).
+pub fn encode_anki_media_entry(entry: AnkiMediaEntry) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1u32, entry.name)
+    w.uint32(2u32, entry.size)
+    w.bytes(3u32, entry.sha1.view_of())
+    w.finish()
+}
+
+priv fn decode_anki_media_entry_reader(mut r: proto.Reader, data: [u8]) -> AnkiMediaEntry fails { AnkiCodecError } {
+    let name: str = ""
+    let size: u32 = 0
+    let sha1: Vec<u8> = Vec.new<u8>()
+    loop {
+        let field_opt = try { r.next(data)? } catch { e => fail map_proto_error(e) }
+        match field_opt {
+            .None => break,
+            .Some(f) => {
+                match f.number() {
+                    1u32 => {
+                        name = try { r.string(data, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    2u32 => {
+                        size = try { r.uint32(data, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    3u32 => {
+                        sha1 = try { r.bytes(data, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    AnkiMediaEntry { name, size, sha1 }
+}
+
+/// Decodes an `AnkiMediaEntry` protobuf message, skipping unknown fields safely.
+pub fn decode_anki_media_entry(bytes: [u8]) -> AnkiMediaEntry fails { AnkiCodecError } {
+    let r = try { proto.Reader.new(bytes, proto_options(ANKI_CONFIG_PROTO_MAX_BYTES))? } catch {
+        e => fail map_proto_error(e),
+    }
+    decode_anki_media_entry_reader(mut r, bytes)?
+}
+
+/// Encodes an `AnkiMediaEntries` protobuf message (`1=repeated MediaEntry`).
+pub fn encode_anki_media_entries(entries: AnkiMediaEntries) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let items = entries.entries.view_of()
+    let i: u64 = 0
+    while i < items.len() {
+        let len_pos = w.begin_message(1u32)
+        w.string(1u32, items[i].name)
+        w.uint32(2u32, items[i].size)
+        w.bytes(3u32, items[i].sha1.view_of())
+        w.end_message(1u32, len_pos)
+        i = i + 1
+    }
+    w.finish()
+}
+
+/// Decodes an `AnkiMediaEntries` protobuf message, skipping unknown fields safely.
+pub fn decode_anki_media_entries(bytes: [u8]) -> AnkiMediaEntries fails { AnkiCodecError } {
+    let r = try { proto.Reader.new(bytes, proto_options(ANKI_MAX_MEDIA_FILE_BYTES))? } catch {
+        e => fail map_proto_error(e),
+    }
+    let out: Vec<AnkiMediaEntry> = Vec.new<AnkiMediaEntry>()
+    loop {
+        let field_opt = try { r.next(bytes)? } catch { e => fail map_proto_error(e) }
+        match field_opt {
+            .None => break,
+            .Some(f) => {
+                match f.number() {
+                    1u32 => {
+                        let child = try { r.child(bytes, f)? } catch { e => fail map_proto_error(e) }
+                        let entry = decode_anki_media_entry_reader(mut child, bytes)?
+                        out.push(entry)
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    AnkiMediaEntries { entries: out }
+}
+
+/// Encodes an `AnkiPackageMetadata` protobuf message (`1=version`).
+pub fn encode_anki_package_metadata(meta: AnkiPackageMetadata) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.int32(1u32, meta.version)
+    w.finish()
+}
+
+/// Decodes an `AnkiPackageMetadata` protobuf message, skipping unknown fields safely.
+pub fn decode_anki_package_metadata(bytes: [u8]) -> AnkiPackageMetadata fails { AnkiCodecError } {
+    let r = try { proto.Reader.new(bytes, proto_options(ANKI_CONFIG_PROTO_MAX_BYTES))? } catch {
+        e => fail map_proto_error(e),
+    }
+    let version: i32 = 0
+    loop {
+        let field_opt = try { r.next(bytes)? } catch { e => fail map_proto_error(e) }
+        match field_opt {
+            .None => break,
+            .Some(f) => {
+                match f.number() {
+                    1u32 => {
+                        version = try { r.int32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    AnkiPackageMetadata { version }
+}
+
+/// Encodes an `AnkiNotetypeConfig` protobuf message (`1=kind`, `2=sort_field_idx`, `3=css`).
+pub fn encode_anki_notetype_config(config: AnkiNotetypeConfig) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.int32(1u32, config.kind)
+    w.int32(2u32, config.sort_field_idx)
+    w.string(3u32, config.css)
+    w.finish()
+}
+
+/// Decodes an `AnkiNotetypeConfig` protobuf message, skipping unknown fields safely.
+pub fn decode_anki_notetype_config(bytes: [u8]) -> AnkiNotetypeConfig fails { AnkiCodecError } {
+    let r = try { proto.Reader.new(bytes, proto_options(ANKI_CONFIG_PROTO_MAX_BYTES))? } catch {
+        e => fail map_proto_error(e),
+    }
+    let kind: i32 = 0
+    let sort_field_idx: i32 = 0
+    let css: str = ""
+    loop {
+        let field_opt = try { r.next(bytes)? } catch { e => fail map_proto_error(e) }
+        match field_opt {
+            .None => break,
+            .Some(f) => {
+                match f.number() {
+                    1u32 => {
+                        kind = try { r.int32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    2u32 => {
+                        sort_field_idx = try { r.int32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    3u32 => {
+                        css = try { r.string(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    AnkiNotetypeConfig { kind, sort_field_idx, css }
+}
+
+/// Encodes an `AnkiFieldConfig` protobuf message (`1=sticky`, `2=rtl`, `3=font_name`, `4=font_size`, `6=plain_text`).
+pub fn encode_anki_field_config(config: AnkiFieldConfig) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1u32, config.sticky)
+    w.bool(2u32, config.rtl)
+    w.string(3u32, config.font_name)
+    w.int32(4u32, config.font_size)
+    w.bool(6u32, config.plain_text)
+    w.finish()
+}
+
+/// Decodes an `AnkiFieldConfig` protobuf message, skipping unknown fields safely.
+pub fn decode_anki_field_config(bytes: [u8]) -> AnkiFieldConfig fails { AnkiCodecError } {
+    let r = try { proto.Reader.new(bytes, proto_options(ANKI_CONFIG_PROTO_MAX_BYTES))? } catch {
+        e => fail map_proto_error(e),
+    }
+    let sticky: bool = false
+    let rtl: bool = false
+    let font_name: str = ""
+    let font_size: i32 = 0
+    let plain_text: bool = false
+    loop {
+        let field_opt = try { r.next(bytes)? } catch { e => fail map_proto_error(e) }
+        match field_opt {
+            .None => break,
+            .Some(f) => {
+                match f.number() {
+                    1u32 => {
+                        sticky = try { r.bool(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    2u32 => {
+                        rtl = try { r.bool(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    3u32 => {
+                        font_name = try { r.string(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    4u32 => {
+                        font_size = try { r.int32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    6u32 => {
+                        plain_text = try { r.bool(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    AnkiFieldConfig { sticky, rtl, font_name, font_size, plain_text }
+}
+
+/// Encodes an `AnkiTemplateConfig` protobuf message (`1=qfmt`, `2=afmt`).
+pub fn encode_anki_template_config(config: AnkiTemplateConfig) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1u32, config.qfmt)
+    w.string(2u32, config.afmt)
+    w.finish()
+}
+
+/// Decodes an `AnkiTemplateConfig` protobuf message, skipping unknown fields safely.
+pub fn decode_anki_template_config(bytes: [u8]) -> AnkiTemplateConfig fails { AnkiCodecError } {
+    let r = try { proto.Reader.new(bytes, proto_options(ANKI_CONFIG_PROTO_MAX_BYTES))? } catch {
+        e => fail map_proto_error(e),
+    }
+    let qfmt: str = ""
+    let afmt: str = ""
+    loop {
+        let field_opt = try { r.next(bytes)? } catch { e => fail map_proto_error(e) }
+        match field_opt {
+            .None => break,
+            .Some(f) => {
+                match f.number() {
+                    1u32 => {
+                        qfmt = try { r.string(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    2u32 => {
+                        afmt = try { r.string(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    AnkiTemplateConfig { qfmt, afmt }
+}
+
+/// Encodes an `AnkiDeckCommon` protobuf message (`1=study_collapsed`, `2=browser_collapsed`).
+pub fn encode_anki_deck_common(config: AnkiDeckCommon) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bool(1u32, config.study_collapsed)
+    w.bool(2u32, config.browser_collapsed)
+    w.finish()
+}
+
+/// Decodes an `AnkiDeckCommon` protobuf message, skipping unknown fields safely.
+pub fn decode_anki_deck_common(bytes: [u8]) -> AnkiDeckCommon fails { AnkiCodecError } {
+    let r = try { proto.Reader.new(bytes, proto_options(ANKI_CONFIG_PROTO_MAX_BYTES))? } catch {
+        e => fail map_proto_error(e),
+    }
+    let study_collapsed: bool = false
+    let browser_collapsed: bool = false
+    loop {
+        let field_opt = try { r.next(bytes)? } catch { e => fail map_proto_error(e) }
+        match field_opt {
+            .None => break,
+            .Some(f) => {
+                match f.number() {
+                    1u32 => {
+                        study_collapsed = try { r.bool(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    2u32 => {
+                        browser_collapsed = try { r.bool(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    AnkiDeckCommon { study_collapsed, browser_collapsed }
+}
+
+/// Encodes an `AnkiDeckKindNormal` wrapped inside `DeckKind` (`1=Normal { 1=config_id, 2=extend_new, 3=extend_review, 4=description, 5=markdown_description }`).
+pub fn encode_anki_deck_kind_normal(config: AnkiDeckKindNormal) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let len_pos = w.begin_message(1u32)
+    w.int64(1u32, config.config_id)
+    w.uint32(2u32, config.extend_new)
+    w.uint32(3u32, config.extend_review)
+    w.string(4u32, config.description)
+    w.bool(5u32, config.markdown_description)
+    w.end_message(1u32, len_pos)
+    w.finish()
+}
+
+/// Decodes an `AnkiDeckKindNormal` from a `DeckKind` BLOB, skipping unknown fields safely.
+pub fn decode_anki_deck_kind_normal(bytes: [u8]) -> AnkiDeckKindNormal fails { AnkiCodecError } {
+    let r = try { proto.Reader.new(bytes, proto_options(ANKI_CONFIG_PROTO_MAX_BYTES))? } catch {
+        e => fail map_proto_error(e),
+    }
+    let config_id: i64 = 0
+    let extend_new: u32 = 0
+    let extend_review: u32 = 0
+    let description: str = ""
+    let markdown_description: bool = false
+    loop {
+        let field_opt = try { r.next(bytes)? } catch { e => fail map_proto_error(e) }
+        match field_opt {
+            .None => break,
+            .Some(f) => {
+                match f.number() {
+                    1u32 => {
+                        let child = try { r.child(bytes, f)? } catch { e => fail map_proto_error(e) }
+                        loop {
+                            let inner_opt = try { child.next(bytes)? } catch { e => fail map_proto_error(e) }
+                            match inner_opt {
+                                .None => break,
+                                .Some(inf) => {
+                                    match inf.number() {
+                                        1u32 => {
+                                            config_id = try { child.int64(bytes, inf)? } catch { e => fail map_proto_error(e) }
+                                        }
+                                        2u32 => {
+                                            extend_new = try { child.uint32(bytes, inf)? } catch { e => fail map_proto_error(e) }
+                                        }
+                                        3u32 => {
+                                            extend_review = try { child.uint32(bytes, inf)? } catch { e => fail map_proto_error(e) }
+                                        }
+                                        4u32 => {
+                                            description = try { child.string(bytes, inf)? } catch { e => fail map_proto_error(e) }
+                                        }
+                                        5u32 => {
+                                            markdown_description = try { child.bool(bytes, inf)? } catch { e => fail map_proto_error(e) }
+                                        }
+                                        _ => ()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    AnkiDeckKindNormal { config_id, extend_new, extend_review, description, markdown_description }
+}
+
+/// Encodes an `AnkiDeckConfig` protobuf message (`3=new_per_day`, `4=reviews_per_day`, `10=maximum_review_interval`, `34=desired_retention`).
+pub fn encode_anki_deck_config(config: AnkiDeckConfig) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint32(3u32, config.new_per_day)
+    w.uint32(4u32, config.reviews_per_day)
+    w.uint32(10u32, config.maximum_review_interval)
+    w.float(34u32, config.desired_retention)
+    w.finish()
+}
+
+/// Decodes an `AnkiDeckConfig` protobuf message, skipping unknown fields safely.
+pub fn decode_anki_deck_config(bytes: [u8]) -> AnkiDeckConfig fails { AnkiCodecError } {
+    let r = try { proto.Reader.new(bytes, proto_options(ANKI_CONFIG_PROTO_MAX_BYTES))? } catch {
+        e => fail map_proto_error(e),
+    }
+    let new_per_day: u32 = 0
+    let reviews_per_day: u32 = 0
+    let maximum_review_interval: u32 = 0
+    let desired_retention: f32 = 0.0f32
+    loop {
+        let field_opt = try { r.next(bytes)? } catch { e => fail map_proto_error(e) }
+        match field_opt {
+            .None => break,
+            .Some(f) => {
+                match f.number() {
+                    3u32 => {
+                        new_per_day = try { r.uint32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    4u32 => {
+                        reviews_per_day = try { r.uint32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    10u32 => {
+                        maximum_review_interval = try { r.uint32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    34u32 => {
+                        desired_retention = try { r.float(bytes, f)? } catch { e => fail map_proto_error(e) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    AnkiDeckConfig { new_per_day, reviews_per_day, maximum_review_interval, desired_retention }
+}
+
+priv fn zstd_decompress_reuse(
+    mut dec: std.compress.zstd.Decoder,
+    raw: [u8],
+    hint_cap: u64,
+) -> Vec<u8> fails { AnkiCodecError } {
+    dec.reset()
+    let cap = if hint_cap > 0 && hint_cap <= 1_048_576 { hint_cap } else { 0 }
+    let out: Vec<u8> = if cap > 0 { Vec.with_capacity<u8>(cap) } else { Vec.new<u8>() }
+    try {
+        dec.push(raw, mut out)?
+        let _ = dec.finish_reuse(mut out)?
+    } catch {
+        e => fail map_zstd_error(e),
+    }
+    out
+}
+
+priv fn sha1_matches_bytes(actual: [u8], expected: [u8]) -> bool {
+    if expected.len() != 20 || actual.len >= ANKI_SHA1_MAX_INPUT_BYTES {
+        return false
+    }
+    let digest: [u8; 20] = std.crypto.sha1(actual)
+    let k: u64 = 0
+    while k < 20 {
+        if digest[k] != expected[k] {
+            return false
+        }
+        k = k + 1
+    }
+    true
+}
+
+/// Unpacks a modern Anki 23.10+ `.apkg`/`.colpkg` archive in memory.
+/// Rejects legacy-only `.anki2`/`.anki21` packages lacking `collection.anki21b` with
+/// `AnkiCodecError.UnsupportedLegacyFormat`, enforces zip/zstd bomb bounds, validates media
+/// filenames against traversal/control characters and case-folded duplicates, verifies
+/// declared manifest sizes and SHA-1 digests, and supports both Zstd-compressed and raw
+/// media blobs gracefully.
+pub fn unpack_anki_package(zip_bytes: [u8]) -> AnkiPackageUnpacked fails { AnkiCodecError } {
+    if zip_bytes.len() > ANKI_MAX_PACKAGE_BYTES {
+        fail AnkiCodecError.SizeLimitExceeded
+    }
+    let archive = try {
+        zip.Archive.from_bytes_with(zip_bytes, anki_archive_zip_options())?
+    } catch {
+        e => fail map_zip_error(e),
+    }
+    let db_idx = match archive.find("collection.anki21b") {
+        .Some(idx) => idx,
+        .None => {
+            if (archive.find("collection.anki21") is .Some(_))
+                || (archive.find("collection.anki2") is .Some(_))
+            {
+                fail AnkiCodecError.UnsupportedLegacyFormat
+            }
+            fail AnkiCodecError.MissingCollectionDb
+        }
+    }
+    let zip_scratch = zip.DecodeScratch.new()
+    let raw_buf: Vec<u8> = Vec.new<u8>()
+    let media_zip_opts = anki_media_zip_options()
+
+    if archive.find("meta") is .Some(meta_idx) {
+        raw_buf.clear()
+        let _ = try {
+            archive.bytes_at_into(meta_idx, media_zip_opts, mut zip_scratch, mut raw_buf)?
+        } catch {
+            e => fail map_zip_error(e),
+        }
+        let _ = decode_anki_package_metadata(raw_buf.view_of())?
+    }
+
+    raw_buf.clear()
+    let _ = try {
+        archive.bytes_at_into(db_idx, anki_db_zip_options(), mut zip_scratch, mut raw_buf)?
+    } catch {
+        e => fail map_zip_error(e),
+    }
+    if !zstd_has_magic(raw_buf.view_of()) {
+        fail AnkiCodecError.ZstdError
+    }
+    let db_sqlite_bytes = zstd_decompress_bounded(raw_buf.view_of(), ANKI_MAX_DB_BYTES)?
+
+    let media_files: Vec<AnkiMediaFile> = Vec.new<AnkiMediaFile>()
+    if archive.find("media") is .Some(media_idx) {
+        raw_buf.clear()
+        let _ = try {
+            archive.bytes_at_into(media_idx, media_zip_opts, mut zip_scratch, mut raw_buf)?
+        } catch {
+            e => fail map_zip_error(e),
+        }
+        if raw_buf.len() > 0 {
+            let media_dec = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions {
+                max_out: ANKI_MAX_MEDIA_FILE_BYTES,
+                max_window: 8_388_608,
+                reject_large_window: false,
+            })
+            let manifest = if zstd_has_magic(raw_buf.view_of()) {
+                let media_proto_bytes = zstd_decompress_reuse(mut media_dec, raw_buf.view_of(), 0)?
+                decode_anki_media_entries(media_proto_bytes.view_of())?
+            } else {
+                decode_anki_media_entries(raw_buf.view_of())?
+            }
+            let entry_count = manifest.entries.len()
+            if entry_count > ANKI_MAX_ZIP_ENTRIES {
+                fail AnkiCodecError.SizeLimitExceeded
+            }
+            let seen_names: std.Map<str, bool> = std.Map.new()
+            let total_media_unpacked: u64 = 0
+            let i: u64 = 0
+            while i < entry_count {
+                let name = match sanitize_anki_media_filename(manifest.entries[i].name) {
+                    .Some(safe) => safe,
+                    .None => fail AnkiCodecError.InvalidMediaEntry,
+                }
+                let folded = san_ascii_lowercase(name)
+                if seen_names.contains(folded) {
+                    fail AnkiCodecError.InvalidMediaEntry
+                }
+                let _ = seen_names.insert(folded, true)
+                let declared_size = manifest.entries[i].size.to_u64()
+                if declared_size > ANKI_MAX_MEDIA_FILE_BYTES {
+                    fail AnkiCodecError.SizeLimitExceeded
+                }
+                let entry_key = u64_to_decimal(i)
+                let blob_idx = match archive.find(entry_key) {
+                    .Some(idx) => idx,
+                    .None => fail AnkiCodecError.InvalidMediaEntry,
+                }
+                raw_buf.clear()
+                let _ = try {
+                    archive.bytes_at_into(blob_idx, media_zip_opts, mut zip_scratch, mut raw_buf)?
+                } catch {
+                    e => fail map_zip_error(e),
+                }
+                let file_bytes = if zstd_has_magic(raw_buf.view_of()) {
+                    zstd_decompress_reuse(mut media_dec, raw_buf.view_of(), declared_size)?
+                } else {
+                    if raw_buf.len() > ANKI_MAX_MEDIA_FILE_BYTES {
+                        fail AnkiCodecError.SizeLimitExceeded
+                    }
+                    let copy: Vec<u8> = Vec.with_capacity<u8>(raw_buf.len())
+                    copy.append_copy(raw_buf)
+                    copy
+                }
+                if declared_size > 0 && file_bytes.len() != declared_size {
+                    fail AnkiCodecError.InvalidMediaEntry
+                }
+                let declared_sha1 = manifest.entries[i].sha1.view_of()
+                if !declared_sha1.is_empty() && !sha1_matches_bytes(file_bytes.view_of(), declared_sha1) {
+                    fail AnkiCodecError.InvalidMediaEntry
+                }
+                if file_bytes.len() > ANKI_MAX_PACKAGE_BYTES - total_media_unpacked {
+                    fail AnkiCodecError.SizeLimitExceeded
+                }
+                total_media_unpacked = total_media_unpacked + file_bytes.len()
+                media_files.push(AnkiMediaFile { name, bytes: file_bytes })
+                i = i + 1
+            }
+        }
+    }
+
+    AnkiPackageUnpacked { db_sqlite_bytes, media_files }
+}
+
+/// Packs a SQLite collection database and validated media files into a modern Anki 23.10+
+/// v3 `.apkg`/`.colpkg` archive (`meta` v3, Zstd-compressed `collection.anki21b`, Zstd-compressed
+/// Protobuf `media` manifest, and Zstd-compressed `"0"`, `"1"`, ... entries using `zip.Method.Stored`).
+pub fn pack_anki_package(db_sqlite_bytes: [u8], media_files: [AnkiMediaFile]) -> Vec<u8> fails { AnkiCodecError } {
+    if db_sqlite_bytes.len() > ANKI_MAX_DB_BYTES {
+        fail AnkiCodecError.SizeLimitExceeded
+    }
+    let media_count = media_files.len()
+    if media_count + 3 > ANKI_MAX_ZIP_ENTRIES {
+        fail AnkiCodecError.SizeLimitExceeded
+    }
+
+    let entries: Vec<AnkiMediaEntry> = Vec.with_capacity<AnkiMediaEntry>(media_count)
+    let seen_names: std.Map<str, bool> = std.Map.new()
+    let i: u64 = 0
+    while i < media_count {
+        let name = match sanitize_anki_media_filename(media_files[i].name) {
+            .Some(safe) => safe,
+            .None => fail AnkiCodecError.InvalidMediaEntry,
+        }
+        let folded = san_ascii_lowercase(name)
+        if seen_names.contains(folded) {
+            fail AnkiCodecError.InvalidMediaEntry
+        }
+        let _ = seen_names.insert(folded, true)
+        let mbytes = media_files[i].bytes.view_of()
+        if mbytes.len() > ANKI_MAX_MEDIA_FILE_BYTES {
+            fail AnkiCodecError.SizeLimitExceeded
+        }
+        let digest = sha1_to_vec(mbytes)?
+        entries.push(AnkiMediaEntry {
+            name,
+            size: mbytes.len().to_u32(),
+            sha1: digest,
+        })
+        i = i + 1
+    }
+
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let comp_buf: Vec<u8> = Vec.new<u8>()
+    let archive = zip.Archive.new()
+
+    let meta_bytes = encode_anki_package_metadata(AnkiPackageMetadata { version: ANKI_PACKAGE_VERSION_V3 })
+    try {
+        archive.put("meta", meta_bytes.view_of(), zip.Method.Stored)?
+    } catch {
+        e => fail map_zip_error(e),
+    }
+
+    comp_buf.clear()
+    let _ = std.compress.zstd.compress_with_scratch_into(db_sqlite_bytes, mut scratch, mut comp_buf)
+    try {
+        archive.put("collection.anki21b", comp_buf.view_of(), zip.Method.Stored)?
+    } catch {
+        e => fail map_zip_error(e),
+    }
+
+    let media_proto = encode_anki_media_entries(AnkiMediaEntries { entries })
+    comp_buf.clear()
+    let _ = std.compress.zstd.compress_with_scratch_into(media_proto.view_of(), mut scratch, mut comp_buf)
+    try {
+        archive.put("media", comp_buf.view_of(), zip.Method.Stored)?
+    } catch {
+        e => fail map_zip_error(e),
+    }
+
+    let j: u64 = 0
+    while j < media_count {
+        let entry_key = u64_to_decimal(j)
+        comp_buf.clear()
+        let _ = std.compress.zstd.compress_with_scratch_into(media_files[j].bytes.view_of(), mut scratch, mut comp_buf)
+        try {
+            archive.put(entry_key, comp_buf.view_of(), zip.Method.Stored)?
+        } catch {
+            e => fail map_zip_error(e),
+        }
+        j = j + 1
+    }
+
+    let out = archive.to_bytes()
+    if out.len() > ANKI_MAX_PACKAGE_BYTES {
+        fail AnkiCodecError.SizeLimitExceeded
+    }
+    out
+}

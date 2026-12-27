@@ -30,19 +30,19 @@ pub fn benchmark_rwkv_single_step(
     RwkvBenchmarkResult { backend, operations: iterations, checksum }
 }
 
-/// Runs the 48-card query-pool kernel with `skip=true`. State setup happens
-/// before the pool loop; the loop measures only the query kernel.
+/// Runs the 48-card query-pool kernel with `skip=true` via batched GEMM
+/// (`blas.Blas.sgemm` on `Blas`, 4-card register-tiled `f32x8` GEMM on `SimdF32x4`).
+/// Takes `initial` immutably (zero 278 KB state clone; bitwise initial-state preservation).
 pub fn benchmark_rwkv_pool(
     model: RwkvModel,
     backend: RwkvBackend,
     features: [[f32; 92]; 48],
     initial: RwkvFiveState,
 ) -> RwkvBenchmarkResult needs { blas.Blas } fails { RwkvError } {
+    let outs = rwkv_step_query_shared(model, backend, features, initial)?
     let checksum: f32 = 0.0
-    let state = RwkvFiveState.clone_state(initial)
     for i in 0u64..48 {
-        let out = rwkv_step(model, backend, features[i], mut state, true)?
-        checksum = checksum + out.p_imm + out.out_p[0]
+        checksum = checksum + outs[i].p_imm + outs[i].out_p[0]
     }
     RwkvBenchmarkResult { backend, operations: 48, checksum }
 }

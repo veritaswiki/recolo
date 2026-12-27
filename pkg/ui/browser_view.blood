@@ -1,0 +1,235 @@
+namespace recolo.ui
+
+/// Status pill for one browser row: `Suspended` > `Buried` > `Due` > `New`, otherwise the
+/// muted schedule label (e.g. "in 3d") is shown by the caller.
+priv fn browser_row_status(row: BrowserCardItem) -> Option<(str, ui.kit.BadgeTone)> {
+    if row.suspended {
+        .Some(("Suspended", ui.kit.BadgeTone.Danger))
+    } else if row.buried {
+        .Some(("Buried", ui.kit.BadgeTone.Neutral))
+    } else if row.due_label.contains("Due") {
+        .Some(("Due", ui.kit.BadgeTone.Warn))
+    } else if row.state_label == "New" || row.due_label == "New" {
+        .Some(("New", ui.kit.BadgeTone.Link))
+    } else {
+        .None
+    }
+}
+
+/// Pure Elm view for `AppRoute.CardBrowser`:
+/// filter toolbar (search, tag, state pills, deck pills), scannable selectable card rows with
+/// status pills, and a contextual bulk action bar (Suspend/Unsuspend, Bury/Unbury, Move Deck,
+/// Add/Remove Tags, Soft Delete, Edit).
+pub fn draw_card_browser(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    let t = pal(th)
+    let selected_n = state.browser.selected_card_uids.len()
+
+    v.row("browser-header", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        page_header(mut v, "Card browser", "${state.browser.total_matching} matching · ${selected_n} selected", th)
+        v.spacer("browser-header-push", .Fill, .Fill)
+        act_btn(mut v, "browser-refresh-btn", "Refresh", .Secondary, th, .BrowserRefresh)
+    }
+
+    // Filter toolbar: search, tag, card state pills, and deck pills.
+    ui.kit.card(mut v, "browser-filters", 12.0, 8.0, 10.0, th, |mut v| {
+        v.row("browser-text-filters", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.field(
+                "browser-search",
+                "Search cards (text, cloze, LaTeX, or note content)",
+                state.browser.search_query,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } },
+                |move val| Msg.BrowserSearchChanged { value: move val },
+            )
+            v.field(
+                "browser-tag",
+                "Tag filter (e.g. jlpt-n2)",
+                state.browser.tag_filter,
+                ui.FieldSpec { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 34.0 } },
+                |move val| Msg.BrowserTagFilterChanged { value: move val },
+            )
+        }
+
+        v.row("browser-state-filters", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            cell_text(mut v, "state-filter-label", "STATE", 48.0, 11.0, ui.FACE_MEDIUM, t.muted, ui.TextAlign.Left)
+            let filters: [BrowserStateFilter; 8] = [
+                .All,
+                .New,
+                .Learning,
+                .Review,
+                .Relearning,
+                .Due,
+                .Suspended,
+                .Buried,
+            ]
+            for i in 0u64..8u64 {
+                let f = filters[i]
+                pill_button(
+                    mut v,
+                    "state-filter-${i}",
+                    browser_state_filter_label(f),
+                    state.browser.state_filter == f,
+                    th,
+                    .BrowserStateFilterChanged { filter: f },
+                )
+            }
+        }
+
+        v.row("browser-deck-filters", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            cell_text(mut v, "deck-filter-label", "DECK", 48.0, 11.0, ui.FACE_MEDIUM, t.muted, ui.TextAlign.Left)
+            pill_button(
+                mut v,
+                "deck-filter-all",
+                "All decks",
+                state.browser.deck_prefix is .None,
+                th,
+                .BrowserDeckPrefixChanged { deck_prefix: .None },
+            )
+            for i in 0u64..state.decks.len() {
+                let d = state.decks[i]
+                let is_active = match state.browser.deck_prefix {
+                    .Some(p) => p == d.full_path,
+                    .None => false,
+                }
+                pill_button(
+                    mut v,
+                    "deck-filter-${i}",
+                    d.full_path.clone(),
+                    is_active,
+                    th,
+                    .BrowserDeckPrefixChanged { deck_prefix: .Some(d.full_path.clone()) },
+                )
+            }
+        }
+    })
+
+    // Contextual bulk action bar: surfaces the selection count and only shows actions when relevant.
+    ui.kit.card(mut v, "browser-bulk-bar", 12.0, 8.0, 10.0, th, |mut v| {
+        v.row("bulk-selection-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            if selected_n > 0 {
+                ui.kit.badge(mut v, "bulk-count", "${selected_n} selected", ui.kit.BadgeTone.Link, th)
+            } else {
+                label_text(mut v, "bulk-hint", "Select cards to enable bulk actions", 12.5, ui.FACE_REGULAR, t.muted)
+            }
+            act_btn(mut v, "bulk-select-all", "Select all", .Ghost, th, .BrowserSelectAll)
+            if selected_n > 0 {
+                act_btn(mut v, "bulk-clear-sel", "Clear", .Ghost, th, .BrowserClearSelection)
+                v.spacer("bulk-push", .Fill, .Fill)
+                act_btn(mut v, "bulk-suspend", "Suspend", .Secondary, th, .BrowserBulkSuspend { suspended: true })
+                act_btn(mut v, "bulk-unsuspend", "Unsuspend", .Secondary, th, .BrowserBulkSuspend { suspended: false })
+                act_btn(mut v, "bulk-bury", "Bury", .Secondary, th, .BrowserBulkBury { buried: true })
+                act_btn(mut v, "bulk-unbury", "Unbury", .Secondary, th, .BrowserBulkBury { buried: false })
+                act_btn(mut v, "bulk-delete", "Soft delete", .Danger, th, .BrowserBulkSoftDelete)
+            }
+        }
+
+        if selected_n > 0 {
+            ui.kit.divider_h(mut v, "bulk-rule", th)
+            v.row("bulk-move-row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                cell_text(mut v, "bulk-move-label", "MOVE TO", 56.0, 11.0, ui.FACE_MEDIUM, t.muted, ui.TextAlign.Left)
+                for i in 0u64..state.decks.len() {
+                    let d = state.decks[i]
+                    pill_button(
+                        mut v,
+                        "bulk-target-deck-${i}",
+                        d.full_path.clone(),
+                        state.browser.move_target_deck_uid == d.uid,
+                        th,
+                        .BrowserMoveTargetChanged { deck_uid: d.uid.clone() },
+                    )
+                }
+                act_btn(mut v, "bulk-move-apply", "Move selected", .Secondary, th, .BrowserBulkMoveDeck)
+            }
+
+            v.row("bulk-tags-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.field(
+                    "browser-bulk-tag-input",
+                    "Bulk tags (comma-separated)",
+                    state.browser.bulk_tag_input,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+                    |move val| Msg.BrowserBulkTagInputChanged { value: move val },
+                )
+                act_btn(mut v, "bulk-add-tags", "+ Add tags", .Secondary, th, .BrowserBulkModifyTags { remove: false })
+                act_btn(mut v, "bulk-remove-tags", "− Remove tags", .Secondary, th, .BrowserBulkModifyTags { remove: true })
+            }
+        }
+    })
+
+    // Cached card table rows via `v.col_rev` with O(1) selection map lookup per row.
+    v.col_rev("browser-rows-cached", state.browser_cache_revision, ui.Box { gap: 6.0 }) { mut v =>
+        let selected_set: Map<str, bool> = Map.new()
+        for uid in state.browser.selected_card_uids {
+            selected_set.insert(uid.clone(), true)
+        }
+        ui.kit.card(mut v, "browser-rows", 12.0, 4.0, 10.0, th, |mut v| {
+            if state.browser.rows.is_empty() {
+                empty_block(mut v, "browser-empty", EmptyCopy { symbol: "▦", title: "No cards match", detail: "Adjust the search, tag, state, or deck filters — or add cards in the Editor." }, th)
+            } else {
+                v.row("browser-columns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.spacer("bc-check", .Fixed { pt: 28.0 }, .Fixed { pt: 1.0 })
+                    fill_text(mut v, "bc-card", "CARD", 11.0, ui.FACE_MEDIUM, t.muted, ui.TextAlign.Left)
+                    cell_text(mut v, "bc-status", "STATUS", 84.0, 11.0, ui.FACE_MEDIUM, t.muted, ui.TextAlign.Left)
+                    cell_text(mut v, "bc-due", "DUE", 84.0, 11.0, ui.FACE_MEDIUM, t.muted, ui.TextAlign.Left)
+                    v.spacer("bc-edit", .Fixed { pt: 48.0 }, .Fixed { pt: 1.0 })
+                }
+                for i in 0u64..state.browser.rows.len() {
+                    let row = state.browser.rows[i]
+                    let is_sel = selected_set.contains(row.card_uid)
+                    let blue = tone_color(th, Tone.Blue)
+                    let row_bg = if is_sel { blue.with_alpha(0.14) } else { ui.Color.clear() }
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(row_bg)
+                        radius: 8.0
+                        corners: .Rounded
+                        pad: ui.Insets.xy(4.0, 4.0)
+                    })
+                    let title = if row.front_preview.is_empty() { "(empty)" } else { row.front_preview.clone() }
+                    let tags_part = if row.tags_csv.is_empty() { "" } else { " · #${row.tags_csv}" }
+                    let meta = "${row.deck_full_path} · ${row.note_type_name}/${row.template_name} · ${row.state_label}${tags_part}"
+                    v.row_at("browser-row", i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                        let cid = v.scope_id().child("select")
+                        let cst = v.style(ui.Style {
+                            font: ui.Font.aligned(16.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
+                            color: .Some(if is_sel { blue } else { t.subtle })
+                            hover_bg: .Some(t.subtle.with_alpha(0.16))
+                            radius: 6.0
+                            corners: .Rounded
+                            focus_for: cid
+                        })
+                        v.button_box(
+                            "select",
+                            if is_sel { "☑" } else { "☐" },
+                            .Fixed { pt: 28.0 },
+                            .Fixed { pt: 28.0 },
+                            cst,
+                            .BrowserToggleSelectCard { card_uid: row.card_uid.clone() },
+                        )
+                        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                            label_text(mut v, "title", title, 14.0, ui.FACE_MEDIUM, t.text)
+                            label_text(mut v, "meta", meta, 11.5, ui.FACE_REGULAR, t.muted)
+                        }
+                        v.row("status", ui.Box { w: .Fixed { pt: 84.0 }, h: .Hug, align: .Center }) { mut v =>
+                            match browser_row_status(row) {
+                                .Some(pill) => {
+                                    let (lbl, tone) = pill
+                                    ui.kit.badge(mut v, "pill", lbl, tone, th)
+                                }
+                                .None => {
+                                    label_text(mut v, "pill-none", row.state_label.clone(), 12.0, ui.FACE_REGULAR, t.muted)
+                                }
+                            }
+                        }
+                        cell_text(mut v, "due", row.due_label.clone(), 84.0, 12.0, ui.FACE_REGULAR, t.muted, ui.TextAlign.Left)
+                        act_btn(
+                            mut v,
+                            "edit",
+                            "Edit",
+                            .Ghost,
+                            th,
+                            .BrowserOpenInEditor { note_uid: row.note_uid.clone() },
+                        )
+                    }
+                }
+            }
+        })
+    }
+}

@@ -362,75 +362,88 @@ priv fn build_instant_query_features(cand: InstantCandidate) -> [f32; 92] fails 
     }
 }
 
+priv const INSTANT_RERANK_CHUNK_SIZE: u64 = 24u64
+
 /// Runs a single `EvalMode.InstantQuery` forward pass (`is_query=1, skip=true, rating=0,
 /// scaled_state=0, scaled_duration=0`) using the zero-FFI `SimdF32x4` microkernel.
-/// Strictly rejects Bucket 2 (`CardState.New`) candidates and verifies zero bitwise mutation
-/// of all 5 RWKV hidden-state levels.
+/// Strictly rejects Bucket 2 (`CardState.New`) candidates and takes all 5 RWKV hidden-state
+/// levels immutably (zero 278 KB state clone/compare; skips unused `head_ahead`/`head_w`).
 pub fn score_instant_candidate_simd(
     model: RwkvModel,
     cand: InstantCandidate,
 ) -> InstantCardScore fails { InstantError } {
     let feats = build_instant_query_features(cand)?
-    let scratch = RwkvFiveState.clone_state(cand.five_state)
-    let out = try { rwkv_step_simd(model, feats, mut scratch, true)? } catch {
+    let out = try { rwkv_step_query_simd(model, feats, cand.five_state)? } catch {
         e => fail InstantError.Engine { err: e }
-    }
-    if !RwkvFiveState.equals_bitwise(scratch, cand.five_state) {
-        fail InstantError.StateMutatedDuringQuery { card_uid: cand.card_uid.clone() }
     }
     InstantCardScore.from_p_imm(cand.card_uid, out.p_imm)
 }
 
 /// Runs a single `EvalMode.InstantQuery` forward pass on the selected compute backend
-/// (`Blas` or `SimdF32x4`), rejecting `.New` cards and verifying zero hidden-state mutation.
+/// (`Blas` or `SimdF32x4`), rejecting `.New` cards with immutable hidden-state access.
 pub fn score_instant_candidate(
     model: RwkvModel,
     backend: RwkvBackend,
     cand: InstantCandidate,
 ) -> InstantCardScore needs { blas.Blas } fails { InstantError } {
     let feats = build_instant_query_features(cand)?
-    let scratch = RwkvFiveState.clone_state(cand.five_state)
-    let out = try { rwkv_step(model, backend, feats, mut scratch, true)? } catch {
+    let out = try { rwkv_step_query(model, backend, feats, cand.five_state)? } catch {
         e => fail InstantError.Engine { err: e }
-    }
-    if !RwkvFiveState.equals_bitwise(scratch, cand.five_state) {
-        fail InstantError.StateMutatedDuringQuery { card_uid: cand.card_uid.clone() }
     }
     InstantCardScore.from_p_imm(cand.card_uid, out.p_imm)
 }
 
-/// Evaluates up to 48 candidate cards with `SimdF32x4` under cooperative `Atomic<bool>` cancellation.
-/// Checks `cancel.load(.Acquire)` before and after every candidate forward pass so cancelled
-/// background work aborts immediately without wasting compute.
+/// Evaluates up to 48 candidate cards with `SimdF32x4` register-tiled GEMM chunks under
+/// cooperative `Atomic<bool>` cancellation. Checks `cancel.load(.Acquire)` before and after
+/// every chunk so cancelled background work aborts immediately without wasting compute.
 pub fn run_instant_rerank_simd(
     model: RwkvModel,
     job: InstantJobSnapshot,
     cancel: std.sync.Atomic<bool>,
 ) -> InstantBatchOutcome fails { InstantError } {
-    if job.candidates.len() > RWKV_INSTANT_MAX_POOL_SIZE {
+    let total = job.candidates.len()
+    if total > RWKV_INSTANT_MAX_POOL_SIZE {
         fail InstantError.PoolTooLarge {
             max: RWKV_INSTANT_MAX_POOL_SIZE,
-            actual: job.candidates.len(),
+            actual: total,
         }
     }
-    let scores: Vec<InstantCardScore> = Vec.with_capacity(job.candidates.len())
+    let scores: Vec<InstantCardScore> = Vec.with_capacity(total)
     let evaluated: u64 = 0u64
-    for i in 0u64..job.candidates.len() {
+    let start: u64 = 0u64
+    while start < total {
         if cancel.load(.Acquire) {
             return InstantBatchOutcome.Cancelled {
                 epoch: job.epoch,
                 evaluated_count: evaluated,
             }
         }
-        let sc = score_instant_candidate_simd(model, job.candidates[i])?
-        evaluated = evaluated + 1u64
-        scores.push(sc)
+        let end = if start + INSTANT_RERANK_CHUNK_SIZE < total {
+            start + INSTANT_RERANK_CHUNK_SIZE
+        } else {
+            total
+        }
+        let chunk_len = end - start
+        let feats: Vec<[f32; 92]> = Vec.with_capacity(chunk_len)
+        for i in start..end {
+            feats.push(build_instant_query_features(job.candidates[i])?)
+        }
+        let outs = try {
+            rwkv_step_query_candidates_simd(model, feats.view_of(), job.candidates[start..end])?
+        } catch {
+            e => fail InstantError.Engine { err: e }
+        }
+        for j in 0u64..chunk_len {
+            scores.push(InstantCardScore.from_p_imm(job.candidates[start + j].card_uid, outs[j].p_imm))
+        }
+        evaluated = evaluated + chunk_len
         if cancel.load(.Acquire) {
             return InstantBatchOutcome.Cancelled {
                 epoch: job.epoch,
                 evaluated_count: evaluated,
             }
         }
+        start = end
     }
     InstantBatchOutcome.Completed {
         result: InstantRerankResult {
@@ -448,30 +461,49 @@ pub fn run_instant_rerank_simd_shared(
     job: InstantJobSnapshot,
     cancel: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> InstantBatchOutcome fails { InstantError } {
-    if job.candidates.len() > RWKV_INSTANT_MAX_POOL_SIZE {
+    let total = job.candidates.len()
+    if total > RWKV_INSTANT_MAX_POOL_SIZE {
         fail InstantError.PoolTooLarge {
             max: RWKV_INSTANT_MAX_POOL_SIZE,
-            actual: job.candidates.len(),
+            actual: total,
         }
     }
-    let scores: Vec<InstantCardScore> = Vec.with_capacity(job.candidates.len())
+    let scores: Vec<InstantCardScore> = Vec.with_capacity(total)
     let evaluated: u64 = 0u64
-    for i in 0u64..job.candidates.len() {
+    let start: u64 = 0u64
+    while start < total {
         if std.sync.Shared.with(cancel, |flag| flag.load(.Acquire)) {
             return InstantBatchOutcome.Cancelled {
                 epoch: job.epoch,
                 evaluated_count: evaluated,
             }
         }
-        let sc = score_instant_candidate_simd(model, job.candidates[i])?
-        evaluated = evaluated + 1u64
-        scores.push(sc)
+        let end = if start + INSTANT_RERANK_CHUNK_SIZE < total {
+            start + INSTANT_RERANK_CHUNK_SIZE
+        } else {
+            total
+        }
+        let chunk_len = end - start
+        let feats: Vec<[f32; 92]> = Vec.with_capacity(chunk_len)
+        for i in start..end {
+            feats.push(build_instant_query_features(job.candidates[i])?)
+        }
+        let outs = try {
+            rwkv_step_query_candidates_simd(model, feats.view_of(), job.candidates[start..end])?
+        } catch {
+            e => fail InstantError.Engine { err: e }
+        }
+        for j in 0u64..chunk_len {
+            scores.push(InstantCardScore.from_p_imm(job.candidates[start + j].card_uid, outs[j].p_imm))
+        }
+        evaluated = evaluated + chunk_len
         if std.sync.Shared.with(cancel, |flag| flag.load(.Acquire)) {
             return InstantBatchOutcome.Cancelled {
                 epoch: job.epoch,
                 evaluated_count: evaluated,
             }
         }
+        start = end
     }
     InstantBatchOutcome.Completed {
         result: InstantRerankResult {
@@ -489,30 +521,49 @@ pub fn run_instant_rerank(
     job: InstantJobSnapshot,
     cancel: std.sync.Atomic<bool>,
 ) -> InstantBatchOutcome needs { blas.Blas } fails { InstantError } {
-    if job.candidates.len() > RWKV_INSTANT_MAX_POOL_SIZE {
+    let total = job.candidates.len()
+    if total > RWKV_INSTANT_MAX_POOL_SIZE {
         fail InstantError.PoolTooLarge {
             max: RWKV_INSTANT_MAX_POOL_SIZE,
-            actual: job.candidates.len(),
+            actual: total,
         }
     }
-    let scores: Vec<InstantCardScore> = Vec.with_capacity(job.candidates.len())
+    let scores: Vec<InstantCardScore> = Vec.with_capacity(total)
     let evaluated: u64 = 0u64
-    for i in 0u64..job.candidates.len() {
+    let start: u64 = 0u64
+    while start < total {
         if cancel.load(.Acquire) {
             return InstantBatchOutcome.Cancelled {
                 epoch: job.epoch,
                 evaluated_count: evaluated,
             }
         }
-        let sc = score_instant_candidate(model, backend, job.candidates[i])?
-        evaluated = evaluated + 1u64
-        scores.push(sc)
+        let end = if start + INSTANT_RERANK_CHUNK_SIZE < total {
+            start + INSTANT_RERANK_CHUNK_SIZE
+        } else {
+            total
+        }
+        let chunk_len = end - start
+        let feats: Vec<[f32; 92]> = Vec.with_capacity(chunk_len)
+        for i in start..end {
+            feats.push(build_instant_query_features(job.candidates[i])?)
+        }
+        let outs = try {
+            rwkv_step_query_candidates(model, backend, feats.view_of(), job.candidates[start..end])?
+        } catch {
+            e => fail InstantError.Engine { err: e }
+        }
+        for j in 0u64..chunk_len {
+            scores.push(InstantCardScore.from_p_imm(job.candidates[start + j].card_uid, outs[j].p_imm))
+        }
+        evaluated = evaluated + chunk_len
         if cancel.load(.Acquire) {
             return InstantBatchOutcome.Cancelled {
                 epoch: job.epoch,
                 evaluated_count: evaluated,
             }
         }
+        start = end
     }
     InstantBatchOutcome.Completed {
         result: InstantRerankResult {

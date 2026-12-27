@@ -1,0 +1,2313 @@
+namespace recolo.domain
+
+/// Result of extracting `[sound:...]` tags from Anki card content.
+@derive(Eq, Show)
+pub struct ExtractedSounds {
+    pub text_without_sounds: str,
+    pub sound_files: Vec<str>,
+}
+
+priv fn san_trim_spaces_bounds(s: str, from: u64, to: u64) -> (u64, u64) {
+    let start = from
+    while start < to && std.text.byte(s, start) == 32 {
+        start = start + 1
+    }
+    let end = to
+    while end > start && std.text.byte(s, end - 1) == 32 {
+        end = end - 1
+    }
+    (start, end)
+}
+
+priv fn san_trim_ws_bounds(s: str, from: u64, to: u64) -> (u64, u64) {
+    let start = from
+    while start < to && is_html_space(std.text.byte(s, start)) {
+        start = start + 1
+    }
+    let end = to
+    while end > start && is_html_space(std.text.byte(s, end - 1)) {
+        end = end - 1
+    }
+    (start, end)
+}
+
+priv fn san_trim_ascii_spaces(s: str) -> str {
+    let (start, end) = san_trim_spaces_bounds(s, 0, s.len())
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+priv fn san_trim_ascii_ws(s: str) -> str {
+    let (start, end) = san_trim_ws_bounds(s, 0, s.len())
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+priv fn san_has_ascii_upper(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b >= 65 && b <= 90 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Writes HTML-escaped `s` directly into `mut out` with bulk span-copying and zero temporary allocations.
+priv fn san_push_html_escaped(mut out: str, s: str) {
+    let n = s.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == 38 || b == 60 || b == 62 || b == 34 || b == 39 {
+            if i > seg_start {
+                out.push(s[seg_start..i])
+            }
+            if b == 38 {
+                out.push("&amp;")
+            } else if b == 60 {
+                out.push("&lt;")
+            } else if b == 62 {
+                out.push("&gt;")
+            } else if b == 34 {
+                out.push("&quot;")
+            } else {
+                out.push("&#39;")
+            }
+            i = i + 1
+            seg_start = i
+        } else {
+            i = i + 1
+        }
+    }
+    if seg_start < n {
+        out.push(s[seg_start..n])
+    }
+}
+
+priv fn san_push_ascii_lower(mut out: str, s: str) {
+    let n = s.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b >= 65 && b <= 90 {
+            if i > seg_start {
+                out.push(s[seg_start..i])
+            }
+            std.text.push_byte(mut out, b + 32)
+            i = i + 1
+            seg_start = i
+        } else {
+            i = i + 1
+        }
+    }
+    if seg_start < n {
+        out.push(s[seg_start..n])
+    }
+}
+
+/// Fast-path HTML escaper: zero-copy fast path when `&`, `<`, `>`, `"`, `'` are absent,
+/// and bulk span-copy between escapable bytes otherwise.
+priv fn san_html_escape(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == 38 || b == 60 || b == 62 || b == 34 || b == 39 {
+            break
+        }
+        i = i + 1
+    }
+    if i == n {
+        return s.clone()
+    }
+    let out = std.text.with_capacity(n + 16)
+    san_push_html_escaped(mut out, s)
+    out
+}
+
+priv fn san_ascii_lowercase(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b >= 65 && b <= 90 {
+            break
+        }
+        i = i + 1
+    }
+    if i == n {
+        return s.clone()
+    }
+    let out = std.text.with_capacity(n)
+    let seg_start: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b >= 65 && b <= 90 {
+            if i > seg_start {
+                let seg: view str = s[seg_start..i]
+                out.push(seg)
+            }
+            std.text.push_byte(mut out, b + 32)
+            i = i + 1
+            seg_start = i
+        } else {
+            i = i + 1
+        }
+    }
+    if seg_start < n {
+        let tail: view str = s[seg_start..n]
+        out.push(tail)
+    }
+    out
+}
+
+priv fn san_hex_digit(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        return .Some(b - 48)
+    }
+    if b >= 65 && b <= 70 {
+        return .Some(b - 55)
+    }
+    if b >= 97 && b <= 102 {
+        return .Some(b - 87)
+    }
+    .None
+}
+
+/// Skips an HTML comment starting at `start` (where `s[start..start+4] == "<!--"`),
+/// handling HTML5 abruptly closed `<!-->` / `<!--->` and unclosed comments to EOF.
+priv fn san_skip_html_comment(s: str, start: u64) -> u64 {
+    let n = s.len()
+    if slice_matches_at(s, start, "<!-->") {
+        return start + 5
+    }
+    if slice_matches_at(s, start, "<!--->") {
+        return start + 6
+    }
+    let j = start + 4
+    while j + 2 < n {
+        if std.text.byte(s, j) == 45
+            && std.text.byte(s, j + 1) == 45
+            && std.text.byte(s, j + 2) == 62
+        {
+            return j + 3
+        }
+        j = j + 1
+    }
+    n
+}
+
+/// Validates a flat Anki media filename for safe local storage and `recolo-asset://media/<name>`
+/// resolution. Rejects empty strings, `.`, `..`, path separators (`/`, `\`), `:`, NUL/control
+/// bytes, HTML/URL breakout characters, and percent-encoded traversal sequences.
+pub fn sanitize_anki_media_filename(name: str) -> Option<str> {
+    let trimmed = san_trim_ascii_spaces(name)
+    let n = trimmed.len()
+    if n == 0 || n > 255 {
+        return .None
+    }
+    if trimmed == "." || trimmed.contains("..") {
+        return .None
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(trimmed, i)
+        // Reject NUL, C0 control bytes, DEL.
+        if b < 32 || b == 127 {
+            return .None
+        }
+        // Reject path separators, colon, query/fragment, quotes, angle brackets, wildcard/pipe.
+        if b == 47 || b == 92 || b == 58 || b == 63 || b == 35 || b == 60 || b == 62 || b == 34 || b == 124 || b == 42 {
+            return .None
+        }
+        // Reject percent-encoded control bytes, `/`, `\`, `:`, `.` to defeat URL-decoding traversal.
+        if b == 37 && i + 2 < n {
+            let h1 = san_hex_digit(std.text.byte(trimmed, i + 1))
+            let h2 = san_hex_digit(std.text.byte(trimmed, i + 2))
+            match (h1, h2) {
+                (.Some(a), .Some(c)) => {
+                    let dec_byte = (a << 4) | c
+                    if dec_byte < 32 || dec_byte == 127 || dec_byte == 47 || dec_byte == 92 || dec_byte == 58 || dec_byte == 46 {
+                        return .None
+                    }
+                }
+                _ => ()
+            }
+        }
+        i = i + 1
+    }
+    .Some(trimmed)
+}
+
+priv fn san_vec_contains(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses and strips `[sound:...]` tags from `input`, returning the remaining text and
+/// deduplicated validated media filenames in first-seen order.
+pub fn extract_sound_tags(input: str) -> ExtractedSounds {
+    let n = input.len()
+    let first_lb = std.text.find_byte_in(input, 0, n, 91)
+    if first_lb == n {
+        return ExtractedSounds {
+            text_without_sounds: input.clone(),
+            sound_files: Vec.new(),
+        }
+    }
+    let out = std.text.with_capacity(n)
+    let sounds: Vec<str> = Vec.new()
+    let seg_start: u64 = 0
+    let i = first_lb
+    while i < n {
+        if slice_matches_ci_at(input, i, "[sound:") {
+            let start = i + 7
+            let j = start
+            let found_close = false
+            while j < n {
+                let b = std.text.byte(input, j)
+                if b == 93 {
+                    found_close = true
+                    break
+                }
+                if b == 10 || b == 13 || b == 91 {
+                    break
+                }
+                j = j + 1
+            }
+            if found_close {
+                if i > seg_start {
+                    let seg: view str = input[seg_start..i]
+                    out.push(seg)
+                }
+                let raw_name: view str = input[start..j]
+                match sanitize_anki_media_filename(raw_name.to_owned()) {
+                    .Some(safe) => {
+                        if !san_vec_contains(sounds.view_of(), safe) {
+                            sounds.push(safe)
+                        }
+                    }
+                    .None => ()
+                }
+                seg_start = j + 1
+                if seg_start >= n {
+                    break
+                }
+                i = std.text.find_byte_in(input, seg_start, n, 91)
+                continue
+            }
+        }
+        i = std.text.find_byte_in(input, i + 1, n, 91)
+    }
+    if seg_start == 0 {
+        return ExtractedSounds {
+            text_without_sounds: input.clone(),
+            sound_files: sounds,
+        }
+    }
+    if seg_start < n {
+        let tail: view str = input[seg_start..n]
+        out.push(tail)
+    }
+    ExtractedSounds {
+        text_without_sounds: out,
+        sound_files: sounds,
+    }
+}
+
+/// Decodes HTML character references (named and numeric decimal/hex, with or without `;`)
+/// into a UTF-8 string. Used for attribute validation and plain-text extraction.
+priv fn san_decode_html_entities(s: str) -> str {
+    let n = s.len()
+    let first_amp = std.text.find_byte_in(s, 0, n, 38)
+    if first_amp == n {
+        return s.clone()
+    }
+    let out = std.text.with_capacity(n)
+    let seg_start: u64 = 0
+    let i = first_amp
+    while i < n {
+        let matched = false
+        let next_i = i
+        if slice_matches_ci_at(s, i, "&amp;") {
+            if i > seg_start { out.push(s[seg_start..i]) }
+            out.push("&")
+            next_i = i + 5
+            matched = true
+        } else if slice_matches_ci_at(s, i, "&lt;") {
+            if i > seg_start { out.push(s[seg_start..i]) }
+            out.push("<")
+            next_i = i + 4
+            matched = true
+        } else if slice_matches_ci_at(s, i, "&gt;") {
+            if i > seg_start { out.push(s[seg_start..i]) }
+            out.push(">")
+            next_i = i + 4
+            matched = true
+        } else if slice_matches_ci_at(s, i, "&quot;") {
+            if i > seg_start { out.push(s[seg_start..i]) }
+            out.push("\"")
+            next_i = i + 6
+            matched = true
+        } else if slice_matches_ci_at(s, i, "&apos;") {
+            if i > seg_start { out.push(s[seg_start..i]) }
+            out.push("'")
+            next_i = i + 6
+            matched = true
+        } else if slice_matches_ci_at(s, i, "&nbsp;") {
+            if i > seg_start { out.push(s[seg_start..i]) }
+            out.push(" ")
+            next_i = i + 6
+            matched = true
+        } else if slice_matches_ci_at(s, i, "&colon;") {
+            if i > seg_start { out.push(s[seg_start..i]) }
+            out.push(":")
+            next_i = i + 7
+            matched = true
+        } else if slice_matches_ci_at(s, i, "&tab;") {
+            if i > seg_start { out.push(s[seg_start..i]) }
+            std.text.push_byte(mut out, 9)
+            next_i = i + 5
+            matched = true
+        } else if slice_matches_ci_at(s, i, "&newline;") {
+            if i > seg_start { out.push(s[seg_start..i]) }
+            std.text.push_byte(mut out, 10)
+            next_i = i + 9
+            matched = true
+        } else if i + 2 < n && std.text.byte(s, i + 1) == 35 {
+            let is_hex = i + 3 < n
+                && (std.text.byte(s, i + 2) == 120 || std.text.byte(s, i + 2) == 88)
+            let j = if is_hex { i + 3 } else { i + 2 }
+            let val: u64 = 0
+            let digits: u64 = 0
+            while j < n {
+                let b = std.text.byte(s, j)
+                if is_hex {
+                    match san_hex_digit(b) {
+                        .Some(d) => {
+                            if val <= 0x10_FFFF {
+                                val = val * 16 + d.to_u64()
+                            }
+                        }
+                        .None => break,
+                    }
+                } else if b >= 48 && b <= 57 {
+                    if val <= 0x10_FFFF {
+                        val = val * 10 + (b - 48).to_u64()
+                    }
+                } else {
+                    break
+                }
+                digits = digits + 1
+                j = j + 1
+            }
+            if digits > 0 {
+                if i > seg_start { out.push(s[seg_start..i]) }
+                if val == 0 {
+                    std.text.push_byte(mut out, 0)
+                } else if val <= 0x10_FFFF && !(val >= 0xD800 && val <= 0xDFFF) {
+                    std.text.push_scalar(mut out, val.to_u32())
+                } else {
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                }
+                next_i = if j < n && std.text.byte(s, j) == 59 { j + 1 } else { j }
+                matched = true
+            }
+        }
+        if matched {
+            seg_start = next_i
+            if seg_start >= n {
+                break
+            }
+            i = std.text.find_byte_in(s, seg_start, n, 38)
+        } else {
+            i = std.text.find_byte_in(s, i + 1, n, 38)
+        }
+    }
+    if seg_start == 0 {
+        return s.clone()
+    }
+    if seg_start < n {
+        let tail: view str = s[seg_start..n]
+        out.push(tail)
+    }
+    out
+}
+
+/// Unescapes CSS backslash escapes and strips whitespace/control bytes for forbidden-pattern checks.
+priv fn san_css_normalize_for_check(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == 92 && i + 1 < n {
+            // CSS escape: `\<1..6 hex>[optional ws]` or `\<char>`
+            let j = i + 1
+            let val: u64 = 0
+            let hcount: u64 = 0
+            while j < n && hcount < 6 {
+                match san_hex_digit(std.text.byte(s, j)) {
+                    .Some(d) => {
+                        val = val * 16 + d.to_u64()
+                        hcount = hcount + 1
+                        j = j + 1
+                    }
+                    .None => break,
+                }
+            }
+            if hcount > 0 {
+                if j < n && is_html_space(std.text.byte(s, j)) {
+                    j = j + 1
+                }
+                if val > 32 && val < 127 {
+                    std.text.push_byte(mut out, std.text.ascii_lower(val.to_u8()))
+                }
+                i = j
+                continue
+            } else {
+                let nb = std.text.byte(s, i + 1)
+                if nb > 32 && nb < 127 {
+                    std.text.push_byte(mut out, std.text.ascii_lower(nb))
+                }
+                i = i + 2
+                continue
+            }
+        }
+        if b > 32 && b < 127 {
+            std.text.push_byte(mut out, std.text.ascii_lower(b))
+            i = i + 1
+        } else if b <= 32 || b == 127 {
+            i = i + 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            let ch: view str = s[i..i + dec.len]
+            out.push(ch)
+            i = i + dec.len
+        }
+    }
+    out
+}
+
+priv fn san_strip_css_comments(raw: str) -> str {
+    let n = raw.len()
+    let first_slash = std.text.find_byte_in(raw, 0, n, 47)
+    if first_slash == n {
+        return raw.clone()
+    }
+    let out = std.text.with_capacity(n)
+    let seg_start: u64 = 0
+    let i = first_slash
+    while i < n {
+        if i + 1 < n && std.text.byte(raw, i + 1) == 42 {
+            if i > seg_start {
+                let seg: view str = raw[seg_start..i]
+                out.push(seg)
+            }
+            let j = i + 2
+            let closed = false
+            while j + 1 < n {
+                if std.text.byte(raw, j) == 42 && std.text.byte(raw, j + 1) == 47 {
+                    j = j + 2
+                    closed = true
+                    break
+                }
+                j = j + 1
+            }
+            std.text.push_byte(mut out, 32)
+            seg_start = if closed { j } else { n }
+            if seg_start >= n {
+                break
+            }
+            i = std.text.find_byte_in(raw, seg_start, n, 47)
+            continue
+        }
+        i = std.text.find_byte_in(raw, i + 1, n, 47)
+    }
+    if seg_start == 0 {
+        return raw.clone()
+    }
+    if seg_start < n {
+        let tail: view str = raw[seg_start..n]
+        out.push(tail)
+    }
+    out
+}
+
+priv fn san_css_value_has_forbidden(val: str) -> bool {
+    let n = val.len()
+    let needs_slow = false
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(val, i)
+        if b == 60 || b == 123 || b == 125 {
+            return true
+        }
+        if b == 40 || b == 58 || b == 64 || b == 92 {
+            needs_slow = true
+            break
+        }
+        if b == 45 && i + 1 < n {
+            let nb = std.text.byte(val, i + 1)
+            if nb == 109 || nb == 77 {
+                needs_slow = true
+                break
+            }
+        }
+        i = i + 1
+    }
+    if !needs_slow {
+        return false
+    }
+    let norm = san_css_normalize_for_check(val)
+    norm.contains("url(")
+        || norm.contains("expression(")
+        || norm.contains("javascript:")
+        || norm.contains("vbscript:")
+        || norm.contains("data:")
+        || norm.contains("@import")
+        || norm.contains("@font-face")
+        || norm.contains("behavior:")
+        || norm.contains("-moz-binding")
+        || norm.contains("image-set(")
+        || norm.contains("cross-fade(")
+        || norm.contains("</style")
+}
+
+priv fn san_is_allowed_inline_css_prop(prop: str) -> bool {
+    prop == "color"
+        || prop == "background-color"
+        || prop == "background"
+        || prop == "font-family"
+        || prop == "font-size"
+        || prop == "font-weight"
+        || prop == "font-style"
+        || prop == "font-variant"
+        || prop == "line-height"
+        || prop == "letter-spacing"
+        || prop == "word-spacing"
+        || prop == "text-align"
+        || prop == "text-decoration"
+        || prop == "text-transform"
+        || prop == "text-indent"
+        || prop == "white-space"
+        || prop == "word-break"
+        || prop == "overflow-wrap"
+        || prop == "vertical-align"
+        || prop == "margin"
+        || prop == "margin-top"
+        || prop == "margin-right"
+        || prop == "margin-bottom"
+        || prop == "margin-left"
+        || prop == "padding"
+        || prop == "padding-top"
+        || prop == "padding-right"
+        || prop == "padding-bottom"
+        || prop == "padding-left"
+        || prop == "border"
+        || prop == "border-top"
+        || prop == "border-right"
+        || prop == "border-bottom"
+        || prop == "border-left"
+        || prop == "border-radius"
+        || prop == "border-collapse"
+        || prop == "border-spacing"
+        || prop == "border-color"
+        || prop == "border-style"
+        || prop == "border-width"
+        || prop == "width"
+        || prop == "max-width"
+        || prop == "min-width"
+        || prop == "height"
+        || prop == "max-height"
+        || prop == "min-height"
+        || prop == "display"
+        || prop == "opacity"
+        || prop == "list-style"
+        || prop == "list-style-type"
+        || prop == "direction"
+        || prop == "unicode-bidi"
+        || prop == "writing-mode"
+        || prop == "ruby-position"
+        || prop == "ruby-align"
+        || prop == "text-combine-upright"
+        || prop == "box-sizing"
+        || prop == "table-layout"
+        || prop == "flex"
+        || prop == "flex-direction"
+        || prop == "justify-content"
+        || prop == "align-items"
+        || prop == "gap"
+}
+
+/// Sanitizes an HTML `style="..."` attribute value using a strict property whitelist
+/// and blocking `url(`, `expression(`, CSS comments, escapes, and script/network schemes.
+pub fn sanitize_inline_style(raw_style: str) -> str {
+    let cleaned = san_strip_css_comments(raw_style)
+    let out = std.text.with_capacity(cleaned.len())
+    let n = cleaned.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && std.text.byte(cleaned, i) != 59 {
+            i = i + 1
+        }
+        let decl_view: view str = cleaned[start..i]
+        let decl = san_trim_ascii_ws(decl_view.to_owned())
+        if i < n && std.text.byte(cleaned, i) == 59 {
+            i = i + 1
+        }
+        if decl.is_empty() {
+            continue
+        }
+        // Find first `:`
+        let colon_pos: Option<u64> = .None
+        let k: u64 = 0
+        while k < decl.len() {
+            if std.text.byte(decl, k) == 58 {
+                colon_pos = .Some(k)
+                break
+            }
+            k = k + 1
+        }
+        match colon_pos {
+            .Some(cp) => {
+                let p_view: view str = decl[0..cp]
+                let v_view: view str = decl[cp + 1..decl.len()]
+                let prop = san_ascii_lowercase(san_trim_ascii_ws(p_view.to_owned()))
+                let val = san_trim_ascii_ws(v_view.to_owned())
+                if !prop.is_empty()
+                    && !val.is_empty()
+                    && !prop.contains("\\")
+                    && !val.contains("\\")
+                    && san_is_allowed_inline_css_prop(prop)
+                    && !san_css_value_has_forbidden(val)
+                {
+                    if !out.is_empty() {
+                        out.push("; ")
+                    }
+                    out.push(prop)
+                    out.push(": ")
+                    out.push(val)
+                }
+            }
+            .None => ()
+        }
+    }
+    out
+}
+
+priv fn san_is_css_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 45 || b == 95
+}
+
+priv fn san_is_word_boundary_before(s: str, at: u64) -> bool {
+    if at == 0 {
+        return true
+    }
+    let prev = std.text.byte(s, at - 1)
+    !san_is_css_ident_byte(prev) && prev != 46 && prev != 35 && prev != 58
+}
+
+priv fn san_is_word_boundary_after(s: str, after: u64) -> bool {
+    if after >= s.len() {
+        return true
+    }
+    !san_is_css_ident_byte(std.text.byte(s, after))
+}
+
+priv fn san_collapse_ws(s: str) -> str {
+    let n = s.len()
+    // Fast path: check if already trimmed with single ASCII spaces only.
+    let i: u64 = 0
+    let prev_ws = true
+    let needs_work = false
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == 32 {
+            if prev_ws {
+                needs_work = true
+                break
+            }
+            prev_ws = true
+        } else if b == 9 || b == 10 || b == 13 || b == 12 {
+            needs_work = true
+            break
+        } else {
+            prev_ws = false
+        }
+        i = i + 1
+    }
+    if !needs_work && !(n > 0 && prev_ws) {
+        return s.clone()
+    }
+    let out = std.text.with_capacity(n)
+    let j: u64 = 0
+    let pws = true
+    while j < n {
+        let b = std.text.byte(s, j)
+        if is_html_space(b) {
+            if !pws {
+                std.text.push_byte(mut out, 32)
+                pws = true
+            }
+            j = j + 1
+        } else {
+            let run_start = j
+            j = j + 1
+            while j < n && !is_html_space(std.text.byte(s, j)) {
+                j = j + 1
+            }
+            let span: view str = s[run_start..j]
+            out.push(span)
+            pws = false
+        }
+    }
+    if out.len() > 0 && std.text.byte(out, out.len() - 1) == 32 {
+        let trimmed: view str = out[0..out.len() - 1]
+        return trimmed.to_owned()
+    }
+    out
+}
+
+priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<str> {
+    let sel = san_collapse_ws(raw_sel)
+    if sel.is_empty() || sel.contains("<") || san_css_value_has_forbidden(sel) {
+        return .None
+    }
+    // Fast paths for the most common Anki card selectors.
+    if ascii_eq_ci(sel, ".card") {
+        return .Some(scope_selector.clone())
+    }
+    if ascii_eq_ci(sel, ".nightmode") || ascii_eq_ci(sel, ".night_mode") {
+        return .Some(":root[data-theme='dark'] ${scope_selector}")
+    }
+
+    // Pass 1: Detect and remove `.nightMode` / `.night_mode` tokens (case-insensitive).
+    let is_night = false
+    let n = sel.len()
+    let first_dot = std.text.find_byte_in(sel, 0, n, 46)
+    let after_night = if first_dot == n {
+        sel
+    } else {
+        let stripped = std.text.with_capacity(n)
+        let seg_start: u64 = 0
+        let i = first_dot
+        while i < n {
+            if slice_matches_ci_at(sel, i, ".nightmode") && san_is_word_boundary_after(sel, i + 10) {
+                if i > seg_start { stripped.push(sel[seg_start..i]) }
+                is_night = true
+                seg_start = i + 10
+                if seg_start >= n { break }
+                i = std.text.find_byte_in(sel, seg_start, n, 46)
+                continue
+            }
+            if slice_matches_ci_at(sel, i, ".night_mode") && san_is_word_boundary_after(sel, i + 11) {
+                if i > seg_start { stripped.push(sel[seg_start..i]) }
+                is_night = true
+                seg_start = i + 11
+                if seg_start >= n { break }
+                i = std.text.find_byte_in(sel, seg_start, n, 46)
+                continue
+            }
+            i = std.text.find_byte_in(sel, i + 1, n, 46)
+        }
+        if !is_night {
+            sel
+        } else {
+            if seg_start < n {
+                stripped.push(sel[seg_start..n])
+            }
+            san_collapse_ws(stripped)
+        }
+    }
+
+    // Pass 2: Replace `.card`, standalone `body`, `html`, `:root` with `scope_selector`.
+    let m = after_night.len()
+    let replaced = std.text.with_capacity(m + scope_selector.len() + 16)
+    let seg_start: u64 = 0
+    let j: u64 = 0
+    let has_scope = false
+    let did_replace = false
+    while j < m {
+        let b = std.text.byte(after_night, j)
+        let matched_len: u64 = 0
+        if b == 46 && slice_matches_ci_at(after_night, j, ".card") && san_is_word_boundary_after(after_night, j + 5) {
+            matched_len = 5
+        } else if (b == 98 || b == 66)
+            && san_is_word_boundary_before(after_night, j)
+            && slice_matches_ci_at(after_night, j, "body")
+            && san_is_word_boundary_after(after_night, j + 4)
+        {
+            matched_len = 4
+        } else if (b == 104 || b == 72)
+            && san_is_word_boundary_before(after_night, j)
+            && slice_matches_ci_at(after_night, j, "html")
+            && san_is_word_boundary_after(after_night, j + 4)
+        {
+            matched_len = 4
+        } else if b == 58 && slice_matches_ci_at(after_night, j, ":root") && san_is_word_boundary_after(after_night, j + 5) {
+            matched_len = 5
+        }
+        if matched_len > 0 {
+            if j > seg_start {
+                replaced.push(after_night[seg_start..j])
+            }
+            if !has_scope {
+                replaced.push(scope_selector)
+                has_scope = true
+            }
+            did_replace = true
+            j = j + matched_len
+            seg_start = j
+            continue
+        }
+        j = j + 1
+    }
+    let body = if !did_replace {
+        after_night
+    } else {
+        if seg_start < m {
+            replaced.push(after_night[seg_start..m])
+        }
+        san_collapse_ws(replaced)
+    }
+    let already_scoped = !scope_selector.is_empty()
+        && slice_matches_at(body, 0, scope_selector)
+        && san_is_word_boundary_after(body, scope_selector.len())
+
+    if is_night {
+        if body.is_empty() {
+            return .Some(":root[data-theme='dark'] ${scope_selector}")
+        }
+        if already_scoped {
+            return .Some(":root[data-theme='dark'] ${body}")
+        }
+        return .Some(":root[data-theme='dark'] ${scope_selector} ${body}")
+    }
+    if body.is_empty() {
+        return .None
+    }
+    if already_scoped {
+        return .Some(body)
+    }
+    .Some("${scope_selector} ${body}")
+}
+
+priv fn san_scope_selector_list_into(raw_list: str, scope_selector: str, mut out: str) {
+    let n = raw_list.len()
+    let i: u64 = 0
+    let paren_depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let seg_start: u64 = 0
+    while i <= n {
+        let is_sep = false
+        if i == n {
+            is_sep = true
+        } else {
+            let b = std.text.byte(raw_list, i)
+            if b == 40 {
+                paren_depth = paren_depth + 1
+            } else if b == 41 && paren_depth > 0 {
+                paren_depth = paren_depth - 1
+            } else if b == 91 {
+                bracket_depth = bracket_depth + 1
+            } else if b == 93 && bracket_depth > 0 {
+                bracket_depth = bracket_depth - 1
+            } else if b == 44 && paren_depth == 0 && bracket_depth == 0 {
+                is_sep = true
+            }
+        }
+        if is_sep {
+            let (p0, p1) = san_trim_ws_bounds(raw_list, seg_start, i)
+            if p1 > p0 {
+                let part_view: view str = raw_list[p0..p1]
+                // Zero-allocation fast paths for `.card`, `.nightMode`, `.night_mode`.
+                if ascii_eq_ci(part_view, ".card") {
+                    if !out.is_empty() { out.push(", ") }
+                    out.push(scope_selector)
+                } else if ascii_eq_ci(part_view, ".nightmode") || ascii_eq_ci(part_view, ".night_mode") {
+                    if !out.is_empty() { out.push(", ") }
+                    out.push(":root[data-theme='dark'] ")
+                    out.push(scope_selector)
+                } else {
+                    match san_scope_single_selector(part_view.to_owned(), scope_selector) {
+                        .Some(scoped) => {
+                            if !out.is_empty() {
+                                out.push(", ")
+                            }
+                            out.push(scoped)
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            seg_start = i + 1
+        }
+        i = i + 1
+    }
+}
+
+priv fn san_sanitize_css_declarations_into(raw_block: str, mut out: str) {
+    let n = raw_block.len()
+    let i: u64 = 0
+    let quote: u8 = 0
+    let paren_depth: u64 = 0
+    let seg_start: u64 = 0
+    while i <= n {
+        let is_sep = false
+        if i == n {
+            is_sep = true
+        } else {
+            let b = std.text.byte(raw_block, i)
+            if quote != 0 {
+                if b == 92 && i + 1 < n {
+                    i = i + 2
+                    continue
+                }
+                if b == quote {
+                    quote = 0
+                }
+            } else if b == 34 || b == 39 {
+                quote = b
+            } else if b == 40 {
+                paren_depth = paren_depth + 1
+            } else if b == 41 && paren_depth > 0 {
+                paren_depth = paren_depth - 1
+            } else if b == 59 && paren_depth == 0 {
+                is_sep = true
+            }
+        }
+        if is_sep {
+            let (d0, d1) = san_trim_ws_bounds(raw_block, seg_start, i)
+            if d1 > d0 {
+                let cp = std.text.find_byte_in(raw_block, d0, d1, 58)
+                if cp < d1 {
+                    let (p0, p1) = san_trim_ws_bounds(raw_block, d0, cp)
+                    let (v0, v1) = san_trim_ws_bounds(raw_block, cp + 1, d1)
+                    if p1 > p0 && v1 > v0 {
+                        let p_view: view str = raw_block[p0..p1]
+                        let v_view: view str = raw_block[v0..v1]
+                        let prop_ok = !ascii_eq_ci(p_view, "behavior")
+                            && !ascii_eq_ci(p_view, "-moz-binding")
+                        let pi = p0
+                        while prop_ok && pi < p1 {
+                            if !san_is_css_ident_byte(std.text.byte(raw_block, pi)) {
+                                prop_ok = false
+                            }
+                            pi = pi + 1
+                        }
+                        if prop_ok && !san_css_value_has_forbidden(v_view) {
+                            if !out.is_empty() {
+                                out.push(" ")
+                            }
+                            san_push_ascii_lower(mut out, p_view)
+                            out.push(": ")
+                            out.push(v_view)
+                            out.push(";")
+                        }
+                    }
+                }
+            }
+            seg_start = i + 1
+        }
+        i = i + 1
+    }
+}
+
+/// Finds the matching `}` for an opening `{` at `open_brace`, skipping quoted strings.
+priv fn san_find_matching_brace(s: str, open_brace: u64) -> u64 {
+    let n = s.len()
+    let i = open_brace + 1
+    let depth: u64 = 1
+    let quote: u8 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        if quote != 0 {
+            if b == 92 && i + 1 < n {
+                i = i + 2
+                continue
+            }
+            if b == quote {
+                quote = 0
+            }
+            i = i + 1
+            continue
+        }
+        if b == 34 || b == 39 {
+            quote = b
+            i = i + 1
+            continue
+        }
+        if b == 123 {
+            depth = depth + 1
+        } else if b == 125 {
+            depth = depth - 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    n
+}
+
+priv fn san_sanitize_css_inner(cleaned: str, scope_selector: str, depth: u32) -> str {
+    if depth >= 8 {
+        return ""
+    }
+    let n = cleaned.len()
+    let out = std.text.with_capacity(n + scope_selector.len() * 2)
+    let sel_buf = std.text.with_capacity(64)
+    let decl_buf = std.text.with_capacity(128)
+    let i: u64 = 0
+    while i < n {
+        while i < n && (is_html_space(std.text.byte(cleaned, i)) || std.text.byte(cleaned, i) == 59) {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let b = std.text.byte(cleaned, i)
+        if b == 64 {
+            // At-rule
+            let at_start = i
+            let name_start = i + 1
+            let j = name_start
+            while j < n && san_is_css_ident_byte(std.text.byte(cleaned, j)) {
+                j = j + 1
+            }
+            let at_name_view: view str = cleaned[name_start..j]
+            // Scan to `{` or `;`
+            let k = j
+            let quote: u8 = 0
+            while k < n {
+                let c = std.text.byte(cleaned, k)
+                if quote != 0 {
+                    if c == 92 && k + 1 < n {
+                        k = k + 2
+                        continue
+                    }
+                    if c == quote {
+                        quote = 0
+                    }
+                    k = k + 1
+                    continue
+                }
+                if c == 34 || c == 39 {
+                    quote = c
+                } else if c == 123 || c == 59 {
+                    break
+                }
+                k = k + 1
+            }
+            if k >= n {
+                break
+            }
+            if std.text.byte(cleaned, k) == 59 {
+                // Statement at-rule (`@import`, `@charset`, `@namespace`, etc.): always strip.
+                i = k + 1
+                continue
+            }
+            // Block at-rule `{ ... }`
+            let close_b = san_find_matching_brace(cleaned, k)
+            if ascii_eq_ci(at_name_view, "media") || ascii_eq_ci(at_name_view, "supports") {
+                let header_view: view str = cleaned[at_start..k]
+                let header = san_collapse_ws(header_view.to_owned())
+                if !san_css_value_has_forbidden(header) {
+                    let body_view: view str = cleaned[k + 1..close_b]
+                    let inner = san_sanitize_css_inner(body_view.to_owned(), scope_selector, depth + 1)
+                    if !inner.is_empty() {
+                        if !out.is_empty() {
+                            out.push("\n")
+                        }
+                        out.push(header)
+                        out.push(" { ")
+                        out.push(inner)
+                        out.push(" }")
+                    }
+                }
+            }
+            i = if close_b < n { close_b + 1 } else { n }
+            continue
+        }
+        // Regular style rule: `selectors { declarations }`
+        let sel_start = i
+        let k = i
+        let quote: u8 = 0
+        while k < n {
+            let c = std.text.byte(cleaned, k)
+            if quote != 0 {
+                if c == 92 && k + 1 < n {
+                    k = k + 2
+                    continue
+                }
+                if c == quote {
+                    quote = 0
+                }
+                k = k + 1
+                continue
+            }
+            if c == 34 || c == 39 {
+                quote = c
+            } else if c == 123 || c == 125 {
+                break
+            }
+            k = k + 1
+        }
+        if k >= n {
+            break
+        }
+        if std.text.byte(cleaned, k) == 125 {
+            // Stray closing brace
+            i = k + 1
+            continue
+        }
+        let close_b = san_find_matching_brace(cleaned, k)
+        let sel_view: view str = cleaned[sel_start..k]
+        let block_view: view str = cleaned[k + 1..close_b]
+        std.text.clear(mut sel_buf)
+        std.text.clear(mut decl_buf)
+        san_scope_selector_list_into(sel_view, scope_selector, mut sel_buf)
+        if !sel_buf.is_empty() {
+            san_sanitize_css_declarations_into(block_view, mut decl_buf)
+            if !decl_buf.is_empty() {
+                if !out.is_empty() {
+                    out.push("\n")
+                }
+                out.push(sel_buf)
+                out.push(" { ")
+                out.push(decl_buf)
+                out.push(" }")
+            }
+        }
+        i = if close_b < n { close_b + 1 } else { n }
+    }
+    out
+}
+
+/// Sanitizes Anki note-type CSS and scopes all selectors under `scope_selector`.
+/// Strips comments, `@import`, `@font-face`, `url(`, `expression(`, and `</style` breakouts;
+/// maps `.card` -> `scope_selector` and `.nightMode`/`.night_mode` -> `:root[data-theme='dark'] <scope_selector>`.
+pub fn sanitize_and_scope_css(raw_css: str, scope_selector: str) -> str {
+    let raw_n = raw_css.len()
+    let has_non_ws = false
+    let wi: u64 = 0
+    while wi < raw_n {
+        if !is_html_space(std.text.byte(raw_css, wi)) {
+            has_non_ws = true
+            break
+        }
+        wi = wi + 1
+    }
+    if !has_non_ws {
+        return ""
+    }
+    let scope = san_trim_ascii_ws(scope_selector)
+    if scope.is_empty() || std.text.find_byte_in(scope, 0, scope.len(), 60) != scope.len() {
+        return ""
+    }
+    let no_comments = san_strip_css_comments(raw_css)
+    let n = no_comments.len()
+    let first_lt = std.text.find_byte_in(no_comments, 0, n, 60)
+    if first_lt == n {
+        return san_sanitize_css_inner(no_comments, scope, 0)
+    }
+    // Neutralize any `</style` sequence and stray `<` before parsing.
+    let no_close = std.text.with_capacity(n)
+    let seg_start: u64 = 0
+    let i = first_lt
+    while i < n {
+        if i > seg_start {
+            no_close.push(no_comments[seg_start..i])
+        }
+        if slice_matches_ci_at(no_comments, i, "</style") {
+            seg_start = i + 7
+        } else {
+            seg_start = i + 1
+        }
+        if seg_start >= n {
+            break
+        }
+        i = std.text.find_byte_in(no_comments, seg_start, n, 60)
+    }
+    if seg_start < n {
+        no_close.push(no_comments[seg_start..n])
+    }
+    san_sanitize_css_inner(no_close, scope, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Strict HTML5 whitelist tokenizer & emitter (`sanitize_anki_html`)
+// ---------------------------------------------------------------------------
+
+priv fn san_is_raw_drop_tag(tag: str) -> bool {
+    tag == "script" || tag == "style"
+}
+
+priv fn san_is_void_drop_tag(tag: str) -> bool {
+    tag == "embed" || tag == "input" || tag == "meta" || tag == "link" || tag == "base"
+}
+
+priv fn san_is_container_drop_tag(tag: str) -> bool {
+    tag == "iframe"
+        || tag == "object"
+        || tag == "svg"
+        || tag == "math"
+        || tag == "form"
+        || tag == "button"
+        || tag == "audio"
+        || tag == "video"
+        || tag == "noscript"
+        || tag == "template"
+        || tag == "textarea"
+        || tag == "select"
+        || tag == "applet"
+        || tag == "frame"
+        || tag == "frameset"
+        || tag == "title"
+        || tag == "head"
+}
+
+priv fn san_is_void_allowed_tag(tag: str) -> bool {
+    tag == "br" || tag == "hr" || tag == "img" || tag == "wbr" || tag == "col"
+}
+
+priv fn san_is_allowed_html_tag(tag: str) -> bool {
+    tag == "div" || tag == "p" || tag == "span" || tag == "br" || tag == "hr"
+        || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6"
+        || tag == "blockquote" || tag == "pre" || tag == "code"
+        || tag == "section" || tag == "article" || tag == "header" || tag == "footer"
+        || tag == "nav" || tag == "main" || tag == "aside" || tag == "figure" || tag == "figcaption"
+        || tag == "center" || tag == "address"
+        || tag == "b" || tag == "strong" || tag == "i" || tag == "em"
+        || tag == "u" || tag == "s" || tag == "del" || tag == "ins" || tag == "strike"
+        || tag == "mark" || tag == "small" || tag == "big" || tag == "sub" || tag == "sup"
+        || tag == "kbd" || tag == "samp" || tag == "var" || tag == "abbr" || tag == "cite"
+        || tag == "q" || tag == "dfn" || tag == "time" || tag == "wbr"
+        || tag == "bdi" || tag == "bdo" || tag == "font" || tag == "tt"
+        || tag == "ul" || tag == "ol" || tag == "li" || tag == "dl" || tag == "dt" || tag == "dd"
+        || tag == "table" || tag == "thead" || tag == "tbody" || tag == "tfoot"
+        || tag == "tr" || tag == "th" || tag == "td" || tag == "caption"
+        || tag == "colgroup" || tag == "col"
+        || tag == "ruby" || tag == "rt" || tag == "rp" || tag == "rb" || tag == "rtc"
+        || tag == "details" || tag == "summary"
+        || tag == "img" || tag == "a"
+}
+
+priv fn san_is_safe_class_list(val: str) -> str {
+    let out = std.text.with_capacity(val.len())
+    let n = val.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(val, i)
+        if std.text.is_ascii_alnum(b) || b == 45 || b == 95 || b == 32 {
+            std.text.push_byte(mut out, b)
+        }
+        i = i + 1
+    }
+    san_collapse_ws(out)
+}
+
+priv fn san_is_safe_ident(val: str) -> bool {
+    if val.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < val.len() {
+        let b = std.text.byte(val, i)
+        if !(std.text.is_ascii_alnum(b) || b == 45 || b == 95) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn san_is_safe_data_attr_name(name: str) -> bool {
+    if name.len() <= 5 || !slice_matches_at(name, 0, "data-") {
+        return false
+    }
+    let i: u64 = 5
+    while i < name.len() {
+        let b = std.text.byte(name, i)
+        if !(std.text.is_ascii_alnum(b) || b == 45 || b == 95) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn san_is_ascii_digits(val: str) -> bool {
+    if val.is_empty() || val.len() > 8 {
+        return false
+    }
+    let i: u64 = 0
+    while i < val.len() {
+        if !std.text.is_ascii_digit(std.text.byte(val, i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn san_is_safe_dimension(val: str) -> bool {
+    if val.is_empty() || val.len() > 16 {
+        return false
+    }
+    let i: u64 = 0
+    let has_digit = false
+    while i < val.len() {
+        let b = std.text.byte(val, i)
+        if std.text.is_ascii_digit(b) {
+            has_digit = true
+        } else if !(b == 37 || b == 112 || b == 120 || b == 46) {
+            // Only digits, `%`, `p`, `x`, `.`
+            return false
+        }
+        i = i + 1
+    }
+    has_digit
+}
+
+/// Validates and canonicalizes an `img[src]` attribute value.
+/// Allows ONLY `recolo-asset://media/<safe>` or bare safe media filenames (rewritten to
+/// `recolo-asset://media/<safe>`). Rejects all external/active schemes and entity obfuscation.
+priv fn san_sanitize_img_src(decoded_val: str) -> Option<str> {
+    let trimmed_raw = san_trim_ascii_spaces(decoded_val)
+    if trimmed_raw.is_empty() {
+        return .None
+    }
+    let has_amp = std.text.find_byte_in(trimmed_raw, 0, trimmed_raw.len(), 38) != trimmed_raw.len()
+    let prefix = "recolo-asset://media/"
+    let prefix_len = prefix.len()
+    if !has_amp {
+        if slice_matches_ci_at(trimmed_raw, 0, prefix) {
+            let rest_raw: view str = trimmed_raw[prefix_len..trimmed_raw.len()]
+            return match sanitize_anki_media_filename(rest_raw.to_owned()) {
+                .Some(safe) => .Some("recolo-asset://media/${safe}"),
+                .None => .None,
+            }
+        }
+        if std.text.find_byte_in(trimmed_raw, 0, trimmed_raw.len(), 58) != trimmed_raw.len()
+            || slice_matches_at(trimmed_raw, 0, "//")
+        {
+            return .None
+        }
+        return match sanitize_anki_media_filename(trimmed_raw) {
+            .Some(safe) => .Some("recolo-asset://media/${safe}"),
+            .None => .None,
+        }
+    }
+    // Check second-pass entity decode when `&` is present to defeat double-entity obfuscation.
+    let multi = san_decode_html_entities(san_decode_html_entities(trimmed_raw))
+    let trimmed_multi = san_trim_ascii_spaces(multi)
+    if trimmed_multi.is_empty() {
+        return .None
+    }
+    if slice_matches_ci_at(trimmed_raw, 0, prefix) && slice_matches_ci_at(trimmed_multi, 0, prefix) {
+        let rest_raw: view str = trimmed_raw[prefix_len..trimmed_raw.len()]
+        let rest_multi: view str = trimmed_multi[prefix_len..trimmed_multi.len()]
+        let ok_raw = sanitize_anki_media_filename(rest_raw.to_owned())
+        let ok_multi = sanitize_anki_media_filename(rest_multi.to_owned())
+        match (ok_raw, ok_multi) {
+            (.Some(safe), .Some(_)) => return .Some("recolo-asset://media/${safe}"),
+            _ => return .None,
+        }
+    }
+    if trimmed_raw.contains(":") || trimmed_multi.contains(":")
+        || slice_matches_at(trimmed_raw, 0, "//") || slice_matches_at(trimmed_multi, 0, "//")
+    {
+        return .None
+    }
+    let ok_raw = sanitize_anki_media_filename(trimmed_raw)
+    let ok_multi = sanitize_anki_media_filename(trimmed_multi)
+    match (ok_raw, ok_multi) {
+        (.Some(safe), .Some(_)) => .Some("recolo-asset://media/${safe}"),
+        _ => .None,
+    }
+}
+
+/// Validates an `a[href]` attribute value: allows ONLY same-document `#fragment` links.
+priv fn san_sanitize_anchor_href(decoded_val: str) -> Option<str> {
+    let trimmed = san_trim_ascii_spaces(decoded_val)
+    if trimmed.is_empty() || std.text.byte(trimmed, 0) != 35 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = std.text.byte(trimmed, i)
+        if b <= 32 || b == 127 || b == 60 || b == 62 || b == 34 || b == 39 || b == 92 {
+            return .None
+        }
+        i = i + 1
+    }
+    if std.text.find_byte_in(trimmed, 0, trimmed.len(), 38) != trimmed.len() {
+        let multi = san_decode_html_entities(san_decode_html_entities(trimmed))
+        let trimmed_multi = san_trim_ascii_spaces(multi)
+        if trimmed_multi.is_empty() || std.text.byte(trimmed_multi, 0) != 35 {
+            return .None
+        }
+        let j: u64 = 0
+        while j < trimmed_multi.len() {
+            let b = std.text.byte(trimmed_multi, j)
+            if b <= 32 || b == 127 || b == 60 || b == 62 || b == 34 || b == 39 || b == 92 {
+                return .None
+            }
+            j = j + 1
+        }
+    }
+    .Some(trimmed)
+}
+
+priv fn san_is_already_clean_class_list(val: str) -> bool {
+    let n = val.len()
+    if n == 0 {
+        return false
+    }
+    let i: u64 = 0
+    let prev_ws = true
+    while i < n {
+        let b = std.text.byte(val, i)
+        if b == 32 {
+            if prev_ws {
+                return false
+            }
+            prev_ws = true
+        } else if std.text.is_ascii_alnum(b) || b == 45 || b == 95 {
+            prev_ws = false
+        } else {
+            return false
+        }
+        i = i + 1
+    }
+    !prev_ws
+}
+
+priv fn san_is_valid_media_filename_view(trimmed: str) -> bool {
+    let n = trimmed.len()
+    if n == 0 || n > 255 {
+        return false
+    }
+    if trimmed == "." || trimmed.contains("..") {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(trimmed, i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        if b == 47 || b == 92 || b == 58 || b == 63 || b == 35 || b == 60 || b == 62 || b == 34 || b == 124 || b == 42 {
+            return false
+        }
+        if b == 37 && i + 2 < n {
+            let h1 = san_hex_digit(std.text.byte(trimmed, i + 1))
+            let h2 = san_hex_digit(std.text.byte(trimmed, i + 2))
+            match (h1, h2) {
+                (.Some(a), .Some(c)) => {
+                    let dec_byte = (a << 4) | c
+                    if dec_byte < 32 || dec_byte == 127 || dec_byte == 47 || dec_byte == 92 || dec_byte == 58 || dec_byte == 46 {
+                        return false
+                    }
+                }
+                _ => ()
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Filters a single `(attr_name, decoded_val)` pair for `tag_name` and emits the sanitized
+/// attribute directly into `mut out` with zero intermediate allocations on common paths.
+priv fn san_push_filtered_attribute(
+    mut out: str,
+    tag_name: str,
+    attr_name: str,
+    has_value: bool,
+    decoded_val: str,
+) {
+    // Hard-drop ALL event handlers (`on*`) and dangerous attrs regardless of tag.
+    if attr_name.len() >= 2
+        && std.text.byte(attr_name, 0) == 111
+        && std.text.byte(attr_name, 1) == 110
+    {
+        return
+    }
+    if attr_name == "class" {
+        if !has_value {
+            return
+        }
+        if san_is_already_clean_class_list(decoded_val) {
+            out.push(" class=\"")
+            out.push(decoded_val)
+            out.push("\"")
+            return
+        }
+        let cls = san_is_safe_class_list(decoded_val)
+        if !cls.is_empty() {
+            out.push(" class=\"")
+            out.push(cls)
+            out.push("\"")
+        }
+        return
+    }
+    if attr_name == "id" {
+        if !has_value {
+            return
+        }
+        let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+        let t: view str = decoded_val[a..b]
+        if san_is_safe_ident(t) {
+            out.push(" id=\"")
+            out.push(t)
+            out.push("\"")
+        }
+        return
+    }
+    if san_is_safe_data_attr_name(attr_name) {
+        out.push(" ")
+        out.push(attr_name)
+        out.push("=\"")
+        if has_value {
+            san_push_html_escaped(mut out, decoded_val)
+        }
+        out.push("\"")
+        return
+    }
+    if attr_name == "style" {
+        if !has_value {
+            return
+        }
+        let safe_style = sanitize_inline_style(decoded_val)
+        if !safe_style.is_empty() {
+            out.push(" style=\"")
+            san_push_html_escaped(mut out, safe_style)
+            out.push("\"")
+        }
+        return
+    }
+    if attr_name == "title" {
+        if has_value {
+            out.push(" title=\"")
+            san_push_html_escaped(mut out, decoded_val)
+            out.push("\"")
+        }
+        return
+    }
+    if attr_name == "dir" {
+        if !has_value {
+            return
+        }
+        let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+        let d: view str = decoded_val[a..b]
+        if ascii_eq_ci(d, "ltr") {
+            out.push(" dir=\"ltr\"")
+        } else if ascii_eq_ci(d, "rtl") {
+            out.push(" dir=\"rtl\"")
+        } else if ascii_eq_ci(d, "auto") {
+            out.push(" dir=\"auto\"")
+        }
+        return
+    }
+    if attr_name == "lang" {
+        if !has_value {
+            return
+        }
+        let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+        let l: view str = decoded_val[a..b]
+        if san_is_safe_ident(l) {
+            out.push(" lang=\"")
+            out.push(l)
+            out.push("\"")
+        }
+        return
+    }
+    // Tag-specific attributes
+    if tag_name == "img" {
+        if attr_name == "src" && has_value {
+            let (a, b) = san_trim_spaces_bounds(decoded_val, 0, decoded_val.len())
+            if b > a && std.text.find_byte_in(decoded_val, a, b, 38) == b {
+                let tv: view str = decoded_val[a..b]
+                let prefix = "recolo-asset://media/"
+                let plen = prefix.len()
+                if slice_matches_ci_at(tv, 0, prefix) {
+                    let rest: view str = tv[plen..tv.len()]
+                    let (ra, rb) = san_trim_spaces_bounds(rest, 0, rest.len())
+                    let rtrim: view str = rest[ra..rb]
+                    if san_is_valid_media_filename_view(rtrim) {
+                        out.push(" src=\"recolo-asset://media/")
+                        san_push_html_escaped(mut out, rtrim)
+                        out.push("\"")
+                    }
+                    return
+                }
+                if std.text.find_byte_in(tv, 0, tv.len(), 58) == tv.len()
+                    && !slice_matches_at(tv, 0, "//")
+                    && san_is_valid_media_filename_view(tv)
+                {
+                    out.push(" src=\"recolo-asset://media/")
+                    san_push_html_escaped(mut out, tv)
+                    out.push("\"")
+                }
+                return
+            }
+            match san_sanitize_img_src(decoded_val) {
+                .Some(safe_url) => {
+                    out.push(" src=\"")
+                    san_push_html_escaped(mut out, safe_url)
+                    out.push("\"")
+                }
+                .None => ()
+            }
+            return
+        }
+        if attr_name == "alt" && has_value {
+            out.push(" alt=\"")
+            san_push_html_escaped(mut out, decoded_val)
+            out.push("\"")
+            return
+        }
+        if (attr_name == "width" || attr_name == "height") && has_value {
+            let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+            let dim: view str = decoded_val[a..b]
+            if san_is_safe_dimension(dim) {
+                out.push(" ")
+                out.push(attr_name)
+                out.push("=\"")
+                out.push(dim)
+                out.push("\"")
+            }
+            return
+        }
+        if attr_name == "loading" && has_value {
+            let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+            let l: view str = decoded_val[a..b]
+            if ascii_eq_ci(l, "lazy") {
+                out.push(" loading=\"lazy\"")
+            } else if ascii_eq_ci(l, "eager") {
+                out.push(" loading=\"eager\"")
+            }
+            return
+        }
+        return
+    }
+    if tag_name == "a" {
+        if attr_name == "href" && has_value {
+            match san_sanitize_anchor_href(decoded_val) {
+                .Some(safe_frag) => {
+                    out.push(" href=\"")
+                    san_push_html_escaped(mut out, safe_frag)
+                    out.push("\"")
+                }
+                .None => ()
+            }
+        }
+        return
+    }
+    if tag_name == "td" || tag_name == "th" {
+        if (attr_name == "colspan" || attr_name == "rowspan") && has_value {
+            let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+            let num: view str = decoded_val[a..b]
+            if san_is_ascii_digits(num) {
+                out.push(" ")
+                out.push(attr_name)
+                out.push("=\"")
+                out.push(num)
+                out.push("\"")
+            }
+            return
+        }
+        if attr_name == "align" && has_value {
+            let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+            let v: view str = decoded_val[a..b]
+            if ascii_eq_ci(v, "left") { out.push(" align=\"left\"") }
+            else if ascii_eq_ci(v, "right") { out.push(" align=\"right\"") }
+            else if ascii_eq_ci(v, "center") { out.push(" align=\"center\"") }
+            else if ascii_eq_ci(v, "justify") { out.push(" align=\"justify\"") }
+            return
+        }
+        if attr_name == "valign" && has_value {
+            let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+            let v: view str = decoded_val[a..b]
+            if ascii_eq_ci(v, "top") { out.push(" valign=\"top\"") }
+            else if ascii_eq_ci(v, "middle") { out.push(" valign=\"middle\"") }
+            else if ascii_eq_ci(v, "bottom") { out.push(" valign=\"bottom\"") }
+            else if ascii_eq_ci(v, "baseline") { out.push(" valign=\"baseline\"") }
+            return
+        }
+        if attr_name == "scope" && has_value {
+            let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+            let v: view str = decoded_val[a..b]
+            if ascii_eq_ci(v, "row") { out.push(" scope=\"row\"") }
+            else if ascii_eq_ci(v, "col") { out.push(" scope=\"col\"") }
+            else if ascii_eq_ci(v, "rowgroup") { out.push(" scope=\"rowgroup\"") }
+            else if ascii_eq_ci(v, "colgroup") { out.push(" scope=\"colgroup\"") }
+            return
+        }
+        return
+    }
+    if (tag_name == "col" || tag_name == "colgroup") && attr_name == "span" && has_value {
+        let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+        let num: view str = decoded_val[a..b]
+        if san_is_ascii_digits(num) {
+            out.push(" span=\"")
+            out.push(num)
+            out.push("\"")
+        }
+        return
+    }
+    if tag_name == "ol" {
+        if attr_name == "start" && has_value {
+            let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+            let num: view str = decoded_val[a..b]
+            if san_is_ascii_digits(num) {
+                out.push(" start=\"")
+                out.push(num)
+                out.push("\"")
+            }
+            return
+        }
+        if attr_name == "type" && has_value {
+            let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+            let t: view str = decoded_val[a..b]
+            if t == "1" || t == "a" || t == "A" || t == "i" || t == "I" {
+                out.push(" type=\"")
+                out.push(t)
+                out.push("\"")
+            }
+            return
+        }
+        if attr_name == "reversed" {
+            out.push(" reversed")
+        }
+        return
+    }
+    if tag_name == "li" && attr_name == "value" && has_value {
+        let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+        let num: view str = decoded_val[a..b]
+        if san_is_ascii_digits(num) {
+            out.push(" value=\"")
+            out.push(num)
+            out.push("\"")
+        }
+        return
+    }
+    if tag_name == "details" && attr_name == "open" {
+        out.push(" open")
+        return
+    }
+    if tag_name == "font" && has_value {
+        if attr_name == "color" || attr_name == "size" || attr_name == "face" {
+            let (a, b) = san_trim_ws_bounds(decoded_val, 0, decoded_val.len())
+            let v: view str = decoded_val[a..b]
+            if !v.is_empty() && !san_css_value_has_forbidden(v) {
+                out.push(" ")
+                out.push(attr_name)
+                out.push("=\"")
+                san_push_html_escaped(mut out, v)
+                out.push("\"")
+            }
+        }
+        return
+    }
+}
+
+/// Scans past a raw-text element (`<script>` or `<style>`) body until its closing `</tag...>`.
+priv fn san_skip_raw_drop_body(html: str, start: u64, lower_tag: str) -> u64 {
+    let n = html.len()
+    let tl = lower_tag.len()
+    let i = std.text.find_byte_in(html, start, n, 60)
+    while i < n {
+        if i + 2 + tl <= n
+            && std.text.byte(html, i + 1) == 47
+            && slice_matches_ci_at(html, i + 2, lower_tag)
+        {
+            let after = i + 2 + tl
+            if after == n
+                || is_html_space(std.text.byte(html, after))
+                || std.text.byte(html, after) == 62
+                || std.text.byte(html, after) == 47
+            {
+                let gt = std.text.find_byte_in(html, after, n, 62)
+                return if gt < n { gt + 1 } else { n }
+            }
+        }
+        i = std.text.find_byte_in(html, i + 1, n, 60)
+    }
+    n
+}
+
+/// Checks if `&` at `at` starts a syntactically valid HTML entity (`&name;`, `&#123;`, `&#x1A;`)
+/// and returns the index right after `;` if so.
+priv fn san_match_html_entity(s: str, at: u64) -> Option<u64> {
+    let n = s.len()
+    if at + 3 > n || std.text.byte(s, at) != 38 {
+        return .None
+    }
+    let j = at + 1
+    if std.text.byte(s, j) == 35 {
+        j = j + 1
+        if j >= n {
+            return .None
+        }
+        let is_hex = std.text.byte(s, j) == 120 || std.text.byte(s, j) == 88
+        if is_hex {
+            j = j + 1
+        }
+        let digits: u64 = 0
+        while j < n && digits < 10 {
+            let b = std.text.byte(s, j)
+            if is_hex {
+                if san_hex_digit(b) is .None {
+                    break
+                }
+            } else if !std.text.is_ascii_digit(b) {
+                break
+            }
+            digits = digits + 1
+            j = j + 1
+        }
+        if digits > 0 && j < n && std.text.byte(s, j) == 59 {
+            return .Some(j + 1)
+        }
+        return .None
+    }
+    let letters: u64 = 0
+    while j < n && letters < 32 && std.text.is_ascii_alnum(std.text.byte(s, j)) {
+        letters = letters + 1
+        j = j + 1
+    }
+    if letters >= 2 && j < n && std.text.byte(s, j) == 59 {
+        return .Some(j + 1)
+    }
+    .None
+}
+
+/// Scans an HTML tag's attributes starting at `attr_pos` (just after the tag name) until `>`.
+/// When `do_emit` is true, writes sanitized attributes directly into `mut attrs_out`.
+/// Returns `(self_closing, next_index, closed_ok)`.
+priv fn san_scan_tag_attrs(
+    html: str,
+    attr_pos: u64,
+    tag_name: str,
+    do_emit: bool,
+    mut attrs_out: str,
+) -> (bool, u64, bool) {
+    let n = html.len()
+    let i = attr_pos
+    let self_closing = false
+    let closed_ok = false
+    while i < n {
+        while i < n && is_html_space(std.text.byte(html, i)) {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let b = std.text.byte(html, i)
+        if b == 62 {
+            closed_ok = true
+            i = i + 1
+            break
+        }
+        if b == 47 {
+            self_closing = true
+            i = i + 1
+            continue
+        }
+        self_closing = false
+        let an_start = i
+        while i < n {
+            let ab = std.text.byte(html, i)
+            if is_html_space(ab) || ab == 61 || ab == 62 || ab == 47 {
+                break
+            }
+            i = i + 1
+        }
+        if i == an_start {
+            i = i + 1
+            continue
+        }
+        let an_end = i
+
+        while i < n && is_html_space(std.text.byte(html, i)) {
+            i = i + 1
+        }
+        let has_value = false
+        let val_start: u64 = i
+        let val_end: u64 = i
+        if i < n && std.text.byte(html, i) == 61 {
+            has_value = true
+            i = i + 1
+            while i < n && is_html_space(std.text.byte(html, i)) {
+                i = i + 1
+            }
+            if i < n {
+                let q = std.text.byte(html, i)
+                if q == 34 || q == 39 {
+                    val_start = i + 1
+                    let j = std.text.find_byte_in(html, val_start, n, q)
+                    val_end = j
+                    i = if j < n { j + 1 } else { j }
+                } else {
+                    val_start = i
+                    while i < n && !is_html_space(std.text.byte(html, i)) && std.text.byte(html, i) != 62 {
+                        i = i + 1
+                    }
+                    val_end = i
+                }
+            }
+        }
+        if do_emit {
+            let an_view: view str = html[an_start..an_end]
+            // Quick drop for `on*` / `ON*` before any allocation or decoding.
+            if an_end - an_start >= 2 {
+                let c0 = std.text.ascii_lower(std.text.byte(html, an_start))
+                let c1 = std.text.ascii_lower(std.text.byte(html, an_start + 1))
+                if c0 == 111 && c1 == 110 {
+                    continue
+                }
+            }
+            let has_amp = has_value && val_end > val_start
+                && std.text.find_byte_in(html, val_start, val_end, 38) != val_end
+            if !san_has_ascii_upper(an_view) {
+                if !has_amp {
+                    let vv: view str = if has_value && val_end > val_start { html[val_start..val_end] } else { "" }
+                    san_push_filtered_attribute(mut attrs_out, tag_name, an_view, has_value, vv)
+                } else {
+                    let raw_v: view str = html[val_start..val_end]
+                    let decoded = san_decode_html_entities(raw_v.to_owned())
+                    san_push_filtered_attribute(mut attrs_out, tag_name, an_view, has_value, decoded)
+                }
+            } else {
+                let attr_name = san_ascii_lowercase(an_view.to_owned())
+                if !has_amp {
+                    let vv: view str = if has_value && val_end > val_start { html[val_start..val_end] } else { "" }
+                    san_push_filtered_attribute(mut attrs_out, tag_name, attr_name, has_value, vv)
+                } else {
+                    let raw_v: view str = html[val_start..val_end]
+                    let decoded = san_decode_html_entities(raw_v.to_owned())
+                    san_push_filtered_attribute(mut attrs_out, tag_name, attr_name, has_value, decoded)
+                }
+            }
+        }
+    }
+    (self_closing, i, closed_ok)
+}
+
+/// Parses an HTML tag header + attributes without emitting attributes (used by math tokenizer & plain text).
+priv fn san_parse_tag(
+    html: str,
+    lt_pos: u64,
+    emit_attrs: bool,
+) -> (bool, str, bool, str, u64, bool) {
+    let n = html.len()
+    let i = lt_pos + 1
+    let is_close = false
+    if i < n && std.text.byte(html, i) == 47 {
+        is_close = true
+        i = i + 1
+    }
+    let name_start = i
+    while i < n && (std.text.is_ascii_alnum(std.text.byte(html, i)) || std.text.byte(html, i) == 45) {
+        i = i + 1
+    }
+    let name_view: view str = html[name_start..i]
+    let tag_name = san_ascii_lowercase(name_view.to_owned())
+    let attrs_out = ""
+    let (self_closing, next_i, closed_ok) = san_scan_tag_attrs(
+        html,
+        i,
+        tag_name,
+        emit_attrs && !is_close,
+        mut attrs_out,
+    )
+    (is_close, tag_name, self_closing, attrs_out, next_i, closed_ok)
+}
+
+/// Strict HTML5 whitelist tokenizer and emitter for Anki card HTML.
+/// Drops all content of dangerous/active tags (`<script>`, `<style>`, `<iframe>`, `<object>`,
+/// `<embed>`, `<svg>`, `<math>`, `<form>`, `<input>`, `<button>`, `<audio>`, `<video>`, `<meta>`,
+/// `<link>`, `<base>`), strips all `on*` event handlers, rewrites/restricts `img[src]` to
+/// `recolo-asset://media/<safe>`, restricts `a[href]` to `#fragment` only, and filters inline styles.
+pub fn sanitize_anki_html(raw_html: str) -> str {
+    let n = raw_html.len()
+    if std.text.find_byte_in(raw_html, 0, n, 60) == n
+        && std.text.find_byte_in(raw_html, 0, n, 62) == n
+        && std.text.find_byte_in(raw_html, 0, n, 38) == n
+    {
+        return raw_html.clone()
+    }
+    let out = std.text.with_capacity(n)
+    let attrs_buf = std.text.with_capacity(64)
+    let i: u64 = 0
+    let drop_tag = ""
+    let drop_depth: u64 = 0
+
+    while i < n {
+        if drop_depth > 0 {
+            let next_lt = std.text.find_byte_in(raw_html, i, n, 60)
+            if next_lt >= n {
+                break
+            }
+            i = next_lt
+        }
+        let b = std.text.byte(raw_html, i)
+        if b == 60 {
+            // Comments `<!-- ... -->`
+            if slice_matches_at(raw_html, i, "<!--") {
+                i = san_skip_html_comment(raw_html, i)
+                continue
+            }
+            // Declarations / PI `<!...>` or `<?...>`
+            if i + 1 < n && (std.text.byte(raw_html, i + 1) == 33 || std.text.byte(raw_html, i + 1) == 63) {
+                let gt = std.text.find_byte_in(raw_html, i + 2, n, 62)
+                i = if gt < n { gt + 1 } else { n }
+                continue
+            }
+            // Check if this starts a tag (`<alpha` or `</alpha`)
+            let starts_tag = false
+            if i + 1 < n {
+                let b1 = std.text.byte(raw_html, i + 1)
+                if std.text.is_ascii_alpha(b1) {
+                    starts_tag = true
+                } else if b1 == 47 && i + 2 < n && std.text.is_ascii_alpha(std.text.byte(raw_html, i + 2)) {
+                    starts_tag = true
+                }
+            }
+            if !starts_tag {
+                if drop_depth == 0 {
+                    out.push("&lt;")
+                }
+                i = i + 1
+                continue
+            }
+
+            // Parse tag header in-place without allocating for lowercase tag names.
+            let ti = i + 1
+            let is_close = false
+            if ti < n && std.text.byte(raw_html, ti) == 47 {
+                is_close = true
+                ti = ti + 1
+            }
+            let name_start = ti
+            let has_upper = false
+            while ti < n {
+                let nb = std.text.byte(raw_html, ti)
+                if nb >= 65 && nb <= 90 {
+                    has_upper = true
+                    ti = ti + 1
+                } else if (nb >= 97 && nb <= 122) || (nb >= 48 && nb <= 57) || nb == 45 {
+                    ti = ti + 1
+                } else {
+                    break
+                }
+            }
+            let name_view: view str = raw_html[name_start..ti]
+
+            if drop_depth > 0 {
+                let (self_closing, next_i, _) = san_scan_tag_attrs(raw_html, ti, "", false, mut attrs_buf)
+                if ascii_eq_ci(name_view, drop_tag) {
+                    if is_close {
+                        drop_depth = drop_depth - 1
+                        if drop_depth == 0 {
+                            drop_tag = ""
+                        }
+                    } else if !self_closing {
+                        drop_depth = drop_depth + 1
+                    }
+                }
+                i = next_i
+                continue
+            }
+
+            let tag_lower_owned = if has_upper { san_ascii_lowercase(name_view.to_owned()) } else { "" }
+            let tag_name: view str = if has_upper { tag_lower_owned } else { name_view }
+
+            // Raw drop tags (`<script>`, `<style>`)
+            if san_is_raw_drop_tag(tag_name) {
+                let (_, next_i, closed_ok) = san_scan_tag_attrs(raw_html, ti, "", false, mut attrs_buf)
+                if !is_close {
+                    i = if !closed_ok { n } else { san_skip_raw_drop_body(raw_html, next_i, tag_name) }
+                } else {
+                    i = next_i
+                }
+                continue
+            }
+            if san_is_void_drop_tag(tag_name) {
+                let (_, next_i, _) = san_scan_tag_attrs(raw_html, ti, "", false, mut attrs_buf)
+                i = next_i
+                continue
+            }
+            if san_is_container_drop_tag(tag_name) {
+                let (self_closing, next_i, closed_ok) = san_scan_tag_attrs(raw_html, ti, "", false, mut attrs_buf)
+                if !is_close {
+                    if !closed_ok {
+                        i = n
+                    } else if !self_closing || tag_name == "iframe" || tag_name == "object" {
+                        drop_tag = tag_name.to_owned()
+                        drop_depth = 1
+                        i = next_i
+                    } else {
+                        i = next_i
+                    }
+                } else {
+                    i = next_i
+                }
+                continue
+            }
+
+            let allowed = san_is_allowed_html_tag(tag_name)
+            std.text.clear(mut attrs_buf)
+            let (_, next_i, closed_ok) = san_scan_tag_attrs(
+                raw_html,
+                ti,
+                tag_name,
+                allowed && !is_close,
+                mut attrs_buf,
+            )
+
+            if !closed_ok {
+                // Incomplete tag at EOF: drop safely.
+                i = n
+                continue
+            }
+
+            if allowed {
+                if is_close {
+                    if !san_is_void_allowed_tag(tag_name) {
+                        out.push("</")
+                        out.push(tag_name)
+                        out.push(">")
+                    }
+                } else {
+                    out.push("<")
+                    out.push(tag_name)
+                    if !attrs_buf.is_empty() {
+                        out.push(attrs_buf)
+                    }
+                    out.push(">")
+                }
+            }
+            i = next_i
+            continue
+        }
+
+        if b == 62 {
+            out.push("&gt;")
+            i = i + 1
+            continue
+        }
+        if b == 38 {
+            match san_match_html_entity(raw_html, i) {
+                .Some(end_ent) => {
+                    let ent: view str = raw_html[i..end_ent]
+                    out.push(ent)
+                    i = end_ent
+                    continue
+                }
+                .None => {
+                    out.push("&amp;")
+                    i = i + 1
+                    continue
+                }
+            }
+        }
+        // Bulk span-copy all safe ASCII + UTF-8 text bytes up to next `<`, `>`, or `&`.
+        let seg_start = i
+        i = i + 1
+        while i < n {
+            let c = std.text.byte(raw_html, i)
+            if c == 60 || c == 62 || c == 38 {
+                break
+            }
+            i = i + 1
+        }
+        let span: view str = raw_html[seg_start..i]
+        out.push(span)
+    }
+    out
+}
+
+priv fn san_is_block_sep_tag(tag: str) -> bool {
+    tag == "br" || tag == "p" || tag == "div" || tag == "li" || tag == "tr"
+        || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6"
+        || tag == "blockquote" || tag == "pre" || tag == "hr" || tag == "td" || tag == "th"
+}
+
+/// Strips HTML tags, comments, and `<script>`/`<style>` blocks to clean plain text,
+/// decoding HTML entities and collapsing whitespace cleanly.
+pub fn strip_html_to_plain_text(html: str) -> str {
+    let n = html.len()
+    let first_lt = std.text.find_byte_in(html, 0, n, 60)
+    if first_lt == n {
+        if std.text.find_byte_in(html, 0, n, 38) == n {
+            return san_collapse_ws(html)
+        }
+        return san_collapse_ws(san_decode_html_entities(html))
+    }
+    let raw_text = std.text.with_capacity(n)
+    let seg_start: u64 = 0
+    let i = first_lt
+    while i < n {
+        if slice_matches_at(html, i, "<!--") {
+            if i > seg_start { raw_text.push(html[seg_start..i]) }
+            seg_start = san_skip_html_comment(html, i)
+            if seg_start >= n { break }
+            i = std.text.find_byte_in(html, seg_start, n, 60)
+            continue
+        }
+        if i + 1 < n && (std.text.byte(html, i + 1) == 33 || std.text.byte(html, i + 1) == 63) {
+            if i > seg_start { raw_text.push(html[seg_start..i]) }
+            let gt = std.text.find_byte_in(html, i + 2, n, 62)
+            seg_start = if gt < n { gt + 1 } else { n }
+            if seg_start >= n { break }
+            i = std.text.find_byte_in(html, seg_start, n, 60)
+            continue
+        }
+        let starts_tag = false
+        if i + 1 < n {
+            let b1 = std.text.byte(html, i + 1)
+            if std.text.is_ascii_alpha(b1) {
+                starts_tag = true
+            } else if b1 == 47 && i + 2 < n && std.text.is_ascii_alpha(std.text.byte(html, i + 2)) {
+                starts_tag = true
+            }
+        }
+        if starts_tag {
+            if i > seg_start { raw_text.push(html[seg_start..i]) }
+            let (is_close, tag_name, _, _, next_i, closed_ok) = san_parse_tag(html, i, false)
+            if san_is_raw_drop_tag(tag_name) && !is_close {
+                seg_start = if closed_ok { san_skip_raw_drop_body(html, next_i, tag_name) } else { n }
+            } else {
+                if san_is_block_sep_tag(tag_name) {
+                    std.text.push_byte(mut raw_text, 32)
+                }
+                seg_start = next_i
+            }
+            if seg_start >= n { break }
+            i = std.text.find_byte_in(html, seg_start, n, 60)
+            continue
+        }
+        i = std.text.find_byte_in(html, i + 1, n, 60)
+    }
+    if seg_start < n {
+        raw_text.push(html[seg_start..n])
+    }
+    let decoded = san_decode_html_entities(raw_text)
+    san_collapse_ws(decoded)
+}

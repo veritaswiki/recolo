@@ -62,14 +62,29 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
         recolo.ui.SurfaceHost.render_document(1u64, "<p>Recolo</p>", .Dark)?
         recolo.ui.SurfaceHost.capture_snapshot(1u32)?
 
-        // Key ring bridge FIFO polling.
+        // KaTeX root validation rejects empty path and accepts valid path.
+        let bad_katex_root = try {
+            recolo.ui.SurfaceHost.set_katex_root("")?
+            false
+        } catch {
+            recolo.ui.PlatformError.InvalidArgument => true,
+            e => fail e,
+        }
+        assert bad_katex_root
+        recolo.ui.SurfaceHost.set_katex_root(test_root)?
+
+        // Key ring bridge FIFO polling (including v0.5 Suspend=9 and Bury=10).
         assert recolo.ui.SurfaceHost.poll_key() == .None
         assert SurfaceSys.inject_key(1) == 0
         assert SurfaceSys.inject_key(6) == 0
         assert SurfaceSys.inject_key(8) == 0
+        assert SurfaceSys.inject_key(9) == 0
+        assert SurfaceSys.inject_key(10) == 0
         assert recolo.ui.SurfaceHost.poll_key() == .Space
         assert recolo.ui.SurfaceHost.poll_key() == .ReplayAudio
         assert recolo.ui.SurfaceHost.poll_key() == .CmdK
+        assert recolo.ui.SurfaceHost.poll_key() == .Suspend
+        assert recolo.ui.SurfaceHost.poll_key() == .Bury
         assert recolo.ui.SurfaceHost.poll_key() == .None
 
         // AudioPlayer requires explicit vault_root and rejects traversal or non-media paths.
@@ -109,11 +124,28 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
     }
 }
 
-test "file dialog layer delegates through ui.desktop.Host.Memory" {
+test "file dialog layer delegates through ui.desktop.Host.Memory including Anki packages" {
     provide { ui.desktop.Host.Memory, FileDialogLive } {
         let picked = recolo.ui.FileDialog.pick_gguf_file(.None)?
         assert picked is .None
         let dir = recolo.ui.FileDialog.pick_export_dir(.None)?
         assert dir is .None
+
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/tmp/japanese.apkg"]))
+        let anki_in = recolo.ui.FileDialog.pick_anki_package(.Some("/tmp"))?
+        assert anki_in == .Some("/tmp/japanese.apkg")
+
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/tmp/out.apkg"))
+        let anki_out = recolo.ui.FileDialog.pick_save_anki_package(.Some("/tmp"), "deck.apkg")?
+        assert anki_out == .Some("/tmp/out.apkg")
+
+        let opens = ui.desktop.MemoryDesktopCtrl.open_calls()
+        assert opens.len() == 3u64
+        assert opens[2u64].allowed_extensions == ["apkg", "colpkg"]
+
+        let saves = ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert saves.len() == 1u64
+        assert saves[0u64].default_name == .Some("deck.apkg")
+        assert saves[0u64].allowed_extensions == ["apkg", "colpkg"]
     }
 }

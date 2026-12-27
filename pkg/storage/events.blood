@@ -191,6 +191,104 @@ priv fn project_card_with_fsrs7(
     }
 }
 
+priv const SQL_UPDATE_CARD_PROJECTION: str = r#"UPDATE cards SET
+            state = ?, due_at_ms = ?, due_day = ?,
+            first_review_day = ?, last_review_ms = ?, last_review_day = ?,
+            cum_elapsed_days = ?, cum_elapsed_seconds = ?,
+            last_global_new_seen = ?, last_global_rev_seen = ?,
+            review_count = ?, lapses = ?,
+            fsrs_s = ?, fsrs_s_fast = ?, fsrs_d = ?,
+            fsrs_due_at_ms = ?, rwkv_due_at_ms = ?
+           WHERE uid = ?"#
+
+priv fn step_and_reset_stmt(mut st: bsqlite.Statement, mut db: bsqlite.Database)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    while true {
+        match st.step(mut db)? {
+            .Row => (),
+            .Done => break,
+        }
+    }
+    st.reset(mut db)?
+}
+
+priv fn finish_prepared_stmt_bsqlite(
+    move st: bsqlite.Statement,
+    mut db: bsqlite.Database,
+    loop_res: Result<(), bsqlite.Error>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match finish_owned_statement(move st, mut db) {
+        .Ok => ()
+        .SqlError(fin_err) => {
+            match loop_res {
+                .Err(e) => fail e,
+                .Ok(_) => fail fin_err,
+            }
+        }
+        .WrongOwner => {
+            match loop_res {
+                .Err(e) => fail e,
+                .Ok(_) => ()
+            }
+        }
+    }
+    match loop_res {
+        .Err(e) => fail e,
+        .Ok(_) => ()
+    }
+}
+
+priv fn finish_prepared_stmt_storage(
+    move st: bsqlite.Statement,
+    mut db: bsqlite.Database,
+    loop_res: Result<(), bsqlite.Error>,
+) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    match finish_owned_statement(move st, mut db) {
+        .Ok => ()
+        .SqlError(fin_err) => {
+            match loop_res {
+                .Err(e) => fail e,
+                .Ok(_) => fail fin_err,
+            }
+        }
+        .WrongOwner => {
+            match loop_res {
+                .Err(e) => fail e,
+                .Ok(_) => fail Error.StatementWrongOwner,
+            }
+        }
+    }
+    match loop_res {
+        .Err(e) => fail e,
+        .Ok(_) => ()
+    }
+}
+
+priv fn bind_card_projection_stmt(mut st: bsqlite.Statement, c: CardRecord)
+    fails { bsqlite.Error }
+{
+    st.bind(1u32, bsqlite.OwnedVal.Int(c.state))?
+    st.bind(2u32, bsqlite.OwnedVal.Int(c.due_at_ms))?
+    st.bind(3u32, bsqlite.OwnedVal.Int(c.due_day))?
+    st.bind(4u32, opt_i64_param(c.first_review_day))?
+    st.bind(5u32, opt_i64_param(c.last_review_ms))?
+    st.bind(6u32, opt_i64_param(c.last_review_day))?
+    st.bind(7u32, bsqlite.OwnedVal.Real(c.cum_elapsed_days))?
+    st.bind(8u32, bsqlite.OwnedVal.Real(c.cum_elapsed_seconds))?
+    st.bind(9u32, bsqlite.OwnedVal.Int(c.last_global_new_seen))?
+    st.bind(10u32, bsqlite.OwnedVal.Int(c.last_global_rev_seen))?
+    st.bind(11u32, bsqlite.OwnedVal.Int(c.review_count))?
+    st.bind(12u32, bsqlite.OwnedVal.Int(c.lapses))?
+    st.bind(13u32, opt_f64_param(c.fsrs_s))?
+    st.bind(14u32, opt_f64_param(c.fsrs_s_fast))?
+    st.bind(15u32, opt_f64_param(c.fsrs_d))?
+    st.bind(16u32, bsqlite.OwnedVal.Int(c.fsrs_due_at_ms))?
+    st.bind(17u32, opt_i64_param(c.rwkv_due_at_ms))?
+    st.bind(18u32, bsqlite.OwnedVal.text(c.uid))?
+}
+
 priv fn persist_card_projection(mut db: bsqlite.Database, c: CardRecord)
     needs { std.sys.Fs }
     fails { bsqlite.Error }
@@ -215,18 +313,7 @@ priv fn persist_card_projection(mut db: bsqlite.Database, c: CardRecord)
         opt_i64_param(c.rwkv_due_at_ms),
         bsqlite.OwnedVal.text(c.uid),
     ]
-    let _ = db.exec_params(
-        r#"UPDATE cards SET
-            state = ?, due_at_ms = ?, due_day = ?,
-            first_review_day = ?, last_review_ms = ?, last_review_day = ?,
-            cum_elapsed_days = ?, cum_elapsed_seconds = ?,
-            last_global_new_seen = ?, last_global_rev_seen = ?,
-            review_count = ?, lapses = ?,
-            fsrs_s = ?, fsrs_s_fast = ?, fsrs_d = ?,
-            fsrs_due_at_ms = ?, rwkv_due_at_ms = ?
-           WHERE uid = ?"#,
-        params.view_of(),
-    )?
+    let _ = db.exec_params(SQL_UPDATE_CARD_PROJECTION, params.view_of())?
 }
 
 priv fn refresh_daily_counter_cumulatives(mut db: bsqlite.Database)
@@ -236,19 +323,29 @@ priv fn refresh_daily_counter_cumulatives(mut db: bsqlite.Database)
     let rows = list_daily_counters(mut db)?
     let cum_new: i64 = 0
     let cum_rev: i64 = 0
+    let dirty: Vec<(i64, i64, i64)> = Vec.new()
     for r in rows {
         cum_new = cum_new + r.new_cards_today
         cum_rev = cum_rev + r.reviews_today
-        let p: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.Int(cum_new),
-            bsqlite.OwnedVal.Int(cum_rev),
-            bsqlite.OwnedVal.Int(r.day_offset),
-        ]
-        let _ = db.exec_params(
-            "UPDATE daily_counters SET cum_new_cards_global = ?, cum_reviews_global = ? WHERE day_offset = ?",
-            p.view_of(),
-        )?
+        if r.cum_new_cards_global != cum_new || r.cum_reviews_global != cum_rev {
+            dirty.push((cum_new, cum_rev, r.day_offset))
+        }
     }
+    if dirty.is_empty() {
+        return
+    }
+    let st = db.prepare(
+        "UPDATE daily_counters SET cum_new_cards_global = ?, cum_reviews_global = ? WHERE day_offset = ?",
+    )?
+    let loop_res: Result<(), bsqlite.Error> = try {
+        for (cn, cr, day_off) in dirty {
+            st.bind(1u32, bsqlite.OwnedVal.Int(cn))?
+            st.bind(2u32, bsqlite.OwnedVal.Int(cr))?
+            st.bind(3u32, bsqlite.OwnedVal.Int(day_off))?
+            step_and_reset_stmt(mut st, mut db)?
+        }
+    }
+    finish_prepared_stmt_bsqlite(move st, mut db, loop_res)?
 }
 
 priv fn insert_review_event_returning_seq(mut db: bsqlite.Database, ev: ReviewEventRecord) -> i64
@@ -724,31 +821,71 @@ priv fn rebuild_projections_in_tx_opts(
 {
     let meta = read_vault_meta(mut tx)?
 
-    // Reset all cards' derived scheduling projection columns while keeping card row metadata
-    // (`updated_at_ms`, flags, soft-delete state) strictly untouched.
-    let _ = tx.exec(
-        r#"UPDATE cards SET
-            state = 0,
-            due_at_ms = 0,
-            due_day = 0,
-            first_review_day = NULL,
-            last_review_ms = NULL,
-            last_review_day = NULL,
-            cum_elapsed_days = 0.0,
-            cum_elapsed_seconds = 0.0,
-            last_global_new_seen = 0,
-            last_global_rev_seen = 0,
-            review_count = 0,
-            lapses = 0,
-            fsrs_s = NULL,
-            fsrs_s_fast = NULL,
-            fsrs_d = NULL,
-            fsrs_due_at_ms = 0"#,
-    )?
-    let _ = tx.exec("DELETE FROM daily_counters")?
+    // Reset cards' derived scheduling projection columns (skipping already-reset rows) while
+    // keeping card row metadata (`updated_at_ms`, flags, soft-delete state) strictly untouched.
     if clear_rwkv_curves {
-        let _ = tx.exec("UPDATE cards SET rwkv_due_at_ms = NULL")?
+        let _ = tx.exec(
+            r#"UPDATE cards SET
+                state = 0,
+                due_at_ms = 0,
+                due_day = 0,
+                first_review_day = NULL,
+                last_review_ms = NULL,
+                last_review_day = NULL,
+                cum_elapsed_days = 0.0,
+                cum_elapsed_seconds = 0.0,
+                last_global_new_seen = 0,
+                last_global_rev_seen = 0,
+                review_count = 0,
+                lapses = 0,
+                fsrs_s = NULL,
+                fsrs_s_fast = NULL,
+                fsrs_d = NULL,
+                fsrs_due_at_ms = 0,
+                rwkv_due_at_ms = NULL
+               WHERE state != 0 OR due_at_ms != 0 OR due_day != 0
+                  OR first_review_day IS NOT NULL OR last_review_ms IS NOT NULL OR last_review_day IS NOT NULL
+                  OR cum_elapsed_days != 0.0 OR cum_elapsed_seconds != 0.0
+                  OR last_global_new_seen != 0 OR last_global_rev_seen != 0
+                  OR review_count != 0 OR lapses != 0
+                  OR fsrs_s IS NOT NULL OR fsrs_s_fast IS NOT NULL OR fsrs_d IS NOT NULL
+                  OR fsrs_due_at_ms != 0 OR rwkv_due_at_ms IS NOT NULL"#,
+        )?
         let _ = tx.exec("DELETE FROM card_rwkv_curve")?
+    } else {
+        let _ = tx.exec(
+            r#"UPDATE cards SET
+                state = 0,
+                due_at_ms = 0,
+                due_day = 0,
+                first_review_day = NULL,
+                last_review_ms = NULL,
+                last_review_day = NULL,
+                cum_elapsed_days = 0.0,
+                cum_elapsed_seconds = 0.0,
+                last_global_new_seen = 0,
+                last_global_rev_seen = 0,
+                review_count = 0,
+                lapses = 0,
+                fsrs_s = NULL,
+                fsrs_s_fast = NULL,
+                fsrs_d = NULL,
+                fsrs_due_at_ms = 0
+               WHERE state != 0 OR due_at_ms != 0 OR due_day != 0
+                  OR first_review_day IS NOT NULL OR last_review_ms IS NOT NULL OR last_review_day IS NOT NULL
+                  OR cum_elapsed_days != 0.0 OR cum_elapsed_seconds != 0.0
+                  OR last_global_new_seen != 0 OR last_global_rev_seen != 0
+                  OR review_count != 0 OR lapses != 0
+                  OR fsrs_s IS NOT NULL OR fsrs_s_fast IS NOT NULL OR fsrs_d IS NOT NULL
+                  OR fsrs_due_at_ms != 0"#,
+        )?
+    }
+    let _ = tx.exec("DELETE FROM daily_counters")?
+
+    // Replay `E_eff` strictly ordered by (hlc_ms, hlc_counter, device_uid, event_uid).
+    let events = list_effective_events(mut tx)?
+    if events.is_empty() {
+        return 0u64
     }
 
     // Preload presets and compiled FSRS-7 models.
@@ -768,13 +905,13 @@ priv fn rebuild_projections_in_tx_opts(
         card_map.insert(c.uid.clone(), c.clone())
     }
 
-    // Replay `E_eff` strictly ordered by (hlc_ms, hlc_counter, device_uid, event_uid).
-    let events = list_effective_events(mut tx)?
     let global_new: i64 = 0
     let global_rev: i64 = 0
     let day_new: Map<i64, i64> = Map.new()
     let day_rev: Map<i64, i64> = Map.new()
     let day_offsets: Vec<i64> = Vec.new()
+    let touched_seen: Map<str, bool> = Map.new()
+    let touched_keys: Vec<str> = Vec.new()
 
     for ev in events {
         let cur_card = match card_map.lookup(ev.card_uid) {
@@ -800,7 +937,12 @@ priv fn rebuild_projections_in_tx_opts(
             global_new,
             global_rev,
         )?
-        card_map.insert(step.card.uid.clone(), step.card)
+        let updated_uid = step.card.uid.clone()
+        if !touched_seen.contains(updated_uid) {
+            touched_seen.insert(updated_uid.clone(), true)
+            touched_keys.push(updated_uid.clone())
+        }
+        card_map.insert(updated_uid, step.card)
 
         let new_inc: i64 = if step.is_first_review { 1 } else { 0 }
         global_new = global_new + new_inc
@@ -815,38 +957,49 @@ priv fn rebuild_projections_in_tx_opts(
         day_rev.insert(ev.day_offset, prev_dr + 1)
     }
 
-    // Persist rebuilt card projections back to SQLite.
-    let card_keys = card_map.keys_view()
-    for key in card_keys {
-        match card_map.lookup(key) {
-            .Some(c) => persist_card_projection(mut tx, c)?,
-            .None => ()
+    // Persist rebuilt card projections back to SQLite using one prepared statement.
+    if !touched_keys.is_empty() {
+        let card_st = tx.prepare(SQL_UPDATE_CARD_PROJECTION)?
+        let card_res: Result<(), bsqlite.Error> = try {
+            for key in touched_keys {
+                match card_map.lookup(key) {
+                    .Some(c) => {
+                        bind_card_projection_stmt(mut card_st, c)?
+                        step_and_reset_stmt(mut card_st, mut tx)?
+                    }
+                    .None => ()
+                }
+            }
         }
+        finish_prepared_stmt_storage(move card_st, mut tx, card_res)?
     }
 
-    // Sort day offsets ascending and persist deterministic `daily_counters`.
-    day_offsets.sort()
-    let cum_new: i64 = 0
-    let cum_rev: i64 = 0
-    for day in day_offsets {
-        let dn = day_new.lookup(day) ?? 0
-        let dr = day_rev.lookup(day) ?? 0
-        cum_new = cum_new + dn
-        cum_rev = cum_rev + dr
-        let p: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.Int(day),
-            bsqlite.OwnedVal.Int(dn),
-            bsqlite.OwnedVal.Int(dr),
-            bsqlite.OwnedVal.Int(cum_new),
-            bsqlite.OwnedVal.Int(cum_rev),
-        ]
-        let _ = tx.exec_params(
+    // Sort day offsets ascending and persist deterministic `daily_counters` using one prepared statement.
+    if !day_offsets.is_empty() {
+        day_offsets.sort()
+        let cum_new: i64 = 0
+        let cum_rev: i64 = 0
+        let dc_st = tx.prepare(
             r#"INSERT INTO daily_counters (
                 day_offset, new_cards_today, reviews_today,
                 cum_new_cards_global, cum_reviews_global
                ) VALUES (?, ?, ?, ?, ?)"#,
-            p.view_of(),
         )?
+        let dc_res: Result<(), bsqlite.Error> = try {
+            for day in day_offsets {
+                let dn = day_new.lookup(day) ?? 0
+                let dr = day_rev.lookup(day) ?? 0
+                cum_new = cum_new + dn
+                cum_rev = cum_rev + dr
+                dc_st.bind(1u32, bsqlite.OwnedVal.Int(day))?
+                dc_st.bind(2u32, bsqlite.OwnedVal.Int(dn))?
+                dc_st.bind(3u32, bsqlite.OwnedVal.Int(dr))?
+                dc_st.bind(4u32, bsqlite.OwnedVal.Int(cum_new))?
+                dc_st.bind(5u32, bsqlite.OwnedVal.Int(cum_rev))?
+                step_and_reset_stmt(mut dc_st, mut tx)?
+            }
+        }
+        finish_prepared_stmt_storage(move dc_st, mut tx, dc_res)?
     }
 
     events.len()

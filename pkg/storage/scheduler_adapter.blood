@@ -660,13 +660,6 @@ pub fn queue_snapshot_for_cards(
     recolo.sched.build_queue_snapshot(items.view_of(), policy)
 }
 
-priv fn row_blob(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<Vec<u8>> {
-    match rows.cell(row, col) {
-        .Some(bsqlite.OwnedVal.Blob(v)) => .Some(v.clone()),
-        _ => .None,
-    }
-}
-
 /// Database-backed queue adapter. It deliberately queries only live cards and
 /// effective review events, so soft-deleted cards and retracted Again events
 /// cannot affect queue fairness. Corrupted or zero-weight curve blobs fail
@@ -678,74 +671,5 @@ pub fn queue_snapshot_from_db(
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
-    let cards = list_cards(mut db, false)?
-    let effective_events = list_effective_events(mut db)?
-    let last_again_map: Map<str, i64> = Map.new()
-    for ev in effective_events {
-        if ev.rating == 1 {
-            let prev = last_again_map.lookup(ev.card_uid)
-            let should_update = match prev {
-                .Some(t) => ev.reviewed_at_ms > t,
-                .None => true,
-            }
-            if should_update {
-                last_again_map.insert(ev.card_uid.clone(), ev.reviewed_at_ms)
-            }
-        }
-    }
-
-    let items: Vec<recolo.sched.QueueCard> = Vec.with_capacity(cards.len())
-    for card in cards {
-        let state = recolo.domain.CardState.from_i64(card.state) ?? .New
-        let overdue_ms = policy.now_ms - card.due_at_ms
-        let curve_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(card.uid)]
-        let curve_rows = db.query_params(
-            "SELECT curve_blob FROM card_rwkv_curve WHERE card_uid = ?",
-            curve_params.view_of(),
-        )?
-        let retention_now: Option<f32> = if curve_rows.is_empty() {
-            .None
-        } else {
-            match row_blob(curve_rows, 0, 0) {
-                .Some(blob) => match try recolo.sched.decode_rwkv_curve_blob(blob.view_of()) {
-                    .Ok(curve) => {
-                        let elapsed = match card.last_review_ms {
-                            .Some(t) => if policy.now_ms > t { (policy.now_ms - t).to_f32() / 1000.0f32 } else { 0.0f32 },
-                            .None => 0.0f32,
-                        }
-                        let evaluated: Option<f32> = try {
-                            let r = recolo.sched.rwkv_eval_curve(curve.out_w, curve.out_ahead_logits, elapsed)?
-                            if std.f32.is_finite(r) { .Some(r) } else { .None }
-                        } catch {
-                            recolo.sched.RwkvError.InvalidElapsed
-                            | recolo.sched.RwkvError.NonFiniteOutput
-                            | recolo.sched.RwkvError.InvalidModuleIndex
-                            | recolo.sched.RwkvError.InvalidStateLength
-                            | recolo.sched.RwkvError.NonFiniteState
-                            | recolo.sched.RwkvError.NonFiniteInput
-                            | recolo.sched.RwkvError.InvalidWeightBuffer
-                            | recolo.sched.RwkvError.BlasFailure { .. } => .None,
-                        }
-                        evaluated
-                    }
-                    .Err(_) => .None,
-                },
-                .None => .None,
-            }
-        }
-        let overdue_severity = compute_overdue_severity(state, overdue_ms, retention_now, policy.target_retention)
-        let last_again_at_ms = last_again_map.lookup(card.uid)
-        items.push(recolo.sched.QueueCard {
-            card_uid: card.uid.clone(),
-            note_uid: card.note_uid.clone(),
-            state,
-            due_at_ms: card.due_at_ms,
-            suspended: card.suspended,
-            buried_until_day: card.buried_until_day,
-            overdue_severity,
-            retention_now,
-            last_again_at_ms,
-        })
-    }
-    recolo.sched.build_queue_snapshot(items.view_of(), policy)
+    queue_snapshot_from_db_for_deck(mut db, policy, .None)?
 }

@@ -3,6 +3,7 @@ namespace recolo.platform.mac
 /// Raw POD C ABI bindings for the macOS SurfaceHost (Linux links `stub/platform_stub.c`).
 pub extern service SurfaceSys {
     fn set_vault_root(path_utf8: std.ffi.CStr) -> i32 = "recolo_mac_surface_set_vault_root"
+    fn set_katex_root(path_utf8: std.ffi.CStr) -> i32 = "recolo_mac_surface_set_katex_root"
     fn attach(win_handle: u64, slot_id: u32) -> i32 = "recolo_mac_surface_attach"
     fn sync_placement(
         slot_id: u32,
@@ -60,6 +61,8 @@ priv fn decode_surface_key(code: i32) -> recolo.ui.SurfaceKeyEvent {
         6 => recolo.ui.SurfaceKeyEvent.ReplayAudio,
         7 => recolo.ui.SurfaceKeyEvent.CmdZ,
         8 => recolo.ui.SurfaceKeyEvent.CmdK,
+        9 => recolo.ui.SurfaceKeyEvent.Suspend,
+        10 => recolo.ui.SurfaceKeyEvent.Bury,
         _ => recolo.ui.SurfaceKeyEvent.None,
     }
 }
@@ -75,6 +78,18 @@ pub layer SurfaceHostLive: recolo.ui.SurfaceHost needs { SurfaceSys } {
                 std.Malformed { .. } => fail recolo.ui.PlatformError.InvalidArgument,
             }
             map_status(SurfaceSys.set_vault_root(cpath))?
+        }
+    }
+
+    fn set_katex_root(katex_root: str) fails { recolo.ui.PlatformError } {
+        if katex_root.is_empty() {
+            fail recolo.ui.PlatformError.InvalidArgument
+        }
+        provide { std.mem.Arena } {
+            let cpath = try { std.ffi.CStr.from_str(katex_root)? } catch {
+                std.Malformed { .. } => fail recolo.ui.PlatformError.InvalidArgument,
+            }
+            map_status(SurfaceSys.set_katex_root(cpath))?
         }
     }
 
@@ -211,6 +226,43 @@ pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host } {
         match picked {
             .Some(paths) => paths.get_cloned(0),
             .None => .None,
+        }
+    }
+
+    fn pick_anki_package(start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
+        let opts = ui.desktop.OpenFileOptions {
+            title: .Some("Import Anki Package (.apkg / .colpkg)"),
+            prompt: .Some("Import"),
+            directory: start_dir.clone(),
+            can_choose_files: true,
+            can_choose_directories: false,
+            allows_multiple: false,
+            allowed_extensions: ["apkg", "colpkg"],
+        }
+        let picked = try { ui.desktop.open_files(opts)? } catch {
+            e => fail map_desktop_error(e)
+        }
+        match picked {
+            .Some(paths) => paths.get_cloned(0),
+            .None => .None,
+        }
+    }
+
+    fn pick_save_anki_package(start_dir: Option<str>, default_name: str) -> Option<str> fails { recolo.ui.PlatformError } {
+        let suggested: Option<str> = if default_name.is_empty() {
+            .Some("recolo-export.apkg")
+        } else {
+            .Some(default_name.clone())
+        }
+        let opts = ui.desktop.SaveFileOptions {
+            title: .Some("Export Anki Package (.apkg)"),
+            prompt: .Some("Export"),
+            directory: start_dir.clone(),
+            default_name: suggested,
+            allowed_extensions: ["apkg", "colpkg"],
+        }
+        try { ui.desktop.save_file(opts)? } catch {
+            e => fail map_desktop_error(e)
         }
     }
 }

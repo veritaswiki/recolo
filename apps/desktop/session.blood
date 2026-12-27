@@ -54,6 +54,29 @@ priv fn split_csv_tags(raw: str) -> Vec<str> {
     out
 }
 
+priv fn join_csv_tags(tags: [str]) -> str {
+    let out = std.text.with_capacity(64)
+    for i in 0u64..tags.len() {
+        let trimmed = tags[i].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if !out.is_empty() {
+            out.push(", ")
+        }
+        out.push(trimmed)
+    }
+    out
+}
+
+priv fn card_is_buried_on_day(buried_until_day: i64, current_day: i64) -> bool {
+    buried_until_day >= 0 && buried_until_day >= current_day
+}
+
+priv fn bury_until_day_for_today(current_day: i64) -> i64 {
+    if current_day >= 0 { current_day } else { 0 }
+}
+
 priv fn first_audio_media_ref(media_refs_json: str) -> Option<str> {
     let refs = try { recolo.storage.decode_str_list_json(media_refs_json)? } catch {
         std.json.Bad { .. } => return .None,
@@ -74,22 +97,46 @@ priv fn first_audio_media_ref(media_refs_json: str) -> Option<str> {
     .None
 }
 
-priv fn find_deck_by_uid(decks: [recolo.storage.DeckRecord], uid: str) -> Option<recolo.storage.DeckRecord> {
-    for d in decks {
-        if d.uid == uid {
-            return .Some(d.clone())
-        }
+priv fn pick_card_audio_rel_path(
+    rendered: recolo.domain.RenderedCard,
+    revealed: bool,
+    media_refs_json: str,
+) -> Option<str> {
+    if revealed && !rendered.back_sounds.is_empty() {
+        return .Some("media/${rendered.back_sounds[0u64]}")
     }
-    .None
+    if !rendered.front_sounds.is_empty() {
+        return .Some("media/${rendered.front_sounds[0u64]}")
+    }
+    if !rendered.back_sounds.is_empty() {
+        return .Some("media/${rendered.back_sounds[0u64]}")
+    }
+    first_audio_media_ref(media_refs_json)
 }
 
-priv fn find_note_by_uid(notes: [recolo.storage.NoteRecord], uid: str) -> Option<recolo.storage.NoteRecord> {
-    for n in notes {
-        if n.uid == uid {
-            return .Some(n.clone())
+priv fn parent_deck_path(full_path: str) -> Option<str> {
+    let n = full_path.len()
+    let last_sep: Option<u64> = .None
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if std.text.byte(full_path, i) == 58u8 && std.text.byte(full_path, i + 1u64) == 58u8 {
+            last_sep = .Some(i)
+            i = i + 2u64
+            continue
         }
+        i = i + 1u64
     }
-    .None
+    match last_sep {
+        .Some(pos) => {
+            if pos == 0u64 {
+                .None
+            } else {
+                let v: view str = full_path[0u64..pos]
+                .Some(v.to_owned())
+            }
+        }
+        .None => .None,
+    }
 }
 
 priv fn find_preset_by_uid(presets: [recolo.storage.PresetRecord], uid: str) -> Option<recolo.storage.PresetRecord> {
@@ -101,13 +148,220 @@ priv fn find_preset_by_uid(presets: [recolo.storage.PresetRecord], uid: str) -> 
     .None
 }
 
-priv fn find_card_by_uid(cards: [recolo.storage.CardRecord], uid: str) -> Option<recolo.storage.CardRecord> {
-    for c in cards {
-        if c.uid == uid {
-            return .Some(c.clone())
+priv fn find_note_type_bundle(
+    bundles: [recolo.storage.NoteTypeBundle],
+    uid: str,
+) -> Option<recolo.storage.NoteTypeBundle> {
+    for b in bundles {
+        if b.note_type.uid == uid {
+            return .Some(b.clone())
         }
     }
     .None
+}
+
+priv fn resolve_note_type_uid(note: recolo.storage.NoteRecord) -> str {
+    match note.note_type_uid {
+        .Some(u) => if u.is_empty() {
+            if note.note_kind == "cloze" {
+                recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID
+            } else {
+                recolo.storage.BUILTIN_NOTETYPE_BASIC_UID
+            }
+        } else {
+            u.clone()
+        },
+        .None => if note.note_kind == "cloze" {
+            recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID
+        } else {
+            recolo.storage.BUILTIN_NOTETYPE_BASIC_UID
+        },
+    }
+}
+
+priv fn build_template_fields_for_note(
+    bundle_opt: Option<recolo.storage.NoteTypeBundle>,
+    note: recolo.storage.NoteRecord,
+) -> Vec<recolo.domain.TemplateField> {
+    let vals = recolo.storage.note_field_values(note)
+    let out: Vec<recolo.domain.TemplateField> = Vec.new()
+    match bundle_opt {
+        .Some(bundle) => {
+            if !bundle.fields.is_empty() {
+                for i in 0u64..bundle.fields.len() {
+                    let v = if i < vals.len() { vals[i].clone() } else { "" }
+                    out.push(recolo.domain.TemplateField {
+                        name: bundle.fields[i].name.clone(),
+                        value: v,
+                    })
+                }
+                return out
+            }
+        }
+        .None => (),
+    }
+    out.push(recolo.domain.TemplateField { name: "Front", value: note.front_md.clone() })
+    out.push(recolo.domain.TemplateField { name: "Back", value: note.back_md.clone() })
+    out.push(recolo.domain.TemplateField { name: "Extra", value: note.extra_md.clone() })
+    out
+}
+
+priv fn render_card_with_bundle(
+    note: recolo.storage.NoteRecord,
+    card: recolo.storage.CardRecord,
+    deck_path: str,
+    bundle_opt: Option<recolo.storage.NoteTypeBundle>,
+    typed_answer: Option<str>,
+) -> (recolo.domain.RenderedCard, str, str) {
+    let t_fields = build_template_fields_for_note(bundle_opt, note)
+    let tags: Vec<str> = try { recolo.storage.decode_str_list_json(note.tags_json)? } catch {
+        std.json.Bad { .. } => Vec.new(),
+    }
+
+    let (nt_name, tmpl_name, qfmt, afmt, css, cloze_ord) = match bundle_opt {
+        .Some(bundle) => {
+            if bundle.note_type.kind == "cloze" {
+                let ord_u32 = if card.ordinal > 0 { card.ordinal.to_u32() } else { 1u32 }
+                let (qf, af) = if !bundle.templates.is_empty() {
+                    (bundle.templates[0u64].qfmt.clone(), bundle.templates[0u64].afmt.clone())
+                } else {
+                    ("{{cloze:Text}}", "{{cloze:Text}}<br>{{Back Extra}}")
+                }
+                (
+                    bundle.note_type.name.clone(),
+                    "Cloze ${ord_u32}",
+                    qf,
+                    af,
+                    bundle.note_type.css.clone(),
+                    ord_u32,
+                )
+            } else {
+                let matched_t: Option<recolo.storage.NoteTypeTemplateRecord> = .None
+                for t in bundle.templates {
+                    if t.ord == card.ordinal {
+                        matched_t = .Some(t.clone())
+                        break
+                    }
+                }
+                let chosen: Option<recolo.storage.NoteTypeTemplateRecord> = match matched_t {
+                    .Some(t) => .Some(t),
+                    .None => if !bundle.templates.is_empty() { .Some(bundle.templates[0u64].clone()) } else { .None },
+                }
+                match chosen {
+                    .Some(t) => (
+                        bundle.note_type.name.clone(),
+                        t.name.clone(),
+                        t.qfmt.clone(),
+                        t.afmt.clone(),
+                        bundle.note_type.css.clone(),
+                        0u32,
+                    ),
+                    .None => (
+                        bundle.note_type.name.clone(),
+                        "Card ${card.ordinal + 1}",
+                        "{{Front}}",
+                        "{{FrontSide}}<hr id=answer>{{Back}}{{#Extra}}<div class=\"extra\">{{Extra}}</div>{{/Extra}}",
+                        bundle.note_type.css.clone(),
+                        0u32,
+                    ),
+                }
+            }
+        }
+        .None => {
+            if note.note_kind == "cloze" {
+                let ord_u32 = if card.ordinal > 0 { card.ordinal.to_u32() } else { 1u32 }
+                (
+                    "Cloze",
+                    "Cloze ${ord_u32}",
+                    "{{cloze:Front}}",
+                    "{{cloze:Front}}<br>{{Back}}",
+                    "",
+                    ord_u32,
+                )
+            } else {
+                (
+                    "Basic",
+                    "Card 1",
+                    "{{Front}}",
+                    "{{FrontSide}}<hr id=answer>{{Back}}{{#Extra}}<div class=\"extra\">{{Extra}}</div>{{/Extra}}",
+                    "",
+                    0u32,
+                )
+            }
+        }
+    }
+
+    let rendered = recolo.domain.render_note_card(
+        qfmt,
+        afmt,
+        css,
+        t_fields.view_of(),
+        tags.view_of(),
+        deck_path,
+        nt_name.clone(),
+        tmpl_name.clone(),
+        cloze_ord,
+        typed_answer,
+    )
+    (rendered, nt_name, tmpl_name)
+}
+
+priv fn browser_filter_to_storage(f: recolo.ui.BrowserStateFilter) -> recolo.storage.CardBrowserStateFilter {
+    match f {
+        recolo.ui.BrowserStateFilter.All => .All,
+        recolo.ui.BrowserStateFilter.New => .New,
+        recolo.ui.BrowserStateFilter.Learning => .Learning,
+        recolo.ui.BrowserStateFilter.Review => .Review,
+        recolo.ui.BrowserStateFilter.Relearning => .Relearning,
+        recolo.ui.BrowserStateFilter.Due => .Due,
+        recolo.ui.BrowserStateFilter.Suspended => .Suspended,
+        recolo.ui.BrowserStateFilter.Buried => .Buried,
+    }
+}
+
+priv fn rwkv_load_error_reason(err: recolo.sched.RwkvLoadError) -> str {
+    match err {
+        recolo.sched.RwkvLoadError.FileTooLarge { size, limit } => "file too large (${size} > ${limit} bytes)",
+        recolo.sched.RwkvLoadError.SizeMismatch { buf_len, file_size } => "file size mismatch (buffer ${buf_len} vs header ${file_size})",
+        recolo.sched.RwkvLoadError.ContainerInvalid { status } => "invalid GGUF container (${status})",
+        recolo.sched.RwkvLoadError.UnsupportedVersion { version } => "unsupported GGUF version ${version} (v3 required)",
+        recolo.sched.RwkvLoadError.MissingKv => "missing required recolo.* manifest KV entry (Gate 1)",
+        recolo.sched.RwkvLoadError.InvalidKvType => "invalid KV value type in GGUF manifest (Gate 1)",
+        recolo.sched.RwkvLoadError.InvalidArch => "unsupported general.architecture (Gate 1)",
+        recolo.sched.RwkvLoadError.InvalidSpecVersion => "incompatible recolo.spec_version (Gate 1)",
+        recolo.sched.RwkvLoadError.EmptyConverterVersion => "empty recolo.converter_version (Gate 1)",
+        recolo.sched.RwkvLoadError.FeatureSchemaMismatch => "92-dim feature_schema_sha256 mismatch (Gate 1)",
+        recolo.sched.RwkvLoadError.InvalidHyperparams => "invalid RWKV hyperparameters (Gate 1)",
+        recolo.sched.RwkvLoadError.InvalidEntityOrder => "invalid entity module order (Gate 1)",
+        recolo.sched.RwkvLoadError.InvalidModuleLayout => "invalid module tensor layout (Gate 1)",
+        recolo.sched.RwkvLoadError.BypassFlagDisabled => "required bypass flag disabled (Gate 1)",
+        recolo.sched.RwkvLoadError.ManifestDigestMismatch => "recolo.manifest_sha256 digest mismatch (Gate 1)",
+        recolo.sched.RwkvLoadError.WrongTensorCount { expected, actual } => "wrong tensor count (expected ${expected}, got ${actual}; Gate 2)",
+        recolo.sched.RwkvLoadError.UnknownTensor => "unexpected tensor name in GGUF (Gate 2)",
+        recolo.sched.RwkvLoadError.DuplicateTensor => "duplicate tensor name in GGUF (Gate 2)",
+        recolo.sched.RwkvLoadError.MissingTensor => "missing required tensor in GGUF (Gate 2)",
+        recolo.sched.RwkvLoadError.WrongTensorDtype { expected, actual } => "wrong tensor dtype (expected ${expected}, got ${actual}; Gate 2)",
+        recolo.sched.RwkvLoadError.WrongTensorShape => "tensor shape mismatch (Gate 2)",
+        recolo.sched.RwkvLoadError.TruncatedTensorPayload => "truncated tensor payload (Gate 2)",
+        recolo.sched.RwkvLoadError.NonFiniteWeight => "NaN/Inf weight detected (Gate 2)",
+        recolo.sched.RwkvLoadError.SentinelS1Failed => "Gate 3 Sentinel S1 finite/probability check failed",
+        recolo.sched.RwkvLoadError.SentinelS2StateMutated => "Gate 3 Sentinel S2 counterfactual state mutation detected",
+        recolo.sched.RwkvLoadError.SentinelS3Failed => "Gate 3 Sentinel S3 monotonicity/sensitivity check failed",
+        recolo.sched.RwkvLoadError.SentinelS4DigestInvalid => "Gate 3 Sentinel S4 reference digest malformed",
+        recolo.sched.RwkvLoadError.SentinelS4Mismatch => "Gate 3 Sentinel S4 output digest mismatch",
+    }
+}
+
+priv fn anki_codec_error_reason(err: recolo.domain.AnkiCodecError) -> str {
+    match err {
+        recolo.domain.AnkiCodecError.UnsupportedLegacyFormat => "legacy Anki .anki2/.anki21 format is unsupported; re-export from Anki 23.10+ (.anki21b)",
+        recolo.domain.AnkiCodecError.MissingCollectionDb => "package is missing collection.anki21b",
+        recolo.domain.AnkiCodecError.ZipError => "corrupt or invalid ZIP archive",
+        recolo.domain.AnkiCodecError.ZstdError => "Zstd decompression/compression failed",
+        recolo.domain.AnkiCodecError.ProtoError => "malformed Anki protobuf metadata",
+        recolo.domain.AnkiCodecError.SizeLimitExceeded => "package or entry exceeded safety size limit",
+        recolo.domain.AnkiCodecError.InvalidMediaEntry => "invalid or unsafe media entry name",
+    }
 }
 
 priv fn fsrs_state_from_card(card: recolo.storage.CardRecord) -> Option<recolo.sched.Fsrs7State> {
@@ -140,8 +394,101 @@ priv fn sentinel_status_text(st: recolo.sched.SentinelCheckStatus) -> str {
     }
 }
 
+priv fn fallback_to_fsrs7_if_rwkv(mut s: DesktopSession, notice: str)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    let active = recolo.storage.decode_active_scheduler_json(meta.active_scheduler_json)
+    if !(active is .Fsrs7) {
+        recolo.storage.switch_scheduler_to_fsrs7(mut s.db, s.tz_offset_s)?
+    }
+    s.rwkv_model = .None
+    s.rwkv_store = .None
+    s.rwkv_diagnostics = .None
+    s.ui.status_notice = notice.clone()
+}
+
+priv fn try_reload_saved_rwkv(mut s: DesktopSession)
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error }
+{
+    let saved_path_opt = recolo.storage.get_meta(mut s.db, "last_rwkv_gguf_path")?
+    let .Some(saved_path) = saved_path_opt else { return }
+    if saved_path.is_empty() {
+        return
+    }
+    let exists = try { std.sys.Fs.exists(saved_path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        fallback_to_fsrs7_if_rwkv(
+            mut s,
+            "Saved RWKV GGUF missing at '${saved_path}'; fell back to FSRS-7.",
+        )?
+        return
+    }
+    let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(saved_path)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else {
+        fallback_to_fsrs7_if_rwkv(
+            mut s,
+            "Failed to read saved RWKV GGUF '${saved_path}'; fell back to FSRS-7.",
+        )?
+        return
+    }
+    let loaded_opt: Option<recolo.sched.RwkvLoadOutcome> = try {
+        .Some(recolo.sched.load_rwkv_gguf_strict(raw.view_of(), raw.len())?)
+    } catch {
+        err => {
+            fallback_to_fsrs7_if_rwkv(
+                mut s,
+                "Saved RWKV GGUF invalid (${rwkv_load_error_reason(err)}); fell back to FSRS-7.",
+            )?
+            .None
+        }
+    }
+    let .Some(loaded) = move loaded_opt else { return }
+    let reconcile_err: Option<str> = try {
+        let (store, _action) = recolo.storage.open_and_reconcile_state_store(
+            mut s.db,
+            s.vault_dir,
+            loaded.model,
+            .SimdF32x4,
+            recolo.storage.StateLruConfig {},
+        )?
+        s.rwkv_model = .Some(loaded.model)
+        s.rwkv_store = .Some(store)
+        s.rwkv_diagnostics = .Some(loaded.diagnostics)
+        .None
+    } catch {
+        recolo.storage.StateStoreError.Io { .. }
+        | recolo.storage.StateStoreError.CorruptHeader { .. }
+        | recolo.storage.StateStoreError.CorruptPayload { .. }
+        | recolo.storage.StateStoreError.UidHashMismatch { .. }
+        | recolo.storage.StateStoreError.CorruptSlotIndex { .. }
+        | recolo.storage.StateStoreError.CorruptManifest { .. }
+        | recolo.storage.StateStoreError.CorruptUndoRing { .. }
+        | recolo.storage.StateStoreError.IdentityMismatch
+        | recolo.storage.StateStoreError.CheckpointNotFound { .. }
+        | recolo.storage.StateStoreError.CorruptCheckpoint { .. }
+        | recolo.storage.StateStoreError.SlotOutOfRange { .. }
+        | recolo.storage.StateStoreError.InvalidArgument { .. }
+        | recolo.storage.StateStoreError.RwkvEngine { .. }
+        | recolo.storage.StateStoreError.Scheduler { .. } => {
+            .Some("Saved RWKV state store reconciliation failed; fell back to FSRS-7.")
+        }
+        _ => ?
+    }
+    if reconcile_err is .Some(msg) {
+        fallback_to_fsrs7_if_rwkv(mut s, msg)?
+    }
+}
+
 /// Opens (or initializes) a real Vault directory, binds `vault_root` to `SurfaceHost`
-/// and `AudioPlayer`, and hydrates `AppState` from SQLite + scheduler projections.
+/// and `AudioPlayer`, attempts safe BYO RWKV reload if previously imported, and hydrates
+/// `AppState` from SQLite + scheduler projections.
 pub fn DesktopSession.open(vault_dir: str, tz_offset_s: i64 = 0) -> DesktopSession
     needs {
         std.sys.Fs,
@@ -189,6 +536,7 @@ pub fn DesktopSession.open(vault_dir: str, tz_offset_s: i64 = 0) -> DesktopSessi
         presets[0u64].uid.clone()
     }
 
+    try_reload_saved_rwkv(mut session)?
     refresh_ui_state(mut session)?
     session
 }
@@ -202,6 +550,103 @@ pub fn DesktopSession.close(move s: DesktopSession)
         recolo.ui.SurfaceHost.dispose()
     }
     recolo.storage.close_vault_db(move s.db)
+}
+
+priv fn run_browser_query_into_ui(
+    mut s: DesktopSession,
+    search_query: str,
+    deck_prefix: Option<str>,
+    tag_filter: str,
+    state_filter: recolo.ui.BrowserStateFilter,
+    now_ms: i64,
+    current_day: i64,
+)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let tag_opt: Option<str> = if tag_filter.trim().is_empty() {
+        .None
+    } else {
+        .Some(tag_filter.trim().clone())
+    }
+    let page = recolo.storage.query_card_browser_with_total(
+        mut s.db,
+        recolo.storage.CardBrowserFilter {
+            search_query: search_query.clone(),
+            deck_prefix: deck_prefix.clone(),
+            tag_filter: tag_opt,
+            state_filter: browser_filter_to_storage(state_filter),
+            now_ms,
+            current_day,
+            limit: 500u64,
+            offset: 0u64,
+        },
+    )?
+    let items: Vec<recolo.ui.BrowserCardItem> = Vec.with_capacity(page.rows.len())
+    for i in 0u64..page.rows.len() {
+        let r = page.rows[i]
+        let st = recolo.domain.CardState.from_i64(r.state) ?? .New
+        let buried = card_is_buried_on_day(r.buried_until_day, current_day)
+        let due_label = if r.suspended {
+            "Suspended"
+        } else if buried {
+            "Buried"
+        } else if r.state == 0 {
+            "New"
+        } else if r.due_at_ms <= now_ms {
+            "Due now"
+        } else {
+            let secs = ((r.due_at_ms - now_ms).to_f64() / 1000.0).to_f32()
+            "in ${recolo.ui.format_interval_seconds(secs)}"
+        }
+        items.push(recolo.ui.BrowserCardItem {
+            card_uid: r.card_uid.clone(),
+            note_uid: r.note_uid.clone(),
+            deck_uid: r.deck_uid.clone(),
+            deck_full_path: r.deck_full_path.clone(),
+            note_type_name: r.note_type_name.clone(),
+            template_name: r.template_name.clone(),
+            ordinal: if r.ordinal < 0 { 0u32 } else { r.ordinal.to_u32() },
+            front_preview: r.sort_field_preview.clone(),
+            tags_csv: join_csv_tags(r.tags.view_of()),
+            state_label: card_state_label(st),
+            due_label,
+            suspended: r.suspended,
+            buried,
+        })
+    }
+    s.ui.browser.rows = move items
+    s.ui.browser.total_matching = page.total_matching
+    s.ui.browser_cache_revision = s.ui.browser_cache_revision + 1u64
+}
+
+priv fn run_search_into_ui(
+    mut s: DesktopSession,
+    query: str,
+    deck_prefix: Option<str>,
+)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    if query.is_empty() {
+        s.ui.search_hits = Vec.new()
+        return
+    }
+    let hits = recolo.storage.search_notes(mut s.db, recolo.storage.SearchQuery {
+        text: query.clone(),
+        deck_prefix: deck_prefix.clone(),
+    })?
+    let hit_views: Vec<recolo.ui.SearchHitView> = Vec.with_capacity(hits.len())
+    for h in hits {
+        hit_views.push(recolo.ui.SearchHitView {
+            note_uid: h.note.uid.clone(),
+            deck_uid: h.note.deck_uid.clone(),
+            deck_full_path: h.deck_full_path.clone(),
+            front_preview: h.note.front_md.clone(),
+            back_preview: h.note.back_md.clone(),
+        })
+    }
+    s.ui.search_hits = move hit_views
 }
 
 /// Refreshes all `AppState` view models directly from SQLite and the active scheduler.
@@ -228,39 +673,125 @@ pub fn refresh_ui_state(mut s: DesktopSession)
 
     let presets = recolo.storage.list_presets(mut s.db, false)?
     let decks = recolo.storage.list_decks(mut s.db, false)?
-    let notes = recolo.storage.list_notes(mut s.db, false)?
-    let cards = recolo.storage.list_cards(mut s.db, false)?
     let daily = recolo.storage.list_daily_counters(mut s.db)?
-    let effective_events = recolo.storage.list_effective_events(mut s.db)?
+    let nt_bundles = recolo.storage.list_note_type_bundles(mut s.db, false)?
+    let deck_counts = recolo.storage.deck_card_counts(mut s.db, now_ms, current_day)?
+    let total_notes = recolo.storage.count_live_notes(mut s.db)?
+    let total_cards = recolo.storage.count_live_cards(mut s.db)?
+    let total_effective_events = recolo.storage.count_effective_events_u64(mut s.db)?
 
-    // Compute per-deck and global counts directly from real card projections.
-    let deck_items: Vec<recolo.ui.DeckListItem> = Vec.with_capacity(decks.len())
+    // Hydrate selectable note types for CardEditor.
+    let nt_options: Vec<recolo.ui.NoteTypeOption> = Vec.with_capacity(nt_bundles.len())
+    for b in nt_bundles {
+        let fnames: Vec<str> = Vec.with_capacity(b.fields.len())
+        for f in b.fields {
+            fnames.push(f.name.clone())
+        }
+        let (qfmt, afmt, tmpl_ord, tmpl_name) = if !b.templates.is_empty() {
+            let t0 = b.templates[0u64]
+            (
+                t0.qfmt.clone(),
+                t0.afmt.clone(),
+                if t0.ord < 0 { 0u32 } else { t0.ord.to_u32() },
+                t0.name.clone(),
+            )
+        } else {
+            ("", "", 0u32, "Card 1")
+        }
+        nt_options.push(recolo.ui.NoteTypeOption {
+            uid: b.note_type.uid.clone(),
+            name: b.note_type.name.clone(),
+            kind: b.note_type.kind.clone(),
+            field_names: fnames,
+            qfmt,
+            afmt,
+            css: b.note_type.css.clone(),
+            template_ord: tmpl_ord,
+            template_name: tmpl_name,
+        })
+    }
+    s.ui.note_types = move nt_options
+
+    // Map per-deck SQL aggregate counts in O(D), then roll up subtree totals in a single O(D) bottom-up pass.
+    let counts_by_deck: Map<str, recolo.storage.DeckCardCounts> = Map.new()
+    for dc in deck_counts {
+        counts_by_deck.insert(dc.deck_uid.clone(), dc.clone())
+    }
+    let deck_count = decks.len()
+    let deck_idx_by_uid: Map<str, u64> = Map.new()
+    let deck_idx_by_path: Map<str, u64> = Map.new()
+    let own_due_list: Vec<u64> = Vec.with_capacity(deck_count)
+    let own_new_list: Vec<u64> = Vec.with_capacity(deck_count)
+    let own_total_list: Vec<u64> = Vec.with_capacity(deck_count)
+    let sub_due_list: Vec<u64> = Vec.with_capacity(deck_count)
+    let sub_new_list: Vec<u64> = Vec.with_capacity(deck_count)
+    let sub_total_list: Vec<u64> = Vec.with_capacity(deck_count)
+    let has_children_list: Vec<bool> = Vec.with_capacity(deck_count)
     let total_due: u64 = 0u64
     let total_new: u64 = 0u64
-    for d in decks {
-        let d_due: u64 = 0u64
-        let d_new: u64 = 0u64
-        let d_total: u64 = 0u64
-        for c in cards {
-            if c.deck_uid == d.uid && !c.suspended && c.buried_until_day < current_day {
-                d_total = d_total + 1u64
-                if c.state == 0 {
-                    d_new = d_new + 1u64
-                } else if c.due_at_ms <= now_ms {
-                    d_due = d_due + 1u64
-                }
-            }
+
+    for i in 0u64..deck_count {
+        let d = decks[i]
+        deck_idx_by_uid.insert(d.uid.clone(), i)
+        deck_idx_by_path.insert(d.full_path.clone(), i)
+        let (d_due, d_new, d_total) = match counts_by_deck.lookup(d.uid) {
+            .Some(dc) => (dc.due_count, dc.new_count, dc.total_count),
+            .None => (0u64, 0u64, 0u64),
         }
         total_due = total_due + d_due
         total_new = total_new + d_new
+        own_due_list.push(d_due)
+        own_new_list.push(d_new)
+        own_total_list.push(d_total)
+        sub_due_list.push(d_due)
+        sub_new_list.push(d_new)
+        sub_total_list.push(d_total)
+        has_children_list.push(false)
+    }
+
+    // `list_decks` returns rows ordered by `full_path ASC`, so every parent strictly precedes
+    // all its descendants. Iterating backwards accumulates exact subtree totals in O(D).
+    let rev_i = deck_count
+    while rev_i > 0u64 {
+        rev_i = rev_i - 1u64
+        let d = decks[rev_i]
+        let parent_idx_opt: Option<u64> = match d.parent_uid {
+            .Some(puid) => deck_idx_by_uid.lookup(puid),
+            .None => match parent_deck_path(d.full_path) {
+                .Some(pp) => deck_idx_by_path.lookup(pp),
+                .None => .None,
+            },
+        }
+        match parent_idx_opt {
+            .Some(p_idx) => {
+                if p_idx != rev_i {
+                    has_children_list[p_idx] = true
+                    sub_due_list[p_idx] = sub_due_list[p_idx] + sub_due_list[rev_i]
+                    sub_new_list[p_idx] = sub_new_list[p_idx] + sub_new_list[rev_i]
+                    sub_total_list[p_idx] = sub_total_list[p_idx] + sub_total_list[rev_i]
+                }
+            }
+            .None => (),
+        }
+    }
+
+    let deck_items: Vec<recolo.ui.DeckListItem> = Vec.with_capacity(deck_count)
+    for i in 0u64..deck_count {
+        let d = decks[i]
         deck_items.push(recolo.ui.DeckListItem {
             uid: d.uid.clone(),
             full_path: d.full_path.clone(),
             name: d.name.clone(),
             depth: d.depth,
-            due_count: d_due,
-            new_count: d_new,
-            total_count: d_total,
+            due_count: sub_due_list[i],
+            new_count: sub_new_list[i],
+            total_count: sub_total_list[i],
+            parent_uid: d.parent_uid.clone(),
+            collapsed: d.collapsed,
+            has_children: has_children_list[i],
+            own_due_count: own_due_list[i],
+            own_new_count: own_new_list[i],
+            own_total_count: own_total_list[i],
         })
     }
     s.ui.decks = move deck_items
@@ -268,6 +799,9 @@ pub fn refresh_ui_state(mut s: DesktopSession)
 
     if s.ui.editor.deck_uid.is_empty() && !decks.is_empty() {
         s.ui.editor.deck_uid = decks[0u64].uid.clone()
+    }
+    if s.ui.browser.move_target_deck_uid.is_empty() && !decks.is_empty() {
+        s.ui.browser.move_target_deck_uid = decks[0u64].uid.clone()
     }
 
     let reviewed_today: u64 = 0u64
@@ -292,42 +826,34 @@ pub fn refresh_ui_state(mut s: DesktopSession)
     }
 
     s.ui.stats = recolo.ui.StatsSummary {
-        total_decks: decks.len(),
-        total_notes: notes.len(),
-        total_cards: cards.len(),
+        total_decks: deck_count,
+        total_notes,
+        total_cards,
         due_count: total_due,
         new_count: total_new,
         reviewed_today,
-        total_effective_events: effective_events.len(),
+        total_effective_events,
     }
-    s.ui.undo_available = !effective_events.is_empty()
+    s.ui.undo_available = total_effective_events > 0u64
 
     // Hydrate normalized search hits when a query is active.
     let selected_prefix: Option<str> = match s.ui.selected_deck_uid {
-        .Some(uid) => match find_deck_by_uid(decks.view_of(), uid) {
-            .Some(d) => .Some(d.full_path),
+        .Some(uid) => match deck_idx_by_uid.lookup(uid) {
+            .Some(idx) => .Some(decks[idx].full_path.clone()),
             .None => .None,
         },
         .None => .None,
     }
-    if !s.ui.search_query.is_empty() {
-        let hits = recolo.storage.search_notes(mut s.db, recolo.storage.SearchQuery {
-            text: s.ui.search_query.clone(),
-            deck_prefix: selected_prefix,
-        })?
-        let hit_views: Vec<recolo.ui.SearchHitView> = Vec.with_capacity(hits.len())
-        for h in hits {
-            hit_views.push(recolo.ui.SearchHitView {
-                note_uid: h.note.uid.clone(),
-                deck_uid: h.note.deck_uid.clone(),
-                deck_full_path: h.deck_full_path.clone(),
-                front_preview: h.note.front_md.clone(),
-                back_preview: h.note.back_md.clone(),
-            })
-        }
-        s.ui.search_hits = move hit_views
-    } else {
-        s.ui.search_hits = Vec.new()
+    let active_search = s.ui.search_query.clone()
+    run_search_into_ui(mut s, active_search, selected_prefix.clone())?
+
+    // Keep Card Browser rows fresh when the user is viewing CardBrowser.
+    if s.ui.route is .CardBrowser {
+        let sq = s.ui.browser.search_query.clone()
+        let dp = s.ui.browser.deck_prefix.clone()
+        let tf = s.ui.browser.tag_filter.clone()
+        let sf = s.ui.browser.state_filter
+        run_browser_query_into_ui(mut s, sq, dp, tf, sf, now_ms, current_day)?
     }
 
     // Hydrate BYO GGUF 5-fingerprint diagnostics.
@@ -343,9 +869,9 @@ pub fn refresh_ui_state(mut s: DesktopSession)
         .None => recolo.ui.ModelFingerprint {},
     }
 
-    // Select the next fair review card from `queue_snapshot_from_db` + `next_fair_card`.
+    // Select the next fair review card scoped to the selected deck (or all decks when None).
     let policy = recolo.sched.QueuePolicy.default(now_ms, current_day)
-    let snap = recolo.storage.queue_snapshot_from_db(mut s.db, policy)?
+    let snap = recolo.storage.queue_snapshot_from_db_for_deck(mut s.db, policy, selected_prefix)?
     let picked = recolo.sched.next_fair_card(snap, policy, s.queue_history, reviewed_today)
 
     let next_card_uid: Option<str> = match picked {
@@ -355,23 +881,25 @@ pub fn refresh_ui_state(mut s: DesktopSession)
 
     match next_card_uid {
         .Some(cid) => {
-            let .Some(card) = find_card_by_uid(cards.view_of(), cid) else {
+            let .Some(card) = recolo.storage.get_card(mut s.db, cid)? else {
                 s.ui.current_card = .None
                 s.ui.previews = Vec.new()
                 return
             }
-            let .Some(note) = find_note_by_uid(notes.view_of(), card.note_uid) else {
+            let .Some(note) = recolo.storage.get_note(mut s.db, card.note_uid)? else {
                 s.ui.current_card = .None
                 s.ui.previews = Vec.new()
                 return
             }
-            let deck_path = match find_deck_by_uid(decks.view_of(), card.deck_uid) {
-                .Some(d) => d.full_path,
-                .None => "Default",
-            }
-            let preset: Option<recolo.storage.PresetRecord> = match find_deck_by_uid(decks.view_of(), card.deck_uid) {
-                .Some(d) => find_preset_by_uid(presets.view_of(), d.preset_uid),
-                .None => if !presets.is_empty() { .Some(presets[0u64].clone()) } else { .None },
+            let (deck_path, preset): (str, Option<recolo.storage.PresetRecord>) = match deck_idx_by_uid.lookup(card.deck_uid) {
+                .Some(idx) => {
+                    let d = decks[idx]
+                    (d.full_path.clone(), find_preset_by_uid(presets.view_of(), d.preset_uid))
+                }
+                .None => (
+                    "Default",
+                    if !presets.is_empty() { .Some(presets[0u64].clone()) } else { .None },
+                ),
             }
             let (preset_uid, desired_ret, fsrs_model) = match preset {
                 .Some(p) => (
@@ -382,24 +910,33 @@ pub fn refresh_ui_state(mut s: DesktopSession)
                 .None => (s.default_preset_uid.clone(), 0.90f32, recolo.sched.Fsrs7Model.default()),
             }
 
+            let prev_card_uid: Option<str> = match s.ui.current_card {
+                .Some(prev) => .Some(prev.card_uid.clone()),
+                .None => .None,
+            }
+            if prev_card_uid != .Some(card.uid.clone()) {
+                s.ui.card_revealed = false
+                s.ui.typed_answer = ""
+            }
+
             let card_state = recolo.domain.CardState.from_i64(card.state) ?? .New
-            let front_html = if note.note_kind == "cloze" {
-                let ord: u32 = if card.ordinal > 0 { card.ordinal.to_u32() } else { 1u32 }
-                recolo.domain.render_card_html(note.front_md, .Question { active_ordinal: ord })
+            let nt_uid = resolve_note_type_uid(note)
+            let bundle_opt = find_note_type_bundle(nt_bundles.view_of(), nt_uid)
+            let typed_opt: Option<str> = if s.ui.typed_answer.is_empty() {
+                .None
             } else {
-                recolo.domain.render_safe_html(note.front_md)
+                .Some(s.ui.typed_answer.clone())
             }
-            let back_html = if note.note_kind == "cloze" {
-                let ord: u32 = if card.ordinal > 0 { card.ordinal.to_u32() } else { 1u32 }
-                recolo.domain.render_card_html(note.front_md, .Answer { active_ordinal: ord })
-            } else {
-                let combined_back = if note.extra_md.is_empty() {
-                    "${note.front_md}\n\n---\n\n${note.back_md}"
-                } else {
-                    "${note.front_md}\n\n---\n\n${note.back_md}\n\n${note.extra_md}"
-                }
-                recolo.domain.render_safe_html(combined_back)
-            }
+            let (rendered, note_type_name, template_name) = render_card_with_bundle(
+                note,
+                card,
+                deck_path,
+                bundle_opt,
+                typed_opt,
+            )
+            let audio_rel = pick_card_audio_rel_path(rendered, s.ui.card_revealed, note.media_refs_json)
+            let front_html = rendered.front_html
+            let back_html = rendered.back_html
 
             let prev_fsrs = fsrs_state_from_card(card)
             let elapsed = elapsed_for_card(card, now_ms)
@@ -521,14 +1058,6 @@ pub fn refresh_ui_state(mut s: DesktopSession)
                 .None => .None,
             }
 
-            let prev_card_uid: Option<str> = match s.ui.current_card {
-                .Some(prev) => .Some(prev.card_uid),
-                .None => .None,
-            }
-            if prev_card_uid != .Some(card.uid.clone()) {
-                s.ui.card_revealed = false
-            }
-
             s.ui.current_card = .Some(recolo.ui.ReviewCardView {
                 card_uid: card.uid.clone(),
                 note_uid: card.note_uid.clone(),
@@ -539,9 +1068,16 @@ pub fn refresh_ui_state(mut s: DesktopSession)
                 back_md: note.back_md.clone(),
                 front_html: front_html.clone(),
                 back_html: back_html.clone(),
-                audio_rel_path: first_audio_media_ref(note.media_refs_json),
+                audio_rel_path: audio_rel,
                 curve_retention_now: ret_now,
                 instant_p_imm: .None,
+                note_type_name,
+                template_name,
+                ordinal: if card.ordinal < 0 { 0u32 } else { card.ordinal.to_u32() },
+                suspended: card.suspended,
+                buried: card_is_buried_on_day(card.buried_until_day, current_day),
+                has_type_answer: rendered.has_type_answer,
+                type_answer_expected: rendered.type_answer_expected,
             })
             s.ui.previews = move previews
 
@@ -600,7 +1136,8 @@ priv fn update_queue_history(
 }
 
 /// Imports a BYO SrsRWKV GGUF v3 model from disk through strict Gates 1–3 (`load_rwkv_gguf_strict`),
-/// opens and reconciles its isolated `StateStore`, and updates the 5 diagnostic fingerprints.
+/// opens and reconciles its isolated `StateStore`, persists `last_rwkv_gguf_path` in `meta`,
+/// and updates the 5 diagnostic fingerprints.
 pub fn DesktopSession.import_gguf_from_path(mut s: DesktopSession, path: str)
     needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
     fails {
@@ -622,6 +1159,7 @@ pub fn DesktopSession.import_gguf_from_path(mut s: DesktopSession, path: str)
         .SimdF32x4,
         recolo.storage.StateLruConfig {},
     )?
+    recolo.storage.set_meta(mut s.db, "last_rwkv_gguf_path", path)?
     s.rwkv_model = .Some(loaded.model)
     s.rwkv_store = .Some(store)
     s.rwkv_diagnostics = .Some(loaded.diagnostics)
@@ -683,21 +1221,32 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
             recolo.ui.Command.RefreshVault => {
                 refresh_ui_state(mut s)?
             }
-            recolo.ui.Command.RunSearch { .. } => {
-                refresh_ui_state(mut s)?
+            recolo.ui.Command.RunSearch { query, deck_prefix } => {
+                run_search_into_ui(mut s, query, deck_prefix)?
             }
             recolo.ui.Command.SelectDeck { .. } => {
                 refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.ToggleDeckCollapse { deck_uid, collapsed } => {
+                let _ = recolo.storage.set_deck_collapsed(mut s.db, deck_uid, collapsed, now_unix_ms())?
+                for i in 0u64..s.ui.decks.len() {
+                    if s.ui.decks[i].uid == deck_uid {
+                        s.ui.decks[i].collapsed = collapsed
+                        break
+                    }
+                }
+                s.ui.deck_cache_revision = s.ui.deck_cache_revision + 1u64
             }
             recolo.ui.Command.StartReview => {
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.CreateDeck { name } => {
-                let _ = recolo.storage.create_deck(mut s.db, recolo.storage.NewDeck {
-                    name: name.clone(),
-                    preset_uid: s.default_preset_uid.clone(),
-                    updated_at_ms: now_unix_ms(),
-                })?
+                let _ = recolo.storage.ensure_deck_path(
+                    mut s.db,
+                    name,
+                    s.default_preset_uid.clone(),
+                    now_unix_ms(),
+                )?
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.CommitRating { card_uid, rating } => {
@@ -738,6 +1287,32 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     s.last_committed_event_uid = .Some(res.event.event_uid)
                 }
                 update_queue_history(mut s.queue_history, card_uid, rating)
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.SuspendCard { card_uid } => {
+                let ts = now_unix_ms()
+                let uids: Vec<str> = [card_uid.clone()]
+                let _ = recolo.storage.bulk_set_suspended(mut s.db, uids.view_of(), true, ts)?
+                s.ui.status_notice = "Suspended card."
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.BuryCard { card_uid } => {
+                let ts = now_unix_ms()
+                let meta = recolo.storage.read_vault_meta(mut s.db)?
+                let today_day = recolo.domain.day_offset_since_epoch(
+                    ts,
+                    meta.epoch_day_utc,
+                    s.tz_offset_s,
+                    meta.day_rollover_hour,
+                )
+                let uids: Vec<str> = [card_uid.clone()]
+                let _ = recolo.storage.bulk_set_buried(
+                    mut s.db,
+                    uids.view_of(),
+                    bury_until_day_for_today(today_day),
+                    ts,
+                )?
+                s.ui.status_notice = "Buried card until tomorrow."
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.UndoLastReview => {
@@ -850,6 +1425,305 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 s.ui.status_notice = "Card saved to vault."
                 refresh_ui_state(mut s)?
             }
+            recolo.ui.Command.SaveTypedNote {
+                editing_note_uid,
+                deck_uid,
+                note_type_uid,
+                field_values,
+                tags_csv,
+            } => {
+                let ts = now_unix_ms()
+                let tags = split_csv_tags(tags_csv)
+                let outcome = match editing_note_uid {
+                    .Some(nuid) => {
+                        let prev_media: Vec<str> = match recolo.storage.get_note(mut s.db, nuid.clone())? {
+                            .Some(prev_n) => try {
+                                recolo.storage.decode_str_list_json(prev_n.media_refs_json)?
+                            } catch {
+                                std.json.Bad { .. } => Vec.new(),
+                            },
+                            .None => Vec.new(),
+                        }
+                        recolo.storage.update_typed_note_with_cards(mut s.db, nuid, recolo.storage.UpdateTypedNote {
+                            deck_uid: deck_uid.clone(),
+                            note_type_uid: note_type_uid.clone(),
+                            fields: field_values.clone(),
+                            tags,
+                            media_refs: prev_media,
+                            updated_at_ms: ts,
+                        })?
+                    }
+                    .None => recolo.storage.create_typed_note_with_cards(mut s.db, recolo.storage.NewTypedNote {
+                        deck_uid: deck_uid.clone(),
+                        note_type_uid: note_type_uid.clone(),
+                        fields: field_values.clone(),
+                        tags,
+                        created_at_ms: ts,
+                    })?,
+                }
+                s.ui.editor.editing_note_uid = .Some(outcome.note.uid.clone())
+                s.ui.status_notice = "Saved note (${outcome.cards.len()} card(s))."
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.SaveNoteTypeTemplate {
+                note_type_uid,
+                template_ord,
+                qfmt,
+                afmt,
+                css,
+            } => {
+                let ts = now_unix_ms()
+                let updated = recolo.storage.update_note_type_template(
+                    mut s.db,
+                    note_type_uid,
+                    template_ord.to_i64(),
+                    qfmt,
+                    afmt,
+                    css,
+                    ts,
+                )?
+                s.ui.status_notice = "Saved template for '${updated.note_type.name}'."
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.LoadNoteForEditor { note_uid } => {
+                match recolo.storage.get_note(mut s.db, note_uid)? {
+                    .Some(note) => {
+                        let nt_uid = resolve_note_type_uid(note)
+                        let bundle_opt = recolo.storage.get_note_type_bundle(mut s.db, nt_uid.clone())?
+                        let raw_vals = recolo.storage.note_field_values(note)
+                        let tags: Vec<str> = try { recolo.storage.decode_str_list_json(note.tags_json)? } catch {
+                            std.json.Bad { .. } => Vec.new(),
+                        }
+                        let deck_path = match recolo.storage.get_deck(mut s.db, note.deck_uid.clone())? {
+                            .Some(d) => d.full_path,
+                            .None => "",
+                        }
+                        let (nt_kind, nt_name, field_names, field_values, qfmt, afmt, css, tmpl_name) = match bundle_opt {
+                            .Some(b) => {
+                                let fnames: Vec<str> = Vec.with_capacity(b.fields.len())
+                                let fvals: Vec<str> = Vec.with_capacity(b.fields.len())
+                                for i in 0u64..b.fields.len() {
+                                    fnames.push(b.fields[i].name.clone())
+                                    fvals.push(if i < raw_vals.len() { raw_vals[i].clone() } else { "" })
+                                }
+                                let (qf, af, tn) = if !b.templates.is_empty() {
+                                    (
+                                        b.templates[0u64].qfmt.clone(),
+                                        b.templates[0u64].afmt.clone(),
+                                        b.templates[0u64].name.clone(),
+                                    )
+                                } else {
+                                    ("", "", "Card 1")
+                                }
+                                (
+                                    b.note_type.kind.clone(),
+                                    b.note_type.name.clone(),
+                                    fnames,
+                                    fvals,
+                                    qf,
+                                    af,
+                                    b.note_type.css.clone(),
+                                    tn,
+                                )
+                            }
+                            .None => {
+                                let fnames: Vec<str> = ["Front", "Back", "Extra"]
+                                let fvals: Vec<str> = [
+                                    note.front_md.clone(),
+                                    note.back_md.clone(),
+                                    note.extra_md.clone(),
+                                ]
+                                (
+                                    if note.note_kind == "cloze" { "cloze" } else { "normal" },
+                                    if note.note_kind == "cloze" { "Cloze" } else { "Basic" },
+                                    fnames,
+                                    fvals,
+                                    "{{Front}}",
+                                    "{{FrontSide}}<hr id=answer>{{Back}}",
+                                    "",
+                                    "Card 1",
+                                )
+                            }
+                        }
+                        let t_fields: Vec<recolo.domain.TemplateField> = Vec.with_capacity(field_names.len())
+                        for i in 0u64..field_names.len() {
+                            t_fields.push(recolo.domain.TemplateField {
+                                name: field_names[i].clone(),
+                                value: if i < field_values.len() { field_values[i].clone() } else { "" },
+                            })
+                        }
+                        let cloze_ords: Vec<u32> = if nt_kind == "cloze" {
+                            let specs: Vec<(u32, str)> = if !qfmt.is_empty() { [(0u32, qfmt.clone())] } else { Vec.new() }
+                            recolo.domain.compute_note_card_ordinals("cloze", t_fields.view_of(), specs.view_of())
+                        } else {
+                            Vec.new()
+                        }
+                        let cloze_ord = if nt_kind == "cloze" {
+                            if !cloze_ords.is_empty() { cloze_ords[0u64] } else { 1u32 }
+                        } else {
+                            0u32
+                        }
+                        let rendered = recolo.domain.render_note_card(
+                            qfmt.clone(),
+                            afmt.clone(),
+                            css.clone(),
+                            t_fields.view_of(),
+                            tags.view_of(),
+                            deck_path,
+                            nt_name,
+                            tmpl_name,
+                            cloze_ord,
+                            .None,
+                        )
+                        let preview_html = if afmt.is_empty() {
+                            rendered.front_html
+                        } else if afmt.contains("{{FrontSide}}") {
+                            rendered.back_html
+                        } else {
+                            "${rendered.front_html}<hr class=\"recolo-preview-sep\"/>${rendered.back_html}"
+                        }
+                        let front_val = if field_values.len() > 0u64 { field_values[0u64].clone() } else { note.front_md.clone() }
+                        let back_val = if field_values.len() > 1u64 { field_values[1u64].clone() } else { note.back_md.clone() }
+                        let extra_val = if field_values.len() > 2u64 { field_values[2u64].clone() } else { note.extra_md.clone() }
+                        s.ui.editor = recolo.ui.EditorDraft {
+                            editing_note_uid: .Some(note.uid.clone()),
+                            deck_uid: note.deck_uid.clone(),
+                            front_md: front_val,
+                            back_md: back_val,
+                            extra_md: extra_val,
+                            tags_csv: join_csv_tags(tags.view_of()),
+                            preview_html: preview_html.clone(),
+                            dirty: false,
+                            note_type_uid: nt_uid,
+                            note_type_kind: nt_kind,
+                            field_names,
+                            field_values,
+                            cloze_ordinals_preview: cloze_ords,
+                            show_template_editor: false,
+                            qfmt,
+                            afmt,
+                            css,
+                        }
+                        if s.ui.route is .CardEditor {
+                            s.ui.surface_doc_rev = s.ui.surface_doc_rev + 1u64
+                            recolo.ui.SurfaceHost.render_document(s.ui.surface_doc_rev, preview_html, s.ui.theme)?
+                        }
+                    }
+                    .None => {
+                        s.ui.status_notice = "Note not found."
+                    }
+                }
+            }
+            recolo.ui.Command.QueryCardBrowser {
+                search_query,
+                deck_prefix,
+                tag_filter,
+                state_filter,
+            } => {
+                let now_ms = now_unix_ms()
+                let meta = recolo.storage.read_vault_meta(mut s.db)?
+                let current_day = recolo.domain.day_offset_since_epoch(
+                    now_ms,
+                    meta.epoch_day_utc,
+                    s.tz_offset_s,
+                    meta.day_rollover_hour,
+                )
+                run_browser_query_into_ui(
+                    mut s,
+                    search_query,
+                    deck_prefix,
+                    tag_filter,
+                    state_filter,
+                    now_ms,
+                    current_day,
+                )?
+            }
+            recolo.ui.Command.BulkSetSuspended { card_uids, suspended } => {
+                let ts = now_unix_ms()
+                let n = recolo.storage.bulk_set_suspended(mut s.db, card_uids.view_of(), suspended, ts)?
+                s.ui.status_notice = if suspended {
+                    "Suspended ${n} card(s)."
+                } else {
+                    "Unsuspended ${n} card(s)."
+                }
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.BulkSetBuried { card_uids, buried } => {
+                let ts = now_unix_ms()
+                let meta = recolo.storage.read_vault_meta(mut s.db)?
+                let today_day = recolo.domain.day_offset_since_epoch(
+                    ts,
+                    meta.epoch_day_utc,
+                    s.tz_offset_s,
+                    meta.day_rollover_hour,
+                )
+                let target_day = if buried { bury_until_day_for_today(today_day) } else { -1 }
+                let n = recolo.storage.bulk_set_buried(mut s.db, card_uids.view_of(), target_day, ts)?
+                s.ui.status_notice = if buried {
+                    "Buried ${n} card(s) until tomorrow."
+                } else {
+                    "Unburied ${n} card(s)."
+                }
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.BulkMoveCards { card_uids, target_deck_uid } => {
+                let ts = now_unix_ms()
+                let n = recolo.storage.bulk_move_cards_to_deck(
+                    mut s.db,
+                    card_uids.view_of(),
+                    target_deck_uid,
+                    ts,
+                )?
+                s.ui.status_notice = "Moved ${n} card(s)."
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.BulkModifyTags { card_uids, tags_csv, remove } => {
+                let ts = now_unix_ms()
+                let parsed_tags = split_csv_tags(tags_csv)
+                let note_uids: Vec<str> = Vec.new()
+                let seen_notes: Map<str, bool> = Map.new()
+                for cuid in card_uids {
+                    match recolo.storage.get_card(mut s.db, cuid)? {
+                        .Some(c) => {
+                            if !seen_notes.contains(c.note_uid) {
+                                seen_notes.insert(c.note_uid.clone(), true)
+                                note_uids.push(c.note_uid)
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+                let empty_tags: Vec<str> = Vec.new()
+                let n = if remove {
+                    recolo.storage.bulk_add_remove_note_tags(
+                        mut s.db,
+                        note_uids.view_of(),
+                        empty_tags.view_of(),
+                        parsed_tags.view_of(),
+                        ts,
+                    )?
+                } else {
+                    recolo.storage.bulk_add_remove_note_tags(
+                        mut s.db,
+                        note_uids.view_of(),
+                        parsed_tags.view_of(),
+                        empty_tags.view_of(),
+                        ts,
+                    )?
+                }
+                s.ui.status_notice = if remove {
+                    "Removed tags from ${n} note(s)."
+                } else {
+                    "Added tags to ${n} note(s)."
+                }
+                refresh_ui_state(mut s)?
+            }
+            recolo.ui.Command.BulkSoftDeleteCards { card_uids } => {
+                let ts = now_unix_ms()
+                let n = recolo.storage.bulk_soft_delete_cards(mut s.db, card_uids.view_of(), ts)?
+                s.ui.status_notice = "Deleted ${n} card(s)."
+                refresh_ui_state(mut s)?
+            }
             recolo.ui.Command.SwitchToFsrs7 => {
                 recolo.storage.switch_scheduler_to_fsrs7(mut s.db, s.tz_offset_s)?
                 refresh_ui_state(mut s)?
@@ -913,55 +1787,36 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 let picked = recolo.ui.FileDialog.pick_gguf_file(.Some(s.vault_dir.clone()))?
                 match picked {
                     .Some(path) => {
-                        let raw = std.sys.Fs.read(path)?
-                        let loaded_opt: Option<recolo.sched.RwkvLoadOutcome> = try {
-                            .Some(recolo.sched.load_rwkv_gguf_strict(raw.view_of(), raw.len())?)
-                        } catch {
-                            recolo.sched.RwkvLoadError.FileTooLarge { .. }
-                            | recolo.sched.RwkvLoadError.SizeMismatch { .. }
-                            | recolo.sched.RwkvLoadError.ContainerInvalid { .. }
-                            | recolo.sched.RwkvLoadError.UnsupportedVersion { .. }
-                            | recolo.sched.RwkvLoadError.MissingKv
-                            | recolo.sched.RwkvLoadError.InvalidKvType
-                            | recolo.sched.RwkvLoadError.InvalidArch
-                            | recolo.sched.RwkvLoadError.InvalidSpecVersion
-                            | recolo.sched.RwkvLoadError.EmptyConverterVersion
-                            | recolo.sched.RwkvLoadError.FeatureSchemaMismatch
-                            | recolo.sched.RwkvLoadError.InvalidHyperparams
-                            | recolo.sched.RwkvLoadError.InvalidEntityOrder
-                            | recolo.sched.RwkvLoadError.InvalidModuleLayout
-                            | recolo.sched.RwkvLoadError.BypassFlagDisabled
-                            | recolo.sched.RwkvLoadError.ManifestDigestMismatch
-                            | recolo.sched.RwkvLoadError.WrongTensorCount { .. }
-                            | recolo.sched.RwkvLoadError.UnknownTensor
-                            | recolo.sched.RwkvLoadError.DuplicateTensor
-                            | recolo.sched.RwkvLoadError.MissingTensor
-                            | recolo.sched.RwkvLoadError.WrongTensorDtype { .. }
-                            | recolo.sched.RwkvLoadError.WrongTensorShape
-                            | recolo.sched.RwkvLoadError.TruncatedTensorPayload
-                            | recolo.sched.RwkvLoadError.NonFiniteWeight
-                            | recolo.sched.RwkvLoadError.SentinelS1Failed
-                            | recolo.sched.RwkvLoadError.SentinelS2StateMutated
-                            | recolo.sched.RwkvLoadError.SentinelS3Failed
-                            | recolo.sched.RwkvLoadError.SentinelS4DigestInvalid
-                            | recolo.sched.RwkvLoadError.SentinelS4Mismatch => {
-                                s.ui.status_notice = "GGUF import rejected by Gates 1–3."
+                        let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch {
+                            e => {
+                                s.ui.status_notice = "GGUF import IO error: $e"
                                 .None
                             }
                         }
-                        if move loaded_opt is .Some(loaded) {
-                            let (store, _action) = recolo.storage.open_and_reconcile_state_store(
-                                mut s.db,
-                                s.vault_dir,
-                                loaded.model,
-                                .SimdF32x4,
-                                recolo.storage.StateLruConfig {},
-                            )?
-                            s.rwkv_model = .Some(loaded.model)
-                            s.rwkv_store = .Some(store)
-                            s.rwkv_diagnostics = .Some(loaded.diagnostics)
-                            s.ui.status_notice = "Imported BYO SrsRWKV GGUF model (504 tensors, Gates 1–3 PASS)."
-                            refresh_ui_state(mut s)?
+                        if raw_opt is .Some(raw) {
+                            let loaded_opt: Option<recolo.sched.RwkvLoadOutcome> = try {
+                                .Some(recolo.sched.load_rwkv_gguf_strict(raw.view_of(), raw.len())?)
+                            } catch {
+                                err => {
+                                    s.ui.status_notice = "GGUF import rejected: ${rwkv_load_error_reason(err)}"
+                                    .None
+                                }
+                            }
+                            if move loaded_opt is .Some(loaded) {
+                                let (store, _action) = recolo.storage.open_and_reconcile_state_store(
+                                    mut s.db,
+                                    s.vault_dir,
+                                    loaded.model,
+                                    .SimdF32x4,
+                                    recolo.storage.StateLruConfig {},
+                                )?
+                                recolo.storage.set_meta(mut s.db, "last_rwkv_gguf_path", path)?
+                                s.rwkv_model = .Some(loaded.model)
+                                s.rwkv_store = .Some(store)
+                                s.rwkv_diagnostics = .Some(loaded.diagnostics)
+                                s.ui.status_notice = "Imported BYO SrsRWKV GGUF model (504 tensors, Gates 1–3 PASS)."
+                                refresh_ui_state(mut s)?
+                            }
                         }
                     }
                     .None => (),
@@ -977,8 +1832,279 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     .None => (),
                 }
             }
+            recolo.ui.Command.ImportAnkiPackage => {
+                let picked = recolo.ui.FileDialog.pick_anki_package(.Some(s.vault_dir.clone()))?
+                match picked {
+                    .Some(pkg_path) => {
+                        let import_res: Option<recolo.storage.AnkiImportReport> = try {
+                            .Some(recolo.storage.import_anki_package(
+                                mut s.db,
+                                s.vault_dir,
+                                pkg_path,
+                                s.tz_offset_s,
+                            )?)
+                        } catch {
+                            recolo.domain.AnkiCodecError.UnsupportedLegacyFormat => {
+                                let msg = "Anki import rejected: ${anki_codec_error_reason(.UnsupportedLegacyFormat)}"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            recolo.domain.AnkiCodecError.MissingCollectionDb => {
+                                let msg = "Anki import rejected: ${anki_codec_error_reason(.MissingCollectionDb)}"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            recolo.domain.AnkiCodecError.ZipError => {
+                                let msg = "Anki import rejected: ${anki_codec_error_reason(.ZipError)}"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            recolo.domain.AnkiCodecError.ZstdError => {
+                                let msg = "Anki import rejected: ${anki_codec_error_reason(.ZstdError)}"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            recolo.domain.AnkiCodecError.ProtoError => {
+                                let msg = "Anki import rejected: ${anki_codec_error_reason(.ProtoError)}"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            recolo.domain.AnkiCodecError.SizeLimitExceeded => {
+                                let msg = "Anki import rejected: ${anki_codec_error_reason(.SizeLimitExceeded)}"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            recolo.domain.AnkiCodecError.InvalidMediaEntry => {
+                                let msg = "Anki import rejected: ${anki_codec_error_reason(.InvalidMediaEntry)}"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            recolo.storage.Error.InvalidPath { path } => {
+                                let msg = "Anki import rejected: invalid media path '${path}'"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            bsqlite.Error.Unsupported => {
+                                let msg = "Anki import failed: unsupported SQLite schema or collation in collection.anki21b"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            bsqlite.Error.Corrupt
+                            | bsqlite.Error.InvalidHeader
+                            | bsqlite.Error.Truncated => {
+                                let msg = "Anki import failed: corrupt or invalid SQLite database in package"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            bsqlite.Error.Sql { .. }
+                            | bsqlite.Error.Io
+                            | bsqlite.Error.NotFound
+                            | bsqlite.Error.Usage
+                            | bsqlite.Error.Ambiguous
+                            | bsqlite.Error.IntegerOverflow
+                            | bsqlite.Error.ResourceLimit
+                            | bsqlite.Error.Full
+                            | bsqlite.Error.BrokenPipe
+                            | bsqlite.Error.Busy
+                            | bsqlite.Error.Constraint
+                            | bsqlite.Error.Mismatch
+                            | bsqlite.Error.Transaction => {
+                                let msg = "Anki import failed: SQLite error while reading package"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            std.sys.IoError { .. } => {
+                                let msg = "Anki import IO error: could not read package"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            _ => ?
+                        }
+                        if import_res is .Some(rep) {
+                            let summary = "Imported Anki package: ${rep.deck_count} deck(s), ${rep.note_count} note(s), ${rep.card_count} card(s), ${rep.revlog_count} review(s), ${rep.media_files_imported} media."
+                            if s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+                                let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+                                let reconcile_failed = false
+                                if move taken_store is .Some(st) {
+                                    let st_mut = move st
+                                    if s.rwkv_model is .Some(m) {
+                                        let ok_reconcile = try {
+                                            let _ = recolo.storage.reconcile_state_store_with_db_tz(
+                                                mut s.db,
+                                                mut st_mut,
+                                                m,
+                                                .SimdF32x4,
+                                                s.tz_offset_s,
+                                            )?
+                                            true
+                                        } catch {
+                                            recolo.storage.StateStoreError.Io { .. }
+                                            | recolo.storage.StateStoreError.CorruptHeader { .. }
+                                            | recolo.storage.StateStoreError.CorruptPayload { .. }
+                                            | recolo.storage.StateStoreError.UidHashMismatch { .. }
+                                            | recolo.storage.StateStoreError.CorruptSlotIndex { .. }
+                                            | recolo.storage.StateStoreError.CorruptManifest { .. }
+                                            | recolo.storage.StateStoreError.CorruptUndoRing { .. }
+                                            | recolo.storage.StateStoreError.IdentityMismatch
+                                            | recolo.storage.StateStoreError.CheckpointNotFound { .. }
+                                            | recolo.storage.StateStoreError.CorruptCheckpoint { .. }
+                                            | recolo.storage.StateStoreError.SlotOutOfRange { .. }
+                                            | recolo.storage.StateStoreError.InvalidArgument { .. }
+                                            | recolo.storage.StateStoreError.RwkvEngine { .. }
+                                            | recolo.storage.StateStoreError.Scheduler { .. } => false,
+                                            _ => ?
+                                        }
+                                        if ok_reconcile {
+                                            s.rwkv_store = .Some(move st_mut)
+                                        } else {
+                                            reconcile_failed = true
+                                        }
+                                    } else {
+                                        s.rwkv_store = .Some(move st_mut)
+                                    }
+                                }
+                                if reconcile_failed {
+                                    let msg = "${summary} (RWKV state reconciliation failed; fell back to FSRS-7.)"
+                                    fallback_to_fsrs7_if_rwkv(mut s, msg.clone())?
+                                    s.ui.last_anki_status = msg
+                                } else {
+                                    s.ui.last_anki_status = summary.clone()
+                                    s.ui.status_notice = summary
+                                }
+                            } else {
+                                s.ui.last_anki_status = summary.clone()
+                                s.ui.status_notice = summary
+                            }
+                            refresh_ui_state(mut s)?
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            recolo.ui.Command.ExportAnkiPackage { include_scheduling } => {
+                let picked = recolo.ui.FileDialog.pick_save_anki_package(
+                    .Some(s.vault_dir.clone()),
+                    "recolo-export.apkg",
+                )?
+                match picked {
+                    .Some(dest_path) => {
+                        let deck_prefix: Option<str> = match s.ui.selected_deck_uid {
+                            .Some(uid) => match recolo.storage.get_deck(mut s.db, uid)? {
+                                .Some(d) => .Some(d.full_path),
+                                .None => .None,
+                            },
+                            .None => .None,
+                        }
+                        let opts = recolo.storage.AnkiExportOptions {
+                            deck_prefix,
+                            include_scheduling,
+                            include_media: true,
+                        }
+                        let export_res: Option<recolo.storage.AnkiExportReport> = try {
+                            .Some(recolo.storage.export_anki_package(
+                                mut s.db,
+                                s.vault_dir,
+                                dest_path,
+                                opts,
+                                s.tz_offset_s,
+                            )?)
+                        } catch {
+                            recolo.domain.AnkiCodecError.UnsupportedLegacyFormat
+                            | recolo.domain.AnkiCodecError.MissingCollectionDb
+                            | recolo.domain.AnkiCodecError.ZipError
+                            | recolo.domain.AnkiCodecError.ZstdError
+                            | recolo.domain.AnkiCodecError.ProtoError
+                            | recolo.domain.AnkiCodecError.SizeLimitExceeded
+                            | recolo.domain.AnkiCodecError.InvalidMediaEntry => {
+                                let msg = "Anki export failed: codec error"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            bsqlite.Error.Io
+                            | bsqlite.Error.Truncated
+                            | bsqlite.Error.Corrupt
+                            | bsqlite.Error.InvalidHeader
+                            | bsqlite.Error.Unsupported
+                            | bsqlite.Error.Sql { .. }
+                            | bsqlite.Error.NotFound
+                            | bsqlite.Error.Usage
+                            | bsqlite.Error.Ambiguous
+                            | bsqlite.Error.IntegerOverflow
+                            | bsqlite.Error.ResourceLimit
+                            | bsqlite.Error.Full
+                            | bsqlite.Error.BrokenPipe
+                            | bsqlite.Error.Busy
+                            | bsqlite.Error.Constraint
+                            | bsqlite.Error.Mismatch
+                            | bsqlite.Error.Transaction => {
+                                let msg = "Anki export failed: SQLite error while building package"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            std.sys.IoError { .. } => {
+                                let msg = "Anki export IO error: could not write package"
+                                s.ui.last_anki_status = msg.clone()
+                                s.ui.status_notice = msg
+                                .None
+                            }
+                            _ => ?
+                        }
+                        if export_res is .Some(rep) {
+                            let summary = "Exported Anki package: ${rep.deck_count} deck(s), ${rep.note_count} note(s), ${rep.card_count} card(s), ${rep.media_files_exported} media (${rep.package_bytes} bytes)."
+                            s.ui.last_anki_status = summary.clone()
+                            s.ui.status_notice = summary
+                        }
+                    }
+                    .None => (),
+                }
+            }
             recolo.ui.Command.RenderSurface { doc_rev, html, theme } => {
-                recolo.ui.SurfaceHost.render_document(doc_rev, html, theme)?
+                let html_to_render = html.clone()
+                if s.ui.route is .ReviewSession {
+                    if s.ui.current_card is .Some(cur) {
+                        let card_opt = recolo.storage.get_card(mut s.db, cur.card_uid.clone())?
+                        let note_opt = recolo.storage.get_note(mut s.db, cur.note_uid.clone())?
+                        if card_opt is .Some(c) && note_opt is .Some(n) {
+                            let nt_uid = resolve_note_type_uid(n)
+                            let bundle_opt = recolo.storage.get_note_type_bundle(mut s.db, nt_uid)?
+                            let typed_opt: Option<str> = if s.ui.card_revealed && !s.ui.typed_answer.is_empty() {
+                                .Some(s.ui.typed_answer.clone())
+                            } else {
+                                .None
+                            }
+                            let (rendered, _, _) = render_card_with_bundle(
+                                n,
+                                c,
+                                cur.deck_full_path,
+                                bundle_opt,
+                                typed_opt,
+                            )
+                            let next_audio = pick_card_audio_rel_path(rendered, s.ui.card_revealed, n.media_refs_json)
+                            let next_view = cur.clone()
+                            next_view.audio_rel_path = next_audio
+                            if s.ui.card_revealed && cur.has_type_answer {
+                                html_to_render = rendered.back_html.clone()
+                                next_view.back_html = html_to_render.clone()
+                            }
+                            s.ui.current_card = .Some(next_view)
+                        }
+                    }
+                }
+                recolo.ui.SurfaceHost.render_document(doc_rev, html_to_render, theme)?
             }
             recolo.ui.Command.SetSurfaceModalBlocked { blocked } => {
                 recolo.ui.SurfaceHost.set_modal_blocked(blocked)?

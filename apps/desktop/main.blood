@@ -192,6 +192,114 @@ pub fn run_end_to_end_smoke(smoke_root: str) -> u8
             return 1u8
         }
 
+        // 8. v0.5 flows: subdeck `Parent::Child` + collapse, multi-cloze creation,
+        //    Card Browser query + suspend/unsuspend, and `.apkg` export -> import roundtrip.
+        session.dispatch(.Navigate { route: .DeckOverview })?
+        session.dispatch(.NewDeckNameChanged { value: "Parent::Child" })?
+        session.dispatch(.CreateDeck)?
+        let parent_uid_opt: Option<str> = .None
+        let child_uid_opt: Option<str> = .None
+        for d in session.ui.decks {
+            if d.full_path == "Parent" {
+                if !d.has_children {
+                    std.sys.Stdio.eprintln("recolo.app: smoke step 8a (parent has_children) failed")
+                    return 1u8
+                }
+                parent_uid_opt = .Some(d.uid.clone())
+            } else if d.full_path == "Parent::Child" {
+                if d.depth != 1 {
+                    std.sys.Stdio.eprintln("recolo.app: smoke step 8a (child depth) failed")
+                    return 1u8
+                }
+                child_uid_opt = .Some(d.uid.clone())
+            }
+        }
+        let (.Some(parent_uid), .Some(child_uid)) = (parent_uid_opt, child_uid_opt) else {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 8a (subdeck create) failed")
+            return 1u8
+        }
+        session.dispatch(.ToggleDeckCollapse { deck_uid: parent_uid.clone() })?
+        let vis_collapsed = recolo.ui.visible_decks(session.ui.decks.view_of())
+        for vd in vis_collapsed {
+            if vd.uid == child_uid {
+                std.sys.Stdio.eprintln("recolo.app: smoke step 8b (collapse hide child) failed")
+                return 1u8
+            }
+        }
+        session.dispatch(.ToggleDeckCollapse { deck_uid: parent_uid.clone() })?
+
+        // Multi-cloze note in `Parent::Child` -> creates 2 cards (`c1` & `c2`) and rolls counts up to `Parent`.
+        session.dispatch(.SelectDeck { deck_uid: .Some(child_uid.clone()) })?
+        session.dispatch(.Navigate { route: .CardEditor })?
+        session.dispatch(.NewEditorCard)?
+        session.dispatch(.EditorSelectNoteType { note_type_uid: recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID })?
+        session.dispatch(.EditorFieldChanged { index: 0u64, value: "The {{c1::mitochondria}} generates {{c2::ATP}}." })?
+        session.dispatch(.EditorFieldChanged { index: 1u64, value: "Cell biology" })?
+        session.dispatch(.EditorTagsChanged { value: "bio, cell" })?
+        session.dispatch(.SaveEditorCard)?
+        let parent_rolled_ok = false
+        for d in session.ui.decks {
+            if d.uid == parent_uid && d.total_count == 2u64 && d.own_total_count == 0u64 {
+                parent_rolled_ok = true
+            }
+        }
+        if !parent_rolled_ok {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 8c (multi-cloze rollup) failed")
+            return 1u8
+        }
+
+        // Card Browser: query scoped to `Parent`, select all, suspend, verify Suspended filter, unsuspend.
+        session.dispatch(.Navigate { route: .CardBrowser })?
+        session.dispatch(.BrowserDeckPrefixChanged { deck_prefix: .Some("Parent") })?
+        if session.ui.browser.total_matching != 2u64 || session.ui.browser.rows.len() != 2u64 {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 8d (browser query) failed")
+            return 1u8
+        }
+        session.dispatch(.BrowserSelectAll)?
+        session.dispatch(.BrowserBulkSuspend { suspended: true })?
+        session.dispatch(.BrowserStateFilterChanged { filter: .Suspended })?
+        if session.ui.browser.total_matching != 2u64 {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 8e (browser suspend) failed")
+            return 1u8
+        }
+        session.dispatch(.BrowserSelectAll)?
+        session.dispatch(.BrowserBulkSuspend { suspended: false })?
+        if session.ui.browser.total_matching != 0u64 {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 8f (browser unsuspend) failed")
+            return 1u8
+        }
+
+        // Modern Anki 23.10+ `.apkg` export -> import roundtrip inside isolated temp vault.
+        let apkg_path = std.path.join(smoke_root, "roundtrip.apkg")
+        let exp_rep = recolo.storage.export_anki_package(
+            mut session.db,
+            vault_dir,
+            apkg_path,
+            recolo.storage.AnkiExportOptions {
+                deck_prefix: .None,
+                include_scheduling: true,
+                include_media: true,
+            },
+            0,
+        )?
+        if exp_rep.card_count < 3u64 || !std.sys.Fs.exists(apkg_path)? {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 8g (apkg export) failed")
+            return 1u8
+        }
+        let reimport_vault = std.path.join(smoke_root, "reimport-vault")
+        let reimport_session = DesktopSession.open(reimport_vault, 0)?
+        defer reimport_session.close()
+        let imp_rep = recolo.storage.import_anki_package(
+            mut reimport_session.db,
+            reimport_vault,
+            apkg_path,
+            0,
+        )?
+        if imp_rep.card_count != exp_rep.card_count || imp_rep.note_count != exp_rep.note_count {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 8h (apkg import roundtrip) failed")
+            return 1u8
+        }
+
         true
     } catch {
         _ => {
@@ -211,25 +319,36 @@ priv enum CliMode {
     Smoke,
     Gui,
     BenchRwkv,
+    BenchAll,
 }
 
 priv fn parse_cli_args(args: [str]) -> (CliMode, Option<str>) {
-    let mode: CliMode = .Smoke
+    let launched_from_bundle = !args.is_empty() && args[0u64].contains(".app/Contents/MacOS/")
+    let explicit_mode: Option<CliMode> = .None
+    let has_psn = false
     let vault: Option<str> = .None
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
         if a == "--gui" {
-            mode = .Gui
+            explicit_mode = .Some(.Gui)
         } else if a == "--bench-rwkv" {
-            mode = .BenchRwkv
+            explicit_mode = .Some(.BenchRwkv)
+        } else if a == "--bench-all" {
+            explicit_mode = .Some(.BenchAll)
         } else if a == "--smoke" {
-            mode = .Smoke
+            explicit_mode = .Some(.Smoke)
+        } else if a.starts_with("-psn_") {
+            has_psn = true
         } else if a == "--vault" && (i + 1u64) < args.len() {
             vault = .Some(args[i + 1u64].clone())
             i = i + 1u64
         }
         i = i + 1u64
+    }
+    let mode: CliMode = match explicit_mode {
+        .Some(m) => m,
+        .None => if launched_from_bundle || has_psn { CliMode.Gui } else { CliMode.Smoke },
     }
     (mode, vault)
 }
@@ -365,6 +484,11 @@ pub fn main() -> u8 {
             .BenchRwkv => {
                 provide { blas.cblas.Sys, blas.cblas.Live } {
                     return run_bench_rwkv()
+                }
+            }
+            .BenchAll => {
+                provide { blas.cblas.Sys, blas.cblas.Live } {
+                    return run_all_benchmarks()
                 }
             }
             .Smoke => (),

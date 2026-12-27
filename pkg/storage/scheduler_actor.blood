@@ -327,6 +327,9 @@ priv fn actor_compute_overdue_severity(
 }
 
 /// Builds a live database-backed 4-tier `QueueSnapshot`, optionally scoped to a deck prefix.
+/// Uses a single SQL `LEFT JOIN` query (zero N+1 curve queries) with deck-prefix range and
+/// suspended/buried/due pushdown, plus a targeted 60-second `rating = 1` cooldown query
+/// (instead of scanning the entire `review_events` table).
 pub fn queue_snapshot_from_db_for_deck(
     mut db: bsqlite.Database,
     policy: recolo.sched.QueuePolicy,
@@ -335,112 +338,169 @@ pub fn queue_snapshot_from_db_for_deck(
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
-    let allowed_decks: Map<str, bool> = Map.new()
-    let has_filter = match deck_prefix {
+    let again_cutoff_ms: i64 = if policy.now_ms > -9_000_000_000_000_000_000 {
+        policy.now_ms - 60_000
+    } else {
+        policy.now_ms
+    }
+    let again_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(again_cutoff_ms)]
+    let again_rows = db.query_params(
+        r#"SELECT e.card_uid, MAX(e.reviewed_at_ms)
+           FROM review_events e
+           WHERE e.rating = 1
+             AND e.reviewed_at_ms > ?
+             AND NOT EXISTS (
+                 SELECT 1 FROM event_retractions r
+                 WHERE r.target_event_uid = e.event_uid
+             )
+           GROUP BY e.card_uid"#,
+        again_params.view_of(),
+    )?
+    let last_again_map: Map<str, i64> = Map.new()
+    let ai: u64 = 0u64
+    while ai < again_rows.len() {
+        last_again_map.insert(cell_str(again_rows, ai, 0u64), cell_i64(again_rows, ai, 1u64))
+        ai = ai + 1u64
+    }
+
+    let near_due_cutoff_ms: i64 = if policy.now_ms < 9_000_000_000_000_000_000 {
+        policy.now_ms + 86_400_000
+    } else {
+        policy.now_ms
+    }
+
+    let rows = match deck_prefix {
         .Some(prefix) => {
             if prefix.len() > 0u64 {
-                let decks = list_decks(mut db, false)?
-                for i in 0u64..decks.len() {
-                    let d = decks[i]
-                    if deck_matches_prefix(d.full_path, prefix) {
-                        allowed_decks.insert(d.uid.clone(), true)
-                    }
-                }
-                true
+                let lo = "${prefix}::"
+                let hi = "${prefix}:;"
+                let p: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.Int(policy.current_day),
+                    bsqlite.OwnedVal.Int(policy.now_ms),
+                    bsqlite.OwnedVal.Int(near_due_cutoff_ms),
+                    bsqlite.OwnedVal.text(prefix),
+                    bsqlite.OwnedVal.text(lo),
+                    bsqlite.OwnedVal.text(hi),
+                ]
+                db.query_params(
+                    r#"SELECT c.uid, c.note_uid, c.state, c.due_at_ms, c.last_review_ms, cr.curve_blob
+                       FROM cards c
+                       JOIN decks d ON c.deck_uid = d.uid
+                       LEFT JOIN card_rwkv_curve cr ON c.uid = cr.card_uid
+                       WHERE c.deleted_at_ms IS NULL
+                         AND d.deleted_at_ms IS NULL
+                         AND c.suspended = 0
+                         AND c.buried_until_day < ?
+                         AND (c.state = 0 OR c.due_at_ms <= ? OR (c.due_at_ms <= ? AND cr.curve_blob IS NOT NULL))
+                         AND (d.full_path = ? OR (d.full_path >= ? AND d.full_path < ?))"#,
+                    p.view_of(),
+                )?
             } else {
-                false
+                let p: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.Int(policy.current_day),
+                    bsqlite.OwnedVal.Int(policy.now_ms),
+                    bsqlite.OwnedVal.Int(near_due_cutoff_ms),
+                ]
+                db.query_params(
+                    r#"SELECT c.uid, c.note_uid, c.state, c.due_at_ms, c.last_review_ms, cr.curve_blob
+                       FROM cards c
+                       JOIN decks d ON c.deck_uid = d.uid
+                       LEFT JOIN card_rwkv_curve cr ON c.uid = cr.card_uid
+                       WHERE c.deleted_at_ms IS NULL
+                         AND d.deleted_at_ms IS NULL
+                         AND c.suspended = 0
+                         AND c.buried_until_day < ?
+                         AND (c.state = 0 OR c.due_at_ms <= ? OR (c.due_at_ms <= ? AND cr.curve_blob IS NOT NULL))"#,
+                    p.view_of(),
+                )?
             }
         }
-        .None => false,
+        .None => {
+            let p: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(policy.current_day),
+                bsqlite.OwnedVal.Int(policy.now_ms),
+                bsqlite.OwnedVal.Int(near_due_cutoff_ms),
+            ]
+            db.query_params(
+                r#"SELECT c.uid, c.note_uid, c.state, c.due_at_ms, c.last_review_ms, cr.curve_blob
+                   FROM cards c
+                   JOIN decks d ON c.deck_uid = d.uid
+                   LEFT JOIN card_rwkv_curve cr ON c.uid = cr.card_uid
+                   WHERE c.deleted_at_ms IS NULL
+                     AND d.deleted_at_ms IS NULL
+                     AND c.suspended = 0
+                     AND c.buried_until_day < ?
+                     AND (c.state = 0 OR c.due_at_ms <= ? OR (c.due_at_ms <= ? AND cr.curve_blob IS NOT NULL))"#,
+                p.view_of(),
+            )?
+        }
     }
 
-    let cards = list_cards(mut db, false)?
-    let effective_events = list_effective_events(mut db)?
-    let last_again_map: Map<str, i64> = Map.new()
-    for i in 0u64..effective_events.len() {
-        let ev = effective_events[i]
-        if ev.rating == 1 {
-            let prev = last_again_map.lookup(ev.card_uid)
-            let should_update = match prev {
-                .Some(t) => ev.reviewed_at_ms > t,
-                .None => true,
-            }
-            if should_update {
-                last_again_map.insert(ev.card_uid.clone(), ev.reviewed_at_ms)
-            }
-        }
-    }
+    let items: Vec<recolo.sched.QueueCard> = Vec.with_capacity(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let card_uid = cell_str(rows, i, 0u64)
+        let note_uid = cell_str(rows, i, 1u64)
+        let state = recolo.domain.CardState.from_i64(cell_i64(rows, i, 2u64)) ?? .New
+        let due_at_ms = cell_i64(rows, i, 3u64)
+        let last_review_ms = cell_opt_i64(rows, i, 4u64)
+        let overdue_ms = policy.now_ms - due_at_ms
 
-    let items: Vec<recolo.sched.QueueCard> = Vec.with_capacity(cards.len())
-    for i in 0u64..cards.len() {
-        let card = cards[i]
-        if has_filter && !allowed_decks.contains(card.deck_uid) {
-            continue
-        }
-        let state = recolo.domain.CardState.from_i64(card.state) ?? .New
-        let overdue_ms = policy.now_ms - card.due_at_ms
-        let curve_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(card.uid)]
-        let curve_rows = db.query_params(
-            "SELECT curve_blob FROM card_rwkv_curve WHERE card_uid = ?",
-            curve_params.view_of(),
-        )?
-        let retention_now: Option<f32> = if curve_rows.is_empty() {
-            .None
-        } else {
-            match actor_row_blob(curve_rows, 0u64, 0u64) {
-                .Some(blob) => {
-                    let parsed: Option<recolo.sched.RwkvCurveBlob> = try {
-                        .Some(recolo.sched.decode_rwkv_curve_blob(blob.view_of())?)
-                    } catch {
-                        recolo.sched.RwkvError.InvalidElapsed
-                        | recolo.sched.RwkvError.NonFiniteOutput
-                        | recolo.sched.RwkvError.InvalidModuleIndex
-                        | recolo.sched.RwkvError.InvalidStateLength
-                        | recolo.sched.RwkvError.NonFiniteState
-                        | recolo.sched.RwkvError.NonFiniteInput
-                        | recolo.sched.RwkvError.InvalidWeightBuffer
-                        | recolo.sched.RwkvError.BlasFailure { .. } => .None,
-                    }
-                    match parsed {
-                        .Some(curve) => {
-                            let elapsed = match card.last_review_ms {
-                                .Some(t) => if policy.now_ms > t { (policy.now_ms - t).to_f32() / 1000.0f32 } else { 0.0f32 },
-                                .None => 0.0f32,
-                            }
-                            let evaluated: Option<f32> = try {
-                                let r = recolo.sched.rwkv_eval_curve(curve.out_w, curve.out_ahead_logits, elapsed)?
-                                if std.f32.is_finite(r) { .Some(r) } else { .None }
-                            } catch {
-                                recolo.sched.RwkvError.InvalidElapsed
-                                | recolo.sched.RwkvError.NonFiniteOutput
-                                | recolo.sched.RwkvError.InvalidModuleIndex
-                                | recolo.sched.RwkvError.InvalidStateLength
-                                | recolo.sched.RwkvError.NonFiniteState
-                                | recolo.sched.RwkvError.NonFiniteInput
-                                | recolo.sched.RwkvError.InvalidWeightBuffer
-                                | recolo.sched.RwkvError.BlasFailure { .. } => .None,
-                            }
-                            evaluated
-                        }
-                        .None => .None,
-                    }
+        let retention_now: Option<f32> = match actor_row_blob(rows, i, 5u64) {
+            .Some(blob) => {
+                let parsed: Option<recolo.sched.RwkvCurveBlob> = try {
+                    .Some(recolo.sched.decode_rwkv_curve_blob(blob.view_of())?)
+                } catch {
+                    recolo.sched.RwkvError.InvalidElapsed
+                    | recolo.sched.RwkvError.NonFiniteOutput
+                    | recolo.sched.RwkvError.InvalidModuleIndex
+                    | recolo.sched.RwkvError.InvalidStateLength
+                    | recolo.sched.RwkvError.NonFiniteState
+                    | recolo.sched.RwkvError.NonFiniteInput
+                    | recolo.sched.RwkvError.InvalidWeightBuffer
+                    | recolo.sched.RwkvError.BlasFailure { .. } => .None,
                 }
-                .None => .None,
+                match parsed {
+                    .Some(curve) => {
+                        let elapsed = match last_review_ms {
+                            .Some(t) => if policy.now_ms > t { (policy.now_ms - t).to_f32() / 1000.0f32 } else { 0.0f32 },
+                            .None => 0.0f32,
+                        }
+                        let evaluated: Option<f32> = try {
+                            let r = recolo.sched.rwkv_eval_curve(curve.out_w, curve.out_ahead_logits, elapsed)?
+                            if std.f32.is_finite(r) { .Some(r) } else { .None }
+                        } catch {
+                            recolo.sched.RwkvError.InvalidElapsed
+                            | recolo.sched.RwkvError.NonFiniteOutput
+                            | recolo.sched.RwkvError.InvalidModuleIndex
+                            | recolo.sched.RwkvError.InvalidStateLength
+                            | recolo.sched.RwkvError.NonFiniteState
+                            | recolo.sched.RwkvError.NonFiniteInput
+                            | recolo.sched.RwkvError.InvalidWeightBuffer
+                            | recolo.sched.RwkvError.BlasFailure { .. } => .None,
+                        }
+                        evaluated
+                    }
+                    .None => .None,
+                }
             }
+            .None => .None,
         }
+
         let overdue_severity = actor_compute_overdue_severity(state, overdue_ms, retention_now, policy.target_retention)
-        let last_again_at_ms = last_again_map.lookup(card.uid)
+        let last_again_at_ms = last_again_map.lookup(card_uid)
         items.push(recolo.sched.QueueCard {
-            card_uid: card.uid.clone(),
-            note_uid: card.note_uid.clone(),
+            card_uid,
+            note_uid,
             state,
-            due_at_ms: card.due_at_ms,
-            suspended: card.suspended,
-            buried_until_day: card.buried_until_day,
+            due_at_ms,
+            suspended: false,
+            buried_until_day: -1,
             overdue_severity,
             retention_now,
             last_again_at_ms,
         })
+        i = i + 1u64
     }
     recolo.sched.build_queue_snapshot(items.view_of(), policy)
 }

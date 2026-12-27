@@ -14,12 +14,12 @@ Package {
         common: Link { include_dirs: ["."] }
         macos: Link {
             c_sources: ["mac/surface_mac.m", "mac/audio_mac.m"]
-            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Oz", "-Wall", "-Wextra"]
             frameworks: ["AppKit", "CoreFoundation", "CoreGraphics", "CoreVideo", "Foundation", "QuartzCore", "WebKit", "AVFoundation"]
         }
         linux: Link {
             c_sources: ["stub/platform_stub.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            c_flags: ["-std=c11", "-Oz", "-Wall", "-Wextra"]
         }
     }
 }

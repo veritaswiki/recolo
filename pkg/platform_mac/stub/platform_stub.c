@@ -12,6 +12,7 @@
 #define RECOLO_STUB_PATH_CAP 1024u
 
 static char g_stub_surface_vault_root[RECOLO_STUB_PATH_CAP];
+static char g_stub_surface_katex_root[RECOLO_STUB_PATH_CAP];
 static char g_stub_audio_vault_root[RECOLO_STUB_PATH_CAP];
 static uint64_t g_stub_window = 0uLL;
 static uint32_t g_stub_slot = 0u;
@@ -66,6 +67,13 @@ static void stub_update_effective_visible(void) {
 
 int32_t recolo_mac_surface_set_vault_root(const char *path_utf8) {
     if (!stub_copy_path(g_stub_surface_vault_root, sizeof(g_stub_surface_vault_root), path_utf8)) {
+        return RECOLO_PLAT_ERR_INVALID_ARG;
+    }
+    return RECOLO_PLAT_OK;
+}
+
+int32_t recolo_mac_surface_set_katex_root(const char *path_utf8) {
+    if (!stub_copy_path(g_stub_surface_katex_root, sizeof(g_stub_surface_katex_root), path_utf8)) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
     return RECOLO_PLAT_OK;
@@ -135,7 +143,7 @@ int32_t recolo_mac_surface_poll_key(void) {
 }
 
 int32_t recolo_mac_surface_inject_key(int32_t key_code) {
-    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_CMD_K) {
+    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_BURY) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
     uint32_t next_tail = (g_stub_key_tail + 1u) % RECOLO_STUB_KEY_RING_CAP;
@@ -203,6 +211,7 @@ int32_t recolo_mac_audio_poll_state(void) {
 /* Exposes effective visibility (visible && !modal_blocked) for cross-platform contract checks. */
 int32_t recolo_mac_surface_is_visible(void) {
     (void)g_stub_surface_vault_root;
+    (void)g_stub_surface_katex_root;
     (void)g_stub_doc_rev;
     (void)g_stub_dark_mode;
     (void)g_stub_interactive;

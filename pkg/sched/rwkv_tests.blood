@@ -854,3 +854,193 @@ test "rwkv GGUF Gate 3 rejects mismatched or malformed sentinel_digest" {
     let m_bad_val = build_synthetic_gguf(weights, .None, .BadSentinelDigestVal)
     expect_load_err(m_bad_val, m_bad_val.len(), RwkvLoadError.SentinelS4Mismatch)
 }
+
+test "rwkv non-finite state, overflowed activations, and batch length mismatch fail closed without corrupting state" {
+    provide { blas.Ref } {
+        let weights = gen_synthetic_weights(0x5245434Fu32)
+        let raw = build_synthetic_gguf(weights, .None, .None)
+        let loaded = try { load_rwkv_gguf_strict(raw, raw.len())? } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let model = loaded.model
+        let feats: [f32; 92] = [0.25f32; 92]
+        feats[0] = 1.0f32
+
+        // 1. Non-finite (NaN / Inf) initialized state must fail closed with NonFiniteOutput
+        //    across all 4 forward paths (simd, blas, query_simd, batch) and NOT mutate state.
+        let st_nan = RwkvFiveState.fresh()
+        let _ = try { rwkv_step_simd(model, feats, mut st_nan, false)? } catch {
+            _ => { assert false; return }
+        }
+        st_nan.card.data[128] = 0.0f32 / 0.0f32 // NaN in WKV state
+        let st_nan_before = RwkvFiveState.clone_state(st_nan)
+
+        let simd_nan_err = try {
+            let _ = rwkv_step_simd(model, feats, mut st_nan, false)?
+            false
+        } catch {
+            err => err == RwkvError.NonFiniteOutput,
+        }
+        assert simd_nan_err
+        assert RwkvFiveState.equals_bitwise(st_nan_before, st_nan)
+
+        let blas_nan_err = try {
+            let _ = rwkv_step_blas(model, feats, mut st_nan, false)?
+            false
+        } catch {
+            err => err == RwkvError.NonFiniteOutput,
+        }
+        assert blas_nan_err
+        assert RwkvFiveState.equals_bitwise(st_nan_before, st_nan)
+
+        let query_nan_err = try {
+            let _ = rwkv_step_query_simd(model, feats, st_nan)?
+            false
+        } catch {
+            err => err == RwkvError.NonFiniteOutput,
+        }
+        assert query_nan_err
+
+        let feats_two: [[f32; 92]; 2] = [feats, feats]
+        let batch_simd_nan_err = try {
+            let _ = rwkv_step_query_shared(model, .SimdF32x4, feats_two, st_nan)?
+            false
+        } catch {
+            err => err == RwkvError.NonFiniteOutput,
+        }
+        assert batch_simd_nan_err
+
+        let batch_blas_nan_err = try {
+            let _ = rwkv_step_query_shared(model, .Blas, feats_two, st_nan)?
+            false
+        } catch {
+            err => err == RwkvError.NonFiniteOutput,
+        }
+        assert batch_blas_nan_err
+
+        // Also test +Inf in initialized `x_shift` slot.
+        let st_inf = RwkvFiveState.fresh()
+        let _ = try { rwkv_step_simd(model, feats, mut st_inf, false)? } catch {
+            _ => { assert false; return }
+        }
+        st_inf.card.data[0] = 1.0f32 / 0.0f32
+        let st_inf_before = RwkvFiveState.clone_state(st_inf)
+        let simd_inf_err = try {
+            let _ = rwkv_step_simd(model, feats, mut st_inf, false)?
+            false
+        } catch {
+            err => err == RwkvError.NonFiniteOutput,
+        }
+        assert simd_inf_err
+        assert RwkvFiveState.equals_bitwise(st_inf_before, st_inf)
+
+        // 2. Finite state + finite inputs + huge finite weights that overflow activations to Inf/NaN
+        //    before the ReLU heads (P1-3 trigger) must fail closed with NonFiniteOutput and NOT corrupt state.
+        let huge_w: Vec<f32> = Vec.with_capacity(model.weights.len())
+        for i in 0u64..model.weights.len() {
+            huge_w.push(model.weights[i])
+        }
+        let fc0_off = EXPECTED_TENSORS[0].weight_offset
+        let fc0_len = EXPECTED_TENSORS[0].elem_count
+        for i in 0u64..fc0_len {
+            huge_w[fc0_off + i] = if (i & 1u64) == 0u64 { 1e38f32 } else { -1e38f32 }
+        }
+        let overflow_model = RwkvModel {
+            weights: move huge_w,
+            identity: model.identity.clone(),
+            manifest_sha256: model.manifest_sha256,
+            converter_version: model.converter_version.clone(),
+            sentinel_status: model.sentinel_status,
+        }
+
+        let st_ok = RwkvFiveState.fresh()
+        let st_ok_before = RwkvFiveState.clone_state(st_ok)
+
+        let simd_ovf_err = try {
+            let _ = rwkv_step_simd(overflow_model, feats, mut st_ok, false)?
+            false
+        } catch {
+            err => err == RwkvError.NonFiniteOutput,
+        }
+        assert simd_ovf_err
+        assert RwkvFiveState.equals_bitwise(st_ok_before, st_ok)
+
+        let blas_ovf_err = try {
+            let _ = rwkv_step_blas(overflow_model, feats, mut st_ok, false)?
+            false
+        } catch {
+            err => err == RwkvError.NonFiniteOutput,
+        }
+        assert blas_ovf_err
+        assert RwkvFiveState.equals_bitwise(st_ok_before, st_ok)
+
+        let query_ovf_err = try {
+            let _ = rwkv_step_query_simd(overflow_model, feats, st_ok)?
+            false
+        } catch {
+            err => err == RwkvError.NonFiniteOutput,
+        }
+        assert query_ovf_err
+
+        let batch_simd_ovf_err = try {
+            let _ = rwkv_step_query_shared(overflow_model, .SimdF32x4, feats_two, st_ok)?
+            false
+        } catch {
+            err => err == RwkvError.NonFiniteOutput,
+        }
+        assert batch_simd_ovf_err
+
+        let batch_blas_ovf_err = try {
+            let _ = rwkv_step_query_shared(overflow_model, .Blas, feats_two, st_ok)?
+            false
+        } catch {
+            err => err == RwkvError.NonFiniteOutput,
+        }
+        assert batch_blas_ovf_err
+
+        // 3. Batch candidate length mismatch must fail cleanly with InvalidStateLength.
+        let one_cand: Vec<InstantCandidate> = Vec.with_capacity(1)
+        one_cand.push(InstantCandidate {
+            card_uid: "c1",
+            note_uid: "n1",
+            deck_uid: "d1",
+            preset_uid: "p1",
+            state_before: .Review,
+            elapsed: .Subsequent { seconds: 3600.0f32, days: 3600.0f32 / 86_400.0f32 },
+            feature_ctx: RwkvFeatureContext {
+                elapsed_days_cumulative: 0.0,
+                elapsed_seconds_cumulative: 0.0,
+                day_offset: 0,
+                day_offset_diff: 0,
+                first_review_day: .None,
+                diff_new_cards: 0,
+                diff_reviews: 0,
+                cum_new_cards_today: 0,
+                cum_reviews_today: 0,
+                note_id_is_nan: false,
+                deck_id_is_nan: false,
+                preset_id_is_nan: false,
+            },
+            five_state: RwkvFiveState.fresh(),
+        })
+        let len_mismatch_simd = try {
+            let _ = rwkv_step_query_candidates_simd(model, feats_two, one_cand.view_of())?
+            false
+        } catch {
+            err => err == RwkvError.InvalidStateLength,
+        }
+        assert len_mismatch_simd
+
+        let len_mismatch_blas = try {
+            let _ = rwkv_step_query_candidates(model, .Blas, feats_two, one_cand.view_of())?
+            false
+        } catch {
+            err => err == RwkvError.InvalidStateLength,
+        }
+        assert len_mismatch_blas
+    }
+}
+

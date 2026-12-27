@@ -34,10 +34,13 @@ enum {
     RECOLO_KEY_REPLAY_AUDIO = 6,
     RECOLO_KEY_CMD_Z = 7,
     RECOLO_KEY_CMD_K = 8,
+    RECOLO_KEY_SUSPEND = 9,
+    RECOLO_KEY_BURY = 10,
 };
 
 /* SurfaceHost POD C ABI */
 int32_t recolo_mac_surface_set_vault_root(const char *path_utf8);
+int32_t recolo_mac_surface_set_katex_root(const char *path_utf8);
 int32_t recolo_mac_surface_attach(uint64_t win_handle, uint32_t slot_id);
 int32_t recolo_mac_surface_sync_placement(
     uint32_t slot_id,
