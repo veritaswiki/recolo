@@ -4,6 +4,7 @@
  */
 #include "../platform_abi.h"
 
+#include <dlfcn.h>
 #include <math.h>
 #include <os/lock.h>
 #include <string.h>
@@ -21,8 +22,8 @@
 
 #define RECOLO_KEY_RING_CAP 64u
 
-extern __attribute__((weak_import)) void *blood_mac_nswindow(uint64_t host);
-extern __attribute__((weak_import)) uint64_t blood_mac_set_external_texture(
+typedef void *(*RecoloBloodNsWindowFn)(uint64_t host);
+typedef uint64_t (*RecoloBloodSetExternalTexFn)(
     uint64_t host, uint64_t slot, uint64_t kind, uint64_t object, uint64_t flags
 );
 
@@ -717,10 +718,11 @@ static void recolo_prepare_webview_main(void) {
 
 static NSWindow *recolo_resolve_nswindow(uint64_t win_handle) {
     if (win_handle == 0uLL) return nil;
-    if (blood_mac_nswindow == NULL) {
+    RecoloBloodNsWindowFn fn = (RecoloBloodNsWindowFn)dlsym(RTLD_DEFAULT, "blood_mac_nswindow");
+    if (fn == NULL) {
         return nil;
     }
-    void *ptr = blood_mac_nswindow(win_handle);
+    void *ptr = fn(win_handle);
     if (ptr == NULL) {
         return nil;
     }
@@ -1005,9 +1007,11 @@ int32_t recolo_mac_surface_capture_snapshot(uint32_t external_slot) {
             CGColorSpaceRelease(cs);
             CVPixelBufferUnlockBaseAddress(px, 0);
 
-            if (blood_mac_set_external_texture != NULL && external_slot > 0u) {
+            RecoloBloodSetExternalTexFn bindFn =
+                (RecoloBloodSetExternalTexFn)dlsym(RTLD_DEFAULT, "blood_mac_set_external_texture");
+            if (bindFn != NULL && external_slot > 0u) {
                 /* kind = 2 (CVPixelBufferRef), flags = 1 (UI_EXT_PREMULTIPLIED) */
-                (void)blood_mac_set_external_texture(host, (uint64_t)external_slot, 2uLL, (uint64_t)(uintptr_t)px, 1uLL);
+                (void)bindFn(host, (uint64_t)external_slot, 2uLL, (uint64_t)(uintptr_t)px, 1uLL);
             }
             CVPixelBufferRelease(px);
         }];
