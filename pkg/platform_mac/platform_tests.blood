@@ -138,6 +138,17 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
             e => fail e,
         }
         assert bad_traversal
+        let malformed: [str; 3] = ["media//sample.wav", "media/./sample.wav", "media/"]
+        for path in malformed {
+            let rejected = try {
+                recolo.ui.AudioPlayer.play_vault_media(path, 1.0)?
+                false
+            } catch {
+                recolo.ui.PlatformError.InvalidArgument => true,
+                e => fail e,
+            }
+            assert rejected
+        }
 
         let bad_prefix = try {
             recolo.ui.AudioPlayer.play_vault_media("outside.mp3", 1.0)?

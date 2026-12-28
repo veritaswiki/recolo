@@ -229,6 +229,9 @@ pub layer AudioPlayerLive: recolo.ui.AudioPlayer needs { AudioSys } {
         {
             fail recolo.ui.PlatformError.InvalidArgument
         }
+        for segment in rel_path.split("/") {
+            if segment.is_empty() || segment == "." { fail recolo.ui.PlatformError.InvalidArgument }
+        }
         map_status(AudioSys.play(std.bytes.of_str(rel_path), rate))?
     }
 
