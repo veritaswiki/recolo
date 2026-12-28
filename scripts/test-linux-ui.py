@@ -155,7 +155,9 @@ class Trial:
             try:
                 self.window = wait_for(windows, "no main window", 25)[0]
                 xdo("windowfocus", self.window, "mousemove", 1935, 1150)
-                time.sleep(0.7)
+                # A mapped X11 window may still be black while the renderer starts.
+                wait_for(lambda: self.capture().getcolors(50) is None,
+                         "main window did not paint its first frame")
                 yield
                 xdo("windowfocus", self.window)
                 key("ctrl+q")
@@ -178,6 +180,7 @@ class Trial:
         raw = subprocess.check_output(["import", "-window", window or self.window, "png:-"], timeout=10)
         image = Image.open(io.BytesIO(raw)).convert("RGB")
         if name:
+            require(image.getcolors(50) is None, f"blank or incomplete screen: {name}")
             image.save(self.output / f"{name}.png")
         return image
 
@@ -275,8 +278,7 @@ class Trial:
                 require(events(vault) == (0, 0), "unrevealed key rated")
                 for w, h in SIZES:
                     self.size(w, h)
-                    surface = self.capture(f"{mode}-{w}x{h}")
-                    require(len(surface.getcolors(w*h)) > 50, "blank or incomplete screen")
+                    self.capture(f"{mode}-{w}x{h}")
                 self.passed("narrow navigation and six actual sizes", mode=mode)
             self.size(1280, 720)
             key("ctrl+3")
