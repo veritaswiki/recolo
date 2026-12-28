@@ -918,9 +918,13 @@ test "Review never offers answer-only audio on the question and repaints after n
         s.dispatch(.ReplayAudio)?
         assert recolo.ui.AudioPlayer.poll_state() == .Idle
         assert recolo.platform.mac.SurfaceSys.inject_key(1) == 0
+        // A Good key queued by the question cannot grade the answer that the
+        // same batch of events has just requested.
+        assert recolo.platform.mac.SurfaceSys.inject_key(4) == 0
         assert s.poll_surface_keys()?
         assert !s.poll_surface_keys()?
         assert s.ui.card_revealed
+        assert recolo.storage.count_effective_events(mut s.db)? == 0
         s.dispatch(.ReplayAudio)?
         assert recolo.ui.AudioPlayer.poll_state() == .Playing
         s.dispatch(.Navigate { route: .DeckOverview })?

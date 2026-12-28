@@ -470,6 +470,7 @@ priv fn run_gui_loop(
 
     let focus_target = ui.Id.none()
     let prepared_rev = 0u64
+    let main_width = 1080.0f32
     while runner.next(
         mut session.ui,
         { s, mut sh =>
@@ -535,7 +536,16 @@ priv fn run_gui_loop(
             clock_changed = session.observe_clock(had_cmds)?
             recolo.platform.mac.SurfaceSys.language(if session.ui.chinese { 1u8 } else { 0u8 })
             session.process_commands()?
-            handled_key = session.poll_surface_keys()?
+            // WebKit owns key events after text selection. Route its keys to
+            // the real window so Cmd+K and Cmd+N also deliver field focus.
+            let keys = SurfaceKeyBatch { answer_was_visible: session.ui.card_revealed }
+            while keys.remaining > 0u32 {
+                let .Some(msg) = keys.next_action(session.ui, main_width) else { break }
+                if runner.send(mut session.ui, DesktopWindow.Main, move msg, recolo.ui.on) {
+                    handled_key = true
+                    session.process_commands()?
+                }
+            }
             true
         } catch {
             _ => {
@@ -596,6 +606,7 @@ priv fn run_gui_loop(
                     if move leased is .Some(lw) {
                         defer runner.restore_slot(ix, move lw)
                         if lw.session.scene.rect_of(ui.key("recolo-root")) is .Some(host) {
+                            main_width = host.w
                             session.ui.compact_host = host.w < 812.0
                         }
                         let _ = try {

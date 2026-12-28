@@ -65,6 +65,22 @@ __attribute__((weak)) uint64_t blood_mac_set_external_texture(
 @interface RecoloKeyBridge : NSObject <WKScriptMessageHandler>
 @end
 
+/* Keep typing and IME composition in the native answer field even over a
+ * visible card. CSS pointer-events alone cannot prevent an NSView from
+ * becoming first responder. */
+@interface RecoloCardWebView : WKWebView
+@property(nonatomic) BOOL acceptsCardInput;
+@end
+
+@implementation RecoloCardWebView
+- (NSView *)hitTest:(NSPoint)point {
+    return self.acceptsCardInput ? [super hitTest:point] : nil;
+}
+- (BOOL)acceptsFirstResponder {
+    return self.acceptsCardInput && [super acceptsFirstResponder];
+}
+@end
+
 static os_unfair_lock g_key_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock g_surface_lock = OS_UNFAIR_LOCK_INIT;
 static int32_t g_key_ring[RECOLO_KEY_RING_CAP];
@@ -75,12 +91,13 @@ static uint64_t g_host_handle = 0uLL;
 static __weak NSWindow *g_window = nil;
 static __weak NSView *g_metal_view = nil;
 static __weak NSView *g_overlay_metal_view = nil;
-static WKWebView *g_webview = nil;
+static RecoloCardWebView *g_webview = nil;
 static WKContentRuleList *g_content_rule_list = nil;
 static NSURL *g_vault_media_root = nil;
 static NSURL *g_katex_root = nil;
 static uint32_t g_slot = 0u;
 static uint64_t g_doc_rev = 0uLL;
+static uint64_t g_document_id = 0;
 static BOOL g_visible = NO;
 static BOOL g_interactive = NO;
 static BOOL g_modal_blocked = NO;
@@ -560,10 +577,15 @@ static void recolo_return_focus_to_metal(void) {
 - (void)userContentController:(WKUserContentController *)controller
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)controller;
-    if (![message.body isKindOfClass:[NSString class]]) {
+    if (message.webView != g_webview || !message.frameInfo.isMainFrame ||
+        !g_webview.acceptsCardInput || ![message.body isKindOfClass:[NSDictionary class]]) {
         return;
     }
-    NSString *token = (NSString *)message.body;
+    NSDictionary *body = message.body;
+    NSString *token = body[@"key"];
+    NSString *document = body[@"document"];
+    if (![token isKindOfClass:[NSString class]] || ![document isKindOfClass:[NSString class]] ||
+        ![document isEqualToString:@(g_document_id).stringValue]) return;
     if ([token isEqualToString:@"focus-metal"]) {
         recolo_return_focus_to_metal();
         return;
@@ -583,6 +605,13 @@ static void recolo_return_focus_to_metal(void) {
     else if ([token isEqualToString:@"cmd+3"]) code = RECOLO_KEY_CMD_3;
     else if ([token isEqualToString:@"cmd+4"]) code = RECOLO_KEY_CMD_4;
     else if ([token isEqualToString:@"cmd+5"]) code = RECOLO_KEY_CMD_5;
+    else if ([token isEqualToString:@"cmd+n"]) code = RECOLO_KEY_CMD_N;
+    else if ([token isEqualToString:@"cmd+b"]) code = RECOLO_KEY_CMD_B;
+    else if ([token isEqualToString:@"cmd+i"]) code = RECOLO_KEY_CMD_I;
+    else if ([token isEqualToString:@"cmd+["]) code = RECOLO_KEY_CMD_BACK;
+    else if ([token isEqualToString:@"cmd+]"]) code = RECOLO_KEY_CMD_FORWARD;
+    else if ([token isEqualToString:@"cmd+shift+f"]) code = RECOLO_KEY_CMD_SHIFT_F;
+    else if ([token isEqualToString:@"escape"]) code = RECOLO_KEY_ESCAPE;
     else if ([token isEqualToString:@"@"]) code = RECOLO_KEY_SUSPEND;
     else if ([token isEqualToString:@"-"]) code = RECOLO_KEY_BURY;
 
@@ -722,6 +751,7 @@ static void recolo_apply_visibility_and_interaction(void) {
     if (g_webview == nil) return;
     BOOL should_show = (g_visible && !g_modal_blocked);
     BOOL was_hidden = g_webview.hidden;
+    g_webview.acceptsCardInput = should_show && g_interactive;
     g_webview.hidden = !should_show;
     /* WKWebView can stay blank after hidden=YES until the document is loaded
      * again on a visible view. Reload the last card HTML when showing. */
@@ -735,9 +765,6 @@ static void recolo_apply_visibility_and_interaction(void) {
     if (!should_show || !g_interactive) {
         recolo_return_focus_to_metal();
     }
-    NSString *pe = (should_show && g_interactive) ? @"auto" : @"none";
-    NSString *js = [NSString stringWithFormat:@"if(document.documentElement){document.documentElement.style.pointerEvents='%@';}", pe];
-    [g_webview evaluateJavaScript:js completionHandler:nil];
 }
 
 static void recolo_prepare_webview_main(void) {
@@ -767,7 +794,8 @@ static void recolo_prepare_webview_main(void) {
         @"  }\n"
         @"  function postKey(token){\n"
         @"    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.recoloKey) {\n"
-        @"      window.webkit.messageHandlers.recoloKey.postMessage(token);\n"
+        @"      var id = document.documentElement.getAttribute('data-card-document');\n"
+        @"      if(id) window.webkit.messageHandlers.recoloKey.postMessage({key:token,document:id});\n"
         @"    }\n"
         @"  }\n"
         @"  document.addEventListener('mousedown', function(){ dragging = true; }, true);\n"
@@ -777,28 +805,22 @@ static void recolo_prepare_webview_main(void) {
         @"    setTimeout(function(){ clearSelection(); postKey('focus-metal'); }, 0);\n"
         @"  }, true);\n"
         @"  document.addEventListener('keydown', function(e){\n"
-        @"    if (e.isComposing || e.repeat) return;\n"
-        @"    var k = (e.key || '').toLowerCase();\n"
-        @"    if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {\n"
-        @"      if (k === 's' || /^[1-5]$/.test(k)) { clearSelection(); e.preventDefault(); postKey('cmd+' + k); return; }\n"
-        @"      if (k === 'k') { clearSelection(); e.preventDefault(); postKey('cmd+k'); return; }\n"
-        @"      if (k === 'z') { clearSelection(); e.preventDefault(); postKey('cmd+z'); return; }\n"
-        @"      return;\n"
-        @"    }\n"
-        @"    if (e.ctrlKey || e.altKey || e.metaKey) return;\n"
+        @"    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || dragging || e.ctrlKey || e.altKey) return;\n"
         @"    var t = e.target;\n"
-        @"    if (t && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;\n"
-        @"    if (dragging) return;\n"
-        @"    if (e.key === ' ') { clearSelection(); e.preventDefault(); postKey('space'); }\n"
-        @"    else if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') {\n"
-        @"      clearSelection(); e.preventDefault(); postKey(e.key);\n"
-        @"    } else if (k === 'r') {\n"
-        @"      clearSelection(); e.preventDefault(); postKey('r');\n"
-        @"    } else if (e.key === '@') {\n"
-        @"      clearSelection(); e.preventDefault(); postKey('@');\n"
-        @"    } else if (e.key === '-') {\n"
-        @"      clearSelection(); e.preventDefault(); postKey('-');\n"
+        @"    if (t && (t.isContentEditable || (t.closest && t.closest('input,textarea,select')))) return;\n"
+        @"    var k = (e.key || '').toLowerCase(), action = '';\n"
+        @"    if (e.metaKey) {\n"
+        @"      if (e.shiftKey && k === 'f') action = 'cmd+shift+f';\n"
+        @"      else if (!e.shiftKey && (['s','k','z','b','n','i','[',']'].includes(k) || /^[1-5]$/.test(k))) action = 'cmd+' + k;\n"
+        @"    } else if (k === ' ' && !e.shiftKey) {\n"
+        @"      if (t && t.closest && t.closest('button,summary')) return;\n"
+        @"      action = 'space';\n"
+        @"    } else if (k === 'r' || k === '@' || k === '-' || /^[1-4]$/.test(k) || k === 'escape') {\n"
+        @"      action = k;\n"
         @"    }\n"
+        @"    if (!action) return;\n"
+        @"    e.preventDefault();\n"
+        @"    if (!e.repeat) { clearSelection(); postKey(action); }\n"
         @"  }, true);\n"
         @"})();\n";
     WKUserScript *userScript = [[WKUserScript alloc] initWithSource:keyScript
@@ -808,7 +830,7 @@ static void recolo_prepare_webview_main(void) {
     recolo_install_content_rules(controller);
 
     g_navigation = [RecoloNavigation new];
-    g_webview = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
+    g_webview = [[RecoloCardWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
     g_webview.navigationDelegate = g_navigation;
     /* P0-1: WKWebView does not expose a public drawsBackground property in macOS SDK headers. */
     [g_webview setValue:@NO forKey:@"drawsBackground"];
@@ -1024,9 +1046,10 @@ int32_t recolo_mac_surface_render_document(
         recolo_prepare_webview_main();
         recolo_apply_theme_appearance(dark);
         NSString *themeAttr = dark ? @"dark" : @"light";
+        ++g_document_id;
         NSString *doc = [NSString stringWithFormat:
             @"<!DOCTYPE html>"
-            @"<html lang='en' data-theme='%@'>"
+            @"<html lang='en' data-theme='%@' data-card-document='%@'>"
             @"<head>"
             @"<meta charset='utf-8'>"
             @"<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline' recolo-asset:; script-src recolo-asset://bundle recolo-asset://katex; img-src recolo-asset:; media-src recolo-asset:; font-src recolo-asset:; connect-src 'none'; frame-src 'none'; object-src 'none';\">"
@@ -1038,6 +1061,7 @@ int32_t recolo_mac_surface_render_document(
             @"<body><main class='recolo-card'>%@</main></body>"
             @"</html>",
             themeAttr,
+            @(g_document_id).stringValue,
             bodyHtml
         ];
         NSURL *base = [NSURL URLWithString:@"recolo-asset://bundle/"];

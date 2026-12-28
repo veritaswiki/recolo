@@ -92,16 +92,20 @@ priv fn draw_notice(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
     }
 }
 
+fn sidebar_action(s: AppState, width: f32) -> Msg {
+    let layout = columns(s, width)
+    .ToggleSidebar { sheet: layout.left == 0.0 && layout.center < 744.0 }
+}
+
 priv fn bind_keys(mut v: ui.View<Msg>, state: AppState) {
     let cmd = ui.Mods { cmd: true }
     v.key(.Char { ch: 107u32 }, cmd, .SetModalOpen { open: !state.modal_open })
     if state.modal_open { return }
-    let layout = columns(state, v.width())
     let separate = v.width() < 812.0
     v.key(.Char { ch: 110u32 }, cmd, .StartNewNote)
     v.key(.Char { ch: 91u32 }, cmd, .History { forward: false })
     v.key(.Char { ch: 93u32 }, cmd, .History { forward: true })
-    v.key(.Char { ch: 98u32 }, cmd, .ToggleSidebar { sheet: layout.left == 0.0 && layout.center < 744.0 })
+    v.key(.Char { ch: 98u32 }, cmd, sidebar_action(state, v.width()))
     v.key(.Char { ch: 105u32 }, cmd, .ToggleInspector { separate })
     if state.route is .ReviewSession {
         v.key(.Char { ch: 102u32 }, ui.Mods { shift: true, cmd: true }, .ToggleFocusMode)

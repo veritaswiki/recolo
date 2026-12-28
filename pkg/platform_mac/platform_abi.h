@@ -42,7 +42,14 @@ enum {
     RECOLO_KEY_CMD_3 = 14,
     RECOLO_KEY_CMD_4 = 15,
     RECOLO_KEY_CMD_5 = 16,
-    RECOLO_KEY_LAST = RECOLO_KEY_CMD_5,
+    RECOLO_KEY_CMD_N = 17,
+    RECOLO_KEY_CMD_B = 18,
+    RECOLO_KEY_CMD_I = 19,
+    RECOLO_KEY_CMD_BACK = 20,
+    RECOLO_KEY_CMD_FORWARD = 21,
+    RECOLO_KEY_CMD_SHIFT_F = 22,
+    RECOLO_KEY_ESCAPE = 23,
+    RECOLO_KEY_LAST = RECOLO_KEY_ESCAPE,
 };
 
 /* GUI initialization is never called by --smoke, data tools, or platform tests.

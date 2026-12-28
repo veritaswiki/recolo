@@ -43,6 +43,13 @@ pub enum SurfaceKeyEvent {
     Cmd3,
     Cmd4,
     Cmd5,
+    CmdN,
+    CmdB,
+    CmdI,
+    CmdBack,
+    CmdForward,
+    CmdShiftF,
+    Escape,
     Suspend,
     Bury,
 }
@@ -881,7 +888,7 @@ pub fn review_hotkeys_enabled(state: AppState) -> bool {
 
 /// Maps a key event polled from the native `RecoloKeyBridge` into a `Msg`, respecting
 /// the exact same modal and focus gating rules as `draw()`.
-pub fn msg_from_surface_key(state: AppState, key: SurfaceKeyEvent) -> Option<Msg> {
+pub fn msg_from_surface_key(state: AppState, key: SurfaceKeyEvent, width: f32 = 1080.0) -> Option<Msg> {
     if state.modal_open && key != .CmdK { return .None }
     match key {
         SurfaceKeyEvent.CmdS => if state.route is .CardEditor {
@@ -894,6 +901,13 @@ pub fn msg_from_surface_key(state: AppState, key: SurfaceKeyEvent) -> Option<Msg
         SurfaceKeyEvent.Cmd3 => .Some(.Navigate { route: .CardBrowser }),
         SurfaceKeyEvent.Cmd4 => .Some(.Navigate { route: .CardEditor }),
         SurfaceKeyEvent.Cmd5 => .Some(.Navigate { route: .SettingsAndStats }),
+        SurfaceKeyEvent.CmdN => .Some(.StartNewNote),
+        SurfaceKeyEvent.CmdB => .Some(sidebar_action(state, width)),
+        SurfaceKeyEvent.CmdI => .Some(.ToggleInspector { separate: width < 812.0 }),
+        SurfaceKeyEvent.CmdBack => .Some(.History { forward: false }),
+        SurfaceKeyEvent.CmdForward => .Some(.History { forward: true }),
+        SurfaceKeyEvent.CmdShiftF => if state.route is .ReviewSession { .Some(.ToggleFocusMode) } else { .None },
+        SurfaceKeyEvent.Escape => if state.route is .ReviewSession && state.focus_mode { .Some(.ToggleFocusMode) } else { .None },
         SurfaceKeyEvent.None => .None,
         SurfaceKeyEvent.CmdK => .Some(.SetModalOpen { open: !state.modal_open }),
         SurfaceKeyEvent.CmdZ => {

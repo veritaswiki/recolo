@@ -2347,8 +2347,35 @@ pub fn DesktopSession.dispatch(mut s: DesktopSession, move msg: recolo.ui.Msg)
     s.process_commands()?
 }
 
-/// Polls any queued key events from the native `RecoloKeyBridge` and routes them through `dispatch`.
-/// Returns true when a message was dispatched outside the normal UI event loop.
+/// Drain keys from one painted document. A newly revealed answer or a
+/// newly selected card must be visible before it can receive a rating.
+struct SurfaceKeyBatch {
+    answer_was_visible: bool,
+    advanced: bool = false,
+    remaining: u32 = 64,
+}
+
+fn SurfaceKeyBatch.next_action(mut keys: SurfaceKeyBatch, state: recolo.ui.AppState, width: f32)
+    -> Option<recolo.ui.Msg> needs { recolo.ui.SurfaceHost }
+{
+    while keys.remaining > 0u32 {
+        keys.remaining = keys.remaining - 1u32
+        let key = recolo.ui.SurfaceHost.poll_key()
+        if key == .None { break }
+        if keys.advanced && key != .CmdK { continue }
+        let .Some(msg) = recolo.ui.msg_from_surface_key(state, key, width) else { continue }
+        if msg is .Rate { .. } && !keys.answer_was_visible { continue }
+        if msg is .Rate { .. } || msg is .BuryCurrentCard || msg is .SuspendCurrentCard
+            || msg is .Undo || msg is .Navigate { .. } || msg is .History { .. } || msg is .StartNewNote {
+            keys.advanced = true
+        }
+        return .Some(move msg)
+    }
+    .None
+}
+
+/// Programmatic sessions have no window command sink. The interactive
+/// session drains the same batch through Runner.send to preserve focus.
 pub fn DesktopSession.poll_surface_keys(mut s: DesktopSession) -> bool
     needs {
         std.sys.Fs,
@@ -2372,31 +2399,11 @@ pub fn DesktopSession.poll_surface_keys(mut s: DesktopSession) -> bool
     }
 {
     let dispatched = false
-    let advanced = false
-    let answer_was_visible = s.ui.card_revealed
-    let drained: u64 = 0u64
-    // Both native and headless rings hold fewer than 64 keys. Drain the whole
-    // frame so an old key cannot be applied to the next card on a second poll.
-    while drained < 64u64 {
-        let key = recolo.ui.SurfaceHost.poll_key()
-        if key == .None {
-            break
-        }
-        match recolo.ui.msg_from_surface_key(s.ui, key) {
-            .Some(msg) => {
-                // All queued key presses came from the same painted document. Never
-                // apply a second rating, bury or suspension to an unseen next card.
-                if (!advanced || key == .CmdK) && (!(msg is .Rate { .. }) || answer_was_visible) {
-                    if msg is .Rate { .. } || msg is .BuryCurrentCard || msg is .SuspendCurrentCard || msg is .Undo || msg is .Navigate { .. } {
-                        advanced = true
-                    }
-                    s.dispatch(move msg)?
-                    dispatched = true
-                }
-            }
-            .None => (),
-        }
-        drained = drained + 1u64
+    let keys = SurfaceKeyBatch { answer_was_visible: s.ui.card_revealed }
+    while keys.remaining > 0u32 {
+        let .Some(msg) = keys.next_action(s.ui, 1080.0) else { break }
+        s.dispatch(move msg)?
+        dispatched = true
     }
     dispatched
 }

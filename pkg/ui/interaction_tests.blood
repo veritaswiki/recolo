@@ -602,6 +602,30 @@ test "Typing ab 3 always belongs to a question even before focus or after a moda
     assert has_commit_rating(emitted.view_of(), .Good)
 }
 
+test "Hosted-card shortcuts honor route, available width, focus, and the modal barrier" {
+    let app = sample_review_state()?
+    assert msg_from_surface_key(app,.CmdN) == .Some(.StartNewNote)
+    assert msg_from_surface_key(app,.CmdBack) == .Some(.History { forward: false })
+    assert msg_from_surface_key(app,.CmdForward) == .Some(.History { forward: true })
+    assert msg_from_surface_key(app,.CmdI,811.0) == .Some(.ToggleInspector { separate: true })
+    assert msg_from_surface_key(app,.CmdI,812.0) == .Some(.ToggleInspector { separate: false })
+    assert msg_from_surface_key(app,.CmdB,520.0) == .Some(.ToggleSidebar { sheet: true })
+    assert msg_from_surface_key(app,.CmdB,800.0) == .Some(.ToggleSidebar { sheet: false })
+    app.inspector_open = true
+    assert msg_from_surface_key(app,.CmdB,940.0) == .Some(.ToggleSidebar { sheet: true })
+    assert msg_from_surface_key(app,.CmdShiftF) == .Some(.ToggleFocusMode)
+    assert msg_from_surface_key(app,.Escape) is .None
+    app.focus_mode = true
+    assert msg_from_surface_key(app,.Escape) == .Some(.ToggleFocusMode)
+    app.route = .CardEditor
+    assert msg_from_surface_key(app,.CmdShiftF) is .None
+    assert msg_from_surface_key(app,.Escape) is .None
+    app.modal_open = true
+    for key in [SurfaceKeyEvent.CmdN, .CmdB, .CmdI, .CmdBack, .CmdForward, .CmdShiftF, .Escape, .Rating3, .CmdZ] {
+        assert msg_from_surface_key(app, key) is .None
+    }
+}
+
 test "Review consumes repeated flip and undo without debouncing deliberate taps or editing" {
     let e = ui.InputEvent {
         kind: .Key { key: .Space, repeat: true }, x: 0.0, y: 0.0,
