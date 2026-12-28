@@ -476,8 +476,8 @@ priv fn run_gui_loop(
         { s, mut sh =>
             let spec = ui.app.WindowSpec {
                 kind: .Standard {
-                    initial_size: ui.app.Size.new(1080.0, 720.0),
-                    min: .Some(ui.app.Size.new(520.0, 440.0)),
+                    initial_size: ui.Size.new(1080.0, 720.0),
+                    min: .Some(ui.Size.new(520.0, 440.0)),
                     close: .Ask,
                 },
                 theme: if s.theme is .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },
@@ -489,8 +489,8 @@ priv fn run_gui_loop(
             if recolo.ui.shows_inspector_window(s) {
                 let tools = ui.app.WindowSpec {
                     kind: .Standard {
-                        initial_size: ui.app.Size.new(376.0, 576.0),
-                        min: .Some(ui.app.Size.new(320.0, 360.0)),
+                        initial_size: ui.Size.new(376.0, 576.0),
+                        min: .Some(ui.Size.new(320.0, 360.0)),
                         close: .Ask,
                     },
                     theme: if s.theme is .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },

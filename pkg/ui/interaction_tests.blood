@@ -150,7 +150,7 @@ test "Responsive UI offers deck creation and import from an empty library" {
     let input = row.child("new-deck-input")
     scene.input_with(mut app, .Focus { id: input }, draw, on_for_scene)
     assert scene.edit_field_with(mut app, input, ui.FieldChange {
-        operation: .Type, text: "Science::Biology", selection: ui.FieldSelection {},
+        operation: .Type, text: "Science::Biology", selection: ui.doc.Selection {},
     }, draw, on_for_scene)
     let count = app.pending_commands.len()
     let _ = scene.step_with(app, mut shell, text, draw)
@@ -180,7 +180,7 @@ test "Responsive UI keeps a typed answer and the card still until a deliberate r
     let input = root.child("type-answer-input")
     scene.input_with(mut app, .Focus { id: input }, draw, on_for_scene)
     assert scene.edit_field_with(mut app, input, ui.FieldChange {
-        operation: .Type, text: "日本 3", selection: ui.FieldSelection {},
+        operation: .Type, text: "日本 3", selection: ui.doc.Selection {},
     }, draw, on_for_scene)
     assert app.typed_answer == "日本 3"
     let _ = scene.step_with(app, mut shell, text, draw)
@@ -222,7 +222,7 @@ test "Deck limits use local time, preserve corrected input and focus real fields
     let _ = in_view(scene, field, 800.0, 600.0)
     scene.input_with(mut app, .Focus { id: field }, draw, on_for_scene)
     assert scene.edit_field_with(mut app, field, ui.FieldChange {
-        operation: .Type, text: "x", selection: ui.FieldSelection {},
+        operation: .Type, text: "x", selection: ui.doc.Selection {},
     }, draw, on_for_scene)
     let _ = scene.step_with(app, mut shell, text, draw)
     let save = limits.child("actions").child("save")
@@ -295,7 +295,7 @@ test "Responsive UI edits individual Markdown and CSS lines without flattening i
     let _ = in_view(scene, second, 1080.0, 720.0)
     scene.input_with(mut app, .Focus { id: second }, draw, on_for_scene)
     assert scene.edit_field_with(mut app, second, ui.FieldChange {
-        operation: .Type, text: "s", selection: ui.FieldSelection { anchor: 4u64, caret: 4u64 },
+        operation: .Type, text: "s", selection: ui.doc.Selection { anchor: 4u64, caret: 4u64 },
     }, draw, on_for_scene)
     assert app.editor.front_md == "# 猫\r\n\tcats\r\n\r\n犬"
     let _ = scene.step_with(app, mut shell, text, draw)

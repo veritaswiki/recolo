@@ -188,7 +188,7 @@ test "DeckOverview search and CardEditor front/back are real interactive TextFie
         ui.FieldChange {
             operation: .Type,
             text: "RWKV 遗忘曲线",
-            selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 },
+            selection: ui.doc.Selection { anchor: 0u64, caret: 0u64 },
         },
         draw,
         on_for_scene,
@@ -224,7 +224,7 @@ test "DeckOverview search and CardEditor front/back are real interactive TextFie
         ui.FieldChange {
             operation: .Type,
             text: "**safe** {{c1::<script>alert(1)</script>}}",
-            selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 },
+            selection: ui.doc.Selection { anchor: 0u64, caret: 0u64 },
         },
         draw,
         on_for_scene,

@@ -10,6 +10,7 @@ Package {
         Dep { name: "recolo.storage", caps: [.Clock, .Fs, .Stdio, .Random] }
         Dep { name: "recolo.ui" }
         Dep { name: "recolo.platform.mac", caps: [.Fs, .Clock], allow_ffi: true }
+        Dep { name: "blas", source: .Blood }
         Dep { name: "blas.cblas", source: .Blood, allow_ffi: true }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep {
@@ -20,5 +21,6 @@ Package {
         }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
     ]
 }
