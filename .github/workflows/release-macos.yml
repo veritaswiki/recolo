@@ -14,6 +14,10 @@ on:
         type: choice
         options: [macos-26, macos-15]
         default: macos-26
+      verify_live_update:
+        description: 'Test a published update from an isolated, simulated previous app. No release changes.'
+        type: boolean
+        default: false
       candidate_run:
         description: 'Publish an already tested build from this exact release branch and SHA (run ID)'
         type: string
@@ -25,8 +29,30 @@ permissions:
   contents: read
 
 jobs:
+  live:
+    if: inputs.verify_live_update
+    name: Verify published Sparkle installation and relaunch
+    runs-on: ${{ inputs.macos == 'macos-15' && 'macos-15' || 'macos-26' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Verify live appcast and update a disposable host
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          sw_vers
+          python3 -m pip install --no-deps --only-binary=:all: --require-hashes -r scripts/update-requirements.txt
+          scripts/test-live-update.sh
+
   build:
-    if: ${{ !inputs.candidate_run && !inputs.signed_feed }}
+    if: ${{ !inputs.verify_live_update && !inputs.candidate_run && !inputs.signed_feed }}
     name: Test and package macOS ARM64
     runs-on: ${{ inputs.macos == 'macos-15' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 45
@@ -114,7 +140,7 @@ jobs:
   publish:
     needs: build
     if: >-
-      !cancelled() && github.repository == 'veritaswiki/recolo' &&
+      !cancelled() && !inputs.verify_live_update && github.repository == 'veritaswiki/recolo' &&
       ((github.event_name == 'push' && needs.build.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && (inputs.candidate_run || inputs.signed_feed)))
     runs-on: ubuntu-latest
