@@ -412,23 +412,20 @@ priv fn run_gui(vault_dir: str) -> u8
         { mut s, move msg, mut cmds => recolo.ui.on(mut s, move msg, mut cmds) },
     ) {
         let had_cmds = !session.ui.pending_commands.is_empty()
-        let route_before = session.ui.route
-        let card_before = session.ui.current_card is .Some(_)
+        let handled_key = false
         let cmd_ok = try {
             session.process_commands()?
-            session.poll_surface_keys()?
+            handled_key = session.poll_surface_keys()?
             true
         } catch {
             _ => {
-                std.sys.Stdio.eprintln("recolo.app: command execution failed; vault state preserved")
-                session.ui.status_notice = "Action failed; vault state preserved."
+                std.sys.Stdio.eprintln("recolo.app: command execution failed")
+                session.ui.status_notice = "Action could not finish. Check the result before retrying."
                 false
             }
         }
-        let route_or_card_changed = session.ui.route != route_before
-            || (session.ui.current_card is .Some(_)) != card_before
         let handle = runner.window_handle(ui.app.MAIN)
-        if had_cmds || !cmd_ok || route_or_card_changed {
+        if had_cmds || !cmd_ok || handled_key {
             // `invalidate` marks the next frame dirty, but macOS `WindowHost.poll`
             // stays asleep until an OS event. Wake it so Review can place WKWebView
             // without waiting for mouse movement.
@@ -475,6 +472,13 @@ pub fn main() -> u8 {
         recolo.platform.mac.FileDialogLive,
     } {
         let args = std.os.args()
+        if !args.is_empty() && (args[0u64] == "--drill-write" || args[0u64] == "--drill-check") {
+            if args.len() != 2u64 || args[1u64].is_empty() || args[1u64].starts_with("-") {
+                std.sys.Stdio.eprintln("Expected a dedicated recovery drill directory.")
+                return 2u8
+            }
+            return run_recovery_drill(args[1u64], args[0u64] == "--drill-check")
+        }
         let (mode, vault_opt) = parse_cli_args(args.view_of())
         match mode {
             .Gui => {

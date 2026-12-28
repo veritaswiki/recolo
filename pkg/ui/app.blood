@@ -208,16 +208,32 @@ priv fn selected_deck_prefix(state: AppState) -> Option<str> {
 }
 
 priv fn queue_browser_query(mut state: AppState) {
+    // Coalesce consecutive filter edits from the same frame without crossing a write.
+    let count = state.pending_commands.len()
+    if count > 0u64 && state.pending_commands[count - 1u64] is .QueryCardBrowser { .. } {
+        state.pending_commands.truncate(count - 1u64)
+    }
     state.pending_commands.push(.QueryCardBrowser {
         search_query: state.browser.search_query.clone(),
         deck_prefix: state.browser.deck_prefix.clone(),
         tag_filter: state.browser.tag_filter.clone(),
         state_filter: state.browser.state_filter,
+        offset: state.browser.offset,
     })
 }
 
+priv fn request_browser_page(mut state: AppState, offset: u64) {
+    state.browser.offset = offset
+    // Do not allow a Select All in this frame to capture the previous page.
+    state.browser.rows.clear()
+    state.browser.total_matching = 0u64
+    state.browser.selected_card_uids.clear()
+    state.browser_cache_revision = state.browser_cache_revision + 1u64
+    queue_browser_query(mut state)
+}
+
 priv fn editor_has_any_content(editor: EditorDraft) -> bool {
-    if !editor.front_md.is_empty() {
+    if !editor.front_md.trim().is_empty() {
         return true
     }
     for v in editor.field_values {
@@ -228,7 +244,7 @@ priv fn editor_has_any_content(editor: EditorDraft) -> bool {
     false
 }
 
-priv fn editor_collect_field_values(editor: EditorDraft) -> Vec<str> {
+pub fn EditorDraft.fields_for_save(editor: EditorDraft) -> Vec<str> {
     if !editor.field_names.is_empty() {
         let out: Vec<str> = Vec.with_capacity(editor.field_names.len())
         for i in 0u64..editor.field_names.len() {
@@ -246,44 +262,110 @@ priv fn editor_collect_field_values(editor: EditorDraft) -> Vec<str> {
         }
         return out
     }
-    if !editor.field_values.is_empty() {
-        return editor.field_values.clone()
-    }
     [editor.front_md.clone(), editor.back_md.clone(), editor.extra_md.clone()]
+}
+
+priv fn navigate(mut state: AppState, route: AppRoute, edit_note: Option<str>) {
+    let was_modal = state.modal_open
+    state.route = route
+    state.modal_open = false
+    state.text_input_focused = false
+    state.pending_commands.push(.AudioStop)
+    if was_modal {
+        state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false })
+    }
+    if route is .ReviewSession {
+        // Re-enter on the question. StartReview refreshes eligibility and renders
+        // the current card, so do not also enqueue an old document here.
+        state.card_revealed = false
+        state.typed_answer = ""
+        state.pending_commands.push(.StartReview)
+    } else if route is .CardEditor {
+        if edit_note is .Some(uid) {
+            if !state.editor.dirty && !state.editor.template_dirty {
+                state.pending_commands.push(.LoadNoteForEditor { note_uid: uid.clone() })
+                return
+            }
+            if state.editor.editing_note_uid != edit_note {
+                state.status_notice = "Save or reset this draft before opening another note."
+            }
+        }
+        if state.editor.preview_html.is_empty() {
+            update_editor_preview(mut state)
+        }
+        queue_surface_render(mut state)
+    }
+    if route is .DeckOverview || route is .SettingsAndStats {
+        state.pending_commands.push(.RefreshVault)
+    }
+    if route is .CardBrowser {
+        queue_browser_query(mut state)
+    }
+}
+
+priv fn revert_editor_template(mut state: AppState) {
+    for nt in state.note_types {
+        if nt.uid == state.editor.note_type_uid {
+            state.editor.qfmt = nt.qfmt.clone()
+            state.editor.afmt = nt.afmt.clone()
+            state.editor.css = nt.css.clone()
+            state.editor.template_dirty = false
+            return
+        }
+    }
+}
+
+priv fn reset_editor(mut state: AppState) {
+    let deck_uid = match state.selected_deck_uid {
+        .Some(uid) => uid.clone(),
+        .None => if !state.decks.is_empty() { state.decks[0u64].uid.clone() } else { "" },
+    }
+    let keep_nt_uid = state.editor.note_type_uid.clone()
+    let keep_nt_kind = state.editor.note_type_kind.clone()
+    let keep_names = state.editor.field_names.clone()
+    if state.editor.template_dirty { revert_editor_template(mut state) }
+    let keep_qfmt = state.editor.qfmt.clone()
+    let keep_afmt = state.editor.afmt.clone()
+    let keep_css = state.editor.css.clone()
+    let empty_vals: Vec<str> = Vec.with_capacity(keep_names.len())
+    for _ in 0u64..keep_names.len() {
+        empty_vals.push("")
+    }
+    state.editor = EditorDraft {
+        deck_uid,
+        note_type_uid: keep_nt_uid,
+        note_type_kind: keep_nt_kind,
+        field_names: keep_names,
+        field_values: empty_vals,
+        qfmt: keep_qfmt,
+        afmt: keep_afmt,
+        css: keep_css,
+    }
+    update_editor_preview(mut state)
+    queue_surface_render(mut state)
 }
 
 /// Pure Elm state reducer (RFC v2 §5.1). Updates pure state and queues typed `Command`
 /// intents for the desktop session controller to execute against storage/sched/platform.
 pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    if !(msg is .ConfirmEditorReset) {
+        state.editor.confirming_reset = false
+    }
+    // A confirmation is valid only for the exact selection the user saw.
+    if !(msg is .BrowserConfirmDelete) {
+        state.browser.confirming_delete = false
+    }
+    state.browser.deck_picker = .Closed
+    if msg is .Rate { .. } || msg is .BuryCurrentCard || msg is .SuspendCurrentCard || msg is .Undo {
+        for cmd in state.pending_commands {
+            if cmd is .CommitRating { .. } || cmd is .BuryCard { .. } || cmd is .SuspendCard { .. } || cmd is .UndoLastReview {
+                return
+            }
+        }
+    }
     match move msg {
         Msg.Navigate { route } => {
-            let was_modal = state.modal_open
-            state.route = route
-            state.modal_open = false
-            state.text_input_focused = false
-            state.pending_commands.push(.AudioStop)
-            if was_modal {
-                state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false })
-            }
-            if route is .ReviewSession || route is .CardEditor {
-                if route is .CardEditor && state.editor.preview_html.is_empty() {
-                    update_editor_preview(mut state)
-                }
-                if route is .ReviewSession && state.current_card is .None {
-                    // StartReview refreshes the queue and paints the selected card.
-                    // A pre-refresh RenderSurface would carry the empty-queue placeholder
-                    // and overwrite that card HTML after the refresh.
-                    state.pending_commands.push(.StartReview)
-                } else {
-                    queue_surface_render(mut state)
-                }
-            }
-            if route is .DeckOverview || route is .SettingsAndStats {
-                state.pending_commands.push(.RefreshVault)
-            }
-            if route is .CardBrowser {
-                queue_browser_query(mut state)
-            }
+            navigate(mut state, route, .None)
         }
         Msg.ToggleTheme => {
             state.theme = match state.theme {
@@ -317,6 +399,14 @@ pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         }
         Msg.SelectDeck { deck_uid } => {
             state.selected_deck_uid = deck_uid.clone()
+            // A new, untouched draft follows the deck selection. Never silently move an edit.
+            if state.editor.editing_note_uid is .None && !state.editor.dirty {
+                state.editor.deck_uid = match deck_uid {
+                    .Some(uid) => uid.clone(),
+                    .None => if !state.decks.is_empty() { state.decks[0u64].uid.clone() } else { "" },
+                }
+                state.editor.preview_html = ""
+            }
             state.deck_cache_revision = state.deck_cache_revision + 1u64
             state.pending_commands.push(.SelectDeck { deck_uid })
         }
@@ -342,25 +432,14 @@ pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             state.new_deck_name = value
         }
         Msg.CreateDeck => {
-            let trimmed = state.new_deck_name.clone()
-            if !trimmed.is_empty() {
-                state.new_deck_name = ""
-                state.deck_cache_revision = state.deck_cache_revision + 1u64
-                state.pending_commands.push(.CreateDeck { name: trimmed })
+            if state.new_deck_name.trim().is_empty() {
+                state.status_notice = "Enter a deck name."
+            } else {
+                state.pending_commands.push(.CreateDeck { name: state.new_deck_name.clone() })
             }
         }
         Msg.StartReview => {
-            let was_modal = state.modal_open
-            state.route = .ReviewSession
-            state.modal_open = false
-            state.text_input_focused = false
-            state.card_revealed = false
-            state.typed_answer = ""
-            state.pending_commands.push(.AudioStop)
-            if was_modal {
-                state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false })
-            }
-            state.pending_commands.push(.StartReview)
+            navigate(mut state, .ReviewSession, .None)
         }
         Msg.ToggleCard => {
             if state.current_card is .Some(_) {
@@ -374,7 +453,6 @@ pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 .Some(card) => {
                     state.card_revealed = false
                     state.typed_answer = ""
-                    state.undo_available = true
                     state.pending_commands.push(.AudioStop)
                     state.pending_commands.push(.CommitRating {
                         card_uid: card.card_uid.clone(),
@@ -415,17 +493,8 @@ pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         Msg.EditCurrentCard => {
             match state.current_card {
                 .Some(card) => {
-                    let was_modal = state.modal_open
-                    state.route = .CardEditor
-                    state.modal_open = false
-                    state.text_input_focused = false
-                    state.pending_commands.push(.AudioStop)
-                    if was_modal {
-                        state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false })
-                    }
-                    state.pending_commands.push(.LoadNoteForEditor {
-                        note_uid: card.note_uid.clone(),
-                    })
+                    let uid = card.note_uid.clone()
+                    navigate(mut state, .CardEditor, .Some(uid))
                 }
                 .None => (),
             }
@@ -497,7 +566,18 @@ pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             }
             match found_nt {
                 .Some(nt) => {
-                    let prev_vals = editor_collect_field_values(state.editor)
+                    let prev_vals = state.editor.fields_for_save()
+                    if state.editor.template_dirty {
+                        state.status_notice = "Save or reset the template before changing note types."
+                        return
+                    }
+                    // A type with fewer fields cannot represent non-empty trailing values.
+                    for i in 0u64..prev_vals.len() {
+                        if i >= nt.field_names.len() && !prev_vals[i].is_empty() {
+                            state.status_notice = "Clear the extra fields before switching to a smaller note type."
+                            return
+                        }
+                    }
                     state.editor.note_type_uid = nt.uid.clone()
                     state.editor.note_type_kind = nt.kind.clone()
                     state.editor.field_names = nt.field_names.clone()
@@ -540,6 +620,17 @@ pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             } else {
                 existing_ords[existing_ords.len() - 1u64] + 1u32
             }
+            if next_ord > recolo.domain.MAX_CLOZE_ORDINAL {
+                next_ord = 1u32
+                for ord in existing_ords {
+                    if ord != next_ord { break }
+                    next_ord = next_ord + 1u32
+                }
+                if next_ord > recolo.domain.MAX_CLOZE_ORDINAL {
+                    state.status_notice = "No free cloze number. Create a new note."
+                    return
+                }
+            }
             let cur = state.editor.field_values[field_index].clone()
             let snippet = "{{c${next_ord}::...}}"
             let updated = if cur.is_empty() || cur.ends_with(" ") || cur.ends_with("\n") {
@@ -554,36 +645,42 @@ pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             queue_surface_render(mut state)
         }
         Msg.EditorToggleTemplateEditor => {
-            state.editor.show_template_editor = !state.editor.show_template_editor
+            if state.editor.note_type_uid.is_empty() {
+                state.status_notice = "Select a note type before editing its shared template."
+            } else {
+                state.editor.show_template_editor = !state.editor.show_template_editor
+            }
+        }
+        Msg.RevertNoteTypeTemplate => {
+            revert_editor_template(mut state)
+            update_editor_preview(mut state)
+            queue_surface_render(mut state)
         }
         Msg.EditorTemplateQfmtChanged { value } => {
             state.editor.qfmt = value
+            state.editor.template_dirty = true
             update_editor_preview(mut state)
             queue_surface_render(mut state)
         }
         Msg.EditorTemplateAfmtChanged { value } => {
             state.editor.afmt = value
+            state.editor.template_dirty = true
             update_editor_preview(mut state)
             queue_surface_render(mut state)
         }
         Msg.EditorTemplateCssChanged { value } => {
             state.editor.css = value
+            state.editor.template_dirty = true
             update_editor_preview(mut state)
             queue_surface_render(mut state)
         }
         Msg.SaveNoteTypeTemplate => {
             if state.editor.note_type_uid.is_empty() {
                 state.status_notice = "Select a note type before saving its template."
+            } else if state.editor.qfmt.trim().is_empty() {
+                state.status_notice = "The front template cannot be empty."
             } else {
                 let (_, _, tmpl_ord) = editor_note_type_name(state)
-                for i in 0u64..state.note_types.len() {
-                    if state.note_types[i].uid == state.editor.note_type_uid {
-                        state.note_types[i].qfmt = state.editor.qfmt.clone()
-                        state.note_types[i].afmt = state.editor.afmt.clone()
-                        state.note_types[i].css = state.editor.css.clone()
-                        break
-                    }
-                }
                 state.pending_commands.push(.SaveNoteTypeTemplate {
                     note_type_uid: state.editor.note_type_uid.clone(),
                     template_ord: tmpl_ord,
@@ -603,82 +700,70 @@ pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 }
             }
             if !target_deck.is_empty() && editor_has_any_content(state.editor) {
-                state.editor.dirty = false
-                if !state.editor.note_type_uid.is_empty() {
-                    state.pending_commands.push(.SaveTypedNote {
-                        editing_note_uid: state.editor.editing_note_uid.clone(),
-                        deck_uid: target_deck,
-                        note_type_uid: state.editor.note_type_uid.clone(),
-                        field_values: editor_collect_field_values(state.editor),
-                        tags_csv: state.editor.tags_csv.clone(),
-                    })
-                } else {
-                    state.pending_commands.push(.SaveNote {
-                        editing_note_uid: state.editor.editing_note_uid.clone(),
-                        deck_uid: target_deck,
-                        front_md: state.editor.front_md.clone(),
-                        back_md: state.editor.back_md.clone(),
-                        extra_md: state.editor.extra_md.clone(),
-                        tags_csv: state.editor.tags_csv.clone(),
-                    })
+                // The session acknowledges a save only after its transaction commits.
+                for cmd in state.pending_commands {
+                    if cmd is .SaveTypedNote { .. } {
+                        return
+                    }
                 }
+                state.pending_commands.push(.SaveTypedNote {
+                    editing_note_uid: state.editor.editing_note_uid.clone(),
+                    deck_uid: target_deck,
+                    note_type_uid: state.editor.note_type_uid.clone(),
+                    field_values: state.editor.fields_for_save(),
+                    tags_csv: state.editor.tags_csv.clone(),
+                })
             } else {
                 state.status_notice = "Select a deck and enter front text before saving."
             }
         }
         Msg.NewEditorCard => {
-            let deck_uid = match state.selected_deck_uid {
-                .Some(uid) => uid.clone(),
-                .None => if !state.decks.is_empty() { state.decks[0u64].uid.clone() } else { "" },
+            if state.editor.dirty || state.editor.template_dirty {
+                state.editor.confirming_reset = true
+            } else {
+                reset_editor(mut state)
             }
-            let keep_nt_uid = state.editor.note_type_uid.clone()
-            let keep_nt_kind = state.editor.note_type_kind.clone()
-            let keep_names = state.editor.field_names.clone()
-            let keep_qfmt = state.editor.qfmt.clone()
-            let keep_afmt = state.editor.afmt.clone()
-            let keep_css = state.editor.css.clone()
-            let empty_vals: Vec<str> = Vec.with_capacity(keep_names.len())
-            for _ in 0u64..keep_names.len() {
-                empty_vals.push("")
-            }
-            state.editor = EditorDraft {
-                deck_uid,
-                note_type_uid: keep_nt_uid,
-                note_type_kind: keep_nt_kind,
-                field_names: keep_names,
-                field_values: empty_vals,
-                qfmt: keep_qfmt,
-                afmt: keep_afmt,
-                css: keep_css,
-            }
-            update_editor_preview(mut state)
-            queue_surface_render(mut state)
+        }
+        Msg.CancelEditorReset => (),
+        Msg.ConfirmEditorReset => {
+            if state.editor.confirming_reset { reset_editor(mut state) }
         }
         Msg.BrowserSearchChanged { value } => {
             state.browser.search_query = value
-            state.browser.selected_card_uids.clear()
-            state.browser_cache_revision = state.browser_cache_revision + 1u64
-            queue_browser_query(mut state)
+            request_browser_page(mut state, 0u64)
         }
         Msg.BrowserDeckPrefixChanged { deck_prefix } => {
             state.browser.deck_prefix = deck_prefix
-            state.browser.selected_card_uids.clear()
-            state.browser_cache_revision = state.browser_cache_revision + 1u64
-            queue_browser_query(mut state)
+            request_browser_page(mut state, 0u64)
         }
         Msg.BrowserTagFilterChanged { value } => {
             state.browser.tag_filter = value
-            state.browser.selected_card_uids.clear()
-            state.browser_cache_revision = state.browser_cache_revision + 1u64
-            queue_browser_query(mut state)
+            request_browser_page(mut state, 0u64)
         }
         Msg.BrowserStateFilterChanged { filter } => {
             state.browser.state_filter = filter
-            state.browser.selected_card_uids.clear()
-            state.browser_cache_revision = state.browser_cache_revision + 1u64
-            queue_browser_query(mut state)
+            request_browser_page(mut state, 0u64)
+        }
+        Msg.BrowserPickDeck { picker } => {
+            state.browser.deck_picker = picker
+        }
+        Msg.BrowserPreviousPage => {
+            if state.browser.offset >= BROWSER_PAGE_SIZE {
+                request_browser_page(mut state, state.browser.offset - BROWSER_PAGE_SIZE)
+            }
+        }
+        Msg.BrowserNextPage => {
+            if state.browser.offset < state.browser.total_matching
+                && state.browser.total_matching - state.browser.offset > BROWSER_PAGE_SIZE
+            {
+                request_browser_page(mut state, state.browser.offset + BROWSER_PAGE_SIZE)
+            }
         }
         Msg.BrowserToggleSelectCard { card_uid } => {
+            let present = for row in state.browser.rows {
+                if row.card_uid == card_uid { break true }
+            } else { false }
+            if !present { return }
             let next: Vec<str> = Vec.with_capacity(state.browser.selected_card_uids.len() + 1u64)
             let removed = false
             for uid in state.browser.selected_card_uids {
@@ -763,21 +848,20 @@ pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             if state.browser.selected_card_uids.is_empty() {
                 state.status_notice = "Select at least one card first."
             } else {
+                state.browser.confirming_delete = true
+            }
+        }
+        Msg.BrowserCancelDelete => (),
+        Msg.BrowserConfirmDelete => {
+            if state.browser.confirming_delete && !state.browser.selected_card_uids.is_empty() {
+                state.browser.confirming_delete = false
                 let card_uids = std.mem.take(mut state.browser.selected_card_uids)
                 state.browser_cache_revision = state.browser_cache_revision + 1u64
                 state.pending_commands.push(.BulkSoftDeleteCards { card_uids })
             }
         }
         Msg.BrowserOpenInEditor { note_uid } => {
-            let was_modal = state.modal_open
-            state.route = .CardEditor
-            state.modal_open = false
-            state.text_input_focused = false
-            state.pending_commands.push(.AudioStop)
-            if was_modal {
-                state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false })
-            }
-            state.pending_commands.push(.LoadNoteForEditor { note_uid })
+            navigate(mut state, .CardEditor, .Some(note_uid))
         }
         Msg.BrowserRefresh => {
             state.browser_cache_revision = state.browser_cache_revision + 1u64
@@ -1169,9 +1253,28 @@ priv fn draw_deck_overview(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.T
         stat_tile(mut v, "ev-stat", "${state.stats.total_effective_events}", "Events", t.muted, th)
     }
 
+    // The live field must update independently of the memoized deck rows.
+    v.row("new-deck-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.field(
+            "new-deck-input",
+            "New deck path (e.g. Languages::Japanese)",
+            state.new_deck_name,
+            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+            |move val| Msg.NewDeckNameChanged { value: move val },
+        )
+        ui.kit.button(
+            mut v,
+            "create-deck-btn",
+            "+ Add deck",
+            ui.kit.ButtonStyle { kind: .Secondary, size: .Md },
+            th,
+            .CreateDeck,
+        )
+    }
+
     // Cached materialized deck tree via `v.col_rev`.
-    let vis_decks = visible_decks(state.decks.view_of())
     v.col_rev("deck-tree-cached", state.deck_cache_revision, ui.Box { gap: 6.0 }) { mut v =>
+        let vis_decks = visible_decks(state.decks.view_of())
         ui.kit.card(mut v, "deck-tree", 14.0, 6.0, 10.0, th, |mut v| {
             v.row("tree-header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 label_text(mut v, "tree-title", "Deck hierarchy", 14.0, ui.FACE_SEMIBOLD, t.text)
@@ -1270,24 +1373,6 @@ priv fn draw_deck_overview(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.T
                     }
                 }
             }
-            ui.kit.divider_h(mut v, "tree-rule-2", th)
-            v.row("new-deck-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.field(
-                    "new-deck-input",
-                    "New deck path (e.g. Languages::Japanese)",
-                    state.new_deck_name,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
-                    |move val| Msg.NewDeckNameChanged { value: move val },
-                )
-                ui.kit.button(
-                    mut v,
-                    "create-deck-btn",
-                    "+ Add deck",
-                    ui.kit.ButtonStyle { kind: .Secondary, size: .Md },
-                    th,
-                    .CreateDeck,
-                )
-            }
         })
     }
 
@@ -1350,21 +1435,11 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
     }
 
     ui.kit.card(mut v, "surface-card", 16.0, 10.0, 14.0, th, |mut v| {
-        // Emit the card surface slot as soon as Review is entered so the follow-up
-        // frame after `StartReview` can place WKWebView. Desktop sync hides it when
-        // the queue is caught up.
-        v.surface("card-surface", CARD_SURFACE_SLOT_ID, .Fill, .Fixed { pt: 260.0 })
         match state.current_card {
             .Some(card) => {
-                // Accessibility / headless fallback text (muted so the WKWebView stays the focus).
-                label_text(
-                    mut v,
-                    "card-fallback-text",
-                    if state.card_revealed { card.back_md } else { card.front_md },
-                    11.0,
-                    ui.FACE_REGULAR,
-                    t.subtle,
-                )
+                // Raw note fields also contain answers (Cloze, reverse and custom cards).
+                // Only the rendered side belongs on screen and in the accessibility tree.
+                v.surface("card-surface", CARD_SURFACE_SLOT_ID, .Fill, .Fixed { pt: 260.0 })
                 if card.has_type_answer {
                     if !state.card_revealed {
                         v.row("type-answer-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -1456,6 +1531,9 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
                             th,
                             .Navigate { route: .CardBrowser },
                         )
+                        if state.undo_available {
+                            act_btn(mut v, "undo-btn", "Undo last review", .Secondary, th, .Undo)
+                        }
                         v.spacer("qe-right", .Fill, .Fill)
                     }
                 }
@@ -1560,15 +1638,20 @@ priv fn draw_card_editor(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
     v.row("editor-header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
         page_header(mut v, "Editor", "Markdown, Cloze, Mustache templates, and LaTeX with live preview.", th)
         v.spacer("editor-header-push", .Fill, .Fill)
-        if state.editor.dirty {
-            ui.kit.badge(mut v, "dirty-badge", "Unsaved changes", ui.kit.BadgeTone.Warn, th)
+        let deck_name = editor_deck_full_path(state)
+        if !deck_name.is_empty() {
+            ui.kit.badge(mut v, "editor-deck", deck_name, ui.kit.BadgeTone.Neutral, th)
+        }
+        if state.editor.dirty || state.editor.template_dirty {
+            let pending = if state.editor.template_dirty && !state.editor.dirty { "Unsaved template" } else { "Unsaved changes" }
+            ui.kit.badge(mut v, "dirty-badge", pending, ui.kit.BadgeTone.Warn, th)
         }
     }
     v.row("editor-columns", ui.Box { gap: 12.0, h: .Fill }) { mut v =>
-        ui.kit.panel(mut v, "editor-pane", 14.0, 8.0, th, |mut v| {
+        v.scroll("editor-pane", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(14.0) }, |mut v| {
             if !state.note_types.is_empty() {
                 field_caption(mut v, "notetype-label", "NOTE TYPE", th)
-                v.row("notetype-picker", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.grid("notetype-picker", ui.Box { gap: 6.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
                     for i in 0u64..state.note_types.len() {
                         let nt = state.note_types[i]
                         let active = state.editor.note_type_uid == nt.uid
@@ -1695,7 +1778,13 @@ priv fn draw_card_editor(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 } },
                     |move val| Msg.EditorTemplateCssChanged { value: move val },
                 )
-                act_btn(mut v, "save-template-btn", "Save template", .Secondary, th, .SaveNoteTypeTemplate)
+                label_text(mut v, "template-scope", "Saving updates all cards using this template.", 12.0, ui.FACE_REGULAR, t.muted)
+                v.row("template-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    act_btn(mut v, "save-template-btn", "Save template", .Secondary, th, .SaveNoteTypeTemplate)
+                    if state.editor.template_dirty {
+                        act_btn(mut v, "revert-template-btn", "Revert template", .Ghost, th, .RevertNoteTypeTemplate)
+                    }
+                }
             }
 
             ui.kit.divider_h(mut v, "editor-rule", th)
@@ -1708,14 +1797,13 @@ priv fn draw_card_editor(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
                     th,
                     .SaveEditorCard,
                 )
-                ui.kit.button(
-                    mut v,
-                    "new-card-btn",
-                    "Reset draft",
-                    ui.kit.ButtonStyle { kind: .Ghost, size: .Md },
-                    th,
-                    .NewEditorCard,
-                )
+                if state.editor.confirming_reset {
+                    act_btn(mut v, "cancel-reset", "Keep editing", .Ghost, th, .CancelEditorReset)
+                    act_btn(mut v, "confirm-reset", "Discard changes", .Secondary, th, .ConfirmEditorReset)
+                } else {
+                    let reset_label = if state.editor.dirty || state.editor.template_dirty { "Reset draft…" } else { "New card" }
+                    act_btn(mut v, "new-card-btn", reset_label, .Ghost, th, .NewEditorCard)
+                }
             }
         })
         ui.kit.card(mut v, "preview-pane", 14.0, 8.0, 12.0, th, |mut v| {
@@ -1725,7 +1813,6 @@ priv fn draw_card_editor(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
                 label_text(mut v, "preview-hint", "Rendered in CardSurface", 11.5, ui.FACE_REGULAR, t.subtle)
             }
             v.surface("editor-surface", CARD_SURFACE_SLOT_ID, .Fill, .Fixed { pt: 220.0 })
-            label_text(mut v, "preview-html", state.editor.preview_html, 10.5, ui.FACE_MONO, t.subtle)
         })
     }
 }
@@ -1814,8 +1901,8 @@ priv fn draw_settings_and_stats(mut v: ui.View<Msg>, state: AppState, th: ui.tok
         }
         ui.kit.divider_h(mut v, "vault-io-rule", th)
         v.row("vault-io-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            act_btn(mut v, "export-vault-btn", "Lossless export…", .Secondary, th, .ExportVault)
-            label_text(mut v, "vault-io-hint", "Full-fidelity Recolo vault archive (events, FSRS state, media).", 12.0, ui.FACE_REGULAR, t.muted)
+            act_btn(mut v, "export-vault-btn", "Export vault data…", .Secondary, th, .ExportVault)
+            label_text(mut v, "vault-io-hint", "Notes, review history and media references. Back up the media folder separately.", 12.0, ui.FACE_REGULAR, t.muted)
         }
     })
 
@@ -1865,15 +1952,18 @@ pub fn draw(state: AppState, mut v: ui.View<Msg>) {
                 if !state.status_notice.is_empty() {
                     draw_notice(mut v, state, th)
                 }
-                ui.kit.panel(mut v, "content", 20.0, 14.0, th, |mut v| {
-                    match state.route {
-                        AppRoute.DeckOverview => draw_deck_overview(mut v, state, th),
-                        AppRoute.ReviewSession => draw_review_session(mut v, state, th),
-                        AppRoute.CardBrowser => draw_card_browser(mut v, state, th),
-                        AppRoute.CardEditor => draw_card_editor(mut v, state, th),
-                        AppRoute.SettingsAndStats => draw_settings_and_stats(mut v, state, th),
-                    }
-                })
+                // Keep the navigation fixed and native surfaces outside scrolling containers.
+                let page = ui.Box {
+                    h: .Fill, gap: 14.0, pad: ui.Insets.all(20.0),
+                    style: v.style(ui.Style { bg: .Some(pal(th).surface) }),
+                }
+                match state.route {
+                    AppRoute.DeckOverview => v.scroll("content", page, |mut v| draw_deck_overview(mut v, state, th)),
+                    AppRoute.SettingsAndStats => v.scroll("settings", page, |mut v| draw_settings_and_stats(mut v, state, th)),
+                    AppRoute.ReviewSession => v.col("content", page, |mut v| draw_review_session(mut v, state, th)),
+                    AppRoute.CardBrowser => v.col("content", page, |mut v| draw_card_browser(mut v, state, th)),
+                    AppRoute.CardEditor => v.col("content", page, |mut v| draw_card_editor(mut v, state, th)),
+                }
             }
         }
 
@@ -1894,7 +1984,7 @@ pub fn draw(state: AppState, mut v: ui.View<Msg>) {
                     v.button("pal-settings", "Open Settings & Stats", .Navigate { route: .SettingsAndStats })
                     v.button("pal-theme", "Toggle Light/Dark Theme", .ToggleTheme)
                     v.button("pal-import-apkg", "Import Anki Package (.apkg/.colpkg)…", .ImportAnkiPackage)
-                    v.button("pal-export", "Lossless Export Vault…", .ExportVault)
+                    v.button("pal-export", "Export Vault Data (excludes media files)…", .ExportVault)
                     v.button("pal-close", "Close (Esc)", .SetModalOpen { open: false })
                 },
             )

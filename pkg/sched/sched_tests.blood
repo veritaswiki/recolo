@@ -1016,6 +1016,41 @@ test "wave3a curve blob decoder is strict and byte aligned" {
     assert !(curve_solve_samples(1.0, 2.0, 0.9, saturated) is .InvalidNumerical)
 }
 
+test "QueueProgress restores per-card cooldowns, wraps its undo history, and invalidates non-tail counters" {
+    let p = QueueProgress.empty()
+    p.record_commit("a", "x", .Again, false)
+    p.record_commit("b", "y", .Good, false)
+    p.record_commit("c", "x", .Good, false)
+    assert p.history.again_cards.is_empty()
+    p.retract("c")
+    assert p.history.again_cards.len() == 1u64
+    assert p.history.again_cards[0u64].other_cards_shown == 1u64
+    assert p.reviews_since_new == 2u64
+    p.record_commit("replacement", "new", .Easy, true)
+    assert p.reviews_since_new == 0u64
+    assert p.latest_event_uid() == .Some("replacement")
+    p.retract("a")
+    assert p.latest_event_uid() is .None
+    assert p.history.last_card_uid is .None
+    assert p.history.again_cards.is_empty()
+
+    for i in 0u64..70u64 {
+        p.record_commit("e${i}", "card${i}", .Good, false)
+    }
+    assert p.reviews_since_new == 70u64
+    for i in 0u64..64u64 {
+        let event = "e${69u64 - i}"
+        assert p.latest_event_uid() == .Some(event.clone())
+        p.retract(event)
+        assert p.reviews_since_new == 69u64 - i
+    }
+    assert p.latest_event_uid() is .None
+    assert p.history.last_card_uid == .Some("card5")
+    p.retract("e5")
+    assert p.reviews_since_new == 0u64
+    assert p.history.last_card_uid is .None
+}
+
 test "wave3a fairness queue applies sibling burying, buckets, limits, cooldown, and 5:1 new quota" {
     let p = QueuePolicy.default(1_000_000, 10)
     let items: Vec<QueueCard> = [

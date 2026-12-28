@@ -165,6 +165,16 @@ pub struct BrowserCardItem {
     pub buried: bool = false,
 }
 
+/// Keep both the projected data and the selectable set bounded to one page.
+pub const BROWSER_PAGE_SIZE: u64 = 50u64
+
+@derive(Copy, Eq, Show)
+pub enum BrowserDeckPicker {
+    Closed,
+    Filter,
+    Move,
+}
+
 /// Pure UI state for the Card Browser route.
 @derive(Eq, Show)
 pub struct BrowserState {
@@ -177,6 +187,9 @@ pub struct BrowserState {
     pub move_target_deck_uid: str = "",
     pub bulk_tag_input: str = "",
     pub total_matching: u64 = 0,
+    pub offset: u64 = 0,
+    pub confirming_delete: bool = false,
+    pub deck_picker: BrowserDeckPicker = .Closed,
 }
 
 /// Selectable note type option for `CardEditor` (Basic, Basic & Reversed, Cloze, or imported Anki note types).
@@ -239,6 +252,8 @@ pub struct EditorDraft {
     pub tags_csv: str = "",
     pub preview_html: str = "",
     pub dirty: bool = false,
+    pub template_dirty: bool = false,
+    pub confirming_reset: bool = false,
     pub note_type_uid: str = "",
     pub note_type_kind: str = "normal",
     pub field_names: Vec<str> = Vec.new(),
@@ -287,14 +302,7 @@ pub enum Command {
     SuspendCard { card_uid: str },
     BuryCard { card_uid: str },
     UndoLastReview,
-    SaveNote {
-        editing_note_uid: Option<str>,
-        deck_uid: str,
-        front_md: str,
-        back_md: str,
-        extra_md: str,
-        tags_csv: str,
-    },
+    /// An empty note type asks the desktop controller to infer Basic or Cloze.
     SaveTypedNote {
         editing_note_uid: Option<str>,
         deck_uid: str,
@@ -315,6 +323,7 @@ pub enum Command {
         deck_prefix: Option<str>,
         tag_filter: str,
         state_filter: BrowserStateFilter,
+        offset: u64,
     },
     BulkSetSuspended { card_uids: Vec<str>, suspended: bool },
     BulkSetBuried { card_uids: Vec<str>, buried: bool },
@@ -400,14 +409,20 @@ pub enum Msg {
     EditorTemplateQfmtChanged { value: str },
     EditorTemplateAfmtChanged { value: str },
     EditorTemplateCssChanged { value: str },
+    RevertNoteTypeTemplate,
     SaveNoteTypeTemplate,
     SaveEditorCard,
     NewEditorCard,
+    CancelEditorReset,
+    ConfirmEditorReset,
     BrowserSearchChanged { value: str },
     BrowserDeckPrefixChanged { deck_prefix: Option<str> },
     BrowserTagFilterChanged { value: str },
     BrowserStateFilterChanged { filter: BrowserStateFilter },
     BrowserToggleSelectCard { card_uid: str },
+    BrowserPickDeck { picker: BrowserDeckPicker },
+    BrowserPreviousPage,
+    BrowserNextPage,
     BrowserSelectAll,
     BrowserClearSelection,
     BrowserMoveTargetChanged { deck_uid: str },
@@ -417,6 +432,8 @@ pub enum Msg {
     BrowserBulkMoveDeck,
     BrowserBulkModifyTags { remove: bool },
     BrowserBulkSoftDelete,
+    BrowserConfirmDelete,
+    BrowserCancelDelete,
     BrowserOpenInEditor { note_uid: str },
     BrowserRefresh,
     SwitchFsrs,
@@ -463,53 +480,55 @@ pub fn browser_state_filter_label(f: BrowserStateFilter) -> str {
     }
 }
 
-priv fn deck_has_collapsed_ancestor(decks: [DeckListItem], candidate: DeckListItem) -> bool {
-    // 1. Check `parent_uid` ancestor chain (bounded to prevent cycles).
-    let cur_parent = candidate.parent_uid.clone()
-    let steps: u64 = 0
+priv fn deck_has_collapsed_ancestor(
+    decks: [DeckListItem],
+    by_uid: Map<str, u64>,
+    collapsed_paths: Map<str, bool>,
+    candidate: DeckListItem,
+) -> bool {
+    // Follow explicit parent links, including imported paths with inconsistent
+    // labels. Bound the walk so malformed cycles cannot hang the deck tree.
+    let parent = candidate.parent_uid.clone()
+    let steps = 0u64
     while steps < decks.len() {
-        match cur_parent {
-            .None => break,
-            .Some(pid) => {
-                let found_parent: Option<DeckListItem> = .None
-                for d in decks {
-                    if d.uid == pid {
-                        if d.collapsed {
-                            return true
-                        }
-                        found_parent = .Some(d.clone())
-                        break
-                    }
-                }
-                match found_parent {
-                    .Some(p) => {
-                        cur_parent = p.parent_uid.clone()
-                    }
-                    .None => break,
-                }
-            }
-        }
-        steps = steps + 1
+        let .Some(uid) = parent else { break }
+        let .Some(idx) = by_uid.lookup(uid) else { break }
+        if decks[idx].uid == candidate.uid { break }
+        if decks[idx].collapsed { return true }
+        parent = decks[idx].parent_uid.clone()
+        steps = steps + 1u64
     }
 
-    // 2. Also check Anki `::` hierarchical path prefixes so collapsed parents hide
-    //    subdecks even when `parent_uid` is not populated.
-    for d in decks {
-        if d.collapsed && d.uid != candidate.uid && !d.full_path.is_empty() {
-            let prefix = "${d.full_path}::"
-            if candidate.full_path.starts_with(prefix) {
-                return true
-            }
+    // Anki paths can omit parent_uid. Only match complete path segments.
+    let parts = candidate.full_path.split("::")
+    let prefix = ""
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            if collapsed_paths.contains(prefix) { return true }
+            prefix = "${prefix}::"
         }
+        prefix = "${prefix}${parts[i]}"
     }
     false
 }
 
-/// Returns decks visible in the hierarchical tree, hiding any descendant whose ancestor is collapsed.
+/// Preserve the original row order. Build the parent index only if needed.
 pub fn visible_decks(decks: [DeckListItem]) -> Vec<DeckListItem> {
+    let collapsed_paths: Map<str, bool> = Map.new()
+    let has_collapsed = false
+    for d in decks {
+        if d.collapsed {
+            has_collapsed = true
+            if !d.full_path.is_empty() { collapsed_paths.insert(d.full_path.clone(), true) }
+        }
+    }
+    let by_uid: Map<str, u64> = Map.new()
+    if has_collapsed {
+        for i in 0u64..decks.len() { by_uid.insert(decks[i].uid.clone(), i) }
+    }
     let out: Vec<DeckListItem> = Vec.with_capacity(decks.len())
     for d in decks {
-        if !deck_has_collapsed_ancestor(decks, d) {
+        if !has_collapsed || !deck_has_collapsed_ancestor(decks, by_uid, collapsed_paths, d) {
             out.push(d.clone())
         }
     }
@@ -641,10 +660,5 @@ pub fn msg_from_surface_key(state: AppState, key: SurfaceKeyEvent) -> Option<Msg
 
 /// Drains all queued `Command` intents from `AppState`.
 pub fn drain_commands(mut state: AppState) -> Vec<Command> {
-    let out: Vec<Command> = Vec.with_capacity(state.pending_commands.len())
-    for cmd in state.pending_commands {
-        out.push(cmd.clone())
-    }
-    state.pending_commands.clear()
-    out
+    std.mem.take(mut state.pending_commands)
 }

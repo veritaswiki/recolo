@@ -66,6 +66,79 @@ pub fn QueueHistory.empty() -> QueueHistory {
     QueueHistory { last_card_uid: .None, same_card_streak: 0, again_cards: Vec.new() }
 }
 
+// The single-writer actor and the desktop session share one interleave policy.
+// Keep a bounded history for tail undo, independent of the on-disk RWKV undo ring.
+priv const QUEUE_UNDO_CAP: u64 = 64
+
+priv struct QueueCheckpoint {
+    event_uid: str,
+    history: QueueHistory,
+    reviews_since_new: u64,
+}
+
+pub struct QueueProgress {
+    pub history: QueueHistory,
+    pub reviews_since_new: u64,
+    checkpoints: Vec<QueueCheckpoint>,
+    cursor: u64,
+    available: u64,
+}
+
+pub fn QueueProgress.empty() -> QueueProgress {
+    QueueProgress {
+        history: QueueHistory.empty(),
+        reviews_since_new: 0u64,
+        checkpoints: Vec.new(),
+        cursor: 0u64,
+        available: 0u64,
+    }
+}
+
+/// Advance only after a successful review. Move the previous history into
+/// the bounded ring so a full ring never requires copying all 64 snapshots.
+pub fn QueueProgress.record_commit(
+    mut p: QueueProgress,
+    event_uid: str,
+    card_uid: str,
+    rating: recolo.domain.Rating,
+    was_new: bool,
+) {
+    let next = p.history.record_review(card_uid, rating)
+    let saved = QueueCheckpoint {
+        event_uid: event_uid.clone(),
+        history: std.mem.replace(mut p.history, next),
+        reviews_since_new: p.reviews_since_new,
+    }
+    if p.cursor < p.checkpoints.len() {
+        p.checkpoints[p.cursor] = move saved
+    } else {
+        p.checkpoints.push(move saved)
+    }
+    p.cursor = (p.cursor + 1u64) % QUEUE_UNDO_CAP
+    if p.available < QUEUE_UNDO_CAP { p.available = p.available + 1u64 }
+    p.reviews_since_new = if was_new { 0u64 } else { p.reviews_since_new + 1u64 }
+}
+
+pub fn QueueProgress.latest_event_uid(p: QueueProgress) -> Option<str> {
+    if p.available == 0u64 { return .None }
+    let idx = (p.cursor + QUEUE_UNDO_CAP - 1u64) % QUEUE_UNDO_CAP
+    .Some(p.checkpoints[idx].event_uid.clone())
+}
+
+/// Only a matching tail retraction can restore the saved counters. An older
+/// event or a different session invalidates the in-memory sequence.
+pub fn QueueProgress.retract(mut p: QueueProgress, event_uid: str) {
+    let idx = (p.cursor + QUEUE_UNDO_CAP - 1u64) % QUEUE_UNDO_CAP
+    if p.available == 0u64 || p.checkpoints[idx].event_uid != event_uid {
+        p = QueueProgress.empty()
+        return
+    }
+    p.history = p.checkpoints[idx].history.clone_history()
+    p.reviews_since_new = p.checkpoints[idx].reviews_since_new
+    p.cursor = idx
+    p.available = p.available - 1u64
+}
+
 pub struct QueueSnapshot {
     pub candidate_pool: Vec<QueueCard>,
     pub new_cards: Vec<QueueCard>,

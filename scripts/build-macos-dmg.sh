@@ -86,6 +86,10 @@ else
   BUNDLE_VERSION="0.0.0"
 fi
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/build/release}"
+# The compiler runs from REPO_ROOT. Resolve caller-relative paths just once.
+if [[ "$OUT_DIR" != /* ]]; then
+  OUT_DIR="$PWD/$OUT_DIR"
+fi
 
 HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
@@ -105,6 +109,17 @@ if [ ! -f "$PLIST_TEMPLATE" ]; then
   exit 1
 fi
 
+for asset in katex.min.js katex.min.css LICENSE; do
+  if [ ! -s "$KATEX_SRC/$asset" ]; then
+    echo "error: missing offline KaTeX asset: $KATEX_SRC/$asset" >&2
+    exit 1
+  fi
+done
+if ! compgen -G "$KATEX_SRC/fonts/*.woff2" >/dev/null; then
+  echo "error: missing offline KaTeX fonts: $KATEX_SRC/fonts" >&2
+  exit 1
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "=== Recolo macOS DMG Packaging (DRY RUN) ==="
   echo "Repo root     : $REPO_ROOT"
@@ -114,11 +129,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "App bundle    : $APP_DIR"
   echo "DMG artifact  : $DMG_PATH"
   echo "Info.plist.in : $PLIST_TEMPLATE [OK]"
-  if [ -d "$KATEX_SRC" ] && [ -f "$KATEX_SRC/katex.min.js" ] && [ -f "$KATEX_SRC/katex.min.css" ]; then
-    echo "KaTeX assets  : $KATEX_SRC [OK]"
-  else
-    echo "KaTeX assets  : $KATEX_SRC [WARN: katex.min.js/katex.min.css not staged]"
-  fi
+  echo "KaTeX assets  : $KATEX_SRC [OK]"
   if [ -n "${APPLE_DEVELOPER_ID:-}" ]; then
     echo "Code signing  : Developer ID ($APPLE_DEVELOPER_ID) + hardened runtime"
   else
@@ -170,10 +181,11 @@ else
   fi
 fi
 
-# Fail loudly if LTO stripped the WKWebView NSWindow host symbol resolved via dlsym.
+# A standalone platform test uses a weak stub returning NULL. The app needs
+# Blood UI's real window resolver, even when full LTO is enabled.
 APP_SYMS="$(nm -m "$APP_BINARY")"
-if ! grep -q '_blood_mac_nswindow' <<<"$APP_SYMS"; then
-  echo "error: required symbol _blood_mac_nswindow missing from $APP_BINARY (possibly stripped by LTO)" >&2
+if ! awk '$NF == "_blood_mac_nswindow" && !/weak|undefined/ {found=1} END {exit !found}' <<<"$APP_SYMS"; then
+  echo "error: missing strong _blood_mac_nswindow definition in $APP_BINARY" >&2
   exit 1
 fi
 
@@ -183,10 +195,8 @@ sed \
   -e "s|@SHORT_VERSION@|${SHORT_VERSION}|g" \
   "$PLIST_TEMPLATE" > "$APP_DIR/Contents/Info.plist"
 
-if [ -d "$KATEX_SRC" ]; then
-  rm -rf "$APP_DIR/Contents/Resources/katex"
-  cp -R "$KATEX_SRC" "$APP_DIR/Contents/Resources/katex"
-fi
+rm -rf "$APP_DIR/Contents/Resources/katex"
+cp -R "$KATEX_SRC" "$APP_DIR/Contents/Resources/katex"
 
 if [ -f "$ICON_SRC" ]; then
   cp "$ICON_SRC" "$APP_DIR/Contents/Resources/Recolo.icns"

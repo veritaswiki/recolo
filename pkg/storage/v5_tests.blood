@@ -400,6 +400,45 @@ test "v5: v1 JSON snapshot import upgrades cleanly and v2 export/import preserve
     }
 }
 
+test "Editing a note keeps a deleted sibling hidden until the ordinal is removed and reintroduced" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/manual-delete/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        let ts: i64 = 1_700_000_000_000
+        let preset = create_preset(mut db, NewPreset { name: "Default", updated_at_ms: ts })?
+        let deck = create_deck(mut db, NewDeck { name: "Cards", preset_uid: preset.uid, updated_at_ms: ts })?
+        let initial = create_typed_note_with_cards(mut db, NewTypedNote {
+            deck_uid: deck.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+            fields: ["{{c1::one}} {{c2::two}}", ""],
+            created_at_ms: ts,
+        })?
+        let first = initial.cards[0].uid.clone()
+        let second = initial.cards[1].uid.clone()
+        let selected: Vec<str> = [second.clone()]
+        assert bulk_soft_delete_cards(mut db, selected.view_of(), ts + 1)? == 1
+        let versions: Vec<str> = ["{{c1::A}} {{c2::B}}", "{{c1::A}}", "{{c1::A}} {{c2::B}}"]
+        for i in 0u64..versions.len() {
+            let updated = update_typed_note_with_cards(mut db, initial.note.uid, UpdateTypedNote {
+                deck_uid: deck.uid.clone(),
+                note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+                fields: [versions[i].clone(), ""],
+                tags: Vec.new(),
+                media_refs: Vec.new(),
+                updated_at_ms: ts + 2 + i.to_i64(),
+                require_cards: true,
+            })?
+            assert updated.cards[0].uid == first
+            if i < 2u64 {
+                assert updated.cards.len() == 1
+            } else {
+                assert updated.cards.len() == 2
+                assert updated.cards[1].uid == second
+            }
+        }
+    }
+}
+
 test "v5: Basic Reversed 2-card generation, multi-cloze c1..cN sync/restore, custom note type, and template edit" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
         let base_ms: i64 = 1_700_000_000_000

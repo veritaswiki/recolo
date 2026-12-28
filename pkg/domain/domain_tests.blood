@@ -216,6 +216,8 @@ test "render_card_html escapes raw html while preserving cloze and latex lossles
     assert ords[0] == 1
     assert ords[1] == 2
 
+    assert extract_cloze_ordinals("{{c0000000012::x}} {{c9999::y}} {{c10000::z}}") == [12u32, 9999u32]
+
     // Question mode masks active cloze (c2) with hint and keeps c1 plain text.
     let q_html = render_card_html(src, .Question { active_ordinal: 2 })
     assert q_html.contains("recolo-cloze-active")

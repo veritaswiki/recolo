@@ -15,8 +15,8 @@ pub struct DesktopSession {
     pub rwkv_model: Option<recolo.sched.RwkvModel> = .None,
     pub rwkv_store: Option<recolo.storage.StateStore> = .None,
     pub rwkv_diagnostics: Option<recolo.sched.RwkvImportDiagnostics> = .None,
-    pub queue_history: recolo.sched.QueueHistory = recolo.sched.QueueHistory.empty(),
-    pub last_committed_event_uid: Option<str> = .None,
+    pub queue_progress: recolo.sched.QueueProgress = recolo.sched.QueueProgress.empty(),
+    pub review_started_ns: Option<u64> = .None,
     pub ui: recolo.ui.AppState = recolo.ui.AppState {},
     pub surface_attached: bool = false,
 }
@@ -109,7 +109,8 @@ priv fn pick_card_audio_rel_path(
         return .Some("media/${rendered.front_sounds[0u64]}")
     }
     if !rendered.back_sounds.is_empty() {
-        return .Some("media/${rendered.back_sounds[0u64]}")
+        // An answer-only sound may also be listed in the note's media manifest.
+        return .None
     }
     first_audio_media_ref(media_refs_json)
 }
@@ -558,6 +559,7 @@ priv fn run_browser_query_into_ui(
     deck_prefix: Option<str>,
     tag_filter: str,
     state_filter: recolo.ui.BrowserStateFilter,
+    offset: u64,
     now_ms: i64,
     current_day: i64,
 )
@@ -569,22 +571,33 @@ priv fn run_browser_query_into_ui(
     } else {
         .Some(tag_filter.trim().clone())
     }
-    let page = recolo.storage.query_card_browser_with_total(
-        mut s.db,
-        recolo.storage.CardBrowserFilter {
-            search_query: search_query.clone(),
-            deck_prefix: deck_prefix.clone(),
-            tag_filter: tag_opt,
-            state_filter: browser_filter_to_storage(state_filter),
-            now_ms,
-            current_day,
-            limit: 500u64,
-            offset: 0u64,
-        },
-    )?
+    let filter = recolo.storage.CardBrowserFilter {
+        search_query: search_query.clone(),
+        deck_prefix: deck_prefix.clone(),
+        tag_filter: tag_opt,
+        state_filter: browser_filter_to_storage(state_filter),
+        now_ms,
+        current_day,
+        limit: recolo.ui.BROWSER_PAGE_SIZE,
+        offset,
+    }
+    let page = recolo.storage.query_card_browser_with_total(mut s.db, filter)?
+    // A bulk action can remove the final row on the last page.
+    if offset > 0u64 && offset >= page.total_matching {
+        filter.offset = if page.total_matching == 0u64 {
+            0u64
+        } else {
+            ((page.total_matching - 1u64) / filter.limit) * filter.limit
+        }
+        if page.total_matching > 0u64 {
+            page = recolo.storage.query_card_browser_with_total(mut s.db, filter)?
+        }
+    }
+    let visible: Map<str, bool> = Map.new()
     let items: Vec<recolo.ui.BrowserCardItem> = Vec.with_capacity(page.rows.len())
     for i in 0u64..page.rows.len() {
         let r = page.rows[i]
+        visible.insert(r.card_uid.clone(), true)
         let st = recolo.domain.CardState.from_i64(r.state) ?? .New
         let buried = card_is_buried_on_day(r.buried_until_day, current_day)
         let due_label = if r.suspended {
@@ -615,6 +628,15 @@ priv fn run_browser_query_into_ui(
             buried,
         })
     }
+    let selected: Vec<str> = Vec.new()
+    for uid in s.ui.browser.selected_card_uids {
+        if visible.contains(uid) {
+            selected.push(uid.clone())
+        }
+    }
+    s.ui.browser.confirming_delete = false
+    s.ui.browser.selected_card_uids = move selected
+    s.ui.browser.offset = filter.offset
     s.ui.browser.rows = move items
     s.ui.browser.total_matching = page.total_matching
     s.ui.browser_cache_revision = s.ui.browser_cache_revision + 1u64
@@ -853,7 +875,8 @@ pub fn refresh_ui_state(mut s: DesktopSession)
         let dp = s.ui.browser.deck_prefix.clone()
         let tf = s.ui.browser.tag_filter.clone()
         let sf = s.ui.browser.state_filter
-        run_browser_query_into_ui(mut s, sq, dp, tf, sf, now_ms, current_day)?
+        let offset = s.ui.browser.offset
+        run_browser_query_into_ui(mut s, sq, dp, tf, sf, offset, now_ms, current_day)?
     }
 
     // Hydrate BYO GGUF 5-fingerprint diagnostics.
@@ -872,7 +895,9 @@ pub fn refresh_ui_state(mut s: DesktopSession)
     // Select the next fair review card scoped to the selected deck (or all decks when None).
     let policy = recolo.sched.QueuePolicy.default(now_ms, current_day)
     let snap = recolo.storage.queue_snapshot_from_db_for_deck(mut s.db, policy, selected_prefix)?
-    let picked = recolo.sched.next_fair_card(snap, policy, s.queue_history, reviewed_today)
+    let picked = recolo.sched.next_fair_card(
+        snap, policy, s.queue_progress.history, s.queue_progress.reviews_since_new,
+    )
 
     let next_card_uid: Option<str> = match picked {
         .Some(qc) => .Some(qc.card_uid),
@@ -915,6 +940,7 @@ pub fn refresh_ui_state(mut s: DesktopSession)
                 .None => .None,
             }
             if prev_card_uid != .Some(card.uid.clone()) {
+                s.review_started_ns = .None
                 s.ui.card_revealed = false
                 s.ui.typed_answer = ""
             }
@@ -1085,54 +1111,26 @@ pub fn refresh_ui_state(mut s: DesktopSession)
                 s.ui.surface_doc_rev = s.ui.surface_doc_rev + 1u64
                 let html_to_show = if s.ui.card_revealed { back_html } else { front_html }
                 recolo.ui.SurfaceHost.render_document(s.ui.surface_doc_rev, html_to_show, s.ui.theme)?
+                if s.review_started_ns is .None {
+                    s.review_started_ns = .Some(std.sys.Clock.now())
+                }
             }
         }
         .None => {
+            s.review_started_ns = .None
             s.ui.current_card = .None
             s.ui.previews = Vec.new()
         }
     }
 }
 
-priv fn update_queue_history(
-    mut history: recolo.sched.QueueHistory,
-    card_uid: str,
-    rating: recolo.domain.Rating,
-) {
-    let same = match history.last_card_uid {
-        .Some(prev) => prev == card_uid,
-        .None => false,
-    }
-    if same {
-        history.same_card_streak = if history.same_card_streak < 250u8 {
-            history.same_card_streak + 1u8
-        } else {
-            history.same_card_streak
-        }
-    } else {
-        history.last_card_uid = .Some(card_uid.clone())
-        history.same_card_streak = 1u8
-    }
-
-    let i: u64 = 0u64
-    let found_again = false
-    while i < history.again_cards.len() {
-        if history.again_cards[i].card_uid == card_uid {
-            if rating == .Again {
-                history.again_cards[i].other_cards_shown = 0u64
-            }
-            found_again = true
-        } else {
-            history.again_cards[i].other_cards_shown = history.again_cards[i].other_cards_shown + 1u64
-        }
-        i = i + 1u64
-    }
-    if rating == .Again && !found_again {
-        history.again_cards.push(recolo.sched.QueueAgainState {
-            card_uid: card_uid.clone(),
-            other_cards_shown: 0u64,
-        })
-    }
+// The estimate belongs to previews only. Preserve raw monotonic time in
+// the event log, including the time spent reading the answer after flipping.
+priv fn elapsed_review_ms(start: Option<u64>, end_ns: u64) -> u32 {
+    let .Some(start_ns) = start else { return 0u32 }
+    if end_ns <= start_ns { return 0u32 }
+    let ms = (end_ns - start_ns) / 1_000_000u64
+    if ms > 4_294_967_295u64 { 4_294_967_295u32 } else { ms.to_u32() }
 }
 
 /// Imports a BYO SrsRWKV GGUF v3 model from disk through strict Gates 1–3 (`load_rwkv_gguf_strict`),
@@ -1167,7 +1165,7 @@ pub fn DesktopSession.import_gguf_from_path(mut s: DesktopSession, path: str)
     refresh_ui_state(mut s)?
 }
 
-/// Performs a lossless RFC v2 §3.5 export to `export_dir`.
+/// RFC v2 §3.5 exports media references. The media files stay in the vault.
 pub fn DesktopSession.export_vault_to(mut s: DesktopSession, export_dir: str) -> recolo.storage.ExportReport
     needs { std.sys.Fs }
     fails { bsqlite.Error, std.sys.IoError, recolo.storage.Error, std.json.Bad }
@@ -1225,6 +1223,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 run_search_into_ui(mut s, query, deck_prefix)?
             }
             recolo.ui.Command.SelectDeck { .. } => {
+                s.queue_progress = recolo.sched.QueueProgress.empty()
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.ToggleDeckCollapse { deck_uid, collapsed } => {
@@ -1238,18 +1237,27 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 s.ui.deck_cache_revision = s.ui.deck_cache_revision + 1u64
             }
             recolo.ui.Command.StartReview => {
+                s.review_started_ns = .None
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.CreateDeck { name } => {
-                let _ = recolo.storage.ensure_deck_path(
-                    mut s.db,
-                    name,
-                    s.default_preset_uid.clone(),
-                    now_unix_ms(),
-                )?
+                let deck = try {
+                    recolo.storage.ensure_deck_path(mut s.db, name, s.default_preset_uid.clone(), now_unix_ms())?
+                } catch {
+                    recolo.storage.Error.InvalidArgument { msg } => {
+                        s.ui.status_notice = "Deck not saved. ${msg}"
+                        continue
+                    }
+                    _ => ?
+                }
+                if s.ui.new_deck_name == name { s.ui.new_deck_name = "" }
+                s.ui.status_notice = "Deck ready: ${deck.full_path}"
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.CommitRating { card_uid, rating } => {
+                // A burst of inputs may have been queued for the same displayed card.
+                let .Some(displayed) = s.ui.current_card else { continue }
+                if displayed.card_uid != card_uid { continue }
                 let ts = now_unix_ms()
                 let is_rwkv_ready = s.active_scheduler is .RwkvCurve { .. } || s.active_scheduler is .RwkvHybrid { .. }
                 let sched_kind = match s.active_scheduler {
@@ -1260,7 +1268,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 let req = recolo.storage.CommitReviewRequest {
                     card_uid: card_uid.clone(),
                     rating,
-                    duration_ms: DEFAULT_ESTIMATED_REVIEW_MS,
+                    duration_ms: elapsed_review_ms(s.review_started_ns, std.sys.Clock.now()),
                     reviewed_at_ms: ts,
                     tz_offset_s: s.tz_offset_s,
                     scheduler_kind: sched_kind,
@@ -1279,14 +1287,14 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                                 req,
                                 .None,
                             )?
-                            s.last_committed_event_uid = .Some(res.sqlite.event.event_uid)
+                            s.queue_progress.record_commit(res.sqlite.event.event_uid, card_uid, rating, res.sqlite.event.state_before == 0)
                         }
                     }
                 } else {
                     let res = recolo.storage.commit_review(mut s.db, req)?
-                    s.last_committed_event_uid = .Some(res.event.event_uid)
+                    s.queue_progress.record_commit(res.event.event_uid, card_uid, rating, res.event.state_before == 0)
                 }
-                update_queue_history(mut s.queue_history, card_uid, rating)
+                s.review_started_ns = .None
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.SuspendCard { card_uid } => {
@@ -1316,8 +1324,8 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.UndoLastReview => {
-                let target_uid: Option<str> = match s.last_committed_event_uid {
-                    .Some(u) => .Some(u.clone()),
+                let target_uid: Option<str> = match s.queue_progress.latest_event_uid() {
+                    .Some(u) => .Some(u),
                     .None => {
                         let evs = recolo.storage.list_effective_events(mut s.db)?
                         if evs.is_empty() {
@@ -1360,70 +1368,14 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                                 .None,
                             )?
                         }
-                        s.last_committed_event_uid = .None
+                        s.queue_progress.retract(uid)
+                        s.review_started_ns = .None
                         refresh_ui_state(mut s)?
                     }
                     .None => {
                         s.ui.status_notice = "No effective review event to undo."
                     }
                 }
-            }
-            recolo.ui.Command.SaveNote {
-                editing_note_uid,
-                deck_uid,
-                front_md,
-                back_md,
-                extra_md,
-                tags_csv,
-            } => {
-                let ts = now_unix_ms()
-                let tags = split_csv_tags(tags_csv)
-                let cloze_ords = recolo.domain.extract_cloze_ordinals(front_md)
-                let note_kind = if !cloze_ords.is_empty() { "cloze" } else { "basic" }
-                match editing_note_uid {
-                    .Some(nuid) => {
-                        let _ = recolo.storage.update_note(mut s.db, nuid, recolo.storage.UpdateNote {
-                            deck_uid: deck_uid.clone(),
-                            note_kind: note_kind.clone(),
-                            front_md: front_md.clone(),
-                            back_md: back_md.clone(),
-                            extra_md: extra_md.clone(),
-                            tags,
-                            media_refs: Vec.new(),
-                            updated_at_ms: ts,
-                        })?
-                    }
-                    .None => {
-                        let note = recolo.storage.create_note(mut s.db, recolo.storage.NewNote {
-                            deck_uid: deck_uid.clone(),
-                            note_kind: note_kind.clone(),
-                            front_md: front_md.clone(),
-                            back_md: back_md.clone(),
-                            extra_md: extra_md.clone(),
-                            tags,
-                            created_at_ms: ts,
-                        })?
-                        if note_kind == "cloze" {
-                            for ord in cloze_ords {
-                                let _ = recolo.storage.create_card(mut s.db, recolo.storage.NewCard {
-                                    note_uid: note.uid.clone(),
-                                    deck_uid: deck_uid.clone(),
-                                    ordinal: ord.to_i64(),
-                                    updated_at_ms: ts,
-                                })?
-                            }
-                        } else {
-                            let _ = recolo.storage.create_card(mut s.db, recolo.storage.NewCard {
-                                note_uid: note.uid.clone(),
-                                deck_uid: deck_uid.clone(),
-                                ordinal: 0,
-                                updated_at_ms: ts,
-                            })?
-                        }
-                    }
-                }
-                s.ui.status_notice = "Card saved to vault."
-                refresh_ui_state(mut s)?
             }
             recolo.ui.Command.SaveTypedNote {
                 editing_note_uid,
@@ -1434,35 +1386,60 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
             } => {
                 let ts = now_unix_ms()
                 let tags = split_csv_tags(tags_csv)
-                let outcome = match editing_note_uid {
-                    .Some(nuid) => {
-                        let prev_media: Vec<str> = match recolo.storage.get_note(mut s.db, nuid.clone())? {
-                            .Some(prev_n) => try {
-                                recolo.storage.decode_str_list_json(prev_n.media_refs_json)?
-                            } catch {
-                                std.json.Bad { .. } => Vec.new(),
-                            },
-                            .None => Vec.new(),
+                let nt_uid = if !note_type_uid.is_empty() {
+                    note_type_uid.clone()
+                } else if !field_values.is_empty() && !recolo.domain.extract_cloze_ordinals(field_values[0u64]).is_empty() {
+                    recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID
+                } else {
+                    recolo.storage.BUILTIN_NOTETYPE_BASIC_UID
+                }
+                // Auto-detected Markdown notes and explicit templates use the same transaction.
+                let outcome = try {
+                    match editing_note_uid {
+                        .Some(nuid) => {
+                            let prev_media = match recolo.storage.get_note(mut s.db, nuid.clone())? {
+                                .Some(n) => recolo.storage.decode_str_list_json(n.media_refs_json)?,
+                                .None => fail recolo.storage.Error.NotFound { entity: "note", uid: nuid.clone() },
+                            }
+                            recolo.storage.update_typed_note_with_cards(mut s.db, nuid, recolo.storage.UpdateTypedNote {
+                                deck_uid: deck_uid.clone(),
+                                note_type_uid: nt_uid.clone(),
+                                fields: field_values.clone(),
+                                tags,
+                                media_refs: prev_media,
+                                updated_at_ms: ts,
+                                require_cards: true,
+                            })?
                         }
-                        recolo.storage.update_typed_note_with_cards(mut s.db, nuid, recolo.storage.UpdateTypedNote {
+                        .None => recolo.storage.create_typed_note_with_cards(mut s.db, recolo.storage.NewTypedNote {
                             deck_uid: deck_uid.clone(),
-                            note_type_uid: note_type_uid.clone(),
+                            note_type_uid: nt_uid.clone(),
                             fields: field_values.clone(),
                             tags,
-                            media_refs: prev_media,
-                            updated_at_ms: ts,
-                        })?
+                            created_at_ms: ts,
+                            require_cards: true,
+                        })?,
                     }
-                    .None => recolo.storage.create_typed_note_with_cards(mut s.db, recolo.storage.NewTypedNote {
-                        deck_uid: deck_uid.clone(),
-                        note_type_uid: note_type_uid.clone(),
-                        fields: field_values.clone(),
-                        tags,
-                        created_at_ms: ts,
-                    })?,
+                } catch {
+                    recolo.storage.Error.InvalidArgument { msg } => {
+                        s.ui.status_notice = "Note not saved. ${msg}"
+                        continue
+                    }
+                    _ => ?
                 }
-                s.ui.editor.editing_note_uid = .Some(outcome.note.uid.clone())
-                s.ui.status_notice = "Saved note (${outcome.cards.len()} card(s))."
+                // The UI can queue another edit before the current frame's commands
+                // are drained. Bind the new UID, but only acknowledge the saved text.
+                if s.ui.editor.editing_note_uid == editing_note_uid {
+                    s.ui.editor.editing_note_uid = .Some(outcome.note.uid.clone())
+                    s.ui.editor.dirty = s.ui.editor.note_type_uid != note_type_uid
+                        || s.ui.editor.tags_csv != tags_csv
+                        || s.ui.editor.fields_for_save() != field_values
+                }
+                s.ui.status_notice = if s.ui.editor.dirty {
+                    "Saved note. Newer changes are still unsaved."
+                } else {
+                    "Saved note (${outcome.cards.len()} card(s))."
+                }
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.SaveNoteTypeTemplate {
@@ -1482,10 +1459,17 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     css,
                     ts,
                 )?
+                if s.ui.editor.note_type_uid == note_type_uid {
+                    s.ui.editor.template_dirty = s.ui.editor.qfmt != qfmt || s.ui.editor.afmt != afmt || s.ui.editor.css != css
+                }
                 s.ui.status_notice = "Saved template for '${updated.note_type.name}'."
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.LoadNoteForEditor { note_uid } => {
+                if s.ui.editor.dirty || s.ui.editor.template_dirty {
+                    s.ui.status_notice = "Save or reset this draft before opening another note."
+                    continue
+                }
                 match recolo.storage.get_note(mut s.db, note_uid)? {
                     .Some(note) => {
                         let nt_uid = resolve_note_type_uid(note)
@@ -1505,6 +1489,13 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                                 for i in 0u64..b.fields.len() {
                                     fnames.push(b.fields[i].name.clone())
                                     fvals.push(if i < raw_vals.len() { raw_vals[i].clone() } else { "" })
+                                }
+                                // Legacy auto-Cloze and imported notes can have extra data beyond
+                                // the template's declared fields. Keep it editable on round trips.
+                                while fvals.len() < raw_vals.len() {
+                                    let index = fvals.len()
+                                    fnames.push(if index == 2u64 { "Extra" } else { "Field ${index + 1u64}" })
+                                    fvals.push(raw_vals[index].clone())
                                 }
                                 let (qf, af, tn) = if !b.templates.is_empty() {
                                     (
@@ -1619,6 +1610,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 deck_prefix,
                 tag_filter,
                 state_filter,
+                offset,
             } => {
                 let now_ms = now_unix_ms()
                 let meta = recolo.storage.read_vault_meta(mut s.db)?
@@ -1634,6 +1626,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     deck_prefix,
                     tag_filter,
                     state_filter,
+                    offset,
                     now_ms,
                     current_day,
                 )?
@@ -1734,6 +1727,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     let switched = false
                     if move taken_store is .Some(st) {
                         let st_mut = move st
+                        defer { s.rwkv_store = .Some(move st_mut) }
                         if s.rwkv_model is .Some(m) {
                             let next_active = recolo.storage.switch_scheduler_to_rwkv(
                                 mut s.db,
@@ -1746,7 +1740,6 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                             s.active_scheduler = next_active
                             switched = true
                         }
-                        s.rwkv_store = .Some(move st_mut)
                     }
                     if switched {
                         refresh_ui_state(mut s)?
@@ -1762,6 +1755,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     let stepped = false
                     if move taken_store is .Some(st) {
                         let st_mut = move st
+                        defer { s.rwkv_store = .Some(move st_mut) }
                         if s.rwkv_model is .Some(m) {
                             let next_active = recolo.storage.step_rwkv_rebuild(
                                 mut s.db,
@@ -1774,7 +1768,6 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                             s.active_scheduler = next_active
                             stepped = true
                         }
-                        s.rwkv_store = .Some(move st_mut)
                     }
                     if stepped {
                         refresh_ui_state(mut s)?
@@ -1827,7 +1820,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 match picked {
                     .Some(dir) => {
                         let rep = s.export_vault_to(dir)?
-                        s.ui.status_notice = "Exported ${rep.deck_files.len()} decks and ${rep.review_event_count} events."
+                        s.ui.status_notice = "Exported ${rep.deck_files.len()} decks and ${rep.review_event_count} events. Back up media files separately."
                     }
                     .None => (),
                 }
@@ -2073,6 +2066,9 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 }
             }
             recolo.ui.Command.RenderSurface { doc_rev, html, theme } => {
+                if doc_rev != s.ui.surface_doc_rev || !(s.ui.route is .CardEditor || s.ui.route is .ReviewSession) {
+                    continue
+                }
                 let html_to_render = html.clone()
                 if s.ui.route is .ReviewSession {
                     if s.ui.current_card is .Some(cur) {
@@ -2168,7 +2164,8 @@ pub fn DesktopSession.dispatch(mut s: DesktopSession, move msg: recolo.ui.Msg)
 }
 
 /// Polls any queued key events from the native `RecoloKeyBridge` and routes them through `dispatch`.
-pub fn DesktopSession.poll_surface_keys(mut s: DesktopSession)
+/// Returns true when a message was dispatched outside the normal UI event loop.
+pub fn DesktopSession.poll_surface_keys(mut s: DesktopSession) -> bool
     needs {
         std.sys.Fs,
         std.sys.Clock,
@@ -2190,18 +2187,33 @@ pub fn DesktopSession.poll_surface_keys(mut s: DesktopSession)
         recolo.ui.PlatformError,
     }
 {
+    let dispatched = false
+    let advanced = false
     let drained: u64 = 0u64
-    while drained < 32u64 {
+    // Both native and headless rings hold fewer than 64 keys. Drain the whole
+    // frame so an old key cannot be applied to the next card on a second poll.
+    while drained < 64u64 {
         let key = recolo.ui.SurfaceHost.poll_key()
         if key == .None {
             break
         }
         match recolo.ui.msg_from_surface_key(s.ui, key) {
-            .Some(msg) => s.dispatch(move msg)?,
+            .Some(msg) => {
+                // All queued key presses came from the same painted document. Never
+                // apply a second rating, bury or suspension to an unseen next card.
+                if !advanced || key == .CmdK {
+                    if msg is .Rate { .. } || msg is .BuryCurrentCard || msg is .SuspendCurrentCard || msg is .Undo {
+                        advanced = true
+                    }
+                    s.dispatch(move msg)?
+                    dispatched = true
+                }
+            }
             .None => (),
         }
         drained = drained + 1u64
     }
+    dispatched
 }
 
 /// Synchronizes native `SurfaceHost` attachment and placement from the committed `Scene.surfaces()`.

@@ -1,5 +1,8 @@
 namespace recolo.domain
 
+/// Highest cloze number recognized by the renderer and the editor.
+pub const MAX_CLOZE_ORDINAL: u32 = 9_999u32
+
 priv fn parse_cloze_open(s: str, at: u64) -> Option<(u32, u64)> {
     let n = s.len()
     if at + 6 > n {
@@ -13,22 +16,19 @@ priv fn parse_cloze_open(s: str, at: u64) -> Option<(u32, u64)> {
         return .None
     }
     let i = at + 3
-    let ord: u64 = 0
-    let digits: u64 = 0
+    let ord = 0u32
     while i < n && std.text.is_ascii_digit(std.text.byte(s, i)) {
-        if digits < 9 {
-            ord = ord * 10 + (std.text.byte(s, i) - 48).to_u64()
-        }
-        digits = digits + 1
+        // Reject out-of-range ordinals immediately. Ignoring trailing digits
+        // could otherwise map a long zero-padded marker to another card.
+        ord = ord * 10u32 + (std.text.byte(s, i) - 48).to_u32()
+        if ord > MAX_CLOZE_ORDINAL { return .None }
         i = i + 1
     }
-    if digits == 0 || ord == 0 || ord > 9999 {
-        return .None
-    }
+    if ord == 0u32 { return .None }
     if i + 2 > n || std.text.byte(s, i) != 58 || std.text.byte(s, i + 1) != 58 {
         return .None
     }
-    .Some((ord.to_u32(), i + 2))
+    .Some((ord, i + 2))
 }
 
 priv const CLOZE_MAX_BRACE_DEPTH: u64 = 64u64

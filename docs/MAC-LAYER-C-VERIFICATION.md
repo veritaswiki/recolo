@@ -15,7 +15,8 @@ sw_vers
 uname -m                                  # Must be: arm64
 sysctl -n machdep.cpu.brand_string        # Apple M1/M2/M3/M4...
 xcode-select -p
-clang --version                           # Xcode CLT 16.3+
+clang --version                           # Xcode or CLT 16.3+
+python3 -c 'import sqlite3'               # Standard library for the crash drill
 blood --version                           # Latest official Blood (run `blood update` if needed)
 git rev-parse --short HEAD
 ```
@@ -40,10 +41,10 @@ Run the turnkey verification script from the repository root:
 
 Useful flags:
 - `--dry-run`: Print the execution plan and validate environment/script syntax without executing hardware tests (safe on Linux or macOS; reports `NOT RUN`).
-- `--out-dir <path>`: Write raw command logs and the generated `layer-c-report.md` to a custom directory (default: `./build/layer-c-verify-<timestamp>`).
+- `--out-dir <path>` writes logs and the generated `layer-c-report.md` to a new or empty directory (default: `./build/layer-c-verify-<timestamp>`).
 - `--skip-sigkill`: Skip the automated APFS `SIGKILL` stress drill during quick build iteration.
 
-The script automatically executes Items 1–3 (toolchain/native build/linkage, RWKV backend microbenchmark hook, and APFS `SIGKILL` crash drill), captures raw stdout/stderr logs, and writes a pre-filled Markdown sign-off report to `<out-dir>/layer-c-report.md` with structured checkboxes for GUI Items 4–7.
+The runner writes a status table and logs for Items 1–3. A failed command, empty test selection, missing benchmark series, or failed recovery returns a nonzero exit status. If Item 1 fails, the runner leaves dependent checks at `NOT RUN`. A successful run with `--skip-sigkill` still leaves Item 3 at `NOT RUN`. Complete Items 4–7 manually before signing off.
 
 ---
 
@@ -52,12 +53,12 @@ The script automatically executes Items 1–3 (toolchain/native build/linkage, R
 ### Item 1 — Latest Blood + Xcode CLT 16.3+ Native Build & Link (`recolo.app.main`)
 - **Automated by**: `./scripts/mac-layer-c-verify.sh`
 - **What is verified**:
-  1. `workspace.blood` has no outdated `toolchain` pin; `blood --version` reports the latest official release.
+  1. The script checks for an unpinned `workspace.blood` and Xcode or CLT 16.3+. Compare the recorded `blood --version` with the latest official release before sign-off.
   2. Zero `pkg/objc` dependency across `workspace.blood` and all `package.blood` manifests.
   3. `blood pkg fetch`, `blood check`, `blood lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac` (`0 lint findings`), and `BLOOD_NO_VERDICT_CACHE=1 blood test --show-output` all exit `0`.
   4. `blood build recolo.app.main -o <out>/recolo-macos` compiles `pkg/platform_mac/mac/surface_mac.m` and `pkg/platform_mac/mac/audio_mac.m` with `-std=c23 -fobjc-arc -Wall -Wextra` and zero compiler/linker warnings.
   5. `otool -L <out>/recolo-macos` confirms linkage against macOS frameworks (`AppKit`, `CoreFoundation`, `CoreGraphics`, `CoreVideo`, `Foundation`, `QuartzCore`, `WebKit`, `AVFoundation`, and `Accelerate` when BLAS CBLAS is linked).
-  6. Running `<out>/recolo-macos` twice consecutively (idempotent headless end-to-end vault smoke check, also selectable via `--smoke`) exits `0` with zero `/tmp/recolo-smoke-*` residue.
+  6. Run `<out>/recolo-macos --smoke` twice. Each invocation checks its disposable vault, removes it and exits `0`. Launching without flags opens the GUI.
 - **Pass criteria**: All 6 sub-checks exit `0` with zero warnings and zero `pkg/objc` references.
 
 ### Item 2 — 128×128 Operator Backend Hardware Microbenchmark (`std.simd.f32x4` vs `blas.cblas.Live` Accelerate)
@@ -77,12 +78,14 @@ The script automatically executes Items 1–3 (toolchain/native build/linkage, R
 ### Item 3 — Real APFS `SIGKILL` Crash & Recovery Drill
 - **Automated by**: `./scripts/mac-layer-c-verify.sh` (unless `--skip-sigkill` is passed)
 - **What is verified on a real APFS volume** (not `MemFs` and not a RAM disk):
-  1. Confirm the test directory resides on APFS (`diskutil info .` or `df -T .` shows `apfs`).
-  2. Spawn a live workload performing review commits, `tail_undo_ring.bin` writes, and checkpoint switches, and inject `kill -9` (`SIGKILL`) mid-flight across multiple iterations (e.g. 5–10 kills).
-  3. On restart / post-kill inspection:
-     - `sqlite3 <vault>/recolo.sqlite3 "PRAGMA integrity_check;"` returns `ok`.
-     - `manifest.bin` prefix SHA-256 self-heals (Case A exact match, Case B strict-prefix tail catch-up, or Case C checkpoint replay) with zero data loss of committed `review_events`.
-     - Every live slot in `cards.shard`, `notes.shard`, `decks.shard`, `presets.shard`, `user.state` passes 64-byte `SlotHeader` CRC32C and `payload_crc32c` validation with zero corruption.
+  1. The runner resolves the output directory's filesystem device with `df -P` and checks `diskutil info` for APFS. Confirm the device is backed by physical storage.
+  2. `scripts/check-crash-recovery.py` starts five isolated `--drill-write` children in separate, empty scratch directories. Each writes SQLite review events, RWKV shards, undo data and checkpoints using a synthetic model. The parent waits for acknowledged commits, varies the interruption point, and checks that the child exited from `SIGKILL`.
+  3. Before restarting Recolo, the Python driver opens **the interrupted database** read-only, runs `PRAGMA integrity_check`, and checks the ordered event IDs against all acknowledgements. One additional in-flight transaction may have committed.
+  4. `--drill-check` reopens the same vault and performs normal reconciliation. The verifier checks the manifest prefix, slot index, CRCs and entity count, clears the LRU, and compares every recovered entity bit for bit against replay from zero. The driver repeats the SQLite checks after recovery.
+  5. Keep the scratch vaults and logs for diagnosis. The precise interruption points vary. Combine these runs with deterministic fault injection for individual recovery cases. Process termination does not test a physical power failure.
+
+The portable command `python3 scripts/check-crash-recovery.py ./build/recolo-linux ./build/linux-recovery` runs as Layer B on Linux. It makes no APFS or Apple Silicon claim.
+
 - **Pass criteria**: Zero SQLite corruption (`integrity_check == ok`), zero unrecoverable `StateStore` corruption, and deterministic recovery after every `SIGKILL`.
 
 ### Item 4 — `WKWebView` + `UiOverlayMetalView` Focus, Hotkeys & Modal Click-Through
@@ -93,6 +96,8 @@ The script automatically executes Items 1–3 (toolchain/native build/linkage, R
   4. Open a blocking modal (`Cmd+K` command palette or GGUF import dialog):
      - Confirm the modal renders cleanly above `WKWebView` (Z-order via `UiOverlayMetalView`).
      - Click and scroll directly over the region covering `WKWebView`: confirm **zero click-through** and **zero scroll bleed** into the underlying card.
+  5. Start a multi-cloze or reversed card and verify the question reveals neither raw fields nor answer-only audio. Flip, rate and undo without moving the mouse. Hold a shortcut and confirm it cannot rate, bury or suspend the next unseen card. Check the empty deck and return to Review after editing.
+  6. Open a long card list. Check paging, scroll, tag and deck filters, and delete confirmation. Verify selection stays on the visible page. Edit a note, navigate away, and try opening another note. The unsaved draft must survive until saved or explicitly discarded.
 - **Fallback trigger criteria**: If on any macOS 15+ version cursor click-through, scroll bleed, or Metal/WebKit compositing jitter occurs under blocking modals, mark Item 4 `FAIL (Fallback Required)` and switch modal handling to `[WKWebView takeSnapshotWithConfiguration:]` + `blood_mac_set_external_texture` while hiding `WKWebView`.
 
 ### Item 5 — Offline Security Sandbox, MIT KaTeX & Dark/Light Theme Zero White Flash

@@ -568,6 +568,12 @@ static void recolo_return_focus_to_metal(void) {
     if (code != RECOLO_KEY_NONE) {
         recolo_key_ring_push(code);
         recolo_return_focus_to_metal();
+        // WebKit can deliver this callback while Blood is waiting for an AppKit
+        // event. Wake the poll once, without synthesizing a second keyboard event.
+        NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                           location:NSZeroPoint modifierFlags:0 timestamp:0
+                                       windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+        if (wake != nil) [NSApp postEvent:wake atStart:NO];
     }
 }
 
@@ -750,7 +756,7 @@ static void recolo_prepare_webview_main(void) {
         @"    setTimeout(function(){ clearSelection(); postKey('focus-metal'); }, 0);\n"
         @"  }, true);\n"
         @"  document.addEventListener('keydown', function(e){\n"
-        @"    if (e.isComposing) return;\n"
+        @"    if (e.isComposing || e.repeat) return;\n"
         @"    var k = (e.key || '').toLowerCase();\n"
         @"    if (e.metaKey && !e.ctrlKey && !e.altKey) {\n"
         @"      if (k === 'k') { clearSelection(); e.preventDefault(); postKey('cmd+k'); return; }\n"

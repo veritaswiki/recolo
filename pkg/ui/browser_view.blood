@@ -16,21 +16,68 @@ priv fn browser_row_status(row: BrowserCardItem) -> Option<(str, ui.kit.BadgeTon
     }
 }
 
+/// Show long deck paths in a scrollable list, including collapsed descendants.
+priv fn draw_browser_deck_picker(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    let filtering = state.browser.deck_picker is .Filter
+    v.row("picker-actions", ui.Box.row(8.0)) { mut v =>
+        page_header(mut v, if filtering { "Filter by deck" } else { "Choose destination" }, "", th)
+        if filtering {
+            act_btn(mut v, "all", "All decks", .Secondary, th, .BrowserDeckPrefixChanged { deck_prefix: .None })
+        }
+        act_btn(mut v, "cancel", "Cancel", .Ghost, th, .BrowserPickDeck { picker: .Closed })
+    }
+    v.scroll("deck-options", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+        for i in 0u64..state.decks.len() {
+            let d = state.decks[i]
+            let msg = if filtering {
+                Msg.BrowserDeckPrefixChanged { deck_prefix: .Some(d.full_path.clone()) }
+            } else {
+                Msg.BrowserMoveTargetChanged { deck_uid: d.uid.clone() }
+            }
+            let style = v.style(ui.Style {
+                font: ui.Font.aligned(14.0, ui.FACE_MEDIUM, ui.TextAlign.Left)
+                color: .Some(pal(th).text)
+                hover_bg: .Some(pal(th).subtle.with_alpha(0.16))
+                pad: ui.Insets.xy(8.0, 4.0)
+                radius: 6.0
+            })
+            v.button_box("deck-${i}", d.full_path.clone(), .Fill, .Fixed { pt: 32.0 }, style, move msg)
+        }
+    }
+}
+
 /// Pure Elm view for `AppRoute.CardBrowser`:
 /// filter toolbar (search, tag, state pills, deck pills), scannable selectable card rows with
 /// status pills, and a contextual bulk action bar (Suspend/Unsuspend, Bury/Unbury, Move Deck,
 /// Add/Remove Tags, Soft Delete, Edit).
 pub fn draw_card_browser(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
     let t = pal(th)
+    if !(state.browser.deck_picker is .Closed) {
+        draw_browser_deck_picker(mut v, state, th)
+        return
+    }
     let selected_n = state.browser.selected_card_uids.len()
+    let first = if state.browser.rows.is_empty() { 0u64 } else { state.browser.offset + 1u64 }
+    let last = state.browser.offset + state.browser.rows.len()
+    let summary = if state.browser.total_matching == 0u64 {
+        "0 matching"
+    } else {
+        "${first}–${last} of ${state.browser.total_matching} matching"
+    }
 
     v.row("browser-header", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
-        page_header(mut v, "Card browser", "${state.browser.total_matching} matching · ${selected_n} selected", th)
+        page_header(mut v, "Card browser", "${summary} · ${selected_n} selected", th)
         v.spacer("browser-header-push", .Fill, .Fill)
+        if state.browser.offset > 0u64 {
+            act_btn(mut v, "previous", "Previous", .Secondary, th, .BrowserPreviousPage)
+        }
+        if last < state.browser.total_matching {
+            act_btn(mut v, "next", "Next", .Secondary, th, .BrowserNextPage)
+        }
         act_btn(mut v, "browser-refresh-btn", "Refresh", .Secondary, th, .BrowserRefresh)
     }
 
-    // Filter toolbar: search, tag, card state pills, and deck pills.
+    // Filter toolbar: search, tag, card state pills, and deck picker.
     ui.kit.card(mut v, "browser-filters", 12.0, 8.0, 10.0, th, |mut v| {
         v.row("browser-text-filters", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
             v.field(
@@ -76,41 +123,35 @@ pub fn draw_card_browser(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
 
         v.row("browser-deck-filters", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             cell_text(mut v, "deck-filter-label", "DECK", 48.0, 11.0, ui.FACE_MEDIUM, t.muted, ui.TextAlign.Left)
-            pill_button(
-                mut v,
-                "deck-filter-all",
-                "All decks",
-                state.browser.deck_prefix is .None,
-                th,
-                .BrowserDeckPrefixChanged { deck_prefix: .None },
-            )
-            for i in 0u64..state.decks.len() {
-                let d = state.decks[i]
-                let is_active = match state.browser.deck_prefix {
-                    .Some(p) => p == d.full_path,
-                    .None => false,
-                }
-                pill_button(
-                    mut v,
-                    "deck-filter-${i}",
-                    d.full_path.clone(),
-                    is_active,
-                    th,
-                    .BrowserDeckPrefixChanged { deck_prefix: .Some(d.full_path.clone()) },
-                )
+            fill_text(mut v, "current-deck", state.browser.deck_prefix ?? "All decks", 13.0, ui.FACE_MEDIUM, t.text, ui.TextAlign.Left)
+            if state.browser.deck_prefix is .Some(_) {
+                act_btn(mut v, "deck-filter-all", "All decks", .Ghost, th, .BrowserDeckPrefixChanged { deck_prefix: .None })
+            }
+            if !state.decks.is_empty() {
+                act_btn(mut v, "filter-deck", "Choose deck…", .Secondary, th, .BrowserPickDeck { picker: .Filter })
             }
         }
     })
 
     // Contextual bulk action bar: surfaces the selection count and only shows actions when relevant.
     ui.kit.card(mut v, "browser-bulk-bar", 12.0, 8.0, 10.0, th, |mut v| {
+        if state.browser.confirming_delete {
+            v.row("confirm-row", ui.Box.row(8.0)) { mut v =>
+                fill_text(mut v, "warning", "Delete ${selected_n} selected card(s)? Review undo cannot restore them.", 13.0, ui.FACE_MEDIUM, t.text, ui.TextAlign.Left)
+                act_btn(mut v, "cancel", "Cancel", .Secondary, th, .BrowserCancelDelete)
+                act_btn(mut v, "confirm", "Delete ${selected_n}", .Danger, th, .BrowserConfirmDelete)
+            }
+            return
+        }
         v.row("bulk-selection-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
             if selected_n > 0 {
                 ui.kit.badge(mut v, "bulk-count", "${selected_n} selected", ui.kit.BadgeTone.Link, th)
             } else {
                 label_text(mut v, "bulk-hint", "Select cards to enable bulk actions", 12.5, ui.FACE_REGULAR, t.muted)
             }
-            act_btn(mut v, "bulk-select-all", "Select all", .Ghost, th, .BrowserSelectAll)
+            if !state.browser.rows.is_empty() {
+                act_btn(mut v, "bulk-select-all", "Select page", .Ghost, th, .BrowserSelectAll)
+            }
             if selected_n > 0 {
                 act_btn(mut v, "bulk-clear-sel", "Clear", .Ghost, th, .BrowserClearSelection)
                 v.spacer("bulk-push", .Fill, .Fill)
@@ -126,17 +167,11 @@ pub fn draw_card_browser(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
             ui.kit.divider_h(mut v, "bulk-rule", th)
             v.row("bulk-move-row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 cell_text(mut v, "bulk-move-label", "MOVE TO", 56.0, 11.0, ui.FACE_MEDIUM, t.muted, ui.TextAlign.Left)
-                for i in 0u64..state.decks.len() {
-                    let d = state.decks[i]
-                    pill_button(
-                        mut v,
-                        "bulk-target-deck-${i}",
-                        d.full_path.clone(),
-                        state.browser.move_target_deck_uid == d.uid,
-                        th,
-                        .BrowserMoveTargetChanged { deck_uid: d.uid.clone() },
-                    )
-                }
+                let target = for d in state.decks {
+                    if d.uid == state.browser.move_target_deck_uid { break d.full_path.clone() }
+                } else { "Choose a destination" }
+                fill_text(mut v, "target", target, 13.0, ui.FACE_MEDIUM, t.text, ui.TextAlign.Left)
+                act_btn(mut v, "pick-target", "Choose deck…", .Ghost, th, .BrowserPickDeck { picker: .Move })
                 act_btn(mut v, "bulk-move-apply", "Move selected", .Secondary, th, .BrowserBulkMoveDeck)
             }
 
@@ -154,6 +189,13 @@ pub fn draw_card_browser(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
         }
     })
 
+    v.scroll("browser-page-${state.browser.offset}", ui.Box.fill()) { mut v =>
+        draw_browser_rows(mut v, state, th)
+    }
+}
+
+priv fn draw_browser_rows(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    let t = pal(th)
     // Cached card table rows via `v.col_rev` with O(1) selection map lookup per row.
     v.col_rev("browser-rows-cached", state.browser_cache_revision, ui.Box { gap: 6.0 }) { mut v =>
         let selected_set: Map<str, bool> = Map.new()

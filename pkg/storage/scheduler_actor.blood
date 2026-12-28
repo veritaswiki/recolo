@@ -7,15 +7,6 @@ namespace recolo.storage
 //
 // Capabilities: `[.Clock, .Fs, .Stdio, .Random]` — zero FFI, zero `.Scheduler`.
 
-/// Maximum number of session history entries kept in memory for actor-level undo restoration.
-priv const ACTOR_UNDO_HISTORY_CAP: u64 = 64
-
-/// Saved session queue counters pushed before each committed review for clean undo restoration.
-priv struct ActorHistorySnapshot {
-    pub history: recolo.sched.QueueHistory,
-    pub reviews_since_new: u64,
-}
-
 /// Observable counters maintained by `SchedulerActor` for diagnostics and stress assertions.
 @derive(Eq, Show)
 pub struct SchedulerActorMetrics {
@@ -218,9 +209,7 @@ pub linear struct SchedulerActor {
     current_snapshot: recolo.sched.QueueSnapshot,
     active_queue: Vec<recolo.sched.QueueCard>,
     current_epoch: recolo.sched.QueueEpoch,
-    history: recolo.sched.QueueHistory,
-    reviews_since_new: u64,
-    undo_history: Vec<ActorHistorySnapshot>,
+    progress: recolo.sched.QueueProgress,
     instant_scores: Map<str, recolo.sched.InstantCardScore>,
     instant_applied_epoch: Option<recolo.sched.QueueEpoch>,
     active_cancel: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -528,8 +517,8 @@ priv fn SchedulerActor.rebuild_queue_and_epoch(mut actor: SchedulerActor)
     let queue = recolo.sched.build_session_queue(
         snap,
         actor.policy,
-        actor.history,
-        actor.reviews_since_new,
+        actor.progress.history,
+        actor.progress.reviews_since_new,
     )
     let epoch = recolo.sched.QueueEpoch.for_snapshot(
         actor.session_generation,
@@ -616,7 +605,7 @@ pub fn SchedulerActor.new(
             if ev_count > 0 { ev_count.to_u64() } else { 0u64 }
         }
     }
-    let history = recolo.sched.QueueHistory.empty()
+    let progress = recolo.sched.QueueProgress.empty()
     let snap = try {
         queue_snapshot_from_db_for_deck(
             mut db,
@@ -632,7 +621,7 @@ pub fn SchedulerActor.new(
             fail e
         }
     }
-    let queue = recolo.sched.build_session_queue(snap, policy, history, 0u64)
+    let queue = recolo.sched.build_session_queue(snap, policy, progress.history, progress.reviews_since_new)
     let epoch = recolo.sched.QueueEpoch.for_snapshot(1u64, init_rev, snap)
 
     SchedulerActor {
@@ -652,9 +641,7 @@ pub fn SchedulerActor.new(
         current_snapshot: snap,
         active_queue: queue,
         current_epoch: epoch,
-        history,
-        reviews_since_new: 0u64,
-        undo_history: Vec.new(),
+        progress,
         instant_scores: Map.new(),
         instant_applied_epoch: .None,
         active_cancel: std.sync.Shared.new_atomic<bool>(false),
@@ -792,7 +779,7 @@ pub fn SchedulerActor.metrics(actor: SchedulerActor) -> SchedulerActorMetrics {
 
 /// Returns the current `QueueHistory` (Again cooldown and consecutive-card streak state).
 pub fn SchedulerActor.history(actor: SchedulerActor) -> recolo.sched.QueueHistory {
-    recolo.sched.QueueHistory.clone_history(actor.history)
+    recolo.sched.QueueHistory.clone_history(actor.progress.history)
 }
 
 /// Returns the latest `QueuePolicy`.
@@ -1109,28 +1096,7 @@ pub fn SchedulerActor.commit_review(
         ActorCommitDetail.Fsrs7 { outcome: out }
     }
 
-    // Record pre-review queue history for undo restoration.
-    if actor.undo_history.len() >= ACTOR_UNDO_HISTORY_CAP {
-        let trimmed: Vec<ActorHistorySnapshot> = Vec.with_capacity(ACTOR_UNDO_HISTORY_CAP)
-        for i in 1u64..actor.undo_history.len() {
-            trimmed.push(ActorHistorySnapshot {
-                history: recolo.sched.QueueHistory.clone_history(actor.undo_history[i].history),
-                reviews_since_new: actor.undo_history[i].reviews_since_new,
-            })
-        }
-        actor.undo_history = trimmed
-    }
-    actor.undo_history.push(ActorHistorySnapshot {
-        history: recolo.sched.QueueHistory.clone_history(actor.history),
-        reviews_since_new: actor.reviews_since_new,
-    })
-
-    actor.history = recolo.sched.QueueHistory.record_review(actor.history, req.card_uid, req.rating)
-    if was_new {
-        actor.reviews_since_new = 0u64
-    } else {
-        actor.reviews_since_new = actor.reviews_since_new + 1u64
-    }
+    actor.progress.record_commit(event_uid, req.card_uid, req.rating, was_new)
 
     if req.reviewed_at_ms > actor.policy.now_ms {
         actor.policy.now_ms = req.reviewed_at_ms
@@ -1227,17 +1193,7 @@ pub fn SchedulerActor.undo_review(
     actor.session_generation = actor.session_generation + 1u64
     actor.state_revision = actor.state_revision + 1u64
 
-    if actor.undo_history.len() > 0u64 {
-        let last_idx = actor.undo_history.len() - 1u64
-        let restored_hist = recolo.sched.QueueHistory.clone_history(actor.undo_history[last_idx].history)
-        let restored_reviews = actor.undo_history[last_idx].reviews_since_new
-        actor.undo_history.truncate(last_idx)
-        actor.history = restored_hist
-        actor.reviews_since_new = restored_reviews
-    } else {
-        actor.history = recolo.sched.QueueHistory.empty()
-        actor.reviews_since_new = 0u64
-    }
+    actor.progress.retract(target_event_uid)
 
     SchedulerActor.rebuild_queue_and_epoch(mut actor)?
     actor.metrics.undos = actor.metrics.undos + 1u64
@@ -1267,9 +1223,7 @@ pub fn SchedulerActor.switch_deck_session(
         .None => .None,
     }
     actor.policy = policy
-    actor.history = recolo.sched.QueueHistory.empty()
-    actor.reviews_since_new = 0u64
-    actor.undo_history = Vec.new()
+    actor.progress = recolo.sched.QueueProgress.empty()
     actor.session_generation = actor.session_generation + 1u64
     SchedulerActor.rebuild_queue_and_epoch(mut actor)?
     actor.metrics.deck_switches = actor.metrics.deck_switches + 1u64
@@ -1439,8 +1393,8 @@ pub fn SchedulerActor.refresh_pool(
         actor.active_queue = recolo.sched.build_session_queue(
             actor.current_snapshot,
             actor.policy,
-            actor.history,
-            actor.reviews_since_new,
+            actor.progress.history,
+            actor.progress.reviews_since_new,
         )
         actor.current_epoch = new_epoch
         actor.instant_scores = Map.new()
@@ -1470,7 +1424,7 @@ pub fn SchedulerActor.apply_instant_result(
         actor.current_epoch,
         result,
         actor.policy,
-        actor.history,
+        actor.progress.history,
     )
     match outcome {
         recolo.sched.InstantApplyOutcome.Applied { queue, reranked_tail_count } => {
