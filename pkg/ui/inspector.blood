@@ -18,15 +18,15 @@ priv fn inspect_line(mut v: ui.View<Msg>, key: str, name: str, value: str, th: u
     }
 }
 
-priv fn detail_box(mut v: ui.View<Msg>, th: ui.tokens.Theme, color: ui.Color, open: bool) -> ui.StyleId {
+priv fn detail_box(mut v: ui.View<Msg>, th: ui.tokens.Theme, color: ui.Color, open: bool, opacity: f32 = 1.0) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(color), hover_bg: if open { .None } else { .Some(peach(th)) },
+        clip_children: true, opacity, bg: .Some(color), hover_bg: if open { .None } else { .Some(peach(th)) },
         pad: ui.Insets.all(if open { 15.0 } else { 11.0 }), radius: if open { 15.0 } else { 11.0 },
         transition: .Curve(motion.Spring { duration: if open { 0.35 } else { 0.28 }, bounce: 0.0 }),
     })
 }
 
-priv fn inspector_deck(mut v: ui.View<Msg>, s: AppState, d: DeckListItem, th: ui.tokens.Theme) {
+priv fn inspector_deck(mut v: ui.View<Msg>, s: AppState, d: DeckListItem, th: ui.tokens.Theme, amount: f32) {
     let t = pal(th)
     let background = if th is .Dark { rgb(0x493229u32) } else { rgb(0xfbe9e1u32) }
     let style = detail_box(mut v, th, background, true)
@@ -48,10 +48,16 @@ priv fn inspector_deck(mut v: ui.View<Msg>, s: AppState, d: DeckListItem, th: ui
             act_btn(mut v, "open", tr(s, "打开卡组", "Open deck"), .Primary, th, .JumpDeck { uid: d.uid.clone() })
         }
     }
-    section_title(mut v, "limits", tr(s, "今日进度", "Daily limits"), th)
-    inspect_line(mut v, "new", tr(s, "已学新卡", "New cards"), "${d.learned_today} / ${d.daily_new_limit}", th)
-    inspect_line(mut v, "due", tr(s, "已复习", "Reviews"), "${d.reviewed_today} / ${d.daily_review_limit}", th)
-    detail(mut v, "day", tr(s, "${day_label(s)} 重置。子卡组与父级共用额度。", "Resets at ${day_label(s)}. Child decks also use their parent’s allowance."), th)
+    // The selected row still occupies its old Y position at the start
+    // of the shared transition. Reveal its neighbours only once it clears
+    // their bounds, including when the selected row was far down the list.
+    let reveal = v.style(ui.Style { opacity: bounded((amount - 0.984) / 0.016, 0.0, 1.0) })
+    v.col("progress", ui.Box { style: reveal, gap: 12.0 }) { mut v =>
+        section_title(mut v, "limits", tr(s, "今日进度", "Daily limits"), th)
+        inspect_line(mut v, "new", tr(s, "已学新卡", "New cards"), "${d.learned_today} / ${d.daily_new_limit}", th)
+        inspect_line(mut v, "due", tr(s, "已复习", "Reviews"), "${d.reviewed_today} / ${d.daily_review_limit}", th)
+        detail(mut v, "day", tr(s, "${day_label(s)} 重置。子卡组与父级共用额度。", "Resets at ${day_label(s)}. Child decks also use their parent’s allowance."), th)
+    }
 }
 
 priv fn inspector_card(mut v: ui.View<Msg>, s: AppState, item: BrowserCardItem, th: ui.tokens.Theme) {
@@ -91,7 +97,7 @@ priv fn card_steps(mut v: ui.View<Msg>, s: AppState, i: u64, th: ui.tokens.Theme
     }
 }
 
-priv fn inspector_items(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
+priv fn inspector_items(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, amount: f32) {
     let t = pal(th)
     let decks = visible_deck_indices(s.decks.view_of())
     if decks.is_empty() {
@@ -101,7 +107,8 @@ priv fn inspector_items(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
     for i in 0u64..decks.len() {
         let d = s.decks[decks[i]]
         let active = s.last_inspected == .Some(d.uid.clone()) || (s.last_inspected is .None && s.selected_deck_uid == .Some(d.uid.clone()))
-        let style = detail_box(mut v, th, if active { peach(th) } else { t.bg }, false)
+        let visible = if active { 1.0f32 } else { bounded(1.0 - amount * 25.0, 0.0, 1.0) }
+        let style = detail_box(mut v, th, if active { peach(th) } else { t.bg }, false, visible)
         v.row_at("entry", i, ui.Box { style, gap: 8.0, align: .Center }) { mut v =>
             if !s.reduce_motion { v.shared("context-${d.uid}") }
             symbol(mut v, "icon", "card", 17.0, deck_ink(i, th))
@@ -127,6 +134,13 @@ fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separ
         for i in 0u64..s.browser.rows.len() { if s.browser.rows[i].card_uid == cid { break .Some(i) } } else { .None }
     } else { .None }
     let detail = deck is .Some(_) || card is .Some(_)
+    let target = if deck is .Some(_) { 1.0f32 } else { 0.0f32 }
+    let amount = if s.reduce_motion { target } else {
+        v.spring("deck-reveal", target, motion.Token {
+            enter: motion.Spring { duration: 0.35, bounce: 0.0 },
+            exit: motion.Spring { duration: 0.28, bounce: 0.0 },
+        })
+    }
     v.row("detail-nav", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: 2.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
         if separate && !s.linux_desktop {
             v.spacer("safe", .Fixed { pt: s.mac_leading }, .Fixed { pt: 1.0 })
@@ -154,7 +168,7 @@ fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separ
     }
     let box = ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { top: 5.0, left: 14.0, right: 14.0, bottom: 18.0 } }
     if deck is .Some(i) {
-        v.scroll("details", box) { mut v => inspector_deck(mut v, s, s.decks[i], th) }
+        v.scroll("details", box) { mut v => inspector_deck(mut v, s, s.decks[i], th, amount) }
         return
     }
     if card is .Some(i) {
@@ -162,7 +176,7 @@ fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separ
         v.scroll("details", box) { mut v => inspector_card(mut v, s, s.browser.rows[i], th) }
         return
     }
-    v.scroll("items", box) { mut v => inspector_items(mut v, s, th) }
+    v.scroll("items", box) { mut v => inspector_items(mut v, s, th, amount) }
 }
 
 fn draw_inspector(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
@@ -180,7 +194,10 @@ fn draw_inspector(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32)
 
 pub fn draw_inspector_window(s: AppState, mut v: ui.View<Msg>) {
     let th = kit_theme_mode(s)
-    let style = v.style(ui.Style { bg: .Some(pal(th).surface) })
+    let style = v.style(ui.Style {
+        bg: .Some(pal(th).surface), border: .Some(pal(th).border),
+        border_w: if s.linux_desktop { 1.0 } else { 0.0 },
+    })
     v.col("study-window", ui.Box { h: .Fill, style }) { mut v =>
         if s.modal_open {
             v.col("blocked", ui.Box { h: .Fill, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>

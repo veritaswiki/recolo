@@ -926,3 +926,45 @@ test "Speed controls change only the current audio, and return typing focus with
     let _ = scene.step_with(app, mut shell, text, draw)
     assert scene.focused() == review_focus_key(app)
 }
+
+test "The selected row moves before daily progress appears, with no overlap and an instant alternative" {
+    for reduced in [false, true] {
+        let app = sample_review_state()?
+        app.linux_desktop = true
+        app.chinese = true
+        app.reduce_motion = reduced
+        app.inspector_open = true
+        app.detached = true
+        for i in 2u64..10u64 {
+            let d = app.decks[0].clone()
+            d.uid = "deck-${i}"
+            d.full_path = "演示卡组 ${i}"
+            app.decks.push(move d)
+        }
+        let scene = ui.Scene.open<Msg>(512u64, 376.0, 576.0)
+        let shell = ui.FakeShell {}
+        let text = ui.TestText.default_fractional()
+        let _ = scene.step_with(app, mut shell, text, draw_inspector_window)
+        let panel = ui.key("study-window").child("details")
+        ui.dispatch_with(mut scene, mut app, Msg.InspectDeck { uid: "deck-8", separate: true }, draw_inspector_window, on_for_scene)
+        let start = 0.0f32
+        let end = 0.0f32
+        let opaque = 0.0f32
+        for i in 1u64..41u64 {
+            scene.input_with(mut app, .Tick { now_ns: i * 16_666_667u64 }, draw_inspector_window, on_for_scene)
+            let _ = scene.step_with(app, mut shell, text, draw_inspector_window)
+            let header = in_view(scene, panel.child("chosen-deck"), 376.0, 576.0)
+            let progress = in_view(scene, panel.child("progress"), 376.0, 576.0)
+            let .Some(index) = scene.slab.shown.find(panel.child("progress")) else { assert false; return }
+            opaque = scene.slab.shown.alpha[index]
+            if i == 1u64 { start = header.y }
+            end = header.y
+            if opaque > 0.02f32 {
+                assert header.y + header.h <= progress.y + 0.5f32
+            }
+        }
+        assert opaque >= 0.98f32 && end < 100.0f32
+        if reduced { assert start == end }
+        else { assert start > end + 200.0f32 }
+    }
+}
