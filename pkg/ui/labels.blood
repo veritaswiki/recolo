@@ -1,5 +1,16 @@
 namespace recolo.ui
 
+/// Keep paths literal for storage, search and editing. In display-only rows
+/// preserve the leaf name when there is too little room for the full path.
+fn deck_title(path: str, w: f32 = 0.0, cell: f32 = 8.0) -> str {
+    let title = std.text.replace(path,"::","  ›  ")
+    if w <= 0.0 { return title }
+    let short = short_line(title,w,cell)
+    if short == title || !path.contains("::") { return short }
+    let parts = path.split("::")
+    short_line("…  ›  ${parts[parts.len()-1u64]}",w,cell)
+}
+
 /// These labels describe scheduler states and units. User-entered tags,
 /// deck names, note fields and template names are displayed verbatim.
 fn card_status(s: AppState, value: str) -> str {

@@ -571,7 +571,7 @@ priv fn run_browser_query_into_ui(
     now_ms: i64,
     current_day: i64,
 )
-    needs { std.sys.Fs }
+    needs { std.sys.Fs, std.sys.Clock }
     fails { bsqlite.Error }
 {
     let tag_opt: Option<str> = if tag_filter.trim().is_empty() {
@@ -655,6 +655,9 @@ priv fn run_browser_query_into_ui(
     s.ui.browser.selected_card_uids = move selected
     s.ui.browser.offset = filter.offset
     s.ui.browser.rows = move items
+    if s.ui.inspector_open && s.ui.detail_card is .Some(uid) && visible.contains(uid) {
+        s.load_card_history(uid.clone(), 0u64)?
+    }
     s.ui.browser.total_matching = page.total_matching
     s.ui.browser_cache_revision = s.ui.browser_cache_revision + 1u64
 }
@@ -723,6 +726,13 @@ fn DesktopSession.observe_clock(mut s: DesktopSession, force: bool) -> bool
         s.ui.status_notice = recolo.ui.notice("新学习日已开始，今日额度已更新。", "Study day changed. Your daily limits have been refreshed.")
         return true
     }
+    if changed && s.ui.route is .CardBrowser && s.ui.inspector_open && s.ui.detail_card is .Some(uid) {
+        s.load_card_history(uid.clone(), s.ui.card_history.offset)?
+    }
+    if changed && s.ui.route is .Statistics {
+        s.load_statistics()?
+        return true
+    }
     // An idle empty queue may refill during the day. Never replace a live
     // question (or reset its timer) as a result of a minute tick.
     let idle = s.ui.route is .DeckOverview || (s.ui.route is .ReviewSession && s.ui.current_card is .None)
@@ -731,6 +741,49 @@ fn DesktopSession.observe_clock(mut s: DesktopSession, force: bool) -> bool
         return true
     }
     changed
+}
+
+fn DesktopSession.report_clock(s: DesktopSession) -> recolo.storage.ReportClock needs { std.sys.Clock } {
+    let now = now_unix_ms()
+    recolo.storage.ReportClock {
+        now_ms: now,
+        today: recolo.domain.day_offset_since_epoch(now, s.epoch_day, s.tz_offset_s, s.ui.rollover_hour),
+        epoch_day: s.epoch_day,
+        offset_s: s.tz_offset_s,
+        rollover_hour: s.ui.rollover_hour,
+        follow_system_zone: s.follow_system_zone,
+    }
+}
+
+fn DesktopSession.load_card_history(mut s: DesktopSession, uid: str, offset: u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    if !(s.ui.route is .CardBrowser) || !s.ui.inspector_open || s.ui.detail_card != .Some(uid.clone()) { return }
+    let clock = s.report_clock()
+    s.ui.card_history = recolo.storage.card_history(mut s.db, uid, offset, clock)?
+}
+
+/// Load the read-only report only while it is on screen. The statistics
+/// scope never modifies the selected review deck, limits, or study queue.
+fn DesktopSession.load_statistics(mut s: DesktopSession)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error }
+{
+    if !(s.ui.route is .Statistics) { return }
+    let prefix: Option<str> = .None
+    if s.ui.statistics.scope is .Some(uid) {
+        for d in s.ui.decks {
+            if d.uid == uid {
+                prefix = .Some(d.full_path.clone())
+                break
+            }
+        }
+    }
+    if prefix is .None { s.ui.statistics.scope = .None }
+    let clock = s.report_clock()
+    s.ui.statistics.loaded = false
+    let report = recolo.storage.study_report(mut s.db, clock, prefix)?
+    recolo.ui.set_statistics(mut s.ui.statistics, move report)
 }
 
 /// Refreshes all `AppState` view models directly from SQLite and the active scheduler.
@@ -999,6 +1052,7 @@ pub fn refresh_ui_state(mut s: DesktopSession, after_rating: bool = false)
         ready_ahead: all_ready_ahead,
     }
     s.ui.undo_available = total_effective_events > 0u64
+    if s.ui.route is .Statistics { s.load_statistics()? }
 
     // Hydrate normalized search hits when a query is active.
     if s.ui.route is .DeckOverview {
@@ -1371,6 +1425,8 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 s.ui.status_notice = recolo.ui.notice("每日限额已保存，今天已答的卡片仍计入额度。", "Daily limits saved. Today's answers still count.")
                 refresh_ui_state(mut s)?
             }
+            recolo.ui.Command.LoadStatistics => { s.load_statistics()? }
+            recolo.ui.Command.LoadCardHistory { uid, offset } => { s.load_card_history(uid, offset)? }
             recolo.ui.Command.RefreshVault => {
                 refresh_ui_state(mut s)?
             }
@@ -2397,7 +2453,7 @@ pub fn DesktopSession.sync_surface(
     let wants_surface = match s.ui.route {
         .ReviewSession => s.ui.current_card is .Some(_),
         .CardEditor => true,
-        .DeckOverview | .CardBrowser | .SettingsAndStats => false,
+        .DeckOverview | .CardBrowser | .SettingsAndStats | .Statistics => false,
     }
     if !wants_surface {
         recolo.ui.SurfaceHost.sync_placement(

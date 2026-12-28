@@ -30,17 +30,19 @@ priv fn draw_nav(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, layout: 
         }
         if !focus && layout.left == 0.0 {
             // All targets are below or beyond the native traffic lights.
-            if usable >= 565.0 || (s.chinese && usable >= 402.0) {
+            if usable >= 660.0 || (s.chinese && usable >= 450.0) {
                 nav_tab(mut v, "nav-decks", route_name(s,.DeckOverview), s.route is .DeckOverview, th, .Navigate { route: .DeckOverview })
                 nav_tab(mut v, "nav-review", route_name(s,.ReviewSession), s.route is .ReviewSession, th, .Navigate { route: .ReviewSession })
                 nav_tab(mut v, "nav-browser", route_name(s,.CardBrowser), s.route is .CardBrowser, th, .Navigate { route: .CardBrowser })
                 nav_tab(mut v, "nav-editor", route_name(s,.CardEditor), s.route is .CardEditor, th, .Navigate { route: .CardEditor })
+                nav_tab(mut v, "nav-stats", route_name(s,.Statistics), s.route is .Statistics, th, .Navigate { route: .Statistics })
                 nav_tab(mut v, "nav-settings", route_name(s,.SettingsAndStats), s.route is .SettingsAndStats, th, .Navigate { route: .SettingsAndStats })
             } else {
                 icon_button(mut v, "nav-decks", "deck", route_name(s,.DeckOverview), s.route is .DeckOverview, th, .Navigate { route: .DeckOverview })
                 icon_button(mut v, "nav-review", "review", route_name(s,.ReviewSession), s.route is .ReviewSession, th, .Navigate { route: .ReviewSession })
                 icon_button(mut v, "nav-browser", "browse", route_name(s,.CardBrowser), s.route is .CardBrowser, th, .Navigate { route: .CardBrowser })
                 icon_button(mut v, "nav-editor", "edit", route_name(s,.CardEditor), s.route is .CardEditor, th, .Navigate { route: .CardEditor })
+                icon_button(mut v, "nav-stats", "chart", route_name(s,.Statistics), s.route is .Statistics, th, .Navigate { route: .Statistics })
                 icon_button(mut v, "nav-settings", "settings", route_name(s,.SettingsAndStats), s.route is .SettingsAndStats, th, .Navigate { route: .SettingsAndStats })
             }
         } else {
@@ -116,6 +118,10 @@ priv fn bind_keys(mut v: ui.View<Msg>, state: AppState) {
     v.key(.Char { ch: 51u32 }, cmd, .Navigate { route: .CardBrowser })
     v.key(.Char { ch: 52u32 }, cmd, .Navigate { route: .CardEditor })
     v.key(.Char { ch: 53u32 }, cmd, .Navigate { route: .SettingsAndStats })
+    v.key(.Char { ch: 54u32 }, cmd, .Navigate { route: .Statistics })
+    if state.route is .Statistics && state.statistics.pick_scope {
+        v.key(.Escape, ui.Mods {}, .Stats { action: .ToggleScope })
+    }
     if state.route is .CardEditor {
         v.key(.Char { ch: 115u32 }, cmd, .SaveEditorCard)
         if !(state.editor_picker is .Closed) {
@@ -198,6 +204,7 @@ pub fn draw(state: AppState, mut v: ui.View<Msg>) {
                 }
                 match state.route {
                     .DeckOverview => v.scroll("content", page, |mut v| draw_deck_overview(mut v, state, th)),
+                    .Statistics => v.col("statistics", page, |mut v| draw_statistics(mut v, state, th)),
                     .SettingsAndStats => v.col("settings", page, |mut v| draw_settings_and_stats(mut v, state, th)),
                     .ReviewSession => {
                         v.col("content", page, |mut v| draw_review_session(mut v, state, th))

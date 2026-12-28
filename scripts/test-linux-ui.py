@@ -250,6 +250,65 @@ class Trial:
         key("Return")
         time.sleep(0.35)
 
+    def statistics(self, vault):
+        """Use actual grades and undo. Pointer probes are scoped to the Chinese 1080×720 layout."""
+        def changed(a, b, box, reason):
+            require(ImageChops.difference(a.crop(box), b.crop(box)).getbbox(), reason)
+
+        with self.gui(vault):
+            self.size(1080, 720)
+            key("ctrl+6")
+            empty = self.capture("statistics-empty")
+            key("ctrl+2")
+            time.sleep(0.36)
+            key("space")
+            key("3")
+            wait_for(lambda: events(vault) == (1, 0), "statistics fixture rating")
+            key("ctrl+6")
+            overview = self.capture("statistics-overview")
+            changed(empty, overview, (248, 165, 624, 228), "today counts did not change")
+            click(1021, 450)
+            pin = self.capture("statistics-value")
+            changed(overview, pin, (251, 355, 1032, 395), "last history bar was not selectable")
+            click(824, 290)
+            week = self.capture("statistics-week")
+            changed(pin, week, (260, 406, 1032, 512), "period did not change histogram")
+            click(545, 335)
+            timed = self.capture("statistics-time")
+            changed(week, timed, (245, 317, 1000, 394), "time metric did not switch")
+            previous = timed
+            for x, tab in ((319, "calendar"), (375, "reviews"), (432, "cards")):
+                click(x, 78)
+                frame = self.capture("statistics-" + tab)
+                changed(previous, frame, (251, 115, 1022, 475), f"tab did not open: {tab}")
+                previous = frame
+            click(950, 78)
+            scope = self.capture("statistics-scope")
+            changed(previous, scope, (251, 115, 1022, 475), "missing statistics scope picker")
+            key("Escape")
+            returned = self.capture()
+            require(not ImageChops.difference(previous.crop((251, 115, 1022, 475)),
+                                             returned.crop((251, 115, 1022, 475))).getbbox(),
+                    "Escape did not restore statistics")
+            require(events(vault) == (1, 0), "statistics added reviews")
+            self.passed("statistics tabs, trend filters, pointer selection and scope dismissal")
+            click(258, 78)
+            key("ctrl+2")
+            key("ctrl+z")
+            wait_for(lambda: events(vault) == (1, 1), "missing undo before statistics refresh")
+            key("ctrl+6")
+            undone = self.capture("statistics-undo")
+            region = (248, 165, 624, 228)
+            require(not ImageChops.difference(empty.crop(region), undone.crop(region)).getbbox(),
+                    "undo did not clear statistics")
+            self.size(520, 440)
+            self.capture("statistics-narrow")
+            self.command("language")
+            self.command("theme")
+            self.capture("statistics-narrow-english-dark")
+            require(events(vault) == (1, 1), "statistics navigation changed history")
+            self.passed("statistics after undo, compact English dark mode")
+
     def study(self, vault):
         with self.gui(vault):
             self.command("language")
@@ -368,6 +427,9 @@ def run(executable, output):
         shutil.copytree(vault, typed)
         seed(typed, True)
         seed(vault, False)
+        stats = at / "statistics"
+        shutil.copytree(vault, stats)
+        trial.statistics(stats)
         trial.typed(typed)
         trial.study(vault)
         receipt = {"platform": "Linux Xvfb, synthetic input", "binary_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),

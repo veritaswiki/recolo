@@ -334,6 +334,7 @@ test "Responsive UI protects a draft across search, picker, preview, navigation 
     assert msg_from_surface_key(app, .Cmd3) == .Some(.Navigate { route: .CardBrowser })
     assert msg_from_surface_key(app, .Cmd4) == .Some(.Navigate { route: .CardEditor })
     assert msg_from_surface_key(app, .Cmd5) == .Some(.Navigate { route: .SettingsAndStats })
+    assert msg_from_surface_key(app, .Cmd6) == .Some(.Navigate { route: .Statistics })
     app.route = .CardEditor
     assert msg_from_surface_key(app, .CmdS) == .Some(.SaveEditorCard)
     assert msg_from_surface_key(app, .CmdZ) is .None
@@ -972,6 +973,11 @@ test "Card steps keep bulk selection separate and review context follows the cur
     assert scene.rect_of(nav.child("next")) is .None
     scene.input_with(mut app, .Activate { id: nav.child("previous") }, draw_inspector_window, on_for_scene)
     assert app.detail_card == .Some("c-1") && app.detached
+    assert app.pending_commands.len() == 3u64
+    assert app.pending_commands[0] == .LoadCardHistory { uid: "c-1", offset: 0u64 }
+    assert app.pending_commands[1] == .LoadCardHistory { uid: "c-2", offset: 0u64 }
+    assert app.pending_commands[2] == .LoadCardHistory { uid: "c-1", offset: 0u64 }
+    app.pending_commands.clear()
     assert app.browser.selected_card_uids.len() == 1u64 && app.browser.selected_card_uids[0] == "c-0"
     app.route = .ReviewSession
     app.typed_answer = "ab 3"

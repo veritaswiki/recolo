@@ -302,6 +302,7 @@ fn navigate(mut state: AppState, route: AppRoute, edit_note: Option<str>, rememb
     state.awaiting_search = false
     if state.route is .CardBrowser && !(route is .CardBrowser) { state.browser.move_target_deck_uid = "" }
     state.route = route
+    state.statistics.pick_scope = false
     state.editor_picker = .Closed
     state.editor_preview_only = false
     state.modal_open = false
@@ -332,6 +333,10 @@ fn navigate(mut state: AppState, route: AppRoute, edit_note: Option<str>, rememb
             update_editor_preview(mut state)
         }
         queue_surface_render(mut state)
+    }
+    if route is .Statistics {
+        if !state.statistics.initialized { state.statistics.scope = state.selected_deck_uid.clone() }
+        state.pending_commands.push(.LoadStatistics)
     }
     if route is .DeckOverview || route is .SettingsAndStats {
         state.pending_commands.push(.RefreshVault)
@@ -507,6 +512,21 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
     match move msg {
         Msg.BackgroundTick | Msg.SearchReady { .. } => (),
+        Msg.OpenStatistics { uid } => {
+            if uid is .Some(id) {
+                let found = for d in state.decks { if d.uid == id { break true } } else { false }
+                if !found { return }
+            }
+            state.statistics.initialized = true
+            state.statistics.scope = move uid
+            state.statistics.tab = .Overview
+            state.statistics.selected_due = .None
+            state.statistics.selected_bucket = .None
+            navigate(mut state, .Statistics, .None)
+        }
+        Msg.Stats { action } => {
+            if state.route is .Statistics && !state.modal_open { update_stats(mut state, move action) }
+        }
         Msg.SoftwareUpdate { request } => {
             if state.linux_desktop || !(state.update_request is .None) { return }
             let ready = state.updates is .Daily || state.updates is .Manual
@@ -567,6 +587,9 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             } else {
                 state.detached = separate
                 state.inspector_open = true
+                if state.route is .CardBrowser && state.detail_card is .Some(uid) {
+                    state.pending_commands.push(.LoadCardHistory { uid: uid.clone(), offset: 0u64 })
+                }
             }
         }
         Msg.DetachInspector { separate } => {
@@ -592,7 +615,20 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             state.inspector_open = true
             state.detached = state.detached || separate
         }
+        Msg.HistoryPage { older } => {
+            if !(state.route is .CardBrowser) || !state.inspector_open || state.modal_open { return }
+            let .Some(uid) = state.detail_card else { return }
+            if state.card_history.card_uid != uid { return }
+            let at = state.card_history.offset
+            let step = recolo.domain.HISTORY_PAGE_SIZE
+            if (older && !state.card_history.older) || (!older && at < step) { return }
+            let offset = if older { at + step } else { at - step }
+            state.pending_commands.push(.LoadCardHistory { uid: uid.clone(), offset })
+        }
         Msg.InspectCard { uid, separate } => {
+            if state.route is .CardBrowser {
+                state.pending_commands.push(.LoadCardHistory { uid: uid.clone(), offset: 0u64 })
+            }
             state.follow_review = false
             state.detail_card = .Some(uid)
             state.detail_deck = .None

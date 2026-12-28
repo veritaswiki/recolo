@@ -1131,3 +1131,65 @@ test "Restored audio manifests accept media-relative paths and keep the original
     assert first_audio_media_ref("[\"media/../other.wav\",\"clip.mp3.bak\"]") is .None
     assert first_audio_media_ref("bad data") is .None
 }
+
+test "statistics and card history reflect scope, measured time, repeat visits, rollover and undo" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, ui.desktop.Host.Memory, recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive, AudioPlayer.Memory, FileDialog.TestRoundtrip,
+    } {
+        let s = DesktopSession.open("/mem-study-statistics")?
+        defer s.close()
+        s.dispatch(.NewDeckNameChanged { value: "Core::Words" })?
+        s.dispatch(.CreateDeck)?
+        let .Some(child) = s.ui.selected_deck_uid.clone() else { assert false; return }
+        let parent = for d in s.ui.decks {
+            if d.depth == 0 { break d.uid.clone() }
+        } else { "" }
+        assert !parent.is_empty() && parent != child
+        let _ = recolo.storage.create_typed_note_with_cards(mut s.db, recolo.storage.NewTypedNote {
+            deck_uid: child.clone(),
+            note_type_uid: recolo.storage.BUILTIN_NOTETYPE_BASIC_UID,
+            fields: ["Spring", "春天", ""],
+            created_at_ms: now_unix_ms(),
+        })?
+        s.dispatch(.StartReview)?
+        let .Some(front) = s.ui.current_card.clone() else { assert false; return }
+        assert !s.ui.statistics.loaded
+        s.dispatch(.OpenStatistics { uid: .Some(parent.clone()) })?
+        assert s.ui.statistics.loaded && s.ui.statistics.report.cards.total == 1u64
+        assert s.ui.statistics.window.notes == 1u64 && s.ui.statistics.window.totals.answers == 0u64
+        assert s.ui.selected_deck_uid == .Some(child.clone()) && s.ui.statistics.scope == .Some(parent)
+        std.sys.Clock.Test.advance(std.time.nanos(30_000_000_000u64))
+        s.dispatch(.StartReview)?
+        std.sys.Clock.Test.advance(std.time.nanos(2_000_000_000u64))
+        s.dispatch(.ToggleCard)?
+        s.dispatch(.Rate { rating: .Good })?
+        s.dispatch(.Navigate { route: .Statistics })?
+        assert s.ui.statistics.window.totals.answers == 1u64
+        assert s.ui.statistics.window.totals.duration_ms == 2000u64
+        assert s.ui.statistics.window.totals.new_cards == 1u64
+        assert s.ui.statistics.retention[0].all.seen == 0u64
+        s.dispatch(.Stats { action: .Scope { uid: .None } })?
+        s.dispatch(.Stats { action: .Period { period: .Week } })?
+        assert s.ui.statistics.window.bars.len() == 7u64 && s.ui.statistics.window.bars[6].answers == 1u64
+        assert s.ui.selected_deck_uid == .Some(child.clone())
+        s.dispatch(.Navigate { route: .CardBrowser })?
+        s.dispatch(.InspectCard { uid: front.card_uid.clone(), separate: false })?
+        assert s.ui.card_history.card_uid == front.card_uid && s.ui.card_history.entries.len() == 1u64
+        assert s.ui.card_history.entries[0].rating is .Good && s.ui.card_history.entries[0].duration_ms == 2000u64
+        s.dispatch(.Navigate { route: .Statistics })?
+        let day = s.ui.statistics.report.today
+        s.tz_offset_s = 8*3600
+        assert s.observe_clock(true)?
+        assert s.ui.statistics.report.today == day+1 && s.ui.statistics.retention[0].all.seen == 0u64
+        assert s.ui.statistics.window.bars[5].answers == 1u64 && s.ui.statistics.window.bars[6].answers == 0u64
+        s.dispatch(.StartReview)?
+        s.dispatch(.Undo)?
+        s.dispatch(.Navigate { route: .Statistics })?
+        assert s.ui.statistics.window.totals.answers == 0u64 && s.ui.statistics.report.cards.counts[0] == 1u64
+        s.dispatch(.Navigate { route: .CardBrowser })?
+        assert s.ui.card_history.entries.is_empty()
+        assert recolo.storage.count_effective_events(mut s.db)? == 0
+    }
+}

@@ -137,11 +137,29 @@ priv fn draw_today(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
         if !tight && width >= 465.0 { paper_edges(mut v, th, width) }
         v.col("hero", ui.Box { h: .Fill, gap: if tight { 6.0 } else { 10.0 }, align: .Center, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
             v.row("scope", ui.Box { gap: 8.0, align: .Center, h: .Fixed { pt: 32.0 } }) { mut v =>
-                fill_text(mut v, "deck", short_line(scope.title, width-207.0, 8.0), 12.5, ui.FACE_MEDIUM, t.text, .Left)
+                symbol(mut v,"stack","deck",16.0,t.text)
+                v.decorative()
+                fill_text(mut v, "deck", deck_title(scope.title, width-280.0), 12.5, ui.FACE_MEDIUM, t.text, .Left)
                 if scope.deck is .Some(i) {
                     act_btn(mut v, "limits", tr(state, "每日限额", "Daily limits…"), .Ghost, th, .EditLimits { deck_uid: state.decks[i].uid.clone() })
                 } else {
                     label_text(mut v, "rollover", tr(state, "${day_label(state)} 重置", "Resets at ${day_label(state)}"), 12.0, ui.FACE_REGULAR, t.text)
+                }
+                if width > 610.0 {
+                    let id = v.scope_id().child("progress")
+                    let button = v.style(ui.Style {
+                        bg: .Some(t.surface.with_alpha(0.72)), hover_bg: .Some(t.surface), radius: 10.0,
+                        pad: ui.Insets.xy(10.0,3.0),focus_for: id,
+                    })
+                    v.row("progress",ui.Box { w: .Hug, h: .Fixed { pt: 29.0 },gap: 6.0,align: .Center,style: button }) { mut v =>
+                        symbol(mut v,"chart","chart",15.5,t.text)
+                        v.decorative()
+                        label_text(mut v,"label",tr(state,"学习统计","Statistics"),12.5,ui.FACE_MEDIUM,t.text)
+                    }
+                    v.on_click(.OpenStatistics { uid: state.selected_deck_uid.clone() })
+                    v.describe_click_label(tr(state,"查看${scope.title}的统计","View statistics for ${scope.title}"))
+                } else {
+                    icon_button(mut v,"progress","chart",tr(state,"学习统计","Statistics"),false,th,.OpenStatistics { uid: state.selected_deck_uid.clone() })
                 }
             }
             fill_text(mut v, "ready", heading, if tight || width < 610.0 { 19.0 } else { 23.0 }, ui.FACE_SEMIBOLD, t.text, .Center)
@@ -190,17 +208,21 @@ priv fn deck_grid(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
                 }
                 let d = s.decks[vis[i]]
                 let active = s.selected_deck_uid == .Some(d.uid.clone())
-                let highlight = if th is .Dark { rgb(0x303a49u32) } else { rgb(0xe8f2fdu32) }
+                let ink = deck_ink(vis[i],th)
+                let highlight = ink.with_alpha(if th is .Dark { 0.10 } else { 0.055 })
                 let style = v.style(ui.Style {
                     bg: .Some(if active { highlight } else { t.surface }), border_w: 1.0,
-                    border: .Some(if active { deck_ink(3u64,th).with_alpha(0.56) } else { t.border }),
+                    border: .Some(if active { ink.with_alpha(0.56) } else { t.border }),
                     hover_bg: .Some(if active { highlight } else { t.bg }), hover_border: .Some(t.subtle.with_alpha(0.42)),
                     radius: 14.0, pad: ui.Insets.xy(13.0, 11.0),
                 })
                 v.col_at("tile", j, ui.Box { gap: 7.0, style }) { mut v =>
                     v.row("controls", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-                        symbol(mut v, "icon", "deck", 23.0, deck_ink(i,th))
-                        v.decorative()
+                        let mark = v.style(ui.Style { bg: .Some(ink.with_alpha(0.10)), radius: 9.0 })
+                        v.row("stamp",ui.Box { style: mark, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 },align: .Center,justify: .Center }) { mut v =>
+                            symbol(mut v,"icon","deck",20.0,ink)
+                            v.decorative()
+                        }
                         v.spacer("push", .Fill, .Fixed { pt: 1.0 })
                         if d.has_children {
                             icon_button(mut v,"children", if d.collapsed { "next" } else { "down" },
@@ -210,14 +232,27 @@ priv fn deck_grid(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
                         icon_button(mut v,"details","right",tr(s, "查看卡组详情", "Inspect deck"), s.inspector_open && s.detail_deck == .Some(d.uid.clone()),th,
                             .InspectDeck { uid: d.uid.clone(), separate: narrow })
                     }
-                    fill_text(mut v, "name", short_line(d.full_path, budget-30.0, 8.5), 15.0, ui.FACE_SEMIBOLD, t.text, .Left)
+                    fill_text(mut v, "name", deck_title(d.full_path, budget-30.0, 8.5), 15.0, ui.FACE_SEMIBOLD, t.text, .Left)
                     let ready = d.ready_new + d.ready_due + d.ready_ahead
-                    let line = if ready > 0u64 {
-                        tr(s, "待学 ${ready}   ·   共 ${d.total_count} 张", "${ready} ready   ·   ${d.total_count} total")
-                    } else if d.total_count == 0u64 { tr(s, "尚无卡片", "No cards yet") }
-                    else if d.due_count + d.new_count > 0u64 { tr(s, "已达今日限额", "Daily limit reached") }
-                    else { tr(s, "今日已完成", "All caught up") }
-                    fill_text(mut v, "count", line, 12.5, ui.FACE_REGULAR, if active { t.text } else { t.muted }, .Left)
+                    let empty = d.total_count == 0u64
+                    let limited = ready == 0u64 && d.due_count+d.new_count > 0u64
+                    let line = if ready > 0u64 { tr(s,"待学 ${ready}","${ready} ready") }
+                        else if empty { tr(s,"尚无卡片","No cards yet") }
+                        else if limited { tr(s,"已达今日限额","Daily limit reached") }
+                        else { tr(s,"今日已完成","All caught up") }
+                    v.row("status",ui.Box { gap: 6.0,align: .Center }) { mut v =>
+                        if !empty {
+                            let mark_ink = if limited { graph_ink(th,1u64) } else if ready > 0u64 { ink } else { tone_color(th,.Green) }
+                            if !limited && ready == 0u64 {
+                                symbol(mut v,"complete","checkmark.circle.fill",14.0,mark_ink)
+                                v.decorative()
+                            } else { graph_dot(mut v,"dot",mark_ink,6.0) }
+                        }
+                        fill_text(mut v,"count",line,12.5,ui.FACE_MEDIUM,if active { t.text } else { t.muted },.Left)
+                        if !empty && (!limited || budget > 245.0) {
+                            label_text(mut v,"total",tr(s,"共 ${d.total_count} 张","${d.total_count} total"),12.0,ui.FACE_REGULAR,t.muted)
+                        }
+                    }
                 }
                 v.on_click(.SelectDeck { deck_uid: .Some(d.uid.clone()) })
                 v.describe_click_label(d.full_path)
@@ -325,7 +360,7 @@ priv fn search_results(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme
                 let name = if hit.front_preview.is_empty() { tr(state, "打开笔记", "Open note") } else { hit.front_preview.clone() }
                 row_action(mut v, "open", name, false, th, .OpenSearchHit { note_uid: hit.note_uid.clone() }, preview)
                 if !small { fill_text(mut v, "back", short_line(hit.back_preview, preview, 8.0), 13.0, ui.FACE_REGULAR, t.muted, .Left) }
-                cell_text(mut v, "deck", hit.deck_full_path.clone(), if small { 124.0 } else { 188.0 }, 12.0, ui.FACE_MEDIUM, t.subtle, .Right)
+                cell_text(mut v, "deck", deck_title(hit.deck_full_path,if small { 124.0 } else { 188.0 }), if small { 124.0 } else { 188.0 }, 12.0, ui.FACE_MEDIUM, t.subtle, .Right)
             }
         }
     }

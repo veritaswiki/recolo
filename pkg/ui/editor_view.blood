@@ -114,7 +114,7 @@ priv fn draw_editor_form(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
     v.row("choices", ui.Box { gap: 10.0, align: .Center }) { mut v =>
         v.col("deck", ui.Box { gap: 3.0 }) { mut v =>
             field_caption(mut v, "label", tr(state, "卡组", "Deck"), th)
-            row_action(mut v, "select", if name.is_empty() { tr(state, "选择卡组", "Choose a deck") } else { name.clone() }, true, th, .EditorPick { picker: .Deck }, budget)
+            row_action(mut v, "select", if name.is_empty() { tr(state, "选择卡组", "Choose a deck") } else { deck_title(name,budget-16.0,8.5) }, true, th, .EditorPick { picker: .Deck }, budget)
             v.describe_click_label(tr(state, "更换卡组，当前为 ${name}", "Change deck. ${name}"))
         }
         if !state.note_types.is_empty() {

@@ -1,0 +1,171 @@
+namespace recolo.ui
+
+priv fn example_report() -> recolo.domain.StudyReport {
+    let report = recolo.domain.StudyReport { today: 400, epoch_day: 20415 }
+    let ages: [i64;10] = [0,1,2,5,6,7,8,30,364,365]
+    for age in ages {
+        let d = recolo.domain.StudyDay { day: 400-age }
+        d.record(recolo.domain.StatAnswer {
+            rating: if age == 1 { 1 } else { 3 }, state_before: 2, duration_ms: 2500, hour: 13u64,
+            first_ever: false, first_today: true, elapsed_days: .Some(if age%2 == 0 { 21.0 } else { 1.0 }),
+        })
+        report.days.push(move d)
+    }
+    report.additions.push(recolo.domain.AddedDay { day: 400, notes: 3u64 })
+    report.additions.push(recolo.domain.AddedDay { day: 0, notes: 1u64 })
+    for i in 0u64..24u64 {
+        report.cards.record_card(recolo.domain.CardSample { state: 2, due_in: i.to_i64()-2, interval: .Some(i.to_f64()+0.4) })
+        report.cards.record_memory(i.to_f64()+0.1,4.75,0.8)
+    }
+    report
+}
+
+test "statistics calendar handles leap years, civil days before 1970 and month boundaries" {
+    assert calendar_date(0) == CalendarDate { year: 1970, month: 1, day: 1 }
+    assert calendar_date(-1) == CalendarDate { year: 1969, month: 12, day: 31 }
+    assert calendar_date(-25509) == CalendarDate { year: 1900, month: 2, day: 28 }
+    assert calendar_date(11016) == CalendarDate { year: 2000, month: 2, day: 29 }
+    assert calendar_date(47541) == CalendarDate { year: 2100, month: 3, day: 1 }
+    assert calendar_date(2_932_896) == CalendarDate { year: 9999, month: 12, day: 31 }
+    assert weekday_index(-25509) == 2 && weekday_index(20815) == 0
+    let p = StatisticsState {}
+    set_statistics(mut p,recolo.domain.StudyReport { today: 31, epoch_day: 19782 })
+    shift_calendar(mut p,false)
+    assert p.calendar_day == .Some(0)
+    assert stat_date(p.report,0,true) == "2024-02-29"
+    shift_calendar(mut p,false)
+    assert p.calendar_day == .Some(-31)
+    p.calendar_day = .None
+    shift_calendar(mut p,true)
+    assert p.calendar_day is .None
+    assert p.streak == 0u64 && p.retention[0].all.seen == 0u64
+}
+
+test "statistics rolling windows conserve history, separate denominators, streaks and creation dates" {
+    let s = AppState {}
+    set_statistics(mut s.statistics,example_report())
+    assert s.statistics.streak == 3u64 && s.statistics.best_streak == 4u64
+    assert s.statistics.window.active_days == 7u64
+    assert s.statistics.window.bars.len() == 30u64
+    assert s.statistics.window.notes == 3u64
+    assert s.statistics.window.totals.new_cards == 0u64
+    assert s.statistics.retention[1].all.remembered == 0u64 && s.statistics.retention[1].all.seen == 1u64
+    assert s.statistics.retention[2].all.seen == 5u64 && s.statistics.retention[2].all.remembered == 4u64
+    assert s.statistics.retention[3].all.seen == 7u64 && s.statistics.retention[4].all.seen == 9u64
+    assert s.statistics.retention[5].all.seen == 10u64
+    assert stats_day(s.statistics.report,397).totals.answers == 0u64
+    assert stats_day(s.statistics.report,35).totals.answers == 1u64
+    let periods: [StatsPeriod;5] = [.Week,.Month,.Quarter,.Year,.All]
+    let counts: [u64;5] = [5u64,7u64,8u64,9u64,10u64]
+    for i in 0u64..5u64 {
+        update_stats(mut s,.Period { period: periods[i] })
+        let total = 0u64
+        let time = 0u64
+        let next = s.statistics.window.first
+        for bin in s.statistics.window.bars {
+            assert bin.first == next && bin.last >= bin.first
+            next = bin.last+1
+            total = total+bin.answers
+            time = time+bin.duration_ms
+        }
+        assert next == 401 && s.statistics.window.bars.len() <= 30u64
+        assert total == counts[i] && time == total*2500u64
+        assert s.statistics.window.hours[13] == total && s.statistics.window.passed[13] == total-1u64
+    }
+    assert s.statistics.window.notes == 4u64
+    assert s.pending_commands.is_empty()
+    let other = example_report()
+    other.today = 401
+    set_statistics(mut s.statistics,move other)
+    assert s.statistics.streak == 3u64
+    let later = example_report()
+    later.today = 402
+    set_statistics(mut s.statistics,move later)
+    assert s.statistics.streak == 0u64 && s.statistics.best_streak == 4u64
+}
+
+test "statistics navigation and scope never change the active deck, grades or draft" {
+    let s = sample_review_state()?
+    let cmds = ui.Cmds.new<Msg>()
+    s.selected_deck_uid = .Some("deck-01")
+    s.editor.front_md = "Keep my text"
+    s.editor.dirty = true
+    s.pending_commands.clear()
+    on(mut s,.Navigate { route: .Statistics },mut cmds)
+    assert s.route is .Statistics && s.statistics.scope == .Some("deck-01")
+    assert s.pending_commands.len() == 2u64 && s.pending_commands[0] is .AudioStop && s.pending_commands[1] is .LoadStatistics
+    s.pending_commands.clear()
+    set_statistics(mut s.statistics,example_report())
+    on(mut s,.Stats { action: .ToggleScope },mut cmds)
+    assert s.statistics.pick_scope
+    on(mut s,.Stats { action: .Scope { uid: .Some("absent") } },mut cmds)
+    assert s.statistics.scope == .Some("deck-01") && s.pending_commands.is_empty()
+    on(mut s,.Stats { action: .Scope { uid: .None } },mut cmds)
+    assert s.statistics.scope is .None && !s.statistics.loaded
+    assert s.pending_commands.len() == 1u64 && s.pending_commands[0] is .LoadStatistics
+    s.pending_commands.clear()
+    set_statistics(mut s.statistics,example_report())
+    on(mut s,.Stats { action: .Tab { tab: .Calendar } },mut cmds)
+    on(mut s,.Stats { action: .Day { day: 401 } },mut cmds)
+    assert s.statistics.calendar_day is .None
+    on(mut s,.Stats { action: .Day { day: 398 } },mut cmds)
+    assert s.statistics.calendar_day == .Some(398)
+    update_stats(mut s,.Hour { index: 24u64 })
+    update_stats(mut s,.Bucket { index: 8u64 })
+    update_stats(mut s,.Bar { index: 30u64 })
+    assert s.statistics.selected_hour is .None && s.statistics.selected_bucket is .None && s.statistics.selected_bar is .None
+    update_stats(mut s,.Horizon { days: 90u64 })
+    assert forecast_span(s.statistics,29u64) == (487,489)
+    update_stats(mut s,.Due { index: 29u64 })
+    assert s.statistics.selected_due == .Some(29u64)
+    update_stats(mut s,.Horizon { days: 14u64 })
+    assert s.statistics.selected_due is .None
+    assert s.selected_deck_uid == .Some("deck-01") && s.pending_commands.is_empty()
+    assert s.editor.front_md == "Keep my text" && s.editor.dirty
+}
+
+test "statistics missing data and low sample rates are distinguishable from measured zero" {
+    let s = AppState {}
+    s.chinese = false
+    assert stat_duration(s,0u64) == "—"
+    assert stat_duration(s,950u64) == "<1s"
+    assert stat_duration(s,61300u64) == "1m 01s"
+    assert stat_duration(s,3600000u64) == "1h 00m"
+    assert stat_pct(0u64,0u64) == "—" && stat_pct(0u64,3u64) == "0%"
+    assert stat_pct(1u64,500u64) == "<1%" && stat_pct(499u64,500u64) == ">99%"
+    assert stat_pct(2u64,3u64) == "67%"
+    assert pretty_number(9010012u64) == "9,010,012"
+}
+
+test "statistics every tab remains readable in both languages themes and six window sizes" {
+    let s = sample_review_state()?
+    s.route = .Statistics
+    let dims: [(f32,f32);6] = [(520.0,440.0),(640.0,480.0),(800.0,600.0),(1080.0,720.0),(1440.0,900.0),(1920.0,1080.0)]
+    let tabs: [StatisticsTab;4] = [.Overview,.Calendar,.Reviews,.Cards]
+    set_statistics(mut s.statistics,example_report())
+    let findings = ""
+    for dim in dims {
+        let (w,h) = dim
+        for n in 0u64..4u64 {
+            s.chinese = n%2u64 == 0u64
+            s.theme = if n < 2u64 { .Light } else { .Dark }
+            for tab in tabs {
+                s.statistics.tab = tab
+                let checked: Result<(),LayoutError> = try { check_layout(s,w,h)? }
+                if checked is .Err(.Finding { node, label, detail, measured, .. }) {
+                    let title = stats_tab_name(s,tab)
+                    findings.push("${w}x${h} ${title} ${n}  ${node} ${label} ${detail} ${measured}\n")
+                }
+            }
+        }
+    }
+    assert findings == ""
+    s.statistics.pick_scope = true
+    check_layout(s,520.0,440.0)?
+    s.statistics.pick_scope = false
+    set_statistics(mut s.statistics,recolo.domain.StudyReport {})
+    for tab in tabs {
+        s.statistics.tab = tab
+        check_layout(s,520.0,440.0)?
+    }
+}

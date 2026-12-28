@@ -26,6 +26,28 @@ priv fn glyph(mut c: ui.canvas.Ctx, name: str, color: ui.Color, k: f32) {
                 segment(mut c, st, 12.0*k,y+5.0*k,22.0*k,y)
             }
         }
+        "calendar" => {
+            segment(mut c,st,3.2*k,5.0*k,20.8*k,5.0*k)
+            segment(mut c,st,3.2*k,9.8*k,20.8*k,9.8*k)
+            segment(mut c,st,3.2*k,5.0*k,3.2*k,20.6*k)
+            segment(mut c,st,20.8*k,5.0*k,20.8*k,20.6*k)
+            segment(mut c,st,3.2*k,20.6*k,20.8*k,20.6*k)
+            segment(mut c,st,7.4*k,2.4*k,7.4*k,7.0*k)
+            segment(mut c,st,16.6*k,2.4*k,16.6*k,7.0*k)
+            segment(mut c,dot,8.1*k,14.8*k,8.2*k,14.8*k)
+        }
+        "refresh" => {
+            c.arc(mid,8.2*k,-0.30,4.91,st)
+            segment(mut c,st,14.4*k,0.85*k,17.6*k,4.7*k)
+            segment(mut c,st,17.6*k,4.7*k,12.7*k,6.2*k)
+        }
+        "chart" => {
+            let bar = pen(color, 2.6*k)
+            segment(mut c, bar, 4.5*k,13.8*k,4.5*k,19.3*k)
+            segment(mut c, bar, 9.5*k,5.0*k,9.5*k,19.3*k)
+            segment(mut c, bar, 14.5*k,10.3*k,14.5*k,19.3*k)
+            segment(mut c, bar, 19.5*k,7.0*k,19.5*k,19.3*k)
+        }
         "review" | "clock" => {
             c.arc(mid,8.7*k,-2.4,3.72,st)
             segment(mut c,st,12.0*k,6.8*k,12.0*k,12.0*k)

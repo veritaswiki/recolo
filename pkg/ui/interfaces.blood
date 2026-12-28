@@ -43,6 +43,7 @@ pub enum SurfaceKeyEvent {
     Cmd3,
     Cmd4,
     Cmd5,
+    Cmd6,
     CmdN,
     CmdB,
     CmdI,
@@ -108,7 +109,7 @@ pub service FileDialog {
     fn pick_save_anki_package(start_dir: Option<str>, default_name: str) -> Option<str> fails { PlatformError }
 }
 
-/// Top-level Elm routes (5 routes: DeckOverview, ReviewSession, CardBrowser, CardEditor, SettingsAndStats).
+/// Settings retains shortcut 5; statistics is a separate route on shortcut 6.
 @derive(Copy, Eq, Show)
 pub enum AppRoute {
     DeckOverview,
@@ -116,6 +117,7 @@ pub enum AppRoute {
     CardBrowser,
     CardEditor,
     SettingsAndStats,
+    Statistics,
 }
 
 /// Active scheduler status displayed across top bar, review badge, and settings.
@@ -383,6 +385,8 @@ pub enum ArchiveStatus {
 @derive(Eq, Show)
 pub enum Command {
     RefreshVault,
+    LoadStatistics,
+    LoadCardHistory { uid: str, offset: u64 },
     SetLimits { deck_uid: str, daily_new: i64, daily_review: i64 },
     RunSearch { query: str, deck_prefix: Option<str> },
     SelectDeck { deck_uid: Option<str> },
@@ -490,9 +494,10 @@ pub enum UpdateStatus { Absent, ReadOnly, Failed, Manual, Daily, Restart }
 @derive(Copy, Eq, Show)
 pub enum UpdateRequest { None, Check, EnableDaily, DisableDaily, Restart }
 
-/// Pure UI state model for all five routes (zero hardcoded decks/cards/intervals).
+/// Pure UI state model for all routes (zero hardcoded decks/cards/intervals).
 pub struct AppState {
     pub app_version: str = "",
+    pub statistics: StatisticsState = StatisticsState {},
     pub updates: UpdateStatus = .Absent,
     pub update_request: UpdateRequest = .None,
     pub chinese: bool = false,
@@ -504,6 +509,7 @@ pub struct AppState {
     pub compact_host: bool = false,
     pub detail_deck: Option<str> = .None,
     pub detail_card: Option<str> = .None,
+    pub card_history: recolo.domain.CardHistory = recolo.domain.CardHistory {},
     pub last_inspected: Option<str> = .None,
     pub follow_review: bool = false,
     pub deck_grid: bool = false,
@@ -584,6 +590,9 @@ pub struct AppState {
 @derive(Eq, Show)
 pub enum Msg {
     BackgroundTick,
+    Stats { action: StatsAction },
+    OpenStatistics { uid: Option<str> },
+    HistoryPage { older: bool },
     SoftwareUpdate { request: UpdateRequest },
     FocusReview,
     SetLanguage { chinese: bool },
@@ -917,6 +926,7 @@ pub fn msg_from_surface_key(state: AppState, key: SurfaceKeyEvent, width: f32 = 
         SurfaceKeyEvent.Cmd3 => .Some(.Navigate { route: .CardBrowser }),
         SurfaceKeyEvent.Cmd4 => .Some(.Navigate { route: .CardEditor }),
         SurfaceKeyEvent.Cmd5 => .Some(.Navigate { route: .SettingsAndStats }),
+        SurfaceKeyEvent.Cmd6 => .Some(.Navigate { route: .Statistics }),
         SurfaceKeyEvent.CmdN => .Some(.StartNewNote),
         SurfaceKeyEvent.CmdB => .Some(sidebar_action(state, width)),
         SurfaceKeyEvent.CmdI => .Some(.ToggleInspector { separate: width < 812.0 }),

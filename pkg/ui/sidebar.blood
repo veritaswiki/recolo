@@ -11,6 +11,7 @@ fn page_icon(page: AppRoute) -> str {
         .CardBrowser => "browse",
         .CardEditor => "edit",
         .SettingsAndStats => "settings",
+        .Statistics => "chart",
     }
 }
 
@@ -43,8 +44,14 @@ priv fn rail_route(mut v: ui.View<Msg>, key: str, route: AppRoute, s: AppState, 
         v.decorative()
         fill_text(mut v, "name", label, 14.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, t.text, .Left)
         if route is .ReviewSession {
-            let ready = s.stats.ready_new + s.stats.ready_due + s.stats.ready_ahead
-            if ready > 0u64 { label_text(mut v, "due", "${ready}", 12.0, ui.FACE_MEDIUM, if active { t.text } else { t.muted }) }
+            let scope = study_scope(s)
+            let ready = scope.fresh + scope.due + scope.ahead
+            if ready > 0u64 {
+                let stamp = v.style(ui.Style { bg: .Some(t.surface.with_alpha(0.76)), radius: 8.0, pad: ui.Insets.xy(6.0,1.0) })
+                v.row("count",ui.Box { w: .Hug, style: stamp }) { mut v =>
+                    label_text(mut v,"due",if ready > 9999u64 { "9999+" } else { "${ready}" },11.5,ui.FACE_SEMIBOLD,t.text)
+                }
+            }
         }
         if route is .CardEditor && (s.editor.dirty || s.editor.template_dirty) {
             let dot = v.style(ui.Style { radius: 4.0, bg: .Some(t.accent) })
@@ -69,10 +76,16 @@ priv fn rail_decks(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32
         })
         v.row_at("deck", i, ui.Box { h: .Fixed { pt: 31.0 }, align: .Center, style: st, gap: 8.0 }) { mut v =>
             if indent > 0.0 { v.spacer("depth", .Fixed { pt: indent-8.0 }, .Fixed { pt: 1.0 }) }
-            symbol(mut v, "glyph", "card", 16.0, deck_ink(i, th))
+            symbol(mut v, "glyph", if d.has_children { "deck" } else { "card" }, 16.0, deck_ink(visible[i], th))
             v.decorative()
-            fill_text(mut v, "name", short_line(d.name, w - indent - 70.0, 8.4), 13.0,
+            let n = d.ready_new+d.ready_due+d.ready_ahead
+            let show_due = w >= 192.0 && n > 0u64
+            let available = w - indent - (if show_due { 104.0 } else { 70.0 })
+            fill_text(mut v, "name", short_line(d.name, available, 8.4), 13.0,
                 if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, t.text, .Left)
+            if show_due {
+                label_text(mut v,"due",if n > 999u64 { "999+" } else { "${n}" },11.5,ui.FACE_REGULAR,t.muted)
+            }
         }
         v.on_click(.JumpDeck { uid: d.uid.clone() })
         v.describe_click_label(d.full_path)
@@ -114,6 +127,7 @@ fn rail_body(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32, shee
     rail_route(mut v, "nav-review", .ReviewSession, s, th, w)
     rail_route(mut v, "nav-browser", .CardBrowser, s, th, w)
     rail_route(mut v, "nav-editor", .CardEditor, s, th, w)
+    rail_route(mut v, "nav-stats", .Statistics, s, th, w)
     v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 14.0 })
     v.row("title", ui.Box { pad: ui.Insets.xy(8.0, 1.0), gap: 6.0, align: .Center }) { mut v =>
         fill_text(mut v, "decks", tr(s, "我的卡组", "My decks"), 12.0, ui.FACE_MEDIUM, t.muted, .Left)

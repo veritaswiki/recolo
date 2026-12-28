@@ -1,0 +1,149 @@
+namespace recolo.ui
+
+priv fn card_ring(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, size: f32) {
+    let t = pal(th)
+    let profile = s.statistics.report.cards
+    let half = size*0.5
+    let radius = size*0.425
+    let width = size*0.106
+    v.stack("ring",ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        v.canvas_static("categories",ui.Size { w: size, h: size }) { mut c =>
+            let center = ui.canvas.Pt.new(half,half)
+            let turn = 6.2831853f32
+            let angle = -turn*0.25
+            if profile.total == 0u64 {
+                c.arc(center,radius,angle,angle+turn,ui.canvas.StrokeStyle { width, ink: t.border })
+            } else {
+                for i in 0u64..7u64 {
+                    let count = profile.counts[i]
+                    if count == 0u64 { continue }
+                    let extent = turn*count.to_f32()/profile.total.to_f32()
+                    let gap = if count == profile.total { 0.0f32 } else { bounded(extent*0.12,0.0,0.016) }
+                    c.arc(center,radius,angle+gap,angle+extent-gap,ui.canvas.StrokeStyle { width, ink: graph_ink(th,i) })
+                    angle = angle+extent
+                }
+            }
+        }
+        v.decorative()
+        v.col("count",ui.Box { h: .Fill, gap: 2.0, align: .Center,justify: .Center }) { mut v =>
+            let pt: f32 = if profile.total >= 1000000u64 { 15.0 } else if size < 154.0 { 20.0 } else { 25.0 }
+            label_text(mut v,"value",pretty_number(profile.total),pt,ui.FACE_SEMIBOLD,t.text)
+            label_text(mut v,"caption",tr(s,"卡片总数","Total cards"),12.0,ui.FACE_MEDIUM,t.muted)
+        }
+    }
+}
+
+priv fn current_cards(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
+    let t = pal(th)
+    let profile = s.statistics.report.cards
+    section_title(mut v,"title",tr(s,"卡片构成","Card counts"),th)
+    v.row("distribution",ui.Box { align: .Center, gap: bounded(w*0.065,15.0,65.0) }) { mut v =>
+        card_ring(mut v,s,th,bounded(w*0.35,128.0,188.0))
+        v.col("legend",ui.Box { gap: 9.0 }) { mut v =>
+            for i in 0u64..7u64 {
+                let n = profile.counts[i]
+                v.row_at("category",i,ui.Box { gap: 7.0, align: .Center }) { mut v =>
+                    graph_dot(mut v,"dot",graph_ink(th,i))
+                    fill_text(mut v,"label",category_name(s,i),13.0,ui.FACE_MEDIUM,t.text,.Left)
+                    label_text(mut v,"count",pretty_number(n),13.0,ui.FACE_SEMIBOLD,t.text)
+                    cell_text(mut v,"pct",stat_pct(n,profile.total),53.0,12.5,ui.FACE_REGULAR,t.muted,.Right)
+                }
+            }
+        }
+    }
+    detail(mut v,"mature",tr(s,"复习间隔达到 21 天算成熟卡。每张卡片只计一次。","Review cards with an interval of at least 21 days are mature. Each card is counted once."),th)
+}
+
+priv fn bucket_label(s: AppState, i: u64) -> str {
+    match s.statistics.memory {
+        .Difficulty => if i == 9u64 { "10" } else { "${i+1u64} – <${i+2u64}" },
+        .Recall => if i == 9u64 { "90% – 100%" } else { "${i*10u64}% – <${(i+1u64)*10u64}%" },
+        _ => {
+            let bins: [str;8] = ["<1","1 – <3","3 – <7","7 – <14","14 – <21","21 – <30","30 – <90","90+"]
+            tr(s,"${bins[i]} 天","${bins[i]} days")
+        }
+    }
+}
+
+priv fn memory_hint(s: AppState) -> str {
+    match s.statistics.memory {
+        .Intervals => tr(s,"从上次作答到计划到期日的时间。","Time between the last answer and the scheduled due date."),
+        .Stability => tr(s,"FSRS 估计记住概率降至 90% 所需的天数。","FSRS estimates how many days it takes for recall to fall to 90%."),
+        .Difficulty => tr(s,"FSRS 难度范围为 1 到 10，越高越难。","FSRS difficulty runs from 1 to 10. Higher values mean harder cards."),
+        .Recall => tr(s,"FSRS 模型估计的当前记住概率。实际首答结果见「表现」。","Current recall estimated by FSRS. See Reviews for observed first answers."),
+    }
+}
+
+priv fn memory_histogram(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
+    let t = pal(th)
+    let p = s.statistics.report.cards
+    let metric = s.statistics.memory
+    let total = if metric is .Intervals { p.interval_count } else { p.modeled }
+    v.row("summary",ui.Box { align: .Center,gap: 10.0 }) { mut v =>
+        section_title(mut v,"heading",tr(s,"记忆分布","Memory profile"),th)
+        label_text(mut v,"count",tr(s,"${pretty_number(total)} 张有效卡片","${pretty_number(total)} eligible cards"),12.5,ui.FACE_MEDIUM,t.muted)
+    }
+    let pick = segments_box(mut v,th,true)
+    v.row("metrics",pick) { mut v =>
+        let all: [MemoryMetric;4] = [.Intervals,.Stability,.Difficulty,.Recall]
+        for i in 0u64..4u64 {
+            stats_segment(mut v,"metric-${i}",memory_label(s,all[i]),metric == all[i],th,.Memory { metric: all[i] },true)
+        }
+    }
+    if total == 0u64 {
+        detail(mut v,"empty",tr(s,"还没有可统计的间隔或记忆数据。已暂停和已搁置的卡片不参与计算。",
+            "No eligible data yet. Suspended and buried cards are excluded."),th)
+        return
+    }
+    let count = if metric is .Difficulty || metric is .Recall { 10u64 } else { 8u64 }
+    let values: Vec<u64> = Vec.new()
+    let labels: Vec<str> = Vec.new()
+    let peak = 0u64
+    for i in 0u64..count {
+        let n = match metric {
+            .Intervals => p.intervals[i], .Stability => p.stability[i],
+            .Difficulty => p.difficulty[i], .Recall => p.probability[i],
+        }
+        values.push(n)
+        if n > values[peak] { peak = i }
+        let text = tr(s,"${pretty_number(n)} 张","${pretty_number(n)} cards")
+        labels.push("${bucket_label(s,i)}   ·   ${text}   ·   ${stat_pct(n,total)}")
+    }
+    let ink = graph_ink(th,match metric { .Intervals => 0u64,.Stability => 3u64,.Difficulty => 7u64,.Recall => 4u64 })
+    let avg = match metric {
+        .Difficulty => stat_decimal(p.difficulty_sum/total.to_f64()),
+        .Recall => "${stat_decimal(100.0*p.probability_sum/total.to_f64())}%",
+        _ => {
+            let days = stat_decimal((if metric is .Intervals { p.interval_days } else { p.stability_days })/total.to_f64())
+            tr(s,"${days} 天","${days}d")
+        }
+    }
+    let index = s.statistics.selected_bucket ?? peak
+    v.row("detail",ui.Box { gap: 7.0,align: .Center }) { mut v =>
+        graph_dot(mut v,"swatch",ink)
+        fill_text(mut v,"choice",labels[index],13.0,ui.FACE_MEDIUM,t.text,.Left)
+        v.describe_live_polite()
+        label_text(mut v,"mean",tr(s,"平均 ${avg}","Mean ${avg}"),12.5,ui.FACE_MEDIUM,t.muted)
+    }
+    bar_graph(mut v,th,.Memory,values,labels,.Some(index),ink,w,110.0)
+    v.row("axis",ui.Box {}) { mut v =>
+        for i in 0u64..count {
+            let edges: [str;8] = ["<1","1","3","7","14","21","30","90+"]
+            let text = match metric {
+                .Recall => "${10u64*i}%",
+                .Difficulty => "${i+1u64}",
+                _ => edges[i].clone(),
+            }
+            fill_text(mut v,"tick-${i}",text,11.5,ui.FACE_MEDIUM,t.muted,.Center)
+        }
+    }
+    detail(mut v,"hint",memory_hint(s),th)
+}
+
+priv fn stats_cards(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
+    let pad: f32 = if w < 650.0 { 14.0 } else { 20.0 }
+    let top = panel(mut v,th,12.0,pad)
+    v.col("profile",top,|mut v| current_cards(mut v,s,th,w-2.0*pad))
+    let bottom = panel(mut v,th,12.0,pad)
+    v.col("memory",bottom,|mut v| memory_histogram(mut v,s,th,w-2.0*pad))
+}

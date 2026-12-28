@@ -73,6 +73,7 @@ priv fn draw_vault_settings(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
             stat_tile(mut v, "cards", "${state.stats.total_cards}", tr(state, "卡片", "Cards"), t.text, th)
             if !small { stat_tile(mut v, "events", "${state.stats.total_effective_events}", tr(state, "有效复习", "Effective reviews"), t.accent, th) }
         }
+        act_btn(mut v,"statistics",tr(state,"查看全库统计","View all statistics"),.Secondary,th,.OpenStatistics { uid: .None })
         if small { detail(mut v, "events", tr(state, "有效复习 ${state.stats.total_effective_events} 次", "${state.stats.total_effective_events} effective reviews"), th) }
     }
     v.col("daily", box) { mut v =>

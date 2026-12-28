@@ -232,7 +232,8 @@ priv fn draw_browser_rows(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Th
             })
             let title = if row.front_preview.is_empty() { tr(state, "无标题卡片", "Untitled card") } else { row.front_preview.clone() }
             let tags = if row.tags_csv.is_empty() { "" } else { "   ·   #${row.tags_csv}" }
-            let meta = if narrow { row.deck_full_path.clone() } else { "${row.deck_full_path}   ·   ${template_pair(state, row.note_type_name, row.template_name, row.builtin)}${tags}" }
+            let path = deck_title(row.deck_full_path)
+            let meta = if narrow { path.clone() } else { "${path}   ·   ${template_pair(state, row.note_type_name, row.template_name, row.builtin)}${tags}" }
             v.row_at("browser-row", i, ui.Box { gap: 8.0, align: .Center, style }) { mut v =>
                 let selection = if checked { tr(state, "取消选择 ${title}", "Deselect ${title}") } else { tr(state, "选择 ${title}", "Select ${title}") }
                 icon_button(mut v, "select", if checked { "check" } else { "box" }, selection, checked, th,

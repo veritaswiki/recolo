@@ -1,0 +1,57 @@
+namespace recolo.domain
+
+test "statistics first answers do not promote retries, learning, or missing prior gaps to successes" {
+    let d = StudyDay {}
+    d.record(StatAnswer { rating: 1, state_before: 2, first_today: true, first_ever: false,
+        hour: 23u64, duration_ms: 1200, elapsed_days: .Some(20.999) })
+    d.record(StatAnswer { rating: 4, state_before: 3, first_today: false, first_ever: false,
+        hour: 0u64, duration_ms: 8100, elapsed_days: .Some(0.1) })
+    d.record(StatAnswer { rating: 2, state_before: 2, first_today: true, first_ever: false,
+        hour: 0u64, elapsed_days: .Some(21.0) })
+    d.record(StatAnswer { rating: 3, state_before: 2, first_today: true, first_ever: false, hour: 1u64 })
+    d.record(StatAnswer { rating: 4, state_before: 0, first_today: true, first_ever: true, hour: 2u64 })
+    d.record(StatAnswer { rating: 3, state_before: 1, first_today: true, first_ever: false, hour: 2u64 })
+    d.record(StatAnswer { rating: 5, state_before: 2, first_today: true, first_ever: false, hour: 1u64 })
+    d.record(StatAnswer { rating: 2, state_before: 3, first_today: true, first_ever: false, hour: 24u64 })
+    assert d.totals.answers == 6u64 && d.distinct_cards == 5u64 && d.totals.new_cards == 1u64
+    assert d.totals.timed == 2u64 && d.totals.duration_ms == 9300u64
+    assert d.totals.recall.all == RecallRate { seen: 3u64, remembered: 2u64 }
+    assert d.totals.recall.short_gap == RecallRate { seen: 1u64, remembered: 0u64 }
+    assert d.totals.recall.long_gap == RecallRate { seen: 1u64, remembered: 1u64 }
+    assert d.hours[23] == 1u64 && d.passed[23] == 0u64
+    assert d.hours[0] == 2u64 && d.passed[0] == 2u64
+}
+
+test "statistics live card counts are disjoint, overdue stays separate and forecast ends on day 89" {
+    let profile = CardProfile {}
+    profile.record_card(CardSample { state: 0, due_in: -100, interval: .None })
+    profile.record_card(CardSample { state: 1, due_in: 0, interval: .Some(0.2) })
+    profile.record_card(CardSample { state: 3, due_in: 89, interval: .Some(1.0) })
+    profile.record_card(CardSample { state: 2, due_in: 90, interval: .Some(20.999) })
+    profile.record_card(CardSample { state: 2, due_in: -1, interval: .Some(21.0) })
+    profile.record_card(CardSample { state: 2, suspended: true, buried: true, due_in: 0, interval: .Some(22.0) })
+    profile.record_card(CardSample { state: 2, buried: true, due_in: 1, interval: .Some(1.0) })
+    assert profile.total == 7u64 && profile.overdue == 1u64
+    for n in profile.counts { assert n == 1u64 }
+    assert profile.due[0] == 1u64 && profile.due[89] == 1u64 && profile.due[1] == 1u64
+    let total = 0u64
+    for n in profile.due { total = total+n }
+    assert total == 3u64 && profile.interval_count == 4u64
+    assert profile.intervals[0] == 1u64 && profile.intervals[1] == 1u64
+    assert profile.intervals[4] == 1u64 && profile.intervals[5] == 1u64
+}
+
+test "statistics FSRS histogram includes the endpoints exactly once and ignores invalid memory" {
+    let c = CardProfile {}
+    c.record_memory(0.2,1.0,0.0)
+    c.record_memory(90.0,10.0,1.0)
+    c.record_memory(21.0,9.99,0.90)
+    c.record_memory(0.0,1.0,1.0)
+    c.record_memory(2.0,11.0,1.0)
+    c.record_memory(2.0,3.0,-0.01)
+    c.record_memory(2.0,3.0,1.01)
+    assert c.modeled == 3u64
+    assert c.stability[0] == 1u64 && c.stability[5] == 1u64 && c.stability[7] == 1u64
+    assert c.probability[0] == 1u64 && c.probability[9] == 2u64
+    assert c.difficulty[0] == 1u64 && c.difficulty[8] == 1u64 && c.difficulty[9] == 1u64
+}

@@ -122,6 +122,7 @@ fn route_name(s: AppState, page: AppRoute) -> str {
         .CardBrowser => tr(s, "浏览", "Browse"),
         .CardEditor => tr(s, "编辑", "Editor"),
         .SettingsAndStats => tr(s, "设置", "Settings"),
+        .Statistics => tr(s, "统计", "Statistics"),
     }
 }
 

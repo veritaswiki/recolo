@@ -641,6 +641,7 @@ static void recolo_return_focus_to_metal(void) {
     else if ([token isEqualToString:@"cmd+3"]) code = RECOLO_KEY_CMD_3;
     else if ([token isEqualToString:@"cmd+4"]) code = RECOLO_KEY_CMD_4;
     else if ([token isEqualToString:@"cmd+5"]) code = RECOLO_KEY_CMD_5;
+    else if ([token isEqualToString:@"cmd+6"]) code = RECOLO_KEY_CMD_6;
     else if ([token isEqualToString:@"cmd+n"]) code = RECOLO_KEY_CMD_N;
     else if ([token isEqualToString:@"cmd+b"]) code = RECOLO_KEY_CMD_B;
     else if ([token isEqualToString:@"cmd+i"]) code = RECOLO_KEY_CMD_I;
@@ -847,7 +848,7 @@ static void recolo_prepare_webview_main(void) {
         @"    var k = (e.key || '').toLowerCase(), action = '';\n"
         @"    if (e.metaKey) {\n"
         @"      if (e.shiftKey && k === 'f') action = 'cmd+shift+f';\n"
-        @"      else if (!e.shiftKey && (['s','k','z','b','n','i','[',']'].includes(k) || /^[1-5]$/.test(k))) action = 'cmd+' + k;\n"
+        @"      else if (!e.shiftKey && (['s','k','z','b','n','i','[',']'].includes(k) || /^[1-6]$/.test(k))) action = 'cmd+' + k;\n"
         @"    } else if (k === ' ' && !e.shiftKey) {\n"
         @"      if (t && t.closest && t.closest('button,summary')) return;\n"
         @"      action = 'space';\n"

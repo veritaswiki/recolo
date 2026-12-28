@@ -35,7 +35,7 @@ const mappings = [
   [' ', {}, 'space'], ['R', {}, 'r'], ['@', {shiftKey: true}, '@'], ['-', {}, '-'],
   ['Escape', {}, 'escape'], ['F', {...meta, shiftKey: true}, 'cmd+shift+f'],
   ...[...'1234'].map(k => [k, {}, k]),
-  ...[...'12345nkbsiz[]'].map(k => [k, meta, 'cmd+' + k]),
+  ...[...'123456nkbsiz[]'].map(k => [k, meta, 'cmd+' + k]),
 ];
 for (const [key, mods, token] of mappings) {
   assert.equal(press(key, mods), true);

@@ -107,27 +107,16 @@ priv fn draw_empty_review(mut v: ui.View<Msg>, state: AppState, scope: StudyScop
 }
 
 priv fn rating_choices(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
-    let narrow = center_width(mut v, state) < 572.0
-    let small = small_page(mut v, state)
-    if state.previews.len() != 4u64 {
-        dock_button(mut v, "rate-again", tr(state, "1  重来", "1  Again"), Tone.Red, th, .Rate { rating: .Again })
-        dock_button(mut v, "rate-hard", tr(state, "2  困难", "2  Hard"), Tone.Orange, th, .Rate { rating: .Hard })
-        dock_button(mut v, "rate-good", tr(state, "3  良好", "3  Good"), Tone.Green, th, .Rate { rating: .Good })
-        dock_button(mut v, "rate-easy", tr(state, "4  简单", "4  Easy"), Tone.Blue, th, .Rate { rating: .Easy })
-        return
-    }
-    for i in 0u64..state.previews.len() {
-        let pv = state.previews[i]
-        let n = pv.rating.to_i64()
-        let est = if pv.is_estimated { "~" } else { "" }
-        let label = if narrow {
-            "${rating_copy(state, pv.rating)} ${est}${interval_copy(state, pv.interval_label)}"
-        } else if small {
-            "${n} ${rating_copy(state, pv.rating)} · ${est}${interval_copy(state, pv.interval_label)}"
-        } else {
-            "${n}  ${rating_copy(state, pv.rating)}  ·  ${est}${interval_copy(state, pv.interval_label)}"
-        }
-        dock_button(mut v, "rate-${n}", label, rating_tone(pv.rating), th, .Rate { rating: pv.rating })
+    let defaults: [recolo.domain.Rating;4] = [.Again,.Hard,.Good,.Easy]
+    for i in 0u64..4u64 {
+        let preview = state.previews.len() == 4u64
+        let rating = if preview { state.previews[i].rating } else { defaults[i] }
+        let interval = if preview {
+            let pv = state.previews[i]
+            let value = interval_copy(state,pv.interval_label)
+            if pv.is_estimated && !value.starts_with("<") { "≈ ${value}" } else { value }
+        } else { "" }
+        dock_button(mut v,"rate-${rating.to_i64()}",rating,rating_copy(state,rating),interval,th)
     }
 }
 
@@ -138,7 +127,7 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
     let scope = study_scope(state)
     let width = page_width(mut v, state)
     let .Some(card) = state.current_card else {
-        fill_text(mut v, "heading", scope.title, 20.0, ui.FACE_SEMIBOLD, t.text, .Left)
+        fill_text(mut v, "heading", deck_title(scope.title,width,11.0), 20.0, ui.FACE_SEMIBOLD, t.text, .Left)
         draw_empty_review(mut v, state, scope, th)
         return
     }
@@ -146,7 +135,7 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
         let separate = v.width() < 812.0
         icon_button(mut v, "stack", "card", tr(state, "查看当前卡组的学习进度", "Inspect current deck progress"),
             state.follow_review && state.inspector_open, th, .InspectReview { separate })
-        fill_text(mut v, "deck", short_line(card.deck_full_path, width - (if small { 126.0 } else { 423.0 }), if small { 10.0 } else { 11.5 }), if small { 16.0 } else { 19.0 }, ui.FACE_SEMIBOLD, t.text, .Left)
+        fill_text(mut v, "deck", deck_title(card.deck_full_path, width - (if small { 126.0 } else { 423.0 }), if small { 10.0 } else { 11.5 }), if small { 16.0 } else { 19.0 }, ui.FACE_SEMIBOLD, t.text, .Left)
         v.describe_heading()
         if !small {
             label_text(mut v, "counts", tr(state, "已答 ${scope.done}   ·   待复习 ${scope.due + scope.ahead}   ·   新卡 ${scope.fresh}", "${scope.done} answered   ·   ${scope.due + scope.ahead} reviews   ·   ${scope.fresh} new"), 13.0, ui.FACE_MEDIUM, t.muted)
@@ -201,13 +190,15 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
                 rating_choices(mut v, state, th)
             } else {
                 let st = action_style(mut v, "flip-btn", .Primary, th, true)
-                let label = if card.has_type_answer { tr(state, "核对答案     回车", "Check answer     Enter") } else { tr(state, "显示答案     空格", "Show answer     Space") }
+                let label = if card.has_type_answer { tr(state,"核对答案","Check answer") } else { tr(state,"显示答案","Show answer") }
+                let key = if card.has_type_answer { tr(state,"回车","Enter") } else { tr(state,"空格","Space") }
                 v.row("flip-btn", ui.Box { w: .Fixed { pt: if small { 232.0 } else { 288.0 } }, h: .Fill,
-                    style: st, justify: .Center, align: .Center }) { mut v =>
+                    style: st, gap: 10.0, justify: .Center, align: .Center }) { mut v =>
                     label_text(mut v, "label", label, 14.0, ui.FACE_SEMIBOLD, t.surface)
+                    keycap(mut v,key,t.surface)
                 }
                 v.on_click(.ToggleCard)
-                v.describe_click_label(label)
+                v.describe_click_label("${label}  ${key}")
             }
         }
     }
@@ -226,7 +217,7 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
             } else if !state.card_revealed {
                 tr(state, "先试着回忆，再查看答案。", "Recall the answer before revealing it.")
             } else if estimated {
-                tr(state, "按 1–4 评分   ·   ~ 表示预计间隔", "1–4 to rate   ·   ~ estimated interval")
+                tr(state, "按 1–4 评分   ·   ≈ 表示预计间隔", "1–4 to rate   ·   ≈ estimated interval")
             } else { tr(state, "按 1–4 为这次回忆评分。", "Press 1–4 to rate your recall.") }
             label_text(mut v, "hint", hint, 12.0, ui.FACE_REGULAR, t.muted)
         }
