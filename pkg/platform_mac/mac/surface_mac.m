@@ -76,6 +76,8 @@ static BOOL g_dark_mode = YES;
 static RecoloAssetScheme *g_assets = nil;
 static RecoloNavigation *g_navigation = nil;
 static RecoloKeyBridge *g_keys = nil;
+static NSString *g_last_doc = nil;
+static NSURL *g_last_base_url = nil;
 
 static void recolo_on_main_sync(dispatch_block_t block) {
     if ([NSThread isMainThread]) {
@@ -309,15 +311,16 @@ static NSString *recolo_bundle_css(void) {
         @"  --rc-missed-fg: #a1a1a6;\n"
         @"  --rc-selection: rgba(10, 132, 255, 0.35);\n"
         @"}\n"
-        @"html { background: transparent; -webkit-text-size-adjust: 100%; }\n"
+        @"html { background: transparent; -webkit-text-size-adjust: 100%; height: 100%; }\n"
         @"html, body {\n"
         @"  margin: 0; padding: 0; background: transparent; color: var(--rc-fg);\n"
         @"  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Helvetica Neue', sans-serif;\n"
         @"  font-size: 18px; line-height: 1.7; letter-spacing: -0.003em;\n"
         @"  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;\n"
         @"}\n"
+        @"body { min-height: 100%; display: flex; align-items: center; justify-content: center; }\n"
         @"::selection { background: var(--rc-selection); }\n"
-        @"main.recolo-card { max-width: 680px; margin: 0 auto; padding: 32px 32px 40px; box-sizing: border-box; }\n"
+        @"main.recolo-card { width: 100%; max-width: 680px; margin: 0 auto; padding: 32px; box-sizing: border-box; text-align: center; }\n"
         @".recolo-note-scope { color: var(--rc-fg); overflow-wrap: break-word; word-break: normal; }\n"
         @".recolo-note-scope > :first-child { margin-top: 0; }\n"
         @".recolo-note-scope > :last-child { margin-bottom: 0; }\n"
@@ -488,12 +491,27 @@ static NSString *recolo_bundle_math_js(void) {
 
 @implementation RecoloNavigation
 
+static BOOL recolo_navigation_scheme_allowed(NSURL *url) {
+    if (url == nil) {
+        /* loadHTMLString can deliver a nil/empty URL for the in-memory document. */
+        return YES;
+    }
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    if (scheme.length == 0) {
+        return YES;
+    }
+    /* loadHTMLString uses about:blank / applewebdata: for the card document.
+     * External http(s)/file/ftp navigations stay blocked. */
+    return [scheme isEqualToString:@"recolo-asset"]
+        || [scheme isEqualToString:@"about"]
+        || [scheme isEqualToString:@"applewebdata"];
+}
+
 - (void)webView:(WKWebView *)webView
     decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:(void (^)(WKNavigationActionPolicy))handler {
     (void)webView;
-    NSString *scheme = action.request.URL.scheme.lowercaseString ?: @"";
-    BOOL allowed = [scheme isEqualToString:@"recolo-asset"];
+    BOOL allowed = recolo_navigation_scheme_allowed(action.request.URL);
     handler(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
 
@@ -501,8 +519,7 @@ static NSString *recolo_bundle_math_js(void) {
     decidePolicyForNavigationResponse:(WKNavigationResponse *)response
                       decisionHandler:(void (^)(WKNavigationResponsePolicy))handler {
     (void)webView;
-    NSString *scheme = response.response.URL.scheme.lowercaseString ?: @"";
-    BOOL allowed = [scheme isEqualToString:@"recolo-asset"];
+    BOOL allowed = recolo_navigation_scheme_allowed(response.response.URL);
     handler(allowed ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
 }
 
@@ -557,11 +574,34 @@ static void recolo_return_focus_to_metal(void) {
 @end
 
 static NSString *recolo_block_external_rules_json(void) {
+    /* WKContentRuleList url-filter rejects regex disjunctions (`|`). Keep one
+     * rule per scheme so the offline sandbox actually compiles on macOS. */
     return
         @"[\n"
         @"  {\n"
         @"    \"trigger\": {\n"
-        @"      \"url-filter\": \"^(https?|file|wss?|ftp):\",\n"
+        @"      \"url-filter\": \"^https?:\",\n"
+        @"      \"resource-type\": [\"document\",\"image\",\"style-sheet\",\"script\",\"font\",\"raw\",\"svg-document\",\"media\",\"popup\"]\n"
+        @"    },\n"
+        @"    \"action\": { \"type\": \"block\" }\n"
+        @"  },\n"
+        @"  {\n"
+        @"    \"trigger\": {\n"
+        @"      \"url-filter\": \"^file:\",\n"
+        @"      \"resource-type\": [\"document\",\"image\",\"style-sheet\",\"script\",\"font\",\"raw\",\"svg-document\",\"media\",\"popup\"]\n"
+        @"    },\n"
+        @"    \"action\": { \"type\": \"block\" }\n"
+        @"  },\n"
+        @"  {\n"
+        @"    \"trigger\": {\n"
+        @"      \"url-filter\": \"^wss?:\",\n"
+        @"      \"resource-type\": [\"document\",\"image\",\"style-sheet\",\"script\",\"font\",\"raw\",\"svg-document\",\"media\",\"popup\"]\n"
+        @"    },\n"
+        @"    \"action\": { \"type\": \"block\" }\n"
+        @"  },\n"
+        @"  {\n"
+        @"    \"trigger\": {\n"
+        @"      \"url-filter\": \"^ftp:\",\n"
         @"      \"resource-type\": [\"document\",\"image\",\"style-sheet\",\"script\",\"font\",\"raw\",\"svg-document\",\"media\",\"popup\"]\n"
         @"    },\n"
         @"    \"action\": { \"type\": \"block\" }\n"
@@ -578,11 +618,13 @@ static void recolo_install_content_rules(WKUserContentController *controller) {
     WKContentRuleListStore *store = [WKContentRuleListStore defaultStore];
     if (store == nil) return;
     __weak WKUserContentController *weakController = controller;
-    [store compileContentRuleListForIdentifier:@"recolo.offline.block-external.v1"
+    [store compileContentRuleListForIdentifier:@"recolo.offline.block-external.v2"
                         encodedContentRuleList:recolo_block_external_rules_json()
                              completionHandler:^(WKContentRuleList *ruleList, NSError *error) {
-        (void)error;
-        if (ruleList == nil) return;
+        if (ruleList == nil) {
+            NSLog(@"recolo: WKContentRuleList compile failed: %@", error.localizedDescription ?: @"unknown");
+            return;
+        }
         g_content_rule_list = ruleList;
         WKUserContentController *strongController = weakController;
         if (strongController != nil) {
@@ -637,10 +679,32 @@ static void recolo_apply_theme_appearance(BOOL dark) {
     }
 }
 
+static void recolo_force_surface_display(void) {
+    if (g_webview == nil) return;
+    [g_webview setNeedsDisplay:YES];
+    if (g_webview.superview != nil) {
+        [g_webview.superview setNeedsDisplay:YES];
+    }
+    NSWindow *win = g_window;
+    if (win != nil) {
+        [win displayIfNeeded];
+    }
+}
+
 static void recolo_apply_visibility_and_interaction(void) {
     if (g_webview == nil) return;
     BOOL should_show = (g_visible && !g_modal_blocked);
+    BOOL was_hidden = g_webview.hidden;
     g_webview.hidden = !should_show;
+    /* WKWebView can stay blank after hidden=YES until the document is loaded
+     * again on a visible view. Reload the last card HTML when showing. */
+    if (was_hidden && should_show && g_last_doc != nil) {
+        NSURL *base = g_last_base_url ?: [NSURL URLWithString:@"recolo-asset://bundle/"];
+        [g_webview loadHTMLString:g_last_doc baseURL:base];
+        recolo_force_surface_display();
+    } else if (should_show) {
+        recolo_force_surface_display();
+    }
     if (!should_show || !g_interactive) {
         recolo_return_focus_to_metal();
     }
@@ -919,7 +983,13 @@ int32_t recolo_mac_surface_render_document(
             themeAttr,
             bodyHtml
         ];
-        [g_webview loadHTMLString:doc baseURL:[NSURL URLWithString:@"recolo-asset://bundle/"]];
+        NSURL *base = [NSURL URLWithString:@"recolo-asset://bundle/"];
+        g_last_doc = [doc copy];
+        g_last_base_url = base;
+        /* Load after the view is shown so WebKit paints the card immediately. */
+        recolo_apply_visibility_and_interaction();
+        [g_webview loadHTMLString:doc baseURL:base];
+        recolo_force_surface_display();
     });
     return RECOLO_PLAT_OK;
 }
@@ -1053,6 +1123,8 @@ void recolo_mac_surface_dispose(void) {
                 g_webview.navigationDelegate = nil;
                 [g_webview stopLoading];
                 [g_webview removeFromSuperview];
+                g_last_doc = nil;
+                g_last_base_url = nil;
             }
             g_webview = nil;
             g_assets = nil;

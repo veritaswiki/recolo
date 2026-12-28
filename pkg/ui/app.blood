@@ -269,7 +269,14 @@ pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 if route is .CardEditor && state.editor.preview_html.is_empty() {
                     update_editor_preview(mut state)
                 }
-                queue_surface_render(mut state)
+                if route is .ReviewSession && state.current_card is .None {
+                    // StartReview refreshes the queue and paints the selected card.
+                    // A pre-refresh RenderSurface would carry the empty-queue placeholder
+                    // and overwrite that card HTML after the refresh.
+                    state.pending_commands.push(.StartReview)
+                } else {
+                    queue_surface_render(mut state)
+                }
             }
             if route is .DeckOverview || route is .SettingsAndStats {
                 state.pending_commands.push(.RefreshVault)
@@ -354,7 +361,6 @@ pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false })
             }
             state.pending_commands.push(.StartReview)
-            queue_surface_render(mut state)
         }
         Msg.ToggleCard => {
             if state.current_card is .Some(_) {
@@ -1344,7 +1350,9 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
     }
 
     ui.kit.card(mut v, "surface-card", 16.0, 10.0, 14.0, th, |mut v| {
-        // Real hosted surface slot synced to macOS WKWebView via `Scene.surfaces()`.
+        // Emit the card surface slot as soon as Review is entered so the follow-up
+        // frame after `StartReview` can place WKWebView. Desktop sync hides it when
+        // the queue is caught up.
         v.surface("card-surface", CARD_SURFACE_SLOT_ID, .Fill, .Fixed { pt: 260.0 })
         match state.current_card {
             .Some(card) => {
@@ -1851,12 +1859,12 @@ pub fn draw(state: AppState, mut v: ui.View<Msg>) {
 
     v.stack("recolo-root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-            if !state.status_notice.is_empty() {
-                draw_notice(mut v, state, th)
-            }
             v.col("body", ui.Box { gap: 0.0, w: .Fill, h: .Fill }) { mut v =>
                 draw_nav(mut v, state, th)
                 ui.kit.divider_h(mut v, "nav-rule", th)
+                if !state.status_notice.is_empty() {
+                    draw_notice(mut v, state, th)
+                }
                 ui.kit.panel(mut v, "content", 20.0, 14.0, th, |mut v| {
                     match state.route {
                         AppRoute.DeckOverview => draw_deck_overview(mut v, state, th),

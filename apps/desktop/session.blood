@@ -2096,12 +2096,17 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                             let next_audio = pick_card_audio_rel_path(rendered, s.ui.card_revealed, n.media_refs_json)
                             let next_view = cur.clone()
                             next_view.audio_rel_path = next_audio
-                            if s.ui.card_revealed && cur.has_type_answer {
-                                html_to_render = rendered.back_html.clone()
-                                next_view.back_html = html_to_render.clone()
+                            next_view.front_html = rendered.front_html.clone()
+                            next_view.back_html = rendered.back_html.clone()
+                            html_to_render = if s.ui.card_revealed {
+                                rendered.back_html.clone()
+                            } else {
+                                rendered.front_html.clone()
                             }
                             s.ui.current_card = .Some(next_view)
                         }
+                    } else {
+                        html_to_render = "<p>No cards due in the current queue.</p>"
                     }
                 }
                 recolo.ui.SurfaceHost.render_document(doc_rev, html_to_render, theme)?
@@ -2214,6 +2219,24 @@ pub fn DesktopSession.sync_surface(
     if !s.surface_attached {
         recolo.ui.SurfaceHost.attach(win_handle, recolo.ui.CARD_SURFACE_SLOT_ID)?
         s.surface_attached = true
+    }
+    // Gate on the live route, not only Scene.surfaces(). A lagging placement
+    // from Review/Editor must not keep WKWebView painted over Decks, Browser,
+    // Settings, or a caught-up review queue.
+    let wants_surface = match s.ui.route {
+        .ReviewSession => s.ui.current_card is .Some(_),
+        .CardEditor => true,
+        .DeckOverview | .CardBrowser | .SettingsAndStats => false,
+    }
+    if !wants_surface {
+        recolo.ui.SurfaceHost.sync_placement(
+            recolo.ui.CARD_SURFACE_SLOT_ID,
+            recolo.ui.SurfaceRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+            0.0,
+            false,
+            false,
+        )?
+        return
     }
     let found = for p in placements {
         if p.slot_id == recolo.ui.CARD_SURFACE_SLOT_ID {
