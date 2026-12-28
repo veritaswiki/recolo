@@ -12,7 +12,8 @@ Recolo 是一款本地优先的间隔复习桌面应用。打开卡组就能看�
 
 - [使用指南与快捷键](docs/STUDY-WORKSPACE.md)　建卡、输入答案、撤销、分栏浏览和专注复习。
 - [Linux 桌面构建与测试](docs/LINUX.md)　安装依赖，验证原生窗口和离线公式。
-- [Linux 桌面验收记录](docs/LINUX-WORKSPACE-RESULT.md)　测试结果、输入与撤销回归、离线观察和未覆盖项。
+- [本轮 QA3 的改动和回归](docs/MAC-WORKSPACE-RESULT.md)　窄窗、输入、撤销、双语与多窗口行为，Linux 实测和 Mac 待测项。
+- [Grok Mac 验收任务书](docs/GROK-MAC-ACCEPTANCE.md)　使用任务发起人指定的完整提交号，区分[虚拟机诊断](docs/MAC-DIAGNOSTIC-RESULT.md)与[真机签收](docs/MAC-ACCEPTANCE-RESULT.md)。
 - [审核与迭代记录](docs/ROUND-2.md)　后台重排、按当地时间计算的学习日、完整备份与恢复。
 - [交互研究](docs/DUET-INTERACTION-STUDY.md)　从录屏、公开资料和本地结构提炼的操作规则及其验收依据。
 
@@ -35,11 +36,13 @@ scripts/build-linux.sh --release
 ```sh
 blood --frozen pkg fetch
 mkdir -p build
-blood --frozen build recolo.app.main --dev -o build/recolo-macos-dev
-./build/recolo-macos-dev --gui --vault "$(mktemp -d)"
+OUT="$(mktemp -d "$PWD/build/mac-dev.XXXXXX")"
+scripts/stage-mac-resources.sh "$OUT"
+blood --frozen build recolo.app.main --dev -o "$OUT/recolo-macos-dev"
+"$OUT/recolo-macos-dev" --gui --vault "$(mktemp -d)"
 ```
 
-macOS 的目标系统为 15 及以上。**本分支为 QA 候选，仍需物理 Apple Silicon Mac 验收。** Linux 和 Apple 虚拟机的结果不能代替此项签收。
+首次在新目录构建时运行 `stage-mac-resources.sh`，将本地公式资源放在可执行文件旁。已存在的同名资源目录不会被覆盖。macOS 的目标系统为 15 及以上。**本分支为 QA 候选，仍需物理 Apple Silicon Mac 验收。** Linux 和 Apple 虚拟机的结果不能代替此项签收。
 
 ## 开发
 
