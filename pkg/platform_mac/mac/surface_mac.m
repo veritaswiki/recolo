@@ -217,52 +217,54 @@ static NSURL *recolo_existing_dir_url(NSURL *candidate) {
     return nil;
 }
 
-static NSURL *recolo_resolve_katex_root(NSURL *explicitRoot) {
-    NSURL *configured = explicitRoot ?: recolo_copy_katex_root();
-    if (configured != nil) {
-        return configured;
+/* Formula code is executable. Never search the caller's working directory.
+ * Packaged applications use their resources. The acceptance harness stages
+ * a private copy next to loose executables built outside this checkout. */
+static NSURL *recolo_complete_katex(NSURL *candidate) {
+    NSURL *root = recolo_existing_dir_url(candidate);
+    if (root == nil) return nil;
+    NSFileManager *fs = [NSFileManager defaultManager];
+    for (NSString *file in @[@"katex.min.css", @"katex.min.js", @"fonts/KaTeX_Main-Regular.woff2"]) {
+        NSURL *url = [root URLByAppendingPathComponent:file isDirectory:NO];
+        NSDictionary *info = [fs attributesOfItemAtPath:url.path error:nil];
+        if (![info[NSFileType] isEqualToString:NSFileTypeRegular] ||
+            [info[NSFileSize] unsignedLongLongValue] == 0) return nil;
     }
+    return root;
+}
 
-    NSURL *bundleKatex = recolo_existing_dir_url([[NSBundle mainBundle] URLForResource:@"katex" withExtension:nil]);
-    if (bundleKatex != nil) {
-        return bundleKatex;
-    }
-
-    NSString *envDir = NSProcessInfo.processInfo.environment[@"RECOLO_KATEX_DIR"];
-    if (envDir != nil && envDir.length > 0) {
-        NSURL *envUrl = recolo_existing_dir_url([NSURL fileURLWithPath:envDir isDirectory:YES]);
-        if (envUrl != nil) {
-            return envUrl;
+static NSURL *recolo_loose_katex(NSURL *executable) {
+    if (!executable.isFileURL) return nil;
+    NSURL *folder = executable.URLByResolvingSymlinksInPath.URLByDeletingLastPathComponent;
+    NSURL *nextToBinary = recolo_complete_katex(
+        [folder URLByAppendingPathComponent:@"Recolo.resources/katex" isDirectory:YES]);
+    if (nextToBinary != nil) return nextToBinary;
+    NSFileManager *fs = [NSFileManager defaultManager];
+    for (unsigned i = 0; i < 8 && folder != nil; ++i) {
+        if ([fs fileExistsAtPath:[folder URLByAppendingPathComponent:@"workspace.blood"].path] &&
+            [fs fileExistsAtPath:[folder URLByAppendingPathComponent:@"pkg/platform_mac/package.blood"].path]) {
+            return recolo_complete_katex([folder URLByAppendingPathComponent:@"assets/katex" isDirectory:YES]);
         }
+        NSURL *parent = folder.URLByDeletingLastPathComponent;
+        if ([parent.path isEqualToString:folder.path]) break;
+        folder = parent;
     }
-
-    NSString *cwd = [[NSFileManager defaultManager] currentDirectoryPath];
-    if (cwd != nil && cwd.length > 0) {
-        NSURL *cwdUrl = [[NSURL fileURLWithPath:cwd isDirectory:YES] URLByAppendingPathComponent:@"assets/katex" isDirectory:YES];
-        NSURL *cwdKatex = recolo_existing_dir_url(cwdUrl);
-        if (cwdKatex != nil) {
-            return cwdKatex;
-        }
-    }
-
-    NSURL *exeUrl = [[NSBundle mainBundle] executableURL];
-    if (exeUrl == nil) {
-        NSString *arg0 = NSProcessInfo.processInfo.arguments.firstObject;
-        if (arg0 != nil && arg0.length > 0) {
-            exeUrl = [NSURL fileURLWithPath:arg0 isDirectory:NO];
-        }
-    }
-    if (exeUrl != nil) {
-        NSURL *exeResolved = exeUrl.URLByResolvingSymlinksInPath;
-        NSURL *exeDir = [exeResolved URLByDeletingLastPathComponent];
-        NSURL *parentDir = [exeDir URLByDeletingLastPathComponent];
-        NSURL *exeKatex = recolo_existing_dir_url([parentDir URLByAppendingPathComponent:@"assets/katex" isDirectory:YES]);
-        if (exeKatex != nil) {
-            return exeKatex;
-        }
-    }
-
     return nil;
+}
+
+static NSURL *recolo_resolve_katex_root(void) {
+    NSURL *configured = recolo_copy_katex_root();
+    if (configured != nil) return recolo_complete_katex(configured);
+    NSBundle *bundle = NSBundle.mainBundle;
+    if ([bundle.bundleURL.pathExtension.lowercaseString isEqualToString:@"app"]) {
+        return recolo_complete_katex([bundle URLForResource:@"katex" withExtension:nil]);
+    }
+    NSString *envDir = NSProcessInfo.processInfo.environment[@"RECOLO_KATEX_DIR"];
+    if (envDir.isAbsolutePath) {
+        NSURL *root = recolo_complete_katex([NSURL fileURLWithPath:envDir isDirectory:YES]);
+        if (root != nil) return root;
+    }
+    return recolo_loose_katex(bundle.executableURL);
 }
 
 static NSData *recolo_read_confined_file(
@@ -495,14 +497,14 @@ static NSString *recolo_bundle_math_js(void) {
             encoding = @"utf-8";
         } else if ([relPath hasPrefix:@"katex/"]) {
             NSString *katexRel = [relPath substringFromIndex:6];
-            NSURL *katexRoot = recolo_resolve_katex_root(self.katexRoot);
+            NSURL *katexRoot = self.katexRoot;
             body = recolo_read_confined_file(katexRoot, katexRel, &mime, &encoding, &errCode);
         } else {
             [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:6 userInfo:nil]];
             return;
         }
     } else if ([host isEqualToString:@"katex"]) {
-        NSURL *katexRoot = recolo_resolve_katex_root(self.katexRoot);
+        NSURL *katexRoot = self.katexRoot;
         body = recolo_read_confined_file(katexRoot, relPath, &mime, &encoding, &errCode);
     } else {
         NSURL *vaultRoot = self.vaultMediaRoot ?: recolo_copy_vault_media_root();
@@ -777,17 +779,12 @@ static void recolo_apply_visibility_and_interaction(void) {
 }
 
 static void recolo_prepare_webview_main(void) {
-    if (g_webview != nil) {
-        if (g_assets != nil) {
-            g_assets.vaultMediaRoot = recolo_copy_vault_media_root();
-            g_assets.katexRoot = recolo_copy_katex_root();
-        }
-        return;
-    }
+    // Vault and explicitly configured resource roots are updated by their setters.
+    if (g_webview != nil) return;
     WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
     g_assets = [RecoloAssetScheme new];
     g_assets.vaultMediaRoot = recolo_copy_vault_media_root();
-    g_assets.katexRoot = recolo_copy_katex_root();
+    g_assets.katexRoot = recolo_resolve_katex_root();
     [configuration setURLSchemeHandler:g_assets forURLScheme:@"recolo-asset"];
 
     WKUserContentController *controller = configuration.userContentController;
@@ -939,7 +936,7 @@ int32_t recolo_mac_surface_set_katex_root(const char *path_utf8) {
     if (has_webview && NSApp != nil) {
         recolo_on_main_sync(^{
             if (g_assets != nil) {
-                g_assets.katexRoot = resolvedRoot;
+                g_assets.katexRoot = recolo_complete_katex(resolvedRoot);
             }
         });
     }

@@ -216,7 +216,8 @@ build_and_smoke() {
   blood check || return 1
   blood lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac || return 1
   run_tests tests || return 1
-  blood build recolo.app.main -o "$OUT_DIR/recolo-macos" 2>&1 | tee "$OUT_DIR/native-build.log" || return 1
+  "$SCRIPT_DIR/stage-mac-resources.sh" "$OUT_DIR" || return 1
+  blood --frozen build recolo.app.main --dev -o "$OUT_DIR/recolo-macos" 2>&1 | tee "$OUT_DIR/native-build.log" || return 1
   if grep -iE '(^|[[:space:]])warning(:|[[:space:]])' "$OUT_DIR/native-build.log"; then
     echo "FAIL: native build emitted warnings"
     return 1
@@ -234,7 +235,7 @@ build_and_smoke() {
 
 run_benchmarks() {
   local workload backend
-  blood build --release recolo.app.main -o "$OUT_DIR/recolo-macos-release" || return 1
+  blood --frozen build recolo.app.main --release -o "$OUT_DIR/recolo-macos-release" || return 1
   "$OUT_DIR/recolo-macos-release" --bench-rwkv | tee "$OUT_DIR/rwkv.log" || return 1
   for workload in single_step pool48; do
     for backend in SimdF32x4 BlasLive; do
