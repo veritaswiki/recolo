@@ -4,7 +4,6 @@
  */
 #include "../platform_abi.h"
 
-#include <dlfcn.h>
 #include <math.h>
 #include <os/lock.h>
 #include <string.h>
@@ -22,10 +21,26 @@
 
 #define RECOLO_KEY_RING_CAP 64u
 
-typedef void *(*RecoloBloodNsWindowFn)(uint64_t host);
-typedef uint64_t (*RecoloBloodSetExternalTexFn)(
+/* Weak fallback stubs for standalone `recolo.platform.mac` unit tests where Blood's
+ * `ui` native macOS host (`shell_mac.m`) is not linked. In `recolo.app.main`, `ld64`
+ * overrides these with Blood `ui`'s strong definitions while the direct calls prevent
+ * `--lto full` / `-dead_strip` from stripping them.
+ */
+__attribute__((weak)) void *blood_mac_nswindow(uint64_t host) {
+    (void)host;
+    return NULL;
+}
+
+__attribute__((weak)) uint64_t blood_mac_set_external_texture(
     uint64_t host, uint64_t slot, uint64_t kind, uint64_t object, uint64_t flags
-);
+) {
+    (void)host;
+    (void)slot;
+    (void)kind;
+    (void)object;
+    (void)flags;
+    return 0uLL;
+}
 
 @interface RecoloAssetScheme : NSObject <WKURLSchemeHandler>
 @property(nonatomic, strong, nullable) NSURL *vaultMediaRoot;
@@ -718,11 +733,7 @@ static void recolo_prepare_webview_main(void) {
 
 static NSWindow *recolo_resolve_nswindow(uint64_t win_handle) {
     if (win_handle == 0uLL) return nil;
-    RecoloBloodNsWindowFn fn = (RecoloBloodNsWindowFn)dlsym(RTLD_DEFAULT, "blood_mac_nswindow");
-    if (fn == NULL) {
-        return nil;
-    }
-    void *ptr = fn(win_handle);
+    void *ptr = blood_mac_nswindow(win_handle);
     if (ptr == NULL) {
         return nil;
     }
@@ -1007,11 +1018,9 @@ int32_t recolo_mac_surface_capture_snapshot(uint32_t external_slot) {
             CGColorSpaceRelease(cs);
             CVPixelBufferUnlockBaseAddress(px, 0);
 
-            RecoloBloodSetExternalTexFn bindFn =
-                (RecoloBloodSetExternalTexFn)dlsym(RTLD_DEFAULT, "blood_mac_set_external_texture");
-            if (bindFn != NULL && external_slot > 0u) {
+            if (external_slot > 0u) {
                 /* kind = 2 (CVPixelBufferRef), flags = 1 (UI_EXT_PREMULTIPLIED) */
-                (void)bindFn(host, (uint64_t)external_slot, 2uLL, (uint64_t)(uintptr_t)px, 1uLL);
+                (void)blood_mac_set_external_texture(host, (uint64_t)external_slot, 2uLL, (uint64_t)(uintptr_t)px, 1uLL);
             }
             CVPixelBufferRelease(px);
         }];
