@@ -9,7 +9,9 @@ exits with an error before opening or creating a vault.
 ## Build on Debian 13 x86-64
 
 Use the latest official [Blood](https://github.com/anomalyco/blood) release
-(verified with 0.0.25). The dependency lock is in the repository. Ordinary
+(verified with 0.0.26). Run `blood update` if your compiler still reports 0.0.25.
+Use `scripts/fetch-locked.sh` to populate a fresh cache and validate `package.lock`.
+Reserve `blood pkg update` for a deliberate toolchain migration. Ordinary
 development machines need the following packages or distribution equivalents.
 
 ```sh

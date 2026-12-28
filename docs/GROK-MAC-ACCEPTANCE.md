@@ -1,4 +1,4 @@
-# Recolo 0.5.2 QA3 · Grok Mac 验收任务书
+# Recolo 0.5.2 QA3 · Blood 0.0.26 · Grok Mac 验收任务书
 
 **先复测旧版三个问题。** 检查窄窗点击会不会最小化，长按会不会多次翻面或撤回，输入 `ab 3` 会不会误评分。再检查中文工作区、分离窗口、离线公式、调度与备份。请用中文提交脱敏报告和可访问的证据。全套脚本、合成素材和表格都在仓库中，不需要任何旧附件。
 
@@ -8,11 +8,11 @@
 
 | 项目 | 指定内容 |
 | --- | --- |
-| 仓库与分支 | [veritaswiki/recolo](https://github.com/veritaswiki/recolo) 的 [qa/recolo-macos-parity](https://github.com/veritaswiki/recolo/tree/qa/recolo-macos-parity) |
+| 仓库与分支 | [veritaswiki/recolo](https://github.com/veritaswiki/recolo) 的 [qa/recolo-blood-0.0.26](https://github.com/veritaswiki/recolo/tree/qa/recolo-blood-0.0.26) |
 | 验收提交 | 任务发起人消息中的 40 位 `PIN`。包含本文件和验收脚本。禁止用当前 HEAD 推算 PIN |
 | 比较基线 | `v0.5.2` 解引用为 `08e83d29122c80a76e01a5358b9051a96dab7510` |
-| 历史记录 | 旧 VM 回执 `f7b1c270e020c65fe89b428702426c7bcab27f29`。Linux 中间版 `153c674c9fcd793aa4e06c2f297ea3e6fbdc6623`。历史数据只作复现线索 |
-| 产品核对 | `13dacbd0345cd1ae4dab83ac6071c75b7d97ee4e` 包含本轮产品改动。后续任务书和验收工具与产品路径单独核对。始终测试发起人指定的完整 PIN |
+| 历史记录 | 旧 VM 回执 `f7b1c270e020c65fe89b428702426c7bcab27f29`。Linux 中间版 `153c674c9fcd793aa4e06c2f297ea3e6fbdc6623`。迁移前的 QA3 为 `49e6a0f6a150ad1497872832d8ceed4e50b02aaa`。历史数据只作复现线索 |
+| 产品核对 | `989b098443d0a2fa2cb6cdf36128e58bb0c24007` 已完成 [Blood 0.0.26 迁移](BLOOD-UPGRADE.md)。后续任务书和验收工具与产品路径单独核对。始终测试发起人指定的完整 PIN |
 | 验收依据 | [仓库约定](../AGENTS.md)、[交互研究](DUET-INTERACTION-STUDY.md)、[工作区与快捷键](STUDY-WORKSPACE.md)、[第二轮行为与回归](ROUND-2.md)、[Layer C 详细清单第 3 节](MAC-LAYER-C-VERIFICATION.md) |
 
 **只验收和报告**。只需当前仓库代码读取权限和本地测试目录写权限。在自己的空白测试会话使用新克隆和合成数据。不要推送、改源码或锁文件、建 PR、合并、建标签、发 Release、触发发布流程、锁定后端、切换实现或使用任何签名账号。不要把测试结果发布到公开服务。已有清单中的修复和后端决策只作为建议返回。
@@ -23,7 +23,7 @@
 
 1. 查明设备来源，需明确是物理 Apple Silicon Mac、原生 arm64 进程、macOS 15 或更新版本。记录可核实的设备类别、芯片、系统 build 和内存，不要记录序列号。仅有 `uname -m`、云端 Mac 字样或一个参数无法证明物理条件。
 2. 在本机实盘 APFS 的专用空目录工作。检查实际底层介质，排除 VM、网络目录、RAM 盘与挂载的磁盘镜像。若要测跨盘恢复，准备另一块允许写入测试数据的实体卷。不要格式化磁盘，也不要连接未获授权的设备。
-3. 确认具备最新官方 Blood、Xcode 或 CLT ≥ 16.3、Python ≥ 3.9（sqlite3、zoneinfo 与时区数据）、Git、可用开发工具及 `blood pkg fetch` 所需的包访问。报告实际版本。请在受管测试机预置工具，不要更新仓库依赖或修改全局配置。不要与其他 Recolo 测试并发运行。
+3. 确认具备与本次锁文件一致的 [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)、Xcode 或 CLT ≥ 16.3、Python ≥ 3.9（sqlite3、zoneinfo 与时区数据）、Git、可用开发工具及 `blood pkg fetch` 所需的包访问。报告实际版本。请在受管测试机预置工具，不要更新仓库依赖或修改全局配置。不要与其他 Recolo 测试并发运行。
 4. 确认有已授权的本地图形会话、鼠标键盘、中文输入法、声音和取证能力。缺少 GUI 时仍可在合格实机上跑自动项，其他项目单列。只使用合成笔记、自制非音乐测试声音或获准使用的本地素材。Hybrid 实测限用户明确提供并允许本次使用的本机 GGUF。不得下载、生成、转发或打包训练权重。没有模型则照常验证 FSRS、缺模型提示和合成基准，将真实 H 项留作 NOT RUN。
 
 ### 获取并锁定版本
@@ -34,7 +34,7 @@
 set -eu
 umask 077
 : "${PIN:?Set PIN from the assignment first}"
-BRANCH='qa/recolo-macos-parity'
+BRANCH='qa/recolo-blood-0.0.26'
 QA_ROOT="$(mktemp -d "$PWD/recolo-qa.XXXXXX")"
 git clone --no-tags --single-branch --branch "$BRANCH" \
   https://github.com/veritaswiki/recolo.git "$QA_ROOT/recolo"
@@ -43,8 +43,13 @@ git rev-parse HEAD
 test "$(git rev-parse HEAD)" = "$PIN"
 git checkout --detach "$PIN"
 test -z "$(git status --porcelain --untracked-files=all)"
-git diff --exit-code 13dacbd0345cd1ae4dab83ac6071c75b7d97ee4e "$PIN" -- \
+git diff --exit-code 989b098443d0a2fa2cb6cdf36128e58bb0c24007 "$PIN" -- \
   apps pkg assets packaging workspace.blood package.lock scripts/build-macos-dmg.sh
+python3 -B -c 'import hashlib, pathlib, sys
+digest = hashlib.sha256(pathlib.Path("package.lock").read_bytes()).hexdigest()
+print("package.lock SHA-256", digest)
+sys.exit(digest != "ec1f72be89e6fe404648ec9582925881ce4f45c589bd293db40881eb97a10d3d")'
+if command -v blood >/dev/null 2>&1; then blood --version; fi
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 PROBE="$PWD/build/probe-$STAMP"
 gate=0
@@ -87,11 +92,11 @@ if test -f "$OUT/run.json"; then cat "$OUT/run.json"; fi
 
 ### 如何读结果
 
-在空缓存上，Blood 0.0.25 的 `--frozen` 无法补取缺失的包来源记录。两条入口均调用 `scripts/fetch-locked.sh`。缓存齐全时直接离线验证，需要下载时只在临时清单副本上运行 `blood pkg fetch`。锁文件必须与仓库逐字节一致，随后在原目录执行 `blood --frozen pkg fetch --offline`。请保留任何失败输出，不能使用 `pkg update` 更换版本。
+在空缓存上，Blood 0.0.26 的 `--frozen` 无法补取缺失的包来源记录。两条入口均调用 `scripts/fetch-locked.sh`。缓存齐全时直接离线验证，需要下载时只在临时清单副本上运行 `blood pkg fetch`。锁文件必须与仓库逐字节一致，随后在原目录执行 `blood --frozen pkg fetch --offline`。请保留任何失败输出，不能使用 `pkg update` 更换版本。
 
 - `run` 正常路径有 10 个外层步骤，物理检查封装在 `layer-c` 中。`diagnose` 正常路径有 24 个独立步骤，分别保存 `tests.log`、`build-dev.log`、`link-release.log`、`recovery.log`、`rwkv.log` 等日志，不进入硬件签收脚本。两条路径都使用 `--frozen`。裸 `blood build` 会优化，开发与发布必须显式使用 `--dev` 和 `--release`。
 - 0 表示所选模式自动检查通过，仍待手工取证。1 表示失败或结果不全。2 表示环境或调用条件不足。保留首次失败，换新 `OUT` 复测。独立且安全的项目可以继续。诊断命令的失败单独报告，不改变真实机器的计数。
-- `run.json` 中 `steps` 是进程退出码，`checks` 含内容检查，`totals` 是实际测试计数。核对模式、窗口夹具参数、UTC、SHA、二进制和镜像哈希。`auto/layer-c-report.md` 仅在实机流程生成，4–7 是待执行项。保留原件，另填 `share/REPORT.md`。跳过中断、跳过构建、空跑以及历史结果均不能用于签收。
+- `run.json` 中 `steps` 是进程退出码，`checks` 含内容检查，`totals` 是实际测试计数。核对 Blood 版本、模式、窗口夹具参数、UTC、SHA、二进制和镜像哈希。`auto/layer-c-report.md` 仅在实机流程生成，4–7 是待执行项。保留原件，另填 `share/REPORT.md`。跳过中断、跳过构建、空跑以及历史结果均不能用于签收。
 
 | ID | 自动项与检查方法 | 通过依据与本地证据 |
 | --- | --- | --- |

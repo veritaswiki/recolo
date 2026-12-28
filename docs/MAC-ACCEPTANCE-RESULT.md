@@ -2,12 +2,12 @@
 
 **结论　@DECISION@**　从 GO、HOLD、NO-GO 中选择一个，写明首要原因和下一步。GO 仅建议进入合并评审。
 
-- 目标仓库 `veritaswiki/recolo`，分支 `qa/recolo-macos-parity`，指定提交 `@PIN@`
+- 目标仓库 `veritaswiki/recolo`，分支 `qa/recolo-blood-0.0.26`，指定提交 `@PIN@`
 - 实测 HEAD（开始、结束，各 40 位）及两次 `git status --porcelain` 结果
 - 执行者、起止 UTC、测试时使用的当地时区和 UTC 偏移
 - 物理 Mac 来源与确认依据、机型、芯片、内存、macOS 版本及 build、架构、Rosetta 与虚拟化检测结果
 - APFS 卷的实际存储介质、是否区分大小写、另一块物理盘可用性、GUI 操作及录屏权限
-- Blood 版本及官方版本核对、Xcode 或 CLT 版本、Clang、Python、SQLite、锁文件是否变化
+- Blood 版本及官方 0.0.26 核对、Xcode 或 CLT 版本、Clang、Python、SQLite、锁文件是否变化
 - 自动入口退出码、命令及复测次数、默认和发布测试各自的 picked / executed / passed / failed / skipped / refused。核对 `--dev`、`--release` 构建及窗口夹具是否实际运行
 - 总计 12 项，PASS __ 项，FAIL __ 项，NOT RUN __ 项。P0 / P1 / P2 / P3 缺陷各 __ 个
 

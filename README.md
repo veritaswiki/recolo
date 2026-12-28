@@ -12,7 +12,7 @@ Recolo 是一款本地优先的间隔复习桌面应用。打开卡组就能看�
 
 - [使用指南与快捷键](docs/STUDY-WORKSPACE.md)　建卡、输入答案、撤销、分栏浏览和专注复习。
 - [Linux 桌面构建与测试](docs/LINUX.md)　安装依赖，验证原生窗口和离线公式。
-- [本轮 QA3 的改动和回归](docs/MAC-WORKSPACE-RESULT.md)　窄窗、输入、撤销、双语与多窗口行为，Linux 实测和 Mac 待测项。
+- [桌面 QA3 的改动和回归](docs/MAC-WORKSPACE-RESULT.md)　窄窗、输入、撤销、双语与多窗口行为，Linux 实测和 Mac 待测项。
 - [Grok Mac 验收任务书](docs/GROK-MAC-ACCEPTANCE.md)　使用任务发起人指定的完整提交号，区分[虚拟机诊断](docs/MAC-DIAGNOSTIC-RESULT.md)与[真机签收](docs/MAC-ACCEPTANCE-RESULT.md)。
 - [审核与迭代记录](docs/ROUND-2.md)　后台重排、按当地时间计算的学习日、完整备份与恢复。
 - [交互研究](docs/DUET-INTERACTION-STUDY.md)　从录屏、公开资料和本地结构提炼的操作规则及其验收依据。
@@ -21,7 +21,7 @@ Recolo 是一款本地优先的间隔复习桌面应用。打开卡组就能看�
 
 ## 运行候选版
 
-使用最新版官方 [Blood](https://github.com/anomalyco/blood) 和仓库的 `package.lock`。请先用临时学习库试用，保留重要数据的独立备份。完整备份含媒体和历史，未加密。
+本分支已对齐 [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) 和全部 22 个锁定依赖。旧版开发环境可先运行 `blood update`，再核对 `blood --version`。详见[迁移与兼容性验证](docs/BLOOD-UPGRADE.md)。请先用临时学习库试用，保留重要数据的独立备份。完整备份含媒体和历史，未加密。
 
 在安装好[桌面依赖](docs/LINUX.md)的 Linux 上运行以下命令。
 

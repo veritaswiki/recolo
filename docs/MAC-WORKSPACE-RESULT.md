@@ -4,7 +4,9 @@
 
 **HOLD　Layer C: NOT RUN (Linux Orb)　PASS 0 / FAIL 0 / NOT RUN 12**
 
-本轮已在 Linux 上验证共享业务逻辑和真实应用窗口。macOS 原生编译、窗口操作和 DMG 验证还需要 Apple 环境。旧版虚拟机回执只用于设计复测，数字不计入本轮。请按[验收任务书](GROK-MAC-ACCEPTANCE.md)使用发起人给出的完整提交号，核对产品目录与上面的提交一致。后续提交含验收工具、工作流检查和文档。
+本轮已在 Linux 上验证共享业务逻辑和真实应用窗口。macOS 原生编译、窗口操作和 DMG 验证还需要 Apple 环境。旧版虚拟机回执只用于设计复测，数字不计入本轮。复现原始数据时使用[迁移前的 QA3 任务书](https://github.com/veritaswiki/recolo/blob/49e6a0f6a150ad1497872832d8ceed4e50b02aaa/docs/GROK-MAC-ACCEPTANCE.md)。
+
+> 本页保留 Blood 0.0.25 的原始测量。当前候选的分支、依赖和复测数据见 [Blood 0.0.26 升级记录](BLOOD-UPGRADE.md)。
 
 ## 这轮改了什么
 
