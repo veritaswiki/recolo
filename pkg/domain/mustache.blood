@@ -1096,6 +1096,25 @@ priv fn must_wrap_scoped_card(scoped_css: str, inner_html: str) -> str {
     out
 }
 
+/// Local Basic notes accept Markdown. Keep raw Anki HTML, math delimiters,
+/// typed fields and custom templates on the Anki rendering path.
+priv fn basic_markdown_field(value: str) -> str {
+    if value.is_empty() || (value.contains("<") && value.contains(">"))
+        || value.contains("\\(") || value.contains("\\[") {
+        return value.clone()
+    }
+    render_safe_html(value)
+}
+
+priv fn basic_markdown_template(qfmt: str, afmt: str) -> bool {
+    let extra = "{{#Extra}}<div class=\"extra\">{{Extra}}</div>{{/Extra}}"
+    if qfmt == "{{Back}}" { return afmt == "{{FrontSide}}\n\n<hr id=answer>\n\n{{Front}}" }
+    if qfmt != "{{Front}}" { return false }
+    let plain = "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}"
+    let compact = "{{FrontSide}}<hr id=answer>{{Back}}"
+    afmt == plain || afmt == "${plain}${extra}" || afmt == compact || afmt == "${compact}${extra}"
+}
+
 /// Full v0.5 typed-note card rendering pipeline:
 /// 1. Expands front and back Mustache templates (`{{FrontSide}}` receives sanitized front body).
 /// 2. Extracts `[sound:...]` tags into `front_sounds` / `back_sounds`.
@@ -1114,7 +1133,16 @@ pub fn render_note_card(
     card_template_name: str,
     cloze_ordinal: u32,
     typed_answer: Option<str>,
+    local_basic: bool = false,
 ) -> RenderedCard {
+    if local_basic && cloze_ordinal == 0u32 && css.is_empty() && basic_markdown_template(qfmt, afmt) {
+        let parsed: Vec<TemplateField> = Vec.with_capacity(fields.len())
+        for field in fields {
+            parsed.push(TemplateField { name: field.name.clone(), value: basic_markdown_field(field.value) })
+        }
+        return render_note_card(qfmt, afmt, css, parsed.view_of(), tags, deck_full_path,
+            note_type_name, card_template_name, cloze_ordinal, typed_answer, false)
+    }
     let (front_has_type, front_expected) = must_find_type_answer_info(qfmt, fields, cloze_ordinal)
     let (has_type_answer, type_answer_expected) = if front_has_type {
         (true, front_expected)

@@ -15,6 +15,23 @@
 #import <QuartzCore/QuartzCore.h>
 #import <WebKit/WebKit.h>
 
+/* AppKit owns the view and open/save panels natively. */
+int32_t recolo_mac_surface_desktop_init(uint32_t tick) { (void)tick; return 2; }
+/* GUI preferences and picker labels are accessed by the desktop event loop.
+ * Changing the language does not modify the user's content or templates. */
+static bool g_chinese = true;
+static bool g_reduced_motion = false;
+void recolo_mac_surface_preferences(uint8_t chinese, uint8_t reduced_motion) {
+    g_chinese = chinese != 0;
+    g_reduced_motion = reduced_motion != 0;
+}
+uint8_t recolo_mac_surface_chinese(void) { return g_chinese; }
+int32_t recolo_mac_surface_take_frame(uint64_t *m, size_t n) { (void)m; (void)n; return 0; }
+int32_t recolo_mac_surface_choose(uint32_t p, const char *s, const char *d, uint8_t *v, size_t n) {
+    (void)p; (void)s; (void)d; (void)v; (void)n;
+    return RECOLO_PLAT_ERR_UNSUPPORTED;
+}
+
 #if !__has_feature(objc_arc)
 #error "pkg/platform_mac/mac/surface_mac.m must be compiled with -fobjc-arc"
 #endif
@@ -53,6 +70,22 @@ __attribute__((weak)) uint64_t blood_mac_set_external_texture(
 @interface RecoloKeyBridge : NSObject <WKScriptMessageHandler>
 @end
 
+/* Keep typing and IME composition in the native answer field even over a
+ * visible card. CSS pointer-events alone cannot prevent an NSView from
+ * becoming first responder. */
+@interface RecoloCardWebView : WKWebView
+@property(nonatomic) BOOL acceptsCardInput;
+@end
+
+@implementation RecoloCardWebView
+- (NSView *)hitTest:(NSPoint)point {
+    return self.acceptsCardInput ? [super hitTest:point] : nil;
+}
+- (BOOL)acceptsFirstResponder {
+    return self.acceptsCardInput && [super acceptsFirstResponder];
+}
+@end
+
 static os_unfair_lock g_key_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock g_surface_lock = OS_UNFAIR_LOCK_INIT;
 static int32_t g_key_ring[RECOLO_KEY_RING_CAP];
@@ -63,12 +96,13 @@ static uint64_t g_host_handle = 0uLL;
 static __weak NSWindow *g_window = nil;
 static __weak NSView *g_metal_view = nil;
 static __weak NSView *g_overlay_metal_view = nil;
-static WKWebView *g_webview = nil;
+static RecoloCardWebView *g_webview = nil;
 static WKContentRuleList *g_content_rule_list = nil;
 static NSURL *g_vault_media_root = nil;
 static NSURL *g_katex_root = nil;
 static uint32_t g_slot = 0u;
 static uint64_t g_doc_rev = 0uLL;
+static uint64_t g_document_id = 0;
 static BOOL g_visible = NO;
 static BOOL g_interactive = NO;
 static BOOL g_modal_blocked = NO;
@@ -78,6 +112,7 @@ static RecoloNavigation *g_navigation = nil;
 static RecoloKeyBridge *g_keys = nil;
 static NSString *g_last_doc = nil;
 static NSURL *g_last_base_url = nil;
+static NSString *g_next_face = nil;
 
 static void recolo_on_main_sync(dispatch_block_t block) {
     if ([NSThread isMainThread]) {
@@ -102,7 +137,7 @@ static NSURL *recolo_copy_katex_root(void) {
 }
 
 static void recolo_key_ring_push(int32_t key_code) {
-    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_BURY) {
+    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_LAST) {
         return;
     }
     os_unfair_lock_lock(&g_key_lock);
@@ -180,52 +215,54 @@ static NSURL *recolo_existing_dir_url(NSURL *candidate) {
     return nil;
 }
 
-static NSURL *recolo_resolve_katex_root(NSURL *explicitRoot) {
-    NSURL *configured = explicitRoot ?: recolo_copy_katex_root();
-    if (configured != nil) {
-        return configured;
+/* Formula code is executable. Never search the caller's working directory.
+ * Packaged applications use their resources. The acceptance harness stages
+ * a private copy next to loose executables built outside this checkout. */
+static NSURL *recolo_complete_katex(NSURL *candidate) {
+    NSURL *root = recolo_existing_dir_url(candidate);
+    if (root == nil) return nil;
+    NSFileManager *fs = [NSFileManager defaultManager];
+    for (NSString *file in @[@"katex.min.css", @"katex.min.js", @"fonts/KaTeX_Main-Regular.woff2"]) {
+        NSURL *url = [root URLByAppendingPathComponent:file isDirectory:NO];
+        NSDictionary *info = [fs attributesOfItemAtPath:url.path error:nil];
+        if (![info[NSFileType] isEqualToString:NSFileTypeRegular] ||
+            [info[NSFileSize] unsignedLongLongValue] == 0) return nil;
     }
+    return root;
+}
 
-    NSURL *bundleKatex = recolo_existing_dir_url([[NSBundle mainBundle] URLForResource:@"katex" withExtension:nil]);
-    if (bundleKatex != nil) {
-        return bundleKatex;
-    }
-
-    NSString *envDir = NSProcessInfo.processInfo.environment[@"RECOLO_KATEX_DIR"];
-    if (envDir != nil && envDir.length > 0) {
-        NSURL *envUrl = recolo_existing_dir_url([NSURL fileURLWithPath:envDir isDirectory:YES]);
-        if (envUrl != nil) {
-            return envUrl;
+static NSURL *recolo_loose_katex(NSURL *executable) {
+    if (!executable.isFileURL) return nil;
+    NSURL *folder = executable.URLByResolvingSymlinksInPath.URLByDeletingLastPathComponent;
+    NSURL *nextToBinary = recolo_complete_katex(
+        [folder URLByAppendingPathComponent:@"Recolo.resources/katex" isDirectory:YES]);
+    if (nextToBinary != nil) return nextToBinary;
+    NSFileManager *fs = [NSFileManager defaultManager];
+    for (unsigned i = 0; i < 8 && folder != nil; ++i) {
+        if ([fs fileExistsAtPath:[folder URLByAppendingPathComponent:@"workspace.blood"].path] &&
+            [fs fileExistsAtPath:[folder URLByAppendingPathComponent:@"pkg/platform_mac/package.blood"].path]) {
+            return recolo_complete_katex([folder URLByAppendingPathComponent:@"assets/katex" isDirectory:YES]);
         }
+        NSURL *parent = folder.URLByDeletingLastPathComponent;
+        if ([parent.path isEqualToString:folder.path]) break;
+        folder = parent;
     }
-
-    NSString *cwd = [[NSFileManager defaultManager] currentDirectoryPath];
-    if (cwd != nil && cwd.length > 0) {
-        NSURL *cwdUrl = [[NSURL fileURLWithPath:cwd isDirectory:YES] URLByAppendingPathComponent:@"assets/katex" isDirectory:YES];
-        NSURL *cwdKatex = recolo_existing_dir_url(cwdUrl);
-        if (cwdKatex != nil) {
-            return cwdKatex;
-        }
-    }
-
-    NSURL *exeUrl = [[NSBundle mainBundle] executableURL];
-    if (exeUrl == nil) {
-        NSString *arg0 = NSProcessInfo.processInfo.arguments.firstObject;
-        if (arg0 != nil && arg0.length > 0) {
-            exeUrl = [NSURL fileURLWithPath:arg0 isDirectory:NO];
-        }
-    }
-    if (exeUrl != nil) {
-        NSURL *exeResolved = exeUrl.URLByResolvingSymlinksInPath;
-        NSURL *exeDir = [exeResolved URLByDeletingLastPathComponent];
-        NSURL *parentDir = [exeDir URLByDeletingLastPathComponent];
-        NSURL *exeKatex = recolo_existing_dir_url([parentDir URLByAppendingPathComponent:@"assets/katex" isDirectory:YES]);
-        if (exeKatex != nil) {
-            return exeKatex;
-        }
-    }
-
     return nil;
+}
+
+static NSURL *recolo_resolve_katex_root(void) {
+    NSURL *configured = recolo_copy_katex_root();
+    if (configured != nil) return recolo_complete_katex(configured);
+    NSBundle *bundle = NSBundle.mainBundle;
+    if ([bundle.bundleURL.pathExtension.lowercaseString isEqualToString:@"app"]) {
+        return recolo_complete_katex([bundle URLForResource:@"katex" withExtension:nil]);
+    }
+    NSString *envDir = NSProcessInfo.processInfo.environment[@"RECOLO_KATEX_DIR"];
+    if (envDir.isAbsolutePath) {
+        NSURL *root = recolo_complete_katex([NSURL fileURLWithPath:envDir isDirectory:YES]);
+        if (root != nil) return root;
+    }
+    return recolo_loose_katex(bundle.executableURL);
 }
 
 static NSData *recolo_read_confined_file(
@@ -272,12 +309,12 @@ static NSData *recolo_read_confined_file(
 static NSString *recolo_bundle_css(void) {
     return
         @":root {\n"
-        @"  color-scheme: light dark;\n"
+        @"  color-scheme: light;\n"
         @"  --rc-bg: #ffffff;\n"
-        @"  --rc-fg: #1d1d1f;\n"
-        @"  --rc-muted: #6e6e73;\n"
+        @"  --rc-fg: #232220;\n"
+        @"  --rc-muted: #666460;\n"
         @"  --rc-border: rgba(60, 60, 67, 0.18);\n"
-        @"  --rc-accent: #007aff;\n"
+        @"  --rc-accent: #9f4120;\n"
         @"  --rc-code-bg: rgba(120, 120, 128, 0.12);\n"
         @"  --rc-cloze-bg: rgba(0, 122, 255, 0.12);\n"
         @"  --rc-cloze-fg: #0060df;\n"
@@ -293,11 +330,11 @@ static NSString *recolo_bundle_css(void) {
         @"}\n"
         @":root[data-theme='dark'] {\n"
         @"  color-scheme: dark;\n"
-        @"  --rc-bg: #1c1c1e;\n"
-        @"  --rc-fg: #f5f5f7;\n"
-        @"  --rc-muted: #a1a1a6;\n"
+        @"  --rc-bg: #272725;\n"
+        @"  --rc-fg: #f7f6f3;\n"
+        @"  --rc-muted: #c4c3bf;\n"
         @"  --rc-border: rgba(235, 235, 245, 0.16);\n"
-        @"  --rc-accent: #0a84ff;\n"
+        @"  --rc-accent: #ffae8b;\n"
         @"  --rc-code-bg: rgba(235, 235, 245, 0.10);\n"
         @"  --rc-cloze-bg: rgba(10, 132, 255, 0.22);\n"
         @"  --rc-cloze-fg: #8ec5ff;\n"
@@ -311,17 +348,17 @@ static NSString *recolo_bundle_css(void) {
         @"  --rc-missed-fg: #a1a1a6;\n"
         @"  --rc-selection: rgba(10, 132, 255, 0.35);\n"
         @"}\n"
-        @"html { background: transparent; -webkit-text-size-adjust: 100%; height: 100%; }\n"
+        @"html { -webkit-text-size-adjust: 100%; height: 100%; }\n"
         @"html, body {\n"
-        @"  margin: 0; padding: 0; background: transparent; color: var(--rc-fg);\n"
+        @"  margin: 0; padding: 0; background: var(--rc-bg); color: var(--rc-fg);\n"
         @"  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Helvetica Neue', sans-serif;\n"
         @"  font-size: 18px; line-height: 1.7; letter-spacing: -0.003em;\n"
         @"  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;\n"
         @"}\n"
         @"body { min-height: 100%; display: flex; align-items: center; justify-content: center; }\n"
         @"::selection { background: var(--rc-selection); }\n"
-        @"main.recolo-card { width: 100%; max-width: 680px; margin: 0 auto; padding: 32px; box-sizing: border-box; text-align: center; }\n"
-        @".recolo-note-scope { color: var(--rc-fg); overflow-wrap: break-word; word-break: normal; }\n"
+        @"main.recolo-card { width: 100%; max-width: 720px; min-width: 0; margin: auto; padding: clamp(12px, 4vw, 32px); box-sizing: border-box; text-align: center; }\n"
+        @".recolo-note-scope { color: var(--rc-fg); overflow-wrap: anywhere; word-break: normal; }\n"
         @".recolo-note-scope > :first-child { margin-top: 0; }\n"
         @".recolo-note-scope > :last-child { margin-bottom: 0; }\n"
         @".recolo-hint {\n"
@@ -354,7 +391,7 @@ static NSString *recolo_bundle_css(void) {
         @"strong, b { font-weight: 650; }\n"
         @"ul, ol { margin: 0 0 14px 0; padding-left: 1.5em; }\n"
         @"li { margin: 2px 0; }\n"
-        @"table { border-collapse: collapse; margin: 12px 0; font-size: 0.95em; }\n"
+        @"table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: 12px 0; font-size: 0.95em; }\n"
         @"th, td { border: 1px solid var(--rc-border); padding: 6px 12px; }\n"
         @"th { background: var(--rc-code-bg); font-weight: 600; }\n"
         @"code, pre, kbd { font-family: 'SF Mono', ui-monospace, Menlo, monospace; background: var(--rc-code-bg); border-radius: 6px; }\n"
@@ -378,8 +415,18 @@ static NSString *recolo_bundle_css(void) {
         @"}\n"
         @".katex { font-size: 1.06em; text-rendering: auto; }\n"
         @".katex-display > .katex { font-size: 1.12em; }\n"
-        @"img { max-width: 100%; height: auto; border-radius: 10px; }\n"
+        @"img, video { max-width: 100%; height: auto; border-radius: 10px; }\n"
         @"hr, hr.recolo-preview-sep { border: none; border-top: 1px solid var(--rc-border); margin: 22px 0; }\n"
+        @".katex-display { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }\n"
+        @".recolo-math-display > .katex-display, .math-display > .katex-display { margin: 0; }\n"
+        @":focus-visible { outline: 2px solid var(--rc-accent); outline-offset: 3px; }\n"
+        @"@media (max-height: 240px) {\n"
+        @"  main.recolo-card { padding: 6px 12px; } html, body { font-size: 16px; line-height: 1.5; }\n"
+        @"  p { margin-bottom: 6px; } hr, hr.recolo-preview-sep { margin: 8px 0; }\n"
+        @"  .recolo-math-display, .math-display { margin: 6px 0; padding: 0; }\n"
+        @"  .katex-display { padding: 2px 0; }\n"
+        @"}\n"
+        @":root[data-motion='reduced'] .recolo-hint > summary::before { transition: none; }\n"
         @"@media (prefers-reduced-motion: reduce) { .recolo-hint > summary::before { transition: none; } }\n";
 }
 
@@ -416,12 +463,33 @@ static NSString *recolo_bundle_math_js(void) {
         @"    var nodes = document.querySelectorAll('.recolo-math-inline, .recolo-math-display, [data-latex], .math-inline, .math-display');\n"
         @"    for (var i = 0; i < nodes.length; i++) renderNode(nodes[i]);\n"
         @"  }\n"
+        @"  window.recoloTypeset = renderAll;\n"
         @"  if (document.readyState === 'loading') {\n"
         @"    document.addEventListener('DOMContentLoaded', renderAll);\n"
         @"  } else {\n"
         @"    renderAll();\n"
         @"  }\n"
         @"})();\n";
+}
+
+/* This script is constant. WebKit receives the already-sanitized markup as a
+ * separate argument only after a deliberate flip. No hidden answer in the
+ * page, selection, or accessibility tree. The replacement and typesetting
+ * run in one JS task and reuse the existing stylesheet, KaTeX and fonts. */
+static NSString *recolo_flip_script(void) {
+    return
+        @"const root = document.documentElement;\n"
+        @"const card = document.querySelector('body > main.recolo-card');\n"
+        @"if (!card || document.readyState !== 'complete' || typeof window.recoloTypeset !== 'function' ||\n"
+        @"    root.getAttribute('data-card-document') !== previous) return false;\n"
+        @"const next = document.createElement('template');\n"
+        @"next.innerHTML = markup;\n"
+        @"window.getSelection()?.removeAllRanges();\n"
+        @"card.replaceChildren(next.content);\n"
+        @"root.setAttribute('data-card-document', identity);\n"
+        @"window.recoloTypeset();\n"
+        @"window.scrollTo(0, 0);\n"
+        @"return true;\n";
 }
 
 @implementation RecoloAssetScheme
@@ -454,14 +522,14 @@ static NSString *recolo_bundle_math_js(void) {
             encoding = @"utf-8";
         } else if ([relPath hasPrefix:@"katex/"]) {
             NSString *katexRel = [relPath substringFromIndex:6];
-            NSURL *katexRoot = recolo_resolve_katex_root(self.katexRoot);
+            NSURL *katexRoot = self.katexRoot;
             body = recolo_read_confined_file(katexRoot, katexRel, &mime, &encoding, &errCode);
         } else {
             [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:6 userInfo:nil]];
             return;
         }
     } else if ([host isEqualToString:@"katex"]) {
-        NSURL *katexRoot = recolo_resolve_katex_root(self.katexRoot);
+        NSURL *katexRoot = self.katexRoot;
         body = recolo_read_confined_file(katexRoot, relPath, &mime, &encoding, &errCode);
     } else {
         NSURL *vaultRoot = self.vaultMediaRoot ?: recolo_copy_vault_media_root();
@@ -545,10 +613,15 @@ static void recolo_return_focus_to_metal(void) {
 - (void)userContentController:(WKUserContentController *)controller
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)controller;
-    if (![message.body isKindOfClass:[NSString class]]) {
+    if (message.webView != g_webview || !message.frameInfo.isMainFrame ||
+        !g_webview.acceptsCardInput || ![message.body isKindOfClass:[NSDictionary class]]) {
         return;
     }
-    NSString *token = (NSString *)message.body;
+    NSDictionary *body = message.body;
+    NSString *token = body[@"key"];
+    NSString *document = body[@"document"];
+    if (![token isKindOfClass:[NSString class]] || ![document isKindOfClass:[NSString class]] ||
+        ![document isEqualToString:@(g_document_id).stringValue]) return;
     if ([token isEqualToString:@"focus-metal"]) {
         recolo_return_focus_to_metal();
         return;
@@ -562,12 +635,32 @@ static void recolo_return_focus_to_metal(void) {
     else if ([token isEqualToString:@"r"]) code = RECOLO_KEY_REPLAY_AUDIO;
     else if ([token isEqualToString:@"cmd+z"]) code = RECOLO_KEY_CMD_Z;
     else if ([token isEqualToString:@"cmd+k"]) code = RECOLO_KEY_CMD_K;
+    else if ([token isEqualToString:@"cmd+s"]) code = RECOLO_KEY_CMD_S;
+    else if ([token isEqualToString:@"cmd+1"]) code = RECOLO_KEY_CMD_1;
+    else if ([token isEqualToString:@"cmd+2"]) code = RECOLO_KEY_CMD_2;
+    else if ([token isEqualToString:@"cmd+3"]) code = RECOLO_KEY_CMD_3;
+    else if ([token isEqualToString:@"cmd+4"]) code = RECOLO_KEY_CMD_4;
+    else if ([token isEqualToString:@"cmd+5"]) code = RECOLO_KEY_CMD_5;
+    else if ([token isEqualToString:@"cmd+6"]) code = RECOLO_KEY_CMD_6;
+    else if ([token isEqualToString:@"cmd+n"]) code = RECOLO_KEY_CMD_N;
+    else if ([token isEqualToString:@"cmd+b"]) code = RECOLO_KEY_CMD_B;
+    else if ([token isEqualToString:@"cmd+i"]) code = RECOLO_KEY_CMD_I;
+    else if ([token isEqualToString:@"cmd+["]) code = RECOLO_KEY_CMD_BACK;
+    else if ([token isEqualToString:@"cmd+]"]) code = RECOLO_KEY_CMD_FORWARD;
+    else if ([token isEqualToString:@"cmd+shift+f"]) code = RECOLO_KEY_CMD_SHIFT_F;
+    else if ([token isEqualToString:@"escape"]) code = RECOLO_KEY_ESCAPE;
     else if ([token isEqualToString:@"@"]) code = RECOLO_KEY_SUSPEND;
     else if ([token isEqualToString:@"-"]) code = RECOLO_KEY_BURY;
 
     if (code != RECOLO_KEY_NONE) {
         recolo_key_ring_push(code);
         recolo_return_focus_to_metal();
+        // WebKit can deliver this callback while Blood is waiting for an AppKit
+        // event. Wake the poll once, without synthesizing a second keyboard event.
+        NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                           location:NSZeroPoint modifierFlags:0 timestamp:0
+                                       windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+        if (wake != nil) [NSApp postEvent:wake atStart:NO];
     }
 }
 
@@ -653,6 +746,13 @@ static void recolo_sync_z_order(void) {
     if (win == nil || win.contentView == nil || g_webview == nil) return;
     NSView *root = win.contentView;
     recolo_discover_shell_views(win);
+    // Keep native selection and focus when the sibling order is unchanged.
+    if (g_webview.superview == root) {
+        NSArray<NSView *> *views = root.subviews;
+        NSUInteger card = [views indexOfObjectIdenticalTo:g_webview];
+        if ((!g_overlay_metal_view || card < [views indexOfObjectIdenticalTo:g_overlay_metal_view]) &&
+            (!g_metal_view || card > [views indexOfObjectIdenticalTo:g_metal_view])) return;
+    }
     if (g_overlay_metal_view != nil) {
         [root addSubview:g_webview positioned:NSWindowBelow relativeTo:g_overlay_metal_view];
     } else if (g_metal_view != nil) {
@@ -669,7 +769,7 @@ static void recolo_apply_theme_appearance(BOOL dark) {
     NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
     g_webview.appearance = [NSAppearance appearanceNamed:name];
     NSColor *bg = dark
-        ? [NSColor colorWithSRGBRed:0.078 green:0.090 blue:0.122 alpha:1.0]
+        ? [NSColor colorWithSRGBRed:39.0/255.0 green:39.0/255.0 blue:37.0/255.0 alpha:1.0]
         : [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:1.0];
     if (g_webview.layer != nil) {
         g_webview.layer.backgroundColor = bg.CGColor;
@@ -691,40 +791,31 @@ static void recolo_force_surface_display(void) {
     }
 }
 
-static void recolo_apply_visibility_and_interaction(void) {
+static void recolo_apply_visibility_and_interaction(BOOL resume) {
     if (g_webview == nil) return;
     BOOL should_show = (g_visible && !g_modal_blocked);
     BOOL was_hidden = g_webview.hidden;
+    g_webview.acceptsCardInput = should_show && g_interactive;
     g_webview.hidden = !should_show;
     /* WKWebView can stay blank after hidden=YES until the document is loaded
      * again on a visible view. Reload the last card HTML when showing. */
-    if (was_hidden && should_show && g_last_doc != nil) {
+    if (resume && was_hidden && should_show && g_last_doc != nil) {
         NSURL *base = g_last_base_url ?: [NSURL URLWithString:@"recolo-asset://bundle/"];
         [g_webview loadHTMLString:g_last_doc baseURL:base];
-        recolo_force_surface_display();
-    } else if (should_show) {
         recolo_force_surface_display();
     }
     if (!should_show || !g_interactive) {
         recolo_return_focus_to_metal();
     }
-    NSString *pe = (should_show && g_interactive) ? @"auto" : @"none";
-    NSString *js = [NSString stringWithFormat:@"if(document.documentElement){document.documentElement.style.pointerEvents='%@';}", pe];
-    [g_webview evaluateJavaScript:js completionHandler:nil];
 }
 
 static void recolo_prepare_webview_main(void) {
-    if (g_webview != nil) {
-        if (g_assets != nil) {
-            g_assets.vaultMediaRoot = recolo_copy_vault_media_root();
-            g_assets.katexRoot = recolo_copy_katex_root();
-        }
-        return;
-    }
+    // Vault and explicitly configured resource roots are updated by their setters.
+    if (g_webview != nil) return;
     WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
     g_assets = [RecoloAssetScheme new];
     g_assets.vaultMediaRoot = recolo_copy_vault_media_root();
-    g_assets.katexRoot = recolo_copy_katex_root();
+    g_assets.katexRoot = recolo_resolve_katex_root();
     [configuration setURLSchemeHandler:g_assets forURLScheme:@"recolo-asset"];
 
     WKUserContentController *controller = configuration.userContentController;
@@ -740,7 +831,8 @@ static void recolo_prepare_webview_main(void) {
         @"  }\n"
         @"  function postKey(token){\n"
         @"    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.recoloKey) {\n"
-        @"      window.webkit.messageHandlers.recoloKey.postMessage(token);\n"
+        @"      var id = document.documentElement.getAttribute('data-card-document');\n"
+        @"      if(id) window.webkit.messageHandlers.recoloKey.postMessage({key:token,document:id});\n"
         @"    }\n"
         @"  }\n"
         @"  document.addEventListener('mousedown', function(){ dragging = true; }, true);\n"
@@ -750,27 +842,22 @@ static void recolo_prepare_webview_main(void) {
         @"    setTimeout(function(){ clearSelection(); postKey('focus-metal'); }, 0);\n"
         @"  }, true);\n"
         @"  document.addEventListener('keydown', function(e){\n"
-        @"    if (e.isComposing) return;\n"
-        @"    var k = (e.key || '').toLowerCase();\n"
-        @"    if (e.metaKey && !e.ctrlKey && !e.altKey) {\n"
-        @"      if (k === 'k') { clearSelection(); e.preventDefault(); postKey('cmd+k'); return; }\n"
-        @"      if (k === 'z') { clearSelection(); e.preventDefault(); postKey('cmd+z'); return; }\n"
-        @"      return;\n"
-        @"    }\n"
-        @"    if (e.ctrlKey || e.altKey || e.metaKey) return;\n"
+        @"    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || dragging || e.ctrlKey || e.altKey) return;\n"
         @"    var t = e.target;\n"
-        @"    if (t && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;\n"
-        @"    if (dragging) return;\n"
-        @"    if (e.key === ' ') { clearSelection(); e.preventDefault(); postKey('space'); }\n"
-        @"    else if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') {\n"
-        @"      clearSelection(); e.preventDefault(); postKey(e.key);\n"
-        @"    } else if (k === 'r') {\n"
-        @"      clearSelection(); e.preventDefault(); postKey('r');\n"
-        @"    } else if (e.key === '@') {\n"
-        @"      clearSelection(); e.preventDefault(); postKey('@');\n"
-        @"    } else if (e.key === '-') {\n"
-        @"      clearSelection(); e.preventDefault(); postKey('-');\n"
+        @"    if (t && (t.isContentEditable || (t.closest && t.closest('input,textarea,select')))) return;\n"
+        @"    var k = (e.key || '').toLowerCase(), action = '';\n"
+        @"    if (e.metaKey) {\n"
+        @"      if (e.shiftKey && k === 'f') action = 'cmd+shift+f';\n"
+        @"      else if (!e.shiftKey && (['s','k','z','b','n','i','[',']'].includes(k) || /^[1-6]$/.test(k))) action = 'cmd+' + k;\n"
+        @"    } else if (k === ' ' && !e.shiftKey) {\n"
+        @"      if (t && t.closest && t.closest('button,summary')) return;\n"
+        @"      action = 'space';\n"
+        @"    } else if (k === 'r' || k === '@' || k === '-' || /^[1-4]$/.test(k) || k === 'escape') {\n"
+        @"      action = k;\n"
         @"    }\n"
+        @"    if (!action) return;\n"
+        @"    e.preventDefault();\n"
+        @"    if (!e.repeat) { clearSelection(); postKey(action); }\n"
         @"  }, true);\n"
         @"})();\n";
     WKUserScript *userScript = [[WKUserScript alloc] initWithSource:keyScript
@@ -780,13 +867,8 @@ static void recolo_prepare_webview_main(void) {
     recolo_install_content_rules(controller);
 
     g_navigation = [RecoloNavigation new];
-    g_webview = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
+    g_webview = [[RecoloCardWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
     g_webview.navigationDelegate = g_navigation;
-    /* P0-1: WKWebView does not expose a public drawsBackground property in macOS SDK headers. */
-    [g_webview setValue:@NO forKey:@"drawsBackground"];
-    if (@available(macOS 12.0, *)) {
-        g_webview.underPageBackgroundColor = [NSColor clearColor];
-    }
     /* P0-4: wantsLayer MUST be enabled before configuring layer properties on AppKit. */
     g_webview.wantsLayer = YES;
     g_webview.layer.cornerRadius = 12.0;
@@ -803,6 +885,35 @@ static NSWindow *recolo_resolve_nswindow(uint64_t win_handle) {
     }
     id obj = (__bridge id)ptr;
     return [obj isKindOfClass:[NSWindow class]] ? (NSWindow *)obj : nil;
+}
+
+/* The shell uses a transparent, full-size titlebar. Its three window buttons
+ * live outside the content view. Convert through the common window rather
+ * than treating screen positions or backing pixels as points. The independent
+ * study list has its own titlebar and may sit on another display. */
+uint32_t recolo_mac_surface_controls_leading(uint64_t win_handle) {
+    if (win_handle == 0 || NSApp == nil) return 0;
+    __block uint32_t inset = 0;
+    recolo_on_main_sync(^{
+        @autoreleasepool {
+            NSWindow *window = recolo_resolve_nswindow(win_handle);
+            NSView *content = window.contentView;
+            if (!content) return;
+            const NSWindowButton controls[] = {
+                NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton
+            };
+            for (size_t i = 0; i < sizeof controls / sizeof controls[0]; ++i) {
+                NSButton *button = [window standardWindowButton:controls[i]];
+                if (button.window != window || button.isHiddenOrHasHiddenAncestor) continue;
+                NSRect rect = [button convertRect:button.bounds toView:content];
+                CGFloat x = NSMaxX(rect) - NSMinX(content.bounds);
+                if (!NSIsEmptyRect(rect) && isfinite(x) && x > 0 && x <= NSWidth(content.bounds)) {
+                    inset = MAX(inset, (uint32_t)ceil(x + 8.0));
+                }
+            }
+        }
+    });
+    return inset;
 }
 
 int32_t recolo_mac_surface_set_vault_root(const char *path_utf8) {
@@ -828,6 +939,13 @@ int32_t recolo_mac_surface_set_vault_root(const char *path_utf8) {
     if (has_webview && NSApp != nil) {
         recolo_on_main_sync(^{
             if (g_assets != nil) {
+                if (![g_assets.vaultMediaRoot isEqual:resolvedRoot]) {
+                    g_next_face = nil;
+                    g_last_doc = nil;
+                    g_last_base_url = nil;
+                    ++g_document_id;
+                    recolo_key_ring_clear();
+                }
                 g_assets.vaultMediaRoot = resolvedRoot;
             }
         });
@@ -856,7 +974,7 @@ int32_t recolo_mac_surface_set_katex_root(const char *path_utf8) {
     if (has_webview && NSApp != nil) {
         recolo_on_main_sync(^{
             if (g_assets != nil) {
-                g_assets.katexRoot = resolvedRoot;
+                g_assets.katexRoot = recolo_complete_katex(resolvedRoot);
             }
         });
     }
@@ -934,10 +1052,19 @@ int32_t recolo_mac_surface_sync_placement(
             g_webview.layer.cornerRadius = (CGFloat)(corner_radius > 0.0f ? corner_radius : 0.0f);
             g_webview.layer.masksToBounds = YES;
         }
-        recolo_apply_visibility_and_interaction();
+        recolo_apply_visibility_and_interaction(YES);
         [CATransaction commit];
     });
     return RECOLO_PLAT_OK;
+}
+
+void recolo_mac_surface_prepare(uint64_t revision, const uint8_t *body, size_t n) {
+    if (NSApp == nil) return;
+    NSString *expected = (body && n > 0 && n <= 131072)
+        ? [[NSString alloc] initWithBytes:body length:n encoding:NSUTF8StringEncoding] : nil;
+    recolo_on_main_sync(^{
+        if (revision == g_doc_rev) g_next_face = expected;
+    });
 }
 
 int32_t recolo_mac_surface_render_document(
@@ -954,6 +1081,7 @@ int32_t recolo_mac_surface_render_document(
     BOOL dark = (dark_mode != 0u);
 
     os_unfair_lock_lock(&g_surface_lock);
+    BOOL consecutive = (g_doc_rev != 0 && doc_rev == g_doc_rev + 1 && g_dark_mode == dark);
     g_doc_rev = (doc_rev == 0uLL) ? (g_doc_rev + 1uLL) : doc_rev;
     g_dark_mode = dark;
     BOOL has_gui = ((g_webview != nil || g_window != nil) && NSApp != nil);
@@ -965,11 +1093,16 @@ int32_t recolo_mac_surface_render_document(
 
     recolo_on_main_sync(^{
         recolo_prepare_webview_main();
+        BOOL flip = consecutive && [g_next_face isEqualToString:bodyHtml] &&
+                    !g_webview.hidden && !g_webview.loading && g_webview.acceptsCardInput;
+        g_next_face = nil;
         recolo_apply_theme_appearance(dark);
         NSString *themeAttr = dark ? @"dark" : @"light";
+        NSString *previous = @(g_document_id).stringValue;
+        uint64_t identity = ++g_document_id;
         NSString *doc = [NSString stringWithFormat:
             @"<!DOCTYPE html>"
-            @"<html lang='en' data-theme='%@'>"
+            @"<html lang='%@' data-motion='%@' data-theme='%@' data-card-document='%@'>"
             @"<head>"
             @"<meta charset='utf-8'>"
             @"<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline' recolo-asset:; script-src recolo-asset://bundle recolo-asset://katex; img-src recolo-asset:; media-src recolo-asset:; font-src recolo-asset:; connect-src 'none'; frame-src 'none'; object-src 'none';\">"
@@ -980,14 +1113,32 @@ int32_t recolo_mac_surface_render_document(
             @"</head>"
             @"<body><main class='recolo-card'>%@</main></body>"
             @"</html>",
+            g_chinese ? @"zh-Hans" : @"en",
+            g_reduced_motion ? @"reduced" : @"full",
             themeAttr,
+            @(identity).stringValue,
             bodyHtml
         ];
         NSURL *base = [NSURL URLWithString:@"recolo-asset://bundle/"];
         g_last_doc = [doc copy];
         g_last_base_url = base;
-        /* Load after the view is shown so WebKit paints the card immediately. */
-        recolo_apply_visibility_and_interaction();
+        /* On restore, keep a complete offline document even after a fast flip. */
+        recolo_apply_visibility_and_interaction(NO);
+        if (flip) {
+            NSDictionary *args = @{@"previous": previous, @"identity": @(identity).stringValue,
+                                   @"markup": bodyHtml};
+            __weak RecoloCardWebView *view = g_webview;
+            [g_webview callAsyncJavaScript:recolo_flip_script() arguments:args inFrame:nil
+                            inContentWorld:WKContentWorld.pageWorld
+                         completionHandler:^(id result, NSError *error) {
+                if (!g_webview || view != g_webview || identity != g_document_id) return;
+                if (error || ![result isEqual:@YES]) {
+                    [g_webview loadHTMLString:g_last_doc baseURL:g_last_base_url];
+                }
+                recolo_force_surface_display();
+            }];
+            return;
+        }
         [g_webview loadHTMLString:doc baseURL:base];
         recolo_force_surface_display();
     });
@@ -1008,7 +1159,7 @@ int32_t recolo_mac_surface_set_modal_blocked(uint8_t blocked) {
         if (g_modal_blocked) {
             recolo_return_focus_to_metal();
         }
-        recolo_apply_visibility_and_interaction();
+        recolo_apply_visibility_and_interaction(YES);
     });
     return RECOLO_PLAT_OK;
 }
@@ -1025,7 +1176,7 @@ int32_t recolo_mac_surface_poll_key(void) {
 }
 
 int32_t recolo_mac_surface_inject_key(int32_t key_code) {
-    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_BURY) {
+    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_LAST) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
     recolo_key_ring_push(key_code);
@@ -1125,6 +1276,7 @@ void recolo_mac_surface_dispose(void) {
                 [g_webview removeFromSuperview];
                 g_last_doc = nil;
                 g_last_base_url = nil;
+                g_next_face = nil;
             }
             g_webview = nil;
             g_assets = nil;

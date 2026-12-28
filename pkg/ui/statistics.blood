@@ -1,0 +1,218 @@
+namespace recolo.ui
+
+@derive(Copy, Eq, Show)
+pub enum StatisticsTab { Overview, Calendar, Reviews, Cards }
+
+@derive(Copy, Eq, Show)
+pub enum StatsPeriod { Week, Month, Quarter, Year, All }
+
+@derive(Copy, Eq, Show)
+pub enum TrendMetric { Answers, Time, Learned, Notes }
+
+@derive(Copy, Eq, Show)
+pub enum MemoryMetric { Intervals, Stability, Difficulty, Recall }
+
+@derive(Copy, Eq, Show)
+pub struct StatsBin {
+    pub first: i64,
+    pub last: i64,
+    pub answers: u64 = 0,
+    pub duration_ms: u64 = 0,
+    pub learned: u64 = 0,
+    pub notes: u64 = 0,
+}
+
+pub fn StatsBin.amount(b: StatsBin, metric: TrendMetric) -> u64 {
+    match metric {
+        .Answers => b.answers,
+        .Time => b.duration_ms,
+        .Learned => b.learned,
+        .Notes => b.notes,
+    }
+}
+
+pub struct StatsWindow {
+    pub first: i64 = 0,
+    pub active_days: u64 = 0,
+    pub totals: recolo.domain.StudyTotals = recolo.domain.StudyTotals {},
+    pub hours: [u64; 24] = [0u64; 24],
+    pub passed: [u64; 24] = [0u64; 24],
+    pub notes: u64 = 0,
+    pub bars: Vec<StatsBin> = Vec.new(),
+}
+
+pub struct StatisticsState {
+    pub tab: StatisticsTab = .Overview,
+    pub period: StatsPeriod = .Month,
+    pub metric: TrendMetric = .Answers,
+    pub memory: MemoryMetric = .Intervals,
+    pub scope: Option<str> = .None,
+    pub pick_scope: bool = false,
+    pub scope_query: str = "",
+    pub initialized: bool = false,
+    pub loaded: bool = false,
+    pub report: recolo.domain.StudyReport = recolo.domain.StudyReport {},
+    pub window: StatsWindow = StatsWindow {},
+    pub retention: [recolo.domain.FirstAnswers; 6] = [recolo.domain.FirstAnswers {}; 6],
+    pub selected_bar: Option<u64> = .None,
+    pub selected_hour: Option<u64> = .None,
+    pub selected_due: Option<u64> = .None,
+    pub selected_bucket: Option<u64> = .None,
+    pub calendar_day: Option<i64> = .None,
+    pub forecast: u64 = 14,
+    pub streak: u64 = 0,
+    pub best_streak: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CalendarDate {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+}
+
+pub fn month_length(year: i64, month: i64) -> i64 {
+    match month {
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The input is a civil day number (1970-01-01 = 0), not a midnight timestamp.
+/// Resolve whole Gregorian cycles before looking up the month. No DST arithmetic.
+pub fn calendar_date(unix_day: i64) -> CalendarDate {
+    let day = if unix_day < -719_162 { 0 } else if unix_day > 2_932_896 { 3_652_058 } else { unix_day + 719_162 }
+    let year = day / 146_097 * 400 + 1
+    day = day % 146_097
+    let century = if day / 36_524 > 3 { 3 } else { day / 36_524 }
+    year = year + century * 100
+    day = day - century * 36_524
+    year = year + day / 1461 * 4
+    day = day % 1461
+    let years = if day / 365 > 3 { 3 } else { day / 365 }
+    day = day - years * 365
+    year = year + years
+    let month: i64 = 1
+    while month < 12 && day >= month_length(year, month) {
+        day = day - month_length(year, month)
+        month = month + 1
+    }
+    CalendarDate { year, month, day: day + 1 }
+}
+
+pub fn weekday_index(unix_day: i64) -> i64 { ((unix_day % 7 + 3) % 7 + 7) % 7 }
+
+priv fn stats_day_index(report: recolo.domain.StudyReport, day: i64) -> Option<u64> {
+    let lo = 0u64
+    let hi = report.days.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let other = report.days[mid].day
+        if other == day { return .Some(mid) }
+        if other > day { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+fn stats_day(report: recolo.domain.StudyReport, day: i64) -> recolo.domain.StudyDay {
+    if stats_day_index(report,day) is .Some(i) { return report.days[i].clone() }
+    recolo.domain.StudyDay { day }
+}
+
+fn answers_on_day(report: recolo.domain.StudyReport, day: i64) -> u64 {
+    if stats_day_index(report,day) is .Some(i) { report.days[i].totals.answers } else { 0u64 }
+}
+
+pub fn oldest_day(report: recolo.domain.StudyReport) -> i64 {
+    let day = report.today
+    if !report.days.is_empty() { day = report.days[report.days.len()-1u64].day }
+    if !report.additions.is_empty() {
+        let created = report.additions[report.additions.len()-1u64].day
+        if created < day { day = created }
+    }
+    day
+}
+
+priv fn rebuild_stats_window(mut p: StatisticsState) {
+    p.selected_bar = .None
+    p.selected_hour = .None
+    let last = p.report.today
+    let days: i64 = match p.period {
+        .Week => 7, .Month => 30, .Quarter => 90, .Year => 365,
+        .All => last - oldest_day(p.report) + 1,
+    }
+    let first = last - days + 1
+    let group = (days + 29) / 30
+    let w = StatsWindow { first }
+    let at = first
+    while at <= last {
+        let end = at + group - 1
+        w.bars.push(StatsBin { first: at, last: if end > last { last } else { end } })
+        at = at + group
+    }
+    for d in p.report.days {
+        if d.day < first { break }
+        let i = ((d.day - first) / group).to_u64()
+        w.bars[i].answers = w.bars[i].answers + d.totals.answers
+        w.bars[i].duration_ms = w.bars[i].duration_ms + d.totals.duration_ms
+        w.bars[i].learned = w.bars[i].learned + d.totals.new_cards
+        w.active_days = w.active_days + 1u64
+        w.totals.include(d.totals)
+        for h in 0u64..24u64 {
+            w.hours[h] = w.hours[h] + d.hours[h]
+            w.passed[h] = w.passed[h] + d.passed[h]
+        }
+    }
+    for addition in p.report.additions {
+        if addition.day < first { continue }
+        let i = ((addition.day - first) / group).to_u64()
+        w.bars[i].notes = w.bars[i].notes + addition.notes
+        w.notes = w.notes + addition.notes
+    }
+    p.window = move w
+}
+
+pub fn set_statistics(mut p: StatisticsState, move report: recolo.domain.StudyReport) {
+    p.report = move report
+    p.initialized = true
+    p.loaded = true
+    p.streak = 0u64
+    p.best_streak = 0u64
+    p.retention = [recolo.domain.FirstAnswers {}; 6]
+    let n = 0u64
+    let prior = p.report.today + 1
+    let chain = true
+    for d in p.report.days {
+        let age = p.report.today - d.day
+        if n > 0u64 && prior - d.day != 1 {
+            n = 0u64
+            chain = false
+        }
+        if n == 0u64 && age > 1 { chain = false }
+        n = n + 1u64
+        if chain { p.streak = n }
+        if n > p.best_streak { p.best_streak = n }
+        prior = d.day
+        if age == 0 { p.retention[0].include(d.totals.recall) }
+        if age == 1 { p.retention[1].include(d.totals.recall) }
+        if age < 7 { p.retention[2].include(d.totals.recall) }
+        if age < 30 { p.retention[3].include(d.totals.recall) }
+        if age < 365 { p.retention[4].include(d.totals.recall) }
+        p.retention[5].include(d.totals.recall)
+    }
+    if p.calendar_day is .Some(day) && day > p.report.today { p.calendar_day = .None }
+    rebuild_stats_window(mut p)
+}
+
+priv fn shift_calendar(mut p: StatisticsState, forward: bool) {
+    let day = p.calendar_day ?? p.report.today
+    let current = calendar_date(day + p.report.epoch_day)
+    let first = day - current.day + 1
+    let target = if forward { first + month_length(current.year, current.month) } else { first - 1 }
+    if target > p.report.today { return }
+    let end = calendar_date(target + p.report.epoch_day)
+    let count = month_length(end.year, end.month)
+    let desired = target - end.day + (if current.day > count { count } else { current.day })
+    p.calendar_day = .Some(if desired > p.report.today { p.report.today } else { desired })
+}

@@ -1,0 +1,119 @@
+namespace recolo.ui
+
+priv fn answer_breakdown(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
+    let t = pal(th)
+    let totals = s.statistics.window.totals
+    v.row("filter",ui.Box { gap: 6.0,align: .Center }) { mut v =>
+        section_title(mut v,"heading",tr(s,"评分分布","Answer buttons"),th)
+        period_row(mut v,s,th)
+    }
+    v.row("summary",ui.Box { gap: 8.0 }) { mut v =>
+        figure(mut v,"total",tr(s,"作答","Answers"),pretty_number(totals.answers),th,true)
+        figure(mut v,"time",tr(s,"学习时长","Study time"),stat_duration(s,totals.duration_ms),th,true)
+        figure(mut v,"speed",tr(s,"平均用时","Per answer"),avg_time(s,totals),th,true)
+        figure(mut v,"recall",tr(s,"通过率","Pass rate"),stat_pct(totals.answers-totals.ratings[0],totals.answers),th,true)
+    }
+    let ratings: [recolo.domain.Rating;4] = [.Again,.Hard,.Good,.Easy]
+    let colors: [u64;4] = [2u64,1u64,4u64,3u64]
+    for i in 0u64..4u64 {
+        let count = totals.ratings[i]
+        v.row_at("grade",i,ui.Box { gap: 9.0, align: .Center }) { mut v =>
+            cell_text(mut v,"name",rating_copy(s,ratings[i]),49.0,13.0,ui.FACE_MEDIUM,t.text,.Left)
+            let st = v.style(ui.Style { bg: .Some(t.bg), radius: 6.0 })
+            v.row("track",ui.Box { style: st,h: .Fixed { pt: 11.0 } }) { mut v =>
+                if totals.answers > 0u64 && count > 0u64 {
+                    let fraction = count.to_f32()/totals.answers.to_f32()
+                    let fill = v.style(ui.Style { bg: .Some(graph_ink(th,colors[i])), radius: 6.0 })
+                    v.rect("value",ui.Box { w: .Fixed { pt: bounded((w-194.0)*fraction,3.0,w-194.0) },h: .Fill,style: fill })
+                }
+            }
+            v.decorative()
+            cell_text(mut v,"n",pretty_number(count),66.0,13.0,ui.FACE_MEDIUM,t.text,.Right)
+            cell_text(mut v,"pct",stat_pct(count,totals.answers),52.0,12.5,ui.FACE_REGULAR,t.muted,.Right)
+        }
+    }
+    let amounts = totals.states
+    detail(mut v,"states",tr(s,"新卡 ${amounts[0]}   ·   学习 ${amounts[1]}   ·   复习 ${amounts[2]}   ·   重学 ${amounts[3]}",
+        "New ${amounts[0]}   ·   Learning ${amounts[1]}   ·   Review ${amounts[2]}   ·   Relearning ${amounts[3]}"),th)
+}
+
+priv fn answers_by_hour(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
+    let amounts: Vec<u64> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    let peak = 0u64
+    for i in 0u64..24u64 {
+        let n = s.statistics.window.hours[i]
+        let rate = stat_pct(s.statistics.window.passed[i],n)
+        amounts.push(n)
+        if n > amounts[peak] { peak = i }
+        let hour = digits2(i)
+        names.push(tr(s,"${hour}:00   ·   ${n} 次   ·   通过率 ${rate}","${hour}:00   ·   ${n} answers   ·   ${rate} pass"))
+    }
+    v.row("focus",ui.Box { gap: 6.0,align: .Center }) { mut v =>
+        section_title(mut v,"title",tr(s,"学习时段","By hour"),th)
+        label_text(mut v,"period",period_caption(s,s.statistics.period),12.5,ui.FACE_MEDIUM,pal(th).muted)
+    }
+    if amounts[peak] == 0u64 {
+        detail(mut v,"empty",tr(s,"此时段暂无作答记录。","No answers for the selected period."),th)
+        return
+    }
+    let index = s.statistics.selected_hour ?? peak
+    v.row("summary",ui.Box { gap: 8.0,align: .Center }) { mut v =>
+        graph_dot(mut v,"ink",graph_ink(th,3u64))
+        fill_text(mut v,"selection",names[index],13.0,ui.FACE_MEDIUM,pal(th).text,.Left)
+        v.describe_live_polite()
+        if s.statistics.selected_hour is .None {
+            label_text(mut v,"peak",tr(s,"最常学习","Busiest hour"),12.0,ui.FACE_REGULAR,pal(th).muted)
+        }
+    }
+    bar_graph(mut v,th,.Hours,amounts,names,.Some(index),graph_ink(th,3u64),w,98.0)
+    graph_axis(mut v,"00:00","12:00","23:00",th)
+    detail(mut v,"caption",tr(s,"按本地时间分组，含重复作答。除「重来」外均算通过。","Local time, including retries. Every grade except Again counts as a pass."),th)
+}
+
+priv fn recall_cell(mut v: ui.View<Msg>, key: str, rate: recolo.domain.RecallRate, th: ui.tokens.Theme, strong: bool, samples: bool) {
+    let t = pal(th)
+    let color = if rate.seen == 0u64 { t.muted } else { t.text }
+    v.col(key,ui.Box { gap: 1.0 }) { mut v =>
+        fill_text(mut v,"rate",stat_pct(rate.remembered,rate.seen),13.5,if strong { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM },color,.Right)
+        if samples {
+            fill_text(mut v,"n","${rate.remembered} / ${rate.seen}",11.5,ui.FACE_REGULAR,t.muted,.Right)
+        }
+    }
+}
+
+priv fn retention_table(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
+    let t = pal(th)
+    section_title(mut v,"title",tr(s,"首答记住率","First-answer recall"),th)
+    detail(mut v,"explain",tr(s,"每张复习卡每天只看第一次作答。「重来」算忘记。","Only the first answer per review card each day counts. Again means forgotten."),th)
+    v.row("head",ui.Box { gap: 5.0 }) { mut v =>
+        fill_text(mut v,"range",tr(s,"时间范围","Period"),12.0,ui.FACE_MEDIUM,t.muted,.Left)
+        fill_text(mut v,"short",tr(s,"少于 21 天","< 21 days"),12.0,ui.FACE_MEDIUM,t.muted,.Right)
+        fill_text(mut v,"long",tr(s,"至少 21 天","≥ 21 days"),12.0,ui.FACE_MEDIUM,t.muted,.Right)
+        fill_text(mut v,"all",tr(s,"合计","All"),12.0,ui.FACE_MEDIUM,t.muted,.Right)
+    }
+    let zh: [str;6] = ["今天","昨天","近 7 天","近 30 天","近一年","全部时间"]
+    let en: [str;6] = ["Today","Yesterday","Last 7 days","Last 30 days","Last year","All time"]
+    for i in 0u64..6u64 {
+        let r = s.statistics.retention[i]
+        stats_rule(mut v,"line-${i}",th)
+        v.row_at("recall",i,ui.Box { gap: 5.0, align: .Center }) { mut v =>
+            fill_text(mut v,"range",tr(s,zh[i],en[i]),13.0,ui.FACE_MEDIUM,t.text,.Left)
+            recall_cell(mut v,"short",r.short_gap,th,false,r.short_gap.seen > 0u64)
+            recall_cell(mut v,"long",r.long_gap,th,false,r.long_gap.seen > 0u64)
+            recall_cell(mut v,"total",r.all,th,true,r.all.seen > 0u64)
+        }
+    }
+    detail(mut v,"basis",tr(s,"按距上次作答的实际天数分组，间隔未知的记录只计入合计。分数表示记住次数 / 首答次数。",
+        "Grouped by actual time since the previous answer. Unknown gaps appear only in All. Fractions show passes / first answers."),th)
+}
+
+priv fn stats_reviews(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
+    let pad: f32 = if w < 640.0 { 14.0 } else { 20.0 }
+    let box = panel(mut v,th,13.0,pad)
+    v.col("buttons",box,|mut v| answer_breakdown(mut v,s,th,w-2.0*pad))
+    let hours = panel(mut v,th,11.0,pad)
+    v.col("hours",hours,|mut v| answers_by_hour(mut v,s,th,w-2.0*pad))
+    let table = panel(mut v,th,10.0,pad)
+    v.col("retention",table,|mut v| retention_table(mut v,s,th))
+}

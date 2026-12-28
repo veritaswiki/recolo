@@ -52,7 +52,7 @@ pub fn run_end_to_end_smoke(smoke_root: str) -> u8
         // 2. Open real DesktopSession (binds vault_root to SurfaceHost and AudioPlayer).
         let vault_dir = std.path.join(smoke_root, "vault")
         let export_dir = std.path.join(smoke_root, "export")
-        let session = DesktopSession.open(vault_dir, 0)?
+        let session = DesktopSession.open(vault_dir, 0, true)?
         defer session.close()
 
         // Attach headless surface slot to exercise real SurfaceHost placement & modal visibility.
@@ -150,9 +150,17 @@ pub fn run_end_to_end_smoke(smoke_root: str) -> u8
             return 1u8
         }
 
+        let answered = recolo.storage.list_effective_events(mut session.db)?
+        if answered.len() != 1u64 || session.study_day != .Some(answered[0].day_offset)
+            || session.ui.stats.learned_today != 1u64 || session.ui.decks[0].learned_today != 1u64 {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 5f (local daily balance) failed")
+            return 1u8
+        }
+        std.sys.Stdio.write_out("study_day=${answered[0].day_offset} offset_seconds=${session.tz_offset_s} zone_available=${session.ui.zone_available}\n")?
+
         // Undo via Cmd+Z path -> appends immutable event_retractions row -> effective count returns to 0.
         session.dispatch(.Undo)?
-        if recolo.storage.count_effective_events(mut session.db)? != 0 {
+        if recolo.storage.count_effective_events(mut session.db)? != 0 || session.ui.decks[0].learned_today != 0u64 {
             std.sys.Stdio.eprintln("recolo.app: smoke step 5g (undo retraction) failed")
             return 1u8
         }
@@ -189,6 +197,16 @@ pub fn run_end_to_end_smoke(smoke_root: str) -> u8
             || !std.sys.Fs.exists(std.path.join(export_dir, "media/manifest.json"))?
         {
             std.sys.Stdio.eprintln("recolo.app: smoke step 7b (export) failed")
+            return 1u8
+        }
+
+        let backup = std.path.join(smoke_root, "backup")
+        let restored = std.path.join(smoke_root, "restored")
+        let saved = recolo.storage.create_full_backup(mut session.db, vault_dir, backup)?
+        let loaded = recolo.storage.restore_backup(backup, restored, session.tz_offset_s)?
+        if saved != loaded || saved.files != 1u64 || saved.events != 1u64
+            || std.sys.Fs.read(std.path.join(restored, "media/sample.wav"))? != wav_bytes {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 7c (full media restore) failed")
             return 1u8
         }
 
@@ -373,21 +391,70 @@ priv fn default_gui_vault_dir() -> str needs { std.sys.Env } {
     }
 }
 
+@derive(Copy, Eq, Show)
+priv enum DesktopWindow { Main, Inspector }
+
 priv fn run_gui(vault_dir: str) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
+        blas.Blas, ui.WindowHost, recolo.platform.mac.SurfaceSys, recolo.ui.SurfaceHost, recolo.ui.AudioPlayer, recolo.ui.FileDialog,
+    }
+{
+    let jobs: std.sync.Channel<HybridWork> = std.sync.Channel.new(1u64)
+    let replies: std.sync.Channel<HybridReply> = std.sync.Channel.unbounded()
+    defer {
+        std.sync.Channel.close_drain(move jobs) { move item => HybridWork.release(move item) }
+        std.sync.Channel.release(move replies)
+    }
+    let transfers: std.sync.Channel<ArchiveJob> = std.sync.Channel.new(1u64)
+    let results: std.sync.Channel<ArchiveReply> = std.sync.Channel.unbounded()
+    defer {
+        std.sync.Channel.release(move transfers)
+        std.sync.Channel.release(move results)
+    }
+    let client = HybridClient.new()
+    defer client.close()
+    let code = 1u8
+    scope {
+        let worker = fork { hybrid_worker(jobs, replies) }
+        let io_worker = fork { archive_worker(transfers, results) }
+        code = run_gui_loop(vault_dir, mut client, jobs, replies, transfers, results)
+        client.stop()
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(transfers)
+        std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move io_worker)
+    }
+    code
+}
+
+priv fn run_gui_loop(
+    vault_dir: str,
+    mut client: HybridClient,
+    jobs: std.sync.Channel<HybridWork>,
+    replies: std.sync.Channel<HybridReply>,
+    transfers: std.sync.Channel<ArchiveJob>,
+    results: std.sync.Channel<ArchiveReply>,
+) -> u8
     needs {
         std.sys.Stdio,
         std.sys.Clock,
         std.sys.Fs,
         std.sys.Random,
         blas.Blas,
-        ui.WindowHost,
+        ui.WindowHost, recolo.platform.mac.SurfaceSys,
         recolo.ui.SurfaceHost,
         recolo.ui.AudioPlayer,
         recolo.ui.FileDialog,
     }
 {
+    let backend = recolo.platform.mac.SurfaceSys.desktop_init(ui.engine.EV_TICK)
+    if backend == 0 {
+        std.sys.Stdio.eprintln("This build has no desktop host. Build the Linux application with scripts/build-linux.sh.")
+        return 1u8
+    }
     let session = try {
-        DesktopSession.open(vault_dir, 0)?
+        DesktopSession.open(vault_dir, 0, true)?
     } catch {
         _ => {
             std.sys.Stdio.eprintln("recolo.app: failed to open vault '$vault_dir'")
@@ -396,59 +463,159 @@ priv fn run_gui(vault_dir: str) -> u8
     }
     defer session.close()
 
-    let runner = ui.app.Runner.open<ui.app.Main, recolo.ui.Msg>()
+    session.ui.linux_desktop = backend == 1
+    if backend == 2 { session.ui.app_version = recolo.platform.mac.bundle_version() }
+    sync_preferences(session.ui)
+    let runner = ui.app.Runner.open<DesktopWindow, recolo.ui.Msg>()
     defer runner.close()
 
+    let focus_target = ui.Id.none()
+    let prepared_rev = 0u64
+    let main_width = 1080.0f32
     while runner.next(
         mut session.ui,
         { s, mut sh =>
             let spec = ui.app.WindowSpec {
-                kind: .Standard { initial_size: ui.app.Size.new(1080.0, 720.0) },
+                kind: .Standard {
+                    initial_size: ui.Size.new(1080.0, 720.0),
+                    min: .Some(ui.Size.new(520.0, 440.0)),
+                    close: .Ask,
+                },
                 theme: if s.theme is .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },
+                motion: if s.reduce_motion { .Instant } else { .Full },
+                capacity: 768u64,
             }
-            sh.window_with(ui.app.MAIN, "Recolo", spec)
+            sh.window_with(DesktopWindow.Main, "Recolo", spec)
+            sh.on_close(.RequestQuit)
+            if recolo.ui.shows_inspector_window(s) {
+                let tools = ui.app.WindowSpec {
+                    kind: .Standard {
+                        initial_size: ui.Size.new(376.0, 576.0),
+                        min: .Some(ui.Size.new(320.0, 360.0)),
+                        close: .Ask,
+                    },
+                    theme: if s.theme is .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },
+                    motion: if s.reduce_motion { .Instant } else { .Full },
+                    capacity: 384u64,
+                }
+                sh.window_with(DesktopWindow.Inspector, if s.chinese { "Recolo · 学习清单" } else { "Recolo · Study list" }, tools)
+                sh.on_close(.CloseInspector)
+            }
+            sh.every("local-day", std.time.millis(60_000), .BackgroundTick)
+            if s.archive is .Saving || s.archive is .Restoring {
+                sh.every("archive-ready", std.time.millis(150), .BackgroundTick)
+            }
+            if s.playing {
+                sh.every("audio-ready", std.time.millis(140), .BackgroundTick)
+            }
+            if s.hybrid is .Pending {
+                sh.every("rank-ready", std.time.millis(16), .BackgroundTick)
+            }
         },
-        { _w, s, mut v => recolo.ui.draw(s, mut v) },
+        { window, s, mut v =>
+            if window is .Inspector { recolo.ui.draw_inspector_window(s, mut v) }
+            else { recolo.ui.draw(s, mut v) }
+        },
         { mut s, move msg, mut cmds => recolo.ui.on(mut s, move msg, mut cmds) },
     ) {
-        let had_cmds = !session.ui.pending_commands.is_empty()
-        let route_before = session.ui.route
-        let card_before = session.ui.current_card is .Some(_)
+        let ranked = receive_hybrid(mut session, replies)
+        let handle = runner.window_handle(DesktopWindow.Main)
+        let titlebar_changed = if !session.ui.linux_desktop && handle != 0u64 {
+            let tools = runner.window_handle(DesktopWindow.Inspector)
+            recolo.ui.apply_titlebars(mut session.ui,
+                recolo.platform.mac.SurfaceSys.controls_leading(handle),
+                recolo.platform.mac.SurfaceSys.controls_leading(tools))
+        } else { false }
+        let paste_requested = session.ui.pending_paste is .Some(_)
+        if paste_requested {
+            recolo.ui.finish_paste_lines(mut session.ui, ui.engine.host_clipboard_read(handle))
+        }
+        let had_cmds = paste_requested || !session.ui.pending_commands.is_empty()
+        let handled_key = false
+        let clock_changed = false
         let cmd_ok = try {
+            clock_changed = session.observe_clock(had_cmds)?
+            sync_preferences(session.ui)
             session.process_commands()?
-            session.poll_surface_keys()?
+            // WebKit owns key events after text selection. Route its keys to
+            // the real window so Cmd+K and Cmd+N also deliver field focus.
+            let keys = SurfaceKeyBatch { answer_was_visible: session.ui.card_revealed }
+            while keys.remaining > 0u32 {
+                let .Some(msg) = keys.next_action(session.ui, main_width) else { break }
+                if runner.send(mut session.ui, DesktopWindow.Main, move msg, recolo.ui.on) {
+                    handled_key = true
+                    session.process_commands()?
+                }
+            }
             true
         } catch {
             _ => {
-                std.sys.Stdio.eprintln("recolo.app: command execution failed; vault state preserved")
-                session.ui.status_notice = "Action failed; vault state preserved."
+                std.sys.Stdio.eprintln("recolo.app: command execution failed")
+                session.ui.status_notice = recolo.ui.notice("操作未完成，请检查结果后再试。", "Action could not finish. Check the result before retrying.")
                 false
             }
         }
-        let route_or_card_changed = session.ui.route != route_before
-            || (session.ui.current_card is .Some(_)) != card_before
-        let handle = runner.window_handle(ui.app.MAIN)
-        if had_cmds || !cmd_ok || route_or_card_changed {
-            // `invalidate` marks the next frame dirty, but macOS `WindowHost.poll`
-            // stays asleep until an OS event. Wake it so Review can place WKWebView
-            // without waiting for mouse movement.
-            runner.invalidate(ui.app.MAIN)
-            runner.wake_now()
-            if handle != 0u64 {
-                let _ = ui.WindowHost.post_event(handle, ui.engine.EV_TICK.to_u64(), 0u64, 0i64, 0i64)
+        let audio_changed = false
+        if session.ui.playing {
+            let audio = recolo.ui.AudioPlayer.poll_state()
+            if audio is .Failed || audio is .Idle {
+                session.ui.playing = false
+                audio_changed = true
+                if audio is .Failed { session.ui.status_notice = recolo.ui.notice("无法解码或播放音频。", "Could not decode or play the audio.") }
             }
         }
+        let archive_changed = pump_archives(mut session, transfers, results)
+        let updates_changed = handle != 0u64 && recolo.platform.mac.sync_updater(mut session.ui)
+        client.submit(mut session, jobs)
+        // The scheduler resolves the actual next card outside the Elm update.
+        // Mount a type-answer field before dispatching the next text event.
+        let target = recolo.ui.review_focus_key(session.ui)
+        let focus_changed = target != focus_target && !target.is_none()
+        if focus_changed {
+            let _ = runner.send(mut session.ui, DesktopWindow.Main, .FocusReview, recolo.ui.on)
+        }
+        focus_target = target
+        let fresh_frame = false
+        if session.ui.surface_doc_rev != prepared_rev {
+            prepared_rev = session.ui.surface_doc_rev
+            let next = recolo.ui.other_side(session.ui)
+            recolo.platform.mac.SurfaceSys.prepare(prepared_rev, std.bytes.of_str(next))
+        }
+        if session.ui.linux_desktop {
+            let meta: [u64; 9] = [0u64; 9]
+            let result = recolo.platform.mac.SurfaceSys.take_frame(mut meta)
+            if result != 0 && meta[0] == session.ui.surface_doc_rev {
+                session.ui.frame = recolo.ui.CardFrame {
+                    revision: meta[0], width: meta[1].to_f32(), height: meta[2].to_f32(),
+                    texture: meta[3].to_u32(), warnings: meta[4].to_u32(),
+                }
+                session.ui.opposite = recolo.ui.CardFrame {
+                    revision: meta[0], width: meta[5].to_f32(), height: meta[6].to_f32(),
+                    texture: meta[7].to_u32(), warnings: meta[8].to_u32(),
+                }
+                session.ui.paired_card_uid = if meta[7] != 0u64 && session.ui.current_card is .Some(card) {
+                    card.card_uid.clone()
+                } else { "" }
+                fresh_frame = true
+            }
+        }
+        let old_compact = session.ui.compact_host
+        let old_height = session.ui.viewport_height
         if handle != 0u64 {
-            match runner.find_slot(ui.app.MAIN) {
+            match runner.find_slot(DesktopWindow.Main) {
                 .Some(ix) => {
                     let leased = runner.take_slot(ix)
                     if move leased is .Some(lw) {
                         defer runner.restore_slot(ix, move lw)
+                        if lw.session.scene.rect_of(ui.key("recolo-root")) is .Some(host) {
+                            main_width = host.w
+                            session.ui.compact_host = host.w < 812.0
+                        }
                         let _ = try {
                             session.sync_surface(handle, lw.session.scene.surfaces())?
                         } catch {
                             e => {
-                                session.ui.status_notice = "Surface sync error: $e"
+                                session.ui.status_notice = recolo.ui.notice("卡片显示同步失败（$e）", "Surface sync error: $e")
                             }
                         }
                     }
@@ -456,8 +623,24 @@ priv fn run_gui(vault_dir: str) -> u8
                 .None => (),
             }
         }
+        if updates_changed || titlebar_changed || old_height != session.ui.viewport_height || old_compact != session.ui.compact_host || audio_changed || focus_changed || fresh_frame || archive_changed || clock_changed || ranked || had_cmds || !cmd_ok || handled_key {
+            // `invalidate` marks the next frame dirty, but macOS `WindowHost.poll`
+            // stays asleep until an OS event. Wake it so Review can place WKWebView
+            // without waiting for mouse movement.
+            runner.invalidate(DesktopWindow.Main)
+            if session.ui.detached { runner.invalidate(DesktopWindow.Inspector) }
+            runner.wake_now()
+            if handle != 0u64 {
+                let _ = ui.WindowHost.post_event(handle, ui.engine.EV_TICK.to_u64(), 0u64, 0i64, 0i64)
+            }
+        }
     }
     0u8
+}
+
+priv fn sync_preferences(s: recolo.ui.AppState) needs { recolo.platform.mac.SurfaceSys } {
+    recolo.platform.mac.SurfaceSys.preferences(if s.chinese { 1u8 } else { 0u8 },
+        if s.reduce_motion { 1u8 } else { 0u8 })
 }
 
 /// Root desktop entry point (RFC v2 §2.1–2.2).
@@ -475,6 +658,17 @@ pub fn main() -> u8 {
         recolo.platform.mac.FileDialogLive,
     } {
         let args = std.os.args()
+        if !args.is_empty() && (args[0u64] == "--drill-write" || args[0u64] == "--drill-check"
+            || args[0u64] == "--drill-backup" || args[0u64] == "--drill-restore") {
+            if args.len() != 2u64 || args[1u64].is_empty() || args[1u64].starts_with("-") {
+                std.sys.Stdio.eprintln("Expected a dedicated recovery drill directory.")
+                return 2u8
+            }
+            if args[0u64] == "--drill-backup" || args[0u64] == "--drill-restore" {
+                return run_archive_drill(args[1u64], args[0u64] == "--drill-restore")
+            }
+            return run_recovery_drill(args[1u64], args[0u64] == "--drill-check")
+        }
         let (mode, vault_opt) = parse_cli_args(args.view_of())
         match mode {
             .Gui => {
@@ -482,7 +676,7 @@ pub fn main() -> u8 {
                     .Some(dir) => dir,
                     .None => default_gui_vault_dir(),
                 }
-                provide { ui.WindowHost } {
+                provide { ui.WindowHost, std.tasks.PoolTasks } {
                     return run_gui(vault_dir)
                 }
             }

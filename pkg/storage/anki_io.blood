@@ -1197,6 +1197,7 @@ pub fn import_anki_package(
     vault_dir: str,
     package_path: str,
     tz_offset_s: i64,
+    follow_system_zone: bool = false,
 ) -> AnkiImportReport
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails {
@@ -1242,6 +1243,17 @@ pub fn import_anki_package(
     // Draw ONE 16-byte random seed for the entire import batch to avoid per-row `getrandom` syscalls.
     let uuid_gen = BatchUuidGen.from_random()?
 
+    // Anki revlog times are UTC instants. Resolve historical offsets before
+    // opening the write transaction. Fixed-offset callers keep their policy.
+    let offsets: Map<i64, i64> = Map.new()
+    if follow_system_zone {
+        for row in parsed.revlogs {
+            if row.id > 0 {
+                let offset = local_offset_at(row.id) ?? tz_offset_s
+                if offset != tz_offset_s { offsets.insert(row.id, offset) }
+            }
+        }
+    }
     let report = db.transaction_immediate(|mut tx: bsqlite.Database| -> AnkiImportReport {
         ensure_builtin_note_types_in_tx(mut tx, now_ms)?
         let meta = read_vault_meta(mut tx)?
@@ -1730,7 +1742,7 @@ pub fn import_anki_package(
                 let day_offset = recolo.domain.day_offset_since_epoch(
                     rev_ms,
                     meta.epoch_day_utc,
-                    tz_offset_s,
+                    offsets.lookup(rev_ms) ?? tz_offset_s,
                     meta.day_rollover_hour,
                 )
                 let cur_card = staged_cards[card_idx]
@@ -2005,7 +2017,7 @@ pub fn import_anki_package(
                         let day_offset = recolo.domain.day_offset_since_epoch(
                             rev_ms,
                             meta.epoch_day_utc,
-                            tz_offset_s,
+                            offsets.lookup(rev_ms) ?? tz_offset_s,
                             meta.day_rollover_hour,
                         )
                         let event_uid = uuid_gen.next_v7(rev_ms, 5u64, r.id)

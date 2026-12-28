@@ -1,0 +1,17 @@
+namespace recolo.domain
+
+test "Basic markdown matches editor and review while imported templates and media remain intact" {
+    let fields: [TemplateField; 2] = [
+        TemplateField { name: "Front", value: "**月球** [sound:moon.mp3]" },
+        TemplateField { name: "Back", value: "$$v=\\sqrt{2GM/R}$$" },
+    ]
+    let back = "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}"
+    let local = render_note_card("{{Front}}", back, "", fields, [], "", "Basic", "Card 1", 0u32, .None, true)
+    assert local.front_html.contains("<strong>月球</strong>") && !local.front_html.contains("**")
+    assert local.front_sounds.len() == 1u64 && local.front_sounds[0] == "moon.mp3"
+    assert !local.front_html.contains("sqrt") && local.back_html.contains("data-latex")
+    let imported = render_note_card("{{Front}}", back, "", fields, [], "", "Basic", "Card 1", 0u32, .None)
+    assert imported.front_html.contains("**月球**")
+    let custom = render_note_card("{{Front}}", "X {{Back}}", "", fields, [], "", "Basic", "Card 1", 0u32, .None, true)
+    assert custom.front_html.contains("**月球**") && custom.back_html.contains("X")
+}

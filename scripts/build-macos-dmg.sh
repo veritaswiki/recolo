@@ -26,11 +26,12 @@ Options:
 
 Environment variables (optional signing & notarization):
   APPLE_DEVELOPER_ID     Developer ID Application identity for hardened runtime signing.
-                         When unset, defaults to ad-hoc signing (`codesign --force --deep --sign -`).
+                         When unset, signs Recolo ad hoc and preserves Sparkle signatures.
   APPLE_NOTARY_PROFILE   Keychain profile for `xcrun notarytool submit --keychain-profile`.
   APPLE_ID               Apple ID email (used with APPLE_TEAM_ID & APPLE_APP_PASSWORD).
   APPLE_TEAM_ID          Apple Developer Team ID.
   APPLE_APP_PASSWORD     App-specific password for notarytool.
+  RECOLO_SPARKLE_ARCHIVE Optional offline copy of the pinned Sparkle distribution.
 EOF
 }
 
@@ -76,6 +77,10 @@ if [ -z "$VERSION" ]; then
   RAW_VER="$(git -C "$REPO_ROOT" describe --tags --always 2>/dev/null || echo "0.1.0-dev")"
   VERSION="${RAW_VER#v}"
 fi
+if [[ ! "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z.+-]*$ ]]; then
+  echo "error: invalid version" >&2
+  exit 2
+fi
 # Sanitize CFBundleShortVersionString / CFBundleVersion to valid numeric macOS bundle version (MAJOR.MINOR.PATCH).
 BASE_VER="${VERSION%%-*}"
 if [[ "$BASE_VER" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
@@ -86,6 +91,10 @@ else
   BUNDLE_VERSION="0.0.0"
 fi
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/build/release}"
+# The compiler runs from REPO_ROOT. Resolve caller-relative paths just once.
+if [[ "$OUT_DIR" != /* ]]; then
+  OUT_DIR="$PWD/$OUT_DIR"
+fi
 
 HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
@@ -105,6 +114,18 @@ if [ ! -f "$PLIST_TEMPLATE" ]; then
   exit 1
 fi
 
+python3 "$REPO_ROOT/scripts/mac-icon.py"
+for asset in katex.min.js katex.min.css fonts/KaTeX_Main-Regular.woff2 LICENSE; do
+  if [ ! -s "$KATEX_SRC/$asset" ]; then
+    echo "error: missing offline KaTeX asset: $KATEX_SRC/$asset" >&2
+    exit 1
+  fi
+done
+if ! compgen -G "$KATEX_SRC/fonts/*.woff2" >/dev/null; then
+  echo "error: missing offline KaTeX fonts: $KATEX_SRC/fonts" >&2
+  exit 1
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "=== Recolo macOS DMG Packaging (DRY RUN) ==="
   echo "Repo root     : $REPO_ROOT"
@@ -114,15 +135,12 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "App bundle    : $APP_DIR"
   echo "DMG artifact  : $DMG_PATH"
   echo "Info.plist.in : $PLIST_TEMPLATE [OK]"
-  if [ -d "$KATEX_SRC" ] && [ -f "$KATEX_SRC/katex.min.js" ] && [ -f "$KATEX_SRC/katex.min.css" ]; then
-    echo "KaTeX assets  : $KATEX_SRC [OK]"
-  else
-    echo "KaTeX assets  : $KATEX_SRC [WARN: katex.min.js/katex.min.css not staged]"
-  fi
+  echo "KaTeX assets  : $KATEX_SRC [OK]"
+  echo "Updater       : Sparkle with a signed GitHub Releases feed and signed DMG"
   if [ -n "${APPLE_DEVELOPER_ID:-}" ]; then
-    echo "Code signing  : Developer ID ($APPLE_DEVELOPER_ID) + hardened runtime"
+    echo "Code signing  : Developer ID configured + hardened runtime"
   else
-    echo "Code signing  : ad-hoc (codesign --force --deep --sign -)"
+    echo "Code signing  : ad-hoc (codesign --force --sign -)"
   fi
   if [ -n "${APPLE_DEVELOPER_ID:-}" ] && { [ -n "${APPLE_NOTARY_PROFILE:-}" ] || [ -n "${APPLE_ID:-}" ]; }; then
     echo "Notarization  : enabled (xcrun notarytool + stapler)"
@@ -133,14 +151,14 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-# Fail closed outside real Apple Silicon macOS.
+# Building a diagnostic image on macOS arm64 is independent of hardware sign-off.
 if [ "$HOST_OS" != "Darwin" ] || [ "$HOST_ARCH" != "arm64" ]; then
   echo "error: build-macos-dmg.sh requires macOS Apple Silicon (Darwin/arm64); detected $HOST_OS/$HOST_ARCH." >&2
   echo "       Run with --dry-run on non-macOS hosts." >&2
   exit 1
 fi
 
-for cmd in codesign hdiutil nm shasum; do
+for cmd in codesign hdiutil nm shasum plutil; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "error: required macOS tool not found: $cmd" >&2
     exit 1
@@ -148,7 +166,12 @@ for cmd in codesign hdiutil nm shasum; do
 done
 
 mkdir -p "$OUT_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Frameworks"
+TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/recolo-package.XXXXXXXX")"
+trap 'rm -rf "$TEMP_ROOT"' EXIT
+SDK="$TEMP_ROOT/sdk"
+mkdir "$SDK"
+"$SCRIPT_DIR/fetch-sparkle.sh" "$SDK"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
   if ! command -v blood >/dev/null 2>&1; then
@@ -160,7 +183,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   echo "[1/5] Building release binary (recolo.app.main, flags: ${OPT_FLAGS[*]})..."
   (
     cd "$REPO_ROOT"
-    blood build --release "${OPT_FLAGS[@]}" recolo.app.main -o "$APP_BINARY"
+    blood --frozen build --release "${OPT_FLAGS[@]}" recolo.app.main -o "$APP_BINARY"
   )
 else
   echo "[1/5] Reusing existing binary at $APP_BINARY..."
@@ -170,10 +193,11 @@ else
   fi
 fi
 
-# Fail loudly if LTO stripped the WKWebView NSWindow host symbol resolved via dlsym.
+# A standalone platform test uses a weak stub returning NULL. The app needs
+# Blood UI's real window resolver, even when full LTO is enabled.
 APP_SYMS="$(nm -m "$APP_BINARY")"
-if ! grep -q '_blood_mac_nswindow' <<<"$APP_SYMS"; then
-  echo "error: required symbol _blood_mac_nswindow missing from $APP_BINARY (possibly stripped by LTO)" >&2
+if ! awk '$NF == "_blood_mac_nswindow" && !/weak|undefined/ {found=1} END {exit !found}' <<<"$APP_SYMS"; then
+  echo "error: missing strong _blood_mac_nswindow definition in $APP_BINARY" >&2
   exit 1
 fi
 
@@ -183,28 +207,40 @@ sed \
   -e "s|@SHORT_VERSION@|${SHORT_VERSION}|g" \
   "$PLIST_TEMPLATE" > "$APP_DIR/Contents/Info.plist"
 
-if [ -d "$KATEX_SRC" ]; then
-  rm -rf "$APP_DIR/Contents/Resources/katex"
-  cp -R "$KATEX_SRC" "$APP_DIR/Contents/Resources/katex"
-fi
+rm -rf "$APP_DIR/Contents/Resources/katex"
+cp -R "$KATEX_SRC" "$APP_DIR/Contents/Resources/katex"
 
-if [ -f "$ICON_SRC" ]; then
-  cp "$ICON_SRC" "$APP_DIR/Contents/Resources/Recolo.icns"
-fi
+cp "$ICON_SRC" "$APP_DIR/Contents/Resources/Recolo.icns"
+FRAMEWORK="$APP_DIR/Contents/Frameworks/Sparkle.framework"
+rm -rf "$FRAMEWORK"
+ditto "$SDK/Sparkle.framework" "$FRAMEWORK"
+cp "$SDK/LICENSE" "$APP_DIR/Contents/Resources/Sparkle-LICENSE.txt"
+plutil -lint "$APP_DIR/Contents/Info.plist"
+cmp "$ICON_SRC" "$APP_DIR/Contents/Resources/Recolo.icns"
+diff -qr "$KATEX_SRC" "$APP_DIR/Contents/Resources/katex"
 
 echo "[3/5] Signing Recolo.app..."
 if [ -n "${APPLE_DEVELOPER_ID:-}" ]; then
-  codesign --force --deep --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID" "$APP_DIR"
+  # Sign nested components first. Retain Sparkle's sandbox entitlements.
+  sign=(codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID")
+  nested="$FRAMEWORK/Versions/B"
+  for service in "$nested"/XPCServices/*.xpc; do
+    "${sign[@]}" --preserve-metadata=entitlements "$service"
+  done
+  for component in "$nested/Autoupdate" "$nested/Updater.app" "$FRAMEWORK" "$APP_DIR"; do
+    "${sign[@]}" "$component"
+  done
 else
-  codesign --force --deep --sign - "$APP_DIR"
+  # Preserve Sparkle's upstream signatures when no Developer ID is available.
+  codesign --force --sign - "$APP_DIR"
 fi
 codesign --verify --deep --strict "$APP_DIR"
 "$APP_BINARY" --smoke
 
 echo "[4/5] Creating $DMG_NAME (ULMO LZMA)..."
-STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/recolo-dmg-staging.XXXXXX")"
-trap 'rm -rf "$STAGING_DIR"' EXIT
-cp -R "$APP_DIR" "$STAGING_DIR/Recolo.app"
+STAGING_DIR="$TEMP_ROOT/staging"
+mkdir "$STAGING_DIR"
+ditto "$APP_DIR" "$STAGING_DIR/Recolo.app"
 ln -s /Applications "$STAGING_DIR/Applications"
 
 rm -f "$DMG_PATH" "$SHA_PATH"
@@ -221,6 +257,7 @@ if [ -n "${APPLE_DEVELOPER_ID:-}" ]; then
     echo "[4b/5] Notarizing DMG via keychain profile..."
     xcrun notarytool submit "$DMG_PATH" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
     xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
   elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
     echo "[4b/5] Notarizing DMG via Apple ID..."
     xcrun notarytool submit "$DMG_PATH" \
@@ -229,13 +266,16 @@ if [ -n "${APPLE_DEVELOPER_ID:-}" ]; then
       --password "$APPLE_APP_PASSWORD" \
       --wait
     xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
   fi
 fi
 
+hdiutil verify "$DMG_PATH"
 echo "[5/5] Writing SHA-256 checksum..."
 (
   cd "$OUT_DIR"
   shasum -a 256 "$DMG_NAME" > "$(basename "$SHA_PATH")"
+  shasum -a 256 -c "$(basename "$SHA_PATH")"
 )
 
 echo "Done:"

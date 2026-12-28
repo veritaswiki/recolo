@@ -1,0 +1,108 @@
+namespace recolo.ui
+
+/// Keep paths literal for storage, search and editing. In display-only rows
+/// preserve the leaf name when there is too little room for the full path.
+fn deck_title(path: str, w: f32 = 0.0, cell: f32 = 8.0) -> str {
+    let title = std.text.replace(path,"::","  ›  ")
+    if w <= 0.0 { return title }
+    let short = short_line(title,w,cell)
+    if short == title || !path.contains("::") { return short }
+    let parts = path.split("::")
+    short_line("…  ›  ${parts[parts.len()-1u64]}",w,cell)
+}
+
+/// These labels describe scheduler states and units. User-entered tags,
+/// deck names, note fields and template names are displayed verbatim.
+fn card_status(s: AppState, value: str) -> str {
+    if !s.chinese { return value.clone() }
+    match value {
+        "All" => "全部",
+        "New" => "新卡",
+        "Learning" => "学习中",
+        "Review" => "复习",
+        "Relearning" => "重学",
+        "Suspended" => "已暂停",
+        "Buried" => "已搁置",
+        "Due" | "Due now" => "已到期",
+        _ => {
+            if value.starts_with("in ") {
+                let interval = interval_copy(s, std.text.replace(value, "in ", ""))
+                return "${interval}后"
+            }
+            value.clone()
+        },
+    }
+}
+
+fn interval_copy(s: AppState, value: str) -> str {
+    if !s.chinese { return value.clone() }
+    if value.ends_with("m") { return std.text.replace(value, "m", "分") }
+    if value.ends_with("h") { return std.text.replace(value, "h", "时") }
+    if value.ends_with("d") { return std.text.replace(value, "d", "天") }
+    if value.ends_with("y") { return std.text.replace(value, "y", "年") }
+    value.clone()
+}
+
+fn rating_copy(s: AppState, rating: recolo.domain.Rating) -> str {
+    if !s.chinese { return rating_label(rating) }
+    match rating {
+        .Again => "重来",
+        .Hard => "困难",
+        .Good => "良好",
+        .Easy => "简单",
+    }
+}
+
+fn engine_name(s: AppState) -> str {
+    if s.chinese && s.scheduler is .RebuildingFallback { "RWKV 重建中，暂用 FSRS-7" }
+    else { scheduler_label(s.scheduler) }
+}
+
+fn field_name(s: AppState, name: str) -> str {
+    if !s.chinese || !(s.editor.local_basic || s.editor.local_cloze) || s.editor.imported { return name.clone() }
+    match name {
+        "Front" => "正面",
+        "Back" => "背面",
+        "Extra" => "补充",
+        "Text" => "填空正文",
+        "Back Extra" => "背面补充",
+        _ => name.clone(),
+    }
+}
+
+fn note_type_copy(s: AppState, name: str, local: bool) -> str {
+    if !s.chinese || !local { return name.clone() }
+    match name {
+        "Basic" => "基础",
+        "Cloze" => "填空",
+        "Basic (and reversed card)" => "基础（含反向卡片）",
+        _ => name.clone(),
+    }
+}
+
+/// Keep translations alongside one another, so a status delivered by a
+/// background worker follows the current display language even after arrival.
+@derive(Eq, Show)
+pub struct Notice {
+    pub zh: str = "",
+    pub en: str = "",
+}
+
+pub fn notice(move zh: str, move en: str) -> Notice { Notice { zh, en } }
+
+pub fn Notice.is_empty(n: Notice) -> bool { n.zh.is_empty() && n.en.is_empty() }
+
+fn notice_text(s: AppState, n: Notice) -> str { tr(s, n.zh, n.en) }
+
+fn template_pair(s: AppState, name: str, template: str, builtin: bool) -> str {
+    let label = note_type_copy(s, name, builtin)
+    let kind = if s.chinese && builtin {
+        match template {
+            "Card 1" => "卡片 1",
+            "Card 2" => "卡片 2",
+            "Cloze" => "填空",
+            _ => template.clone(),
+        }
+    } else { template.clone() }
+    if label == kind { label } else { "${label} / ${kind}" }
+}

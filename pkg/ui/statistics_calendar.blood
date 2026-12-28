@@ -1,0 +1,197 @@
+namespace recolo.ui
+
+priv fn intensity(th: ui.tokens.Theme, n: u64) -> ui.Color {
+    let level = if n == 0u64 { 0u64 } else if n < 5u64 { 1u64 } else if n < 15u64 { 2u64 }
+        else if n < 30u64 { 3u64 } else { 4u64 }
+    let light: [u32;5] = [0xf5f4f2u32,0xece6f9u32,0xdbd1f1u32,0xc8b8e8u32,0xb6a1e1u32]
+    let dark: [u32;5] = [0x333330u32,0x423951u32,0x534269u32,0x645183u32,0x725a9au32]
+    rgb(if th is .Dark { dark[level] } else { light[level] })
+}
+
+priv fn calendar_title(s: AppState, date: CalendarDate) -> str {
+    let months: [str;12] = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+    tr(s,"${date.year} 年 ${date.month} 月","${months[date.month.to_u64()-1u64]} ${date.year}")
+}
+
+priv fn calendar_weekday(s: AppState, k: u64) -> str {
+    let zh: [str;7] = ["一","二","三","四","五","六","日"]
+    let en: [str;7] = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]
+    tr(s,zh[k],en[k])
+}
+
+priv fn calendar_legend(mut v: ui.View<Msg>, th: ui.tokens.Theme) {
+    let t = pal(th)
+    let scale: [u64;5] = [0u64,1u64,5u64,15u64,30u64]
+    v.row("legend",ui.Box { gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+        for i in 0u64..5u64 {
+            v.row_at("level",i,ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                graph_dot(mut v,"swatch",intensity(th,scale[i]),12.0)
+                let text = if i > 0u64 { "${scale[i]}+" } else { "0" }
+                label_text(mut v,"value",text,11.5,ui.FACE_MEDIUM,t.muted)
+            }
+        }
+    }
+}
+
+priv fn calendar_month(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, day: i64, w: f32) {
+    let t = pal(th)
+    let today = s.statistics.report.today
+    let date = calendar_date(day+s.statistics.report.epoch_day)
+    let first = day-date.day+1
+    let count = month_length(date.year,date.month)
+    let skip = weekday_index(first+s.statistics.report.epoch_day)
+    let tight = short_window(mut v)
+    v.row("month",ui.Box { align: .Center,gap: 6.0 }) { mut v =>
+        section_title(mut v,"title",calendar_title(s,date),th)
+        act_btn(mut v,"today",tr(s,"今天","Today"),.Ghost,th,.Stats { action: .Today })
+        icon_button(mut v,"before","prev",tr(s,"上个月","Previous month"),false,th,.Stats { action: .Month { forward: false } })
+        if first+count <= today {
+            icon_button(mut v,"after","next",tr(s,"下个月","Next month"),false,th,.Stats { action: .Month { forward: true } })
+        } else {
+            v.row("next-gap",ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 },align: .Center,justify: .Center }) { mut v =>
+                symbol(mut v,"disabled","next",17.5,t.subtle.with_alpha(0.42))
+                v.decorative()
+            }
+        }
+    }
+    v.row("weekday",ui.Box { gap: 5.0 }) { mut v =>
+        for n in 0u64..7u64 {
+            fill_text(mut v,"weekday-${n}",calendar_weekday(s,n),12.0,ui.FACE_MEDIUM,t.muted,.Center)
+        }
+    }
+    let weeks = ((skip+count+6)/7).to_u64()
+    for r in 0u64..weeks {
+        v.row_at("week",r,ui.Box { gap: 5.0,align: .Center }) { mut v =>
+            for col in 0u64..7u64 {
+                let index = (r*7u64+col).to_i64()-skip
+                let date_day = first+index
+                let key = "date-${col}"
+                if index < 0 || index >= count {
+                    v.spacer(key,.Fill,.Fixed { pt: 1.0 })
+                    continue
+                }
+                let active = day == date_day
+                let future = date_day > today
+                let n = answers_on_day(s.statistics.report,date_day)
+                let id = v.scope_id().child(key)
+                let color = if future { ui.Color.clear() } else { intensity(th,n) }
+                let expanded = w > 656.0
+                let style = v.style(ui.Style {
+                    bg: .Some(color), radius: 9.0,
+                    pad: ui.Insets.xy(if expanded { 9.0 } else { 1.0 }, 0.0),
+                    hover_bg: .Some(if future { color } else { t.accent.with_alpha(0.14) }),
+                    border: .Some(if active { t.text } else if date_day == today { t.accent } else { ui.Color.clear() }),
+                    border_w: if active { 1.8 } else { 1.0 }, focus_for: id,
+                })
+                v.row(key,ui.Box { style, gap: 7.0, align: .Center, justify: .Center,
+                    h: .Fixed { pt: if tight { 30.0 } else { 38.0 } } }) { mut v =>
+                    let d = index+1
+                    fill_text(mut v,"d","${d}",13.0,if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM },
+                        if future { t.muted } else { t.text },if expanded && n > 0u64 { .Left } else { .Center })
+                    if expanded && n > 0u64 {
+                        let tag = v.style(ui.Style { radius: 8.0, bg: .Some(t.surface.with_alpha(0.70)), pad: ui.Insets.xy(5.0,1.0) })
+                        v.row("count",ui.Box { w: .Hug, align: .Center, style: tag }) { mut v =>
+                            label_text(mut v,"value",if n > 999u64 { "999+" } else { "${n}" },11.0,ui.FACE_MEDIUM,t.text)
+                        }
+                    }
+                }
+                if !future {
+                    v.on_click(.Stats { action: .Day { day: date_day } })
+                    let label = stat_date(s.statistics.report,date_day,true)
+                    v.describe_click_label(tr(s,"${label}，作答 ${n} 次","${label}, ${n} answers"))
+                    v.describe_radio(active)
+                }
+            }
+        }
+    }
+    calendar_legend(mut v,th)
+}
+
+priv fn day_caption(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, day: i64, w: f32) {
+    let t = pal(th)
+    let d = stats_day(s.statistics.report,day)
+    let date = stat_date(s.statistics.report,day,true)
+    let answers = pretty_number(d.totals.answers)
+    let cards = pretty_number(d.distinct_cards)
+    let duration = stat_duration(s,d.totals.duration_ms)
+    v.row("selected",ui.Box { align: .Center, gap: 11.0 }) { mut v =>
+        label_text(mut v,"date",date,13.5,ui.FACE_SEMIBOLD,t.text)
+        let info = if d.totals.answers == 0u64 { tr(s,"这一天没有作答记录","No answers on this day") }
+            else { tr(s,"作答 ${answers} 次   ·   ${cards} 张卡片   ·   ${duration}","${answers} answers   ·   ${cards} cards   ·   ${duration}") }
+        fill_text(mut v,"summary",info,13.0,ui.FACE_MEDIUM,t.text,.Right)
+        v.describe_live_polite()
+    }
+    if d.totals.answers > 0u64 {
+        v.row("grades",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            let ratings: [recolo.domain.Rating;4] = [.Again,.Hard,.Good,.Easy]
+            let colors: [u64;4] = [2u64,1u64,4u64,3u64]
+            for i in 0u64..4u64 {
+                v.row_at("rating",i,ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    graph_dot(mut v,"dot",graph_ink(th,colors[i]))
+                    fill_text(mut v,"outcome","${rating_copy(s,ratings[i])}  ${d.totals.ratings[i]}",12.5,ui.FACE_MEDIUM,t.muted,.Left)
+                }
+            }
+            if w >= 580.0 {
+                let learned = d.totals.new_cards
+                fill_text(mut v,"new",tr(s,"新学 ${learned} 张","${learned} new"),12.5,ui.FACE_MEDIUM,t.muted,.Right)
+            }
+        }
+    }
+}
+
+/// Seven small canvases keep each weekday below the per-canvas stroke limit.
+/// Leading and trailing cells fall outside the 365-day window and stay blank.
+priv fn activity_year(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
+    let t = pal(th)
+    let start = s.statistics.report.today-364
+    let first = start-weekday_index(s.statistics.report.epoch_day+start)
+    let step = (w-6.0)/53.0
+    let size = bounded(step*0.77,4.0,16.0)
+    let active = 0u64
+    for d in s.statistics.report.days {
+        if d.day < start { break }
+        active = active+1u64
+    }
+    v.row("recap",ui.Box { gap: 6.0,align: .Center }) { mut v =>
+        section_title(mut v,"heading",tr(s,"近一年","Last 365 days"),th)
+        label_text(mut v,"days",tr(s,"学习 ${active} 天","${active} active days"),13.0,ui.FACE_MEDIUM,t.muted)
+    }
+    let grid_h = bounded(step,6.0,20.0)
+    v.col("year",ui.Box { gap: 0.0,align: .Center }) { mut v =>
+        for row in 0u64..7u64 {
+            let weekday = row.to_i64()
+            v.canvas_static("weekday-${row}",ui.Size { w: w-6.0, h: grid_h }) { mut c =>
+                for col in 0u64..53u64 {
+                    let d = first+7*col.to_i64()+weekday
+                    if d < start || d > s.statistics.report.today { continue }
+                    let count = answers_on_day(s.statistics.report,d)
+                    let ink = intensity(th,count)
+                    let x = step*(col.to_f32()+0.5)
+                    let y = grid_h*0.5
+                    let stroke = ui.canvas.StrokeStyle { width: size, ink }
+                    segment(mut c,stroke,x,y-size*0.5,x,y+size*0.5)
+                }
+            }
+            v.decorative()
+        }
+    }
+    let best = s.statistics.best_streak
+    let streak = s.statistics.streak
+    v.row("streaks",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
+        fill_text(mut v,"now",tr(s,"当前连续学习 ${streak} 天","Current streak   ${streak} days"),12.5,ui.FACE_MEDIUM,t.muted,.Left)
+        fill_text(mut v,"longest",tr(s,"历史最长 ${best} 天","Best ever   ${best} days"),12.5,ui.FACE_MEDIUM,t.muted,.Right)
+    }
+}
+
+priv fn stats_calendar(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
+    let day = s.statistics.calendar_day ?? s.statistics.report.today
+    let pad: f32 = if w < 620.0 { 14.0 } else { 20.0 }
+    let box = panel(mut v,th,if short_window(mut v) { 6.0 } else { 9.0 },pad)
+    v.col("month",box) { mut v =>
+        calendar_month(mut v,s,th,day,w-2.0*pad)
+        stats_rule(mut v,"line",th)
+        day_caption(mut v,s,th,day,w-2.0*pad)
+    }
+    let bottom = panel(mut v,th,12.0,pad)
+    v.col("activity",bottom,|mut v| activity_year(mut v,s,th,w-2.0*pad))
+}

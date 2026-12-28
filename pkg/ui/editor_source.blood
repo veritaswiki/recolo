@@ -1,0 +1,197 @@
+namespace recolo.ui
+
+// Native View.field is single-line. Keep the original separators outside
+// editable regions so touching a line cannot flatten an imported template.
+priv const SOURCE_PAGE: u64 = 6u64
+
+@derive(Copy)
+priv struct SourceLine {
+    start: u64,
+    end: u64,
+}
+
+priv fn source_lines(value: str) -> Vec<SourceLine> {
+    let lines: Vec<SourceLine> = Vec.new()
+    let start = 0u64
+    let pos = 0u64
+    while pos < value.len() {
+        let c = std.text.decode_char(value, pos)
+        if c.c == 10u32 || c.c == 13u32 || c.c == 0x2028 || c.c == 0x2029 || c.c == 0x85 {
+            lines.push(SourceLine { start, end: pos })
+            if c.c == 13u32 && pos + 1u64 < value.len() && std.text.byte(value, pos + 1u64) == 10u8 {
+                pos = pos + 1u64
+            }
+            start = pos + c.len
+        }
+        pos = pos + c.len
+    }
+    lines.push(SourceLine { start, end: value.len() })
+    lines
+}
+
+// The widget displays tabs as one space. Preserve tabs in the unchanged
+// prefix/suffix (especially indentation) without slicing a UTF-8 scalar.
+priv fn keep_tabs(old: str, replacement: str) -> str {
+    if !old.contains("\t") { return replacement.clone() }
+    let display = ui.field_single_line(old)
+    if display.len() != old.len() { return replacement.clone() }
+    let head = 0u64
+    while head < display.len() && head < replacement.len()
+        && std.text.byte(display, head) == std.text.byte(replacement, head) {
+        head = head + 1u64
+    }
+    let tail = 0u64
+    while head + tail < display.len() && head + tail < replacement.len()
+        && std.text.byte(display, display.len() - 1u64 - tail) == std.text.byte(replacement, replacement.len() - 1u64 - tail) {
+        tail = tail + 1u64
+    }
+    let out = std.text.with_capacity(replacement.len())
+    let pos = 0u64
+    while pos < replacement.len() {
+        let c = std.text.decode_char(replacement, pos)
+        if (pos < head && std.text.byte(old, pos) == 9u8)
+            || (pos >= replacement.len() - tail && std.text.byte(old, old.len() - (replacement.len() - pos)) == 9u8) {
+            out.push("\t")
+        } else {
+            out.push_char(c.c)
+        }
+        pos = pos + c.len
+    }
+    out
+}
+
+priv fn edit_source(mut editor: EditorDraft, source: EditorSource, move action: SourceAction) -> bool {
+    let old = match source {
+        .Field { index } => {
+            let n = if editor.field_names.is_empty() { 3u64 } else { editor.field_names.len() }
+            if index >= n { return false }
+            ensure_editor_field_slots(mut editor, index + 1u64)
+            editor.field_values[index].clone()
+        }
+        .Question => editor.qfmt.clone(),
+        .Answer => editor.afmt.clone(),
+        .Css => editor.css.clone(),
+    }
+    let lines = source_lines(old)
+    let value = match move action {
+        .Page { first } => {
+            if first < lines.len() { editor.source_page = .Some(SourcePage { source, first }) }
+            return false
+        }
+        .Append => {
+            let first = (lines.len() / SOURCE_PAGE) * SOURCE_PAGE
+            editor.source_page = .Some(SourcePage { source, first })
+            let eol = if old.contains("\r\n") { "\r\n" } else { "\n" }
+            "${old}${eol}"
+        }
+        .PasteLines { value } => {
+            if value.is_empty() { return false }
+            // Preserve the clipboard block exactly. Append to existing
+            // drafts without overwriting an earlier line or doubling an EOL.
+            let at_start = lines[lines.len() - 1u64].start == old.len()
+            let row = if at_start { lines.len() - 1u64 } else { lines.len() }
+            let first = (row / SOURCE_PAGE) * SOURCE_PAGE
+            editor.source_page = .Some(SourcePage { source, first })
+            let separator = if at_start { "" } else if old.contains("\r\n") { "\r\n" } else { "\n" }
+            "${old}${separator}${value}"
+        }
+        .Join { row } => {
+            if row == 0u64 || row >= lines.len() { return false }
+            let a: view str = old[0u64..lines[row - 1u64].end]
+            let b: view str = old[lines[row].start..old.len()]
+            let first = ((row - 1u64) / SOURCE_PAGE) * SOURCE_PAGE
+            editor.source_page = .Some(SourcePage { source, first })
+            "${a.to_owned()}${b.to_owned()}"
+        }
+        .Update { row, value } => {
+            if row >= lines.len() { return false }
+            let line = lines[row]
+            let a: view str = old[0u64..line.start]
+            let b: view str = old[line.end..old.len()]
+            let current: view str = old[line.start..line.end]
+            let text = keep_tabs(current.to_owned(), value)
+            "${a.to_owned()}${text}${b.to_owned()}"
+        }
+    }
+    if value == old { return false }
+    match source {
+        .Field { index } => {
+            editor.field_values[index] = value
+            sync_legacy_fields_from_values(mut editor)
+            editor.dirty = true
+        }
+        .Question => { editor.qfmt = value; editor.template_dirty = true }
+        .Answer => { editor.afmt = value; editor.template_dirty = true }
+        .Css => { editor.css = value; editor.template_dirty = true }
+    }
+    true
+}
+
+priv fn source_button(mut v: ui.View<Msg>, key: str, label: str, th: ui.tokens.Theme, move msg: Msg) {
+    let t = pal(th)
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
+        bg: .Some(ui.Color.clear()), text_align: .Some(.Center),
+        color: .Some(t.accent), hover_bg: .Some(t.accent.with_alpha(0.09)),
+        pressed_bg: .Some(t.accent.with_alpha(0.16)), pad: ui.Insets.xy(7.0, 3.0),
+        corners: .Rounded, radius: 6.0, focus_for: v.scope_id().child(key),
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 24.0 }, style, move msg)
+}
+
+priv struct SourceField {
+    key: str,
+    label: str,
+    hint: str,
+}
+
+priv fn draw_source(
+    mut v: ui.View<Msg>, state: AppState, move field: SourceField, value: str, source: EditorSource,
+    page: Option<SourcePage>, th: ui.tokens.Theme,
+) {
+    let SourceField { key, label, hint } = move field
+    let lines = source_lines(value)
+    let first = match page {
+        .Some(p) => if p.source == source && p.first < lines.len() { p.first } else { 0u64 },
+        .None => 0u64,
+    }
+    let end = if first + SOURCE_PAGE < lines.len() { first + SOURCE_PAGE } else { lines.len() }
+    v.row("${key}-label", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+        fill_text(mut v, "name", label.clone(), 12.0, ui.FACE_MEDIUM, pal(th).muted, .Left)
+        if lines.len() > SOURCE_PAGE {
+            if first >= SOURCE_PAGE {
+                source_button(mut v, "prev", "‹", th, .EditorLine { source, action: .Page { first: first - SOURCE_PAGE } })
+                v.describe_click_label(tr(state, "${label} 的上一页", "Previous lines of ${label}"))
+            }
+            field_caption(mut v, "range", "${first + 1u64}–${end} / ${lines.len()}", th)
+            if end < lines.len() {
+                source_button(mut v, "next", "›", th, .EditorLine { source, action: .Page { first: end } })
+                v.describe_click_label(tr(state, "${label} 的下一页", "Next lines of ${label}"))
+            }
+        }
+        source_button(mut v, "paste", if value.is_empty() { tr(state, "粘贴多行", "Paste lines") } else { tr(state, "粘贴到末尾", "Paste at end") }, th,
+            .RequestPasteLines { source })
+        v.describe_click_label(tr(state, "在 ${label} 末尾粘贴文本，保留换行", "Paste text at the end of ${label} and keep line breaks"))
+        source_button(mut v, "append", tr(state, "+ 新行", "+ Line"), th, .EditorLine { source, action: .Append })
+        v.describe_click_label(tr(state, "在 ${label} 添加一行", "Add line to ${label}"))
+    }
+    for i in first..end {
+        let span: view str = value[lines[i].start..lines[i].end]
+        let row = i
+        if row == 0u64 {
+            let spec = field_spec(mut v, key, th, 38.0)
+            v.field(key, hint, span.to_owned(), spec, |move val| Msg.EditorLine {
+                source, action: .Update { row, value: move val },
+            })
+        } else {
+            v.row("${key}-line-${row}", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                let spec = field_spec(mut v, "text", th, 34.0)
+                v.field("text", tr(state, "${label} · 第 ${row + 1u64} 行", "${label} · line ${row + 1u64}"), span.to_owned(), spec, |move val| Msg.EditorLine {
+                    source, action: .Update { row, value: move val },
+                })
+                source_button(mut v, "join", tr(state, "向上合并", "Join ↑"), th, .EditorLine { source, action: .Join { row } })
+                v.describe_click_label(tr(state, "将 ${label} 的第 ${row + 1u64} 行与上一行合并", "Join ${label} line ${row + 1u64} to the previous line"))
+            }
+        }
+    }
+}

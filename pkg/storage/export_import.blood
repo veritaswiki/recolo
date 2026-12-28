@@ -149,15 +149,13 @@ priv fn parent_dir_str(path: str) -> Option<str> {
     try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
 }
 
-priv fn render_deck_markdown(deck: DeckRecord, notes: [NoteRecord]) -> str {
+priv fn render_deck_markdown(deck: DeckRecord, notes: [NoteRecord], indices: [u64]) -> str {
     let out = std.text.with_capacity(256)
     out.push("# ${deck.full_path}\n\n")
     out.push("- deck_uid: `${deck.uid}`\n")
     out.push("- preset_uid: `${deck.preset_uid}`\n\n")
-    for n in notes {
-        if n.deleted_at_ms is .Some(_) {
-            continue
-        }
+    for idx in indices {
+        let n = notes[idx]
         out.push("## Note `${n.uid}` (${n.note_kind})\n\n")
         out.push("### Front\n\n")
         out.push(n.front_md)
@@ -222,38 +220,42 @@ priv fn decode_retractions_jsonl(raw: str) -> Vec<EventRetractionRecord> fails {
 priv fn build_media_manifest(notes: [NoteRecord]) -> MediaManifest
     fails { Error, std.json.Bad }
 {
-    let by_path: Map<str, Vec<str>> = Map.new()
+    // Each note occurs once. The last contributor to a path is sufficient
+    // to deduplicate its repeated references, with no growing vector copies.
+    let by_path: Map<str, u64> = Map.new()
+    let grouped: Vec<Vec<str>> = Vec.new()
     let paths: Vec<str> = Vec.new()
     for n in notes {
-        let refs = decode_str_list_json(n.media_refs_json)?
-        for r in refs {
+        for r in decode_str_list_json(n.media_refs_json)? {
             let clean = validate_media_rel_path(r)?
-            match by_path.lookup(clean) {
-                .Some(existing) => {
-                    let updated = existing
-                    if !updated.contains(n.uid) {
-                        updated.push(n.uid.clone())
-                    }
-                    by_path.insert(clean.clone(), updated)
-                }
+            let slot = match by_path.lookup(clean) {
+                .Some(i) => i,
                 .None => {
-                    let uids: Vec<str> = [n.uid.clone()]
-                    by_path.insert(clean.clone(), uids)
+                    let i = grouped.len()
+                    by_path.insert(clean.clone(), i)
                     paths.push(clean)
+                    grouped.push(Vec.new())
+                    i
                 }
+            }
+            let len = grouped[slot].len()
+            if len == 0u64 || grouped[slot][len - 1u64] != n.uid {
+                grouped[slot].push(n.uid.clone())
             }
         }
     }
     paths.sort()
     let entries: Vec<MediaManifestEntry> = Vec.with_capacity(paths.len())
     for p in paths {
-        let uids = by_path.lookup(p) ?? Vec.new()
+        let .Some(i) = by_path.lookup(p) else { fail Error.InvalidPath { path: p.clone() } }
+        let uids = std.mem.replace(mut grouped[i], Vec.new())
         entries.push(MediaManifestEntry { rel_path: p.clone(), note_uids: uids })
     }
     MediaManifest { entries }
 }
 
-priv struct ExportReadData {
+/// Owned snapshot with no live handles. Safe to transfer to an export worker.
+pub struct ExportReadData {
     meta: VaultMeta,
     presets: Vec<PresetRecord>,
     note_types: Vec<NoteTypeBundle>,
@@ -263,25 +265,6 @@ priv struct ExportReadData {
     daily_counters: Vec<DailyCounterRecord>,
     review_events: Vec<ReviewEventRecord>,
     retractions: Vec<EventRetractionRecord>,
-}
-
-priv fn ascii_lower_str(s: str) -> str {
-    let out = std.text.with_capacity(s.len())
-    let n = s.len()
-    let i: u64 = 0
-    while i < n {
-        let dec = std.text.decode_char(s, i)
-        let b = std.text.byte(s, i)
-        if dec.len == 1 && b < 128 {
-            let lb = std.text.ascii_lower(b) & 127u8
-            std.text.push_byte(mut out, lb)
-        } else {
-            let ch: view str = s[i..i + dec.len]
-            out.push(ch)
-        }
-        i = i + dec.len
-    }
-    out
 }
 
 priv fn sanitize_uid_tag(uid: str) -> str {
@@ -329,7 +312,7 @@ priv fn allocate_unique_deck_rel_path(
     mut used_lower: Map<str, bool>,
 ) -> str fails { Error } {
     let base_rel = safe_deck_export_rel_path(full_path)?
-    let base_key = ascii_lower_str(base_rel)
+    let base_key = fold_media_key(base_rel)
     if !used_lower.contains(base_key) {
         used_lower.insert(base_key, true)
         return base_rel
@@ -339,14 +322,14 @@ priv fn allocate_unique_deck_rel_path(
     let stem = stem_view.to_owned()
     let short_tag = short_uid_tag(deck_uid)
     let cand1 = "${stem}__${short_tag}.md"
-    let key1 = ascii_lower_str(cand1)
+    let key1 = fold_media_key(cand1)
     if !used_lower.contains(key1) {
         used_lower.insert(key1, true)
         return cand1
     }
     let full_tag = sanitize_uid_tag(deck_uid)
     let cand2 = "${stem}__${full_tag}.md"
-    let key2 = ascii_lower_str(cand2)
+    let key2 = fold_media_key(cand2)
     if !used_lower.contains(key2) {
         used_lower.insert(key2, true)
         return cand2
@@ -354,7 +337,7 @@ priv fn allocate_unique_deck_rel_path(
     let seq: u64 = 2
     while true {
         let cand_n = "${stem}__${full_tag}_${seq}.md"
-        let key_n = ascii_lower_str(cand_n)
+        let key_n = fold_media_key(cand_n)
         if !used_lower.contains(key_n) {
             used_lower.insert(key_n, true)
             return cand_n
@@ -379,8 +362,16 @@ pub fn export_vault(
     needs { std.sys.Fs }
     fails { bsqlite.Error, std.sys.IoError, Error, std.json.Bad }
 {
-    // Capture the entire vault state inside a single read transaction for snapshot consistency.
-    let data = db.transaction(|mut tx: bsqlite.Database| -> ExportReadData {
+    let data = capture_export(mut db)?
+    write_export(move data, export_dir, rwkv_ref)?
+}
+
+/// Capture the entire vault state inside a single read transaction.
+pub fn capture_export(mut db: bsqlite.Database) -> ExportReadData
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    db.transaction(|mut tx: bsqlite.Database| -> ExportReadData {
         let meta = read_vault_meta(mut tx)?
         let presets = list_presets(mut tx, true)?
         let note_types = list_note_type_bundles(mut tx, true)?
@@ -402,15 +393,15 @@ pub fn export_vault(
             retractions,
         }
     })?
-    let meta = data.meta
-    let presets = data.presets
-    let note_types = data.note_types
-    let decks = data.decks
-    let notes = data.notes
-    let cards = data.cards
-    let daily_counters = data.daily_counters
-    let review_events = data.review_events
-    let retractions = data.retractions
+}
+
+priv fn write_export(move data: ExportReadData, export_dir: str, rwkv_ref: Option<RwkvManifestRef>) -> ExportReport
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, Error, std.json.Bad }
+{
+    let ExportReadData {
+        meta, presets, note_types, decks, notes, cards, daily_counters, review_events, retractions,
+    } = move data
 
     let decks_dir = std.path.join(export_dir, "decks")
     let media_dir = std.path.join(export_dir, "media")
@@ -418,8 +409,36 @@ pub fn export_vault(
     std.sys.Fs.make_dir_all(media_dir)?
 
     // Write `decks/<safe_path>.md` for every non-deleted deck, disambiguating collisions deterministically.
+    let notes_by_deck: Map<str, u64> = Map.new()
+    let grouped: Vec<Vec<u64>> = Vec.new()
+    for i in 0u64..notes.len() {
+        let note = notes[i]
+        if note.deleted_at_ms is .Some(_) { continue }
+        let slot = match notes_by_deck.lookup(note.deck_uid) {
+            .Some(idx) => idx,
+            .None => {
+                let idx = grouped.len()
+                notes_by_deck.insert(note.deck_uid.clone(), idx)
+                grouped.push(Vec.new())
+                idx
+            }
+        }
+        grouped[slot].push(i)
+    }
     let deck_files: Vec<str> = Vec.new()
     let used_deck_paths: Map<str, bool> = Map.new()
+    // A deck "X" and a separate deck "X.md::Y" would both need
+    // decks/X.md. Reserve all directory names before choosing leaf names.
+    for d in decks {
+        if d.deleted_at_ms is .Some(_) { continue }
+        let dir = parent_dir_str(safe_deck_export_rel_path(d.full_path)?)
+        while dir is .Some(path) && path != "decks" && !path.is_empty() {
+            let key = fold_media_key(path)
+            if used_deck_paths.contains(key) { break }
+            used_deck_paths.insert(key, true)
+            dir = parent_dir_str(path)
+        }
+    }
     for d in decks {
         if d.deleted_at_ms is .Some(_) {
             continue
@@ -430,13 +449,10 @@ pub fn export_vault(
             .Some(parent) => std.sys.Fs.make_dir_all(parent)?,
             .None => ()
         }
-        let deck_notes: Vec<NoteRecord> = Vec.new()
-        for n in notes {
-            if n.deck_uid == d.uid {
-                deck_notes.push(n.clone())
-            }
+        let md = match notes_by_deck.lookup(d.uid) {
+            .Some(index) => render_deck_markdown(d, notes.view_of(), grouped[index].view_of()),
+            .None => render_deck_markdown(d, notes.view_of(), []),
         }
-        let md = render_deck_markdown(d, deck_notes.view_of())
         std.sys.write_text(full, md)?
         deck_files.push(rel)
     }
@@ -449,10 +465,7 @@ pub fn export_vault(
     let snapshot = VaultSnapshot {
         schema_version: SCHEMA_VERSION,
         meta,
-        presets: presets.clone(),
-        decks: decks.clone(),
-        notes: notes.clone(),
-        cards: cards.clone(),
+        presets, decks, notes, cards,
         daily_counters,
         note_types,
     }
@@ -474,10 +487,10 @@ pub fn export_vault(
 
     ExportReport {
         deck_files,
-        preset_count: presets.len(),
-        deck_count: decks.len(),
-        note_count: notes.len(),
-        card_count: cards.len(),
+        preset_count: snapshot.presets.len(),
+        deck_count: snapshot.decks.len(),
+        note_count: snapshot.notes.len(),
+        card_count: snapshot.cards.len(),
         review_event_count: review_events.len(),
         retraction_count: retractions.len(),
         media_ref_count,

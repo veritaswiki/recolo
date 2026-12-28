@@ -1,0 +1,82 @@
+namespace recolo.ui
+
+/// A card is never rebuilt in the view from unfiltered note data. Short pages
+/// sit in the visual center. For long pages, start at the top and keep the
+/// active scroll position through changes in the height of the window.
+priv fn document_view(mut v: ui.View<Msg>, key: str, state: AppState, th: ui.tokens.Theme) {
+    if !state.linux_desktop {
+        v.surface(key, CARD_SURFACE_SLOT_ID, .Fill, .Fill)
+        return
+    }
+    let f = state.frame
+    let t = pal(th)
+    v.stack(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.surface("placement", CARD_SURFACE_SLOT_ID, .Fill, .Fill)
+        if f.revision == state.surface_doc_rev && f.texture != 0u32 {
+            let gap = (state.viewport_height - f.height) / 2.0
+            v.scroll("body-${f.revision}", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                if gap > 0.5 { v.spacer("above", .Fixed { pt: 1.0 }, .Fixed { pt: gap }) }
+                v.image("document", ui.Size { w: f.width, h: f.height }, ui.ImageId { raw: f.texture })
+            }
+        } else if !(state.route is .CardEditor) || editor_has_any_content(state.editor) {
+            v.col("pending", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+                let failure = tr(state, "无法显示卡片", "Unable to display card")
+                fill_text(mut v, "hint", if f.revision == state.surface_doc_rev { failure } else { "…" },
+                    14.0, ui.FACE_REGULAR, t.muted, .Center)
+            }
+        }
+    }
+}
+
+fn document_hint(s: AppState) -> str {
+    let frame = s.frame
+    if !s.linux_desktop || frame.revision != s.surface_doc_rev || frame.texture == 0u32 { return "" }
+    if (frame.warnings & 4u32) != 0u32 { return tr(s, "内容过长，已截断", "Long card truncated") }
+    if (frame.warnings & 1u32) != 0u32 { return tr(s, "部分图片无法显示", "Some images unavailable") }
+    if (frame.warnings & 2u32) != 0u32 { return tr(s, "部分公式显示为原文", "Some formulas shown as text") }
+    if s.viewport_height > 0.0 && frame.height > s.viewport_height + 1.0 {
+        return tr(s, "滚动查看全文", "Scroll to read")
+    }
+    ""
+}
+
+/// Linux precomposes the other sanitized side of an ordinary review card.
+/// AppKit keeps it outside WebKit to validate the next explicit flip.
+/// Typed comparisons depend on the next input. Referenced images can change
+/// outside the program, and unusually long documents need the bitmap budget.
+pub fn other_side(state: AppState) -> str {
+    if !(state.route is .ReviewSession) { return "" }
+    let .Some(card) = state.current_card else { return "" }
+    if card.has_type_answer || card.front_html.len() > 131072u64 || card.back_html.len() > 131072u64
+        || card.front_html.contains("<img") || card.back_html.contains("<img") {
+        return ""
+    }
+    if state.card_revealed { card.front_html.clone() } else { card.back_html.clone() }
+}
+
+/// Swap only after a deliberate flip and only when the displayed document
+/// and its companion were prepared together. Never stretch this across a
+/// change of card, editor preview, width refresh, vault, theme or stale reply.
+fn swap_review_faces(mut s: AppState, revision: u64) {
+    if !s.linux_desktop || !(s.route is .ReviewSession) || s.frame.revision != revision
+        || s.opposite.revision != revision || s.frame.texture == 0u32 || s.opposite.texture == 0u32
+        || s.frame.width != s.opposite.width { return }
+    let .Some(card) = s.current_card else { return }
+    if card.has_type_answer || s.paired_card_uid != card.card_uid { return }
+    let old = s.frame
+    s.frame = s.opposite
+    s.opposite = old
+    s.frame.revision = s.surface_doc_rev
+    s.opposite.revision = s.surface_doc_rev
+}
+
+/// Invalidate both the outgoing answer and any late completion before a
+/// controller command loads another card or editor. Do not keep an old
+/// answer visible below a freshly reset question label for even one frame.
+fn discard_faces(mut s: AppState) {
+    if !s.linux_desktop { return }
+    s.surface_doc_rev = s.surface_doc_rev + 1u64
+    s.frame = CardFrame {}
+    s.opposite = CardFrame {}
+    s.paired_card_uid = ""
+}

@@ -400,6 +400,45 @@ test "v5: v1 JSON snapshot import upgrades cleanly and v2 export/import preserve
     }
 }
 
+test "Editing a note keeps a deleted sibling hidden until the ordinal is removed and reintroduced" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/manual-delete/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        let ts: i64 = 1_700_000_000_000
+        let preset = create_preset(mut db, NewPreset { name: "Default", updated_at_ms: ts })?
+        let deck = create_deck(mut db, NewDeck { name: "Cards", preset_uid: preset.uid, updated_at_ms: ts })?
+        let initial = create_typed_note_with_cards(mut db, NewTypedNote {
+            deck_uid: deck.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+            fields: ["{{c1::one}} {{c2::two}}", ""],
+            created_at_ms: ts,
+        })?
+        let first = initial.cards[0].uid.clone()
+        let second = initial.cards[1].uid.clone()
+        let selected: Vec<str> = [second.clone()]
+        assert bulk_soft_delete_cards(mut db, selected.view_of(), ts + 1)? == 1
+        let versions: Vec<str> = ["{{c1::A}} {{c2::B}}", "{{c1::A}}", "{{c1::A}} {{c2::B}}"]
+        for i in 0u64..versions.len() {
+            let updated = update_typed_note_with_cards(mut db, initial.note.uid, UpdateTypedNote {
+                deck_uid: deck.uid.clone(),
+                note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+                fields: [versions[i].clone(), ""],
+                tags: Vec.new(),
+                media_refs: Vec.new(),
+                updated_at_ms: ts + 2 + i.to_i64(),
+                require_cards: true,
+            })?
+            assert updated.cards[0].uid == first
+            if i < 2u64 {
+                assert updated.cards.len() == 1
+            } else {
+                assert updated.cards.len() == 2
+                assert updated.cards[1].uid == second
+            }
+        }
+    }
+}
+
 test "v5: Basic Reversed 2-card generation, multi-cloze c1..cN sync/restore, custom note type, and template edit" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
         let base_ms: i64 = 1_700_000_000_000
@@ -749,12 +788,25 @@ test "v5: queue_snapshot_from_db_for_deck scopes to deck and subdecks and exclud
             false
         }
         assert has_math
+
+        // The unscoped fast path relies on the plan's live deck map in
+        // place of a JOIN. An otherwise eligible orphan must stay hidden.
+        let _ = db.exec("UPDATE decks SET deleted_at_ms=42 WHERE full_path='Math::Algebra'")?
+        for prefix in [Option<str>.None, .Some(""), .Some("Lang")] {
+            let visible = queue_snapshot_from_db_for_deck(mut db, policy_day4, prefix)?
+            assert visible.new_cards.len() == 2u64
+            for card in visible.new_cards { assert card.card_uid != o_math.cards[0].uid }
+        }
+        let deleted = queue_snapshot_from_db_for_deck(mut db, policy_day4, .Some("Math"))?
+        assert deleted.new_cards.is_empty()
     }
 }
 
 test "v5: modern Anki .apkg/.colpkg export -> import roundtrip with media, note types, subdecks, revlog replay, and legacy rejection" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
-        let base_ms: i64 = 1_700_000_000_000
+    provide { std.sys.MemFs, recolo.storage.Pacific2026, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        // Two instants at 11:30 UTC straddle the March switch. They are
+        // 03:30 PST and 04:30 PDT, on opposite sides of the study boundary.
+        let base_ms: i64 = 1_772_883_000_000
         let day_ms: i64 = 86_400_000
         let src_vault = "/v5-anki/src-vault"
         std.sys.Fs.make_dir_all("${src_vault}/media")?
@@ -906,7 +958,15 @@ test "v5: modern Anki .apkg/.colpkg export -> import roundtrip with media, note 
         let dst = open_vault_db("${dst_vault}/recolo.sqlite3")?
         defer close_vault_db(move dst)
 
-        let imp_rep = import_anki_package(mut dst, dst_vault, colpkg_path, 0)?
+        let imp_rep = import_anki_package(mut dst, dst_vault, colpkg_path, -25_200, true)?
+        let events = list_effective_events(mut dst)?
+        assert events.len() == 2u64 && events[1].day_offset == events[0].day_offset + 3
+        let imported_decks = list_decks(mut dst, false)?
+        let initial = study_plan(mut dst, imported_decks.view_of(), events[0].day_offset)?
+        let later = study_plan(mut dst, imported_decks.view_of(), events[1].day_offset)?
+        let .Some(idx) = initial.indices.lookup(events[0].deck_uid) else { assert false; return }
+        assert initial.usage[idx] == DailyUse { learned: 1u64 }
+        assert later.usage[idx] == DailyUse { reviewed: 1u64 }
         assert imp_rep.note_count == 3
         assert imp_rep.card_count == 4
         assert imp_rep.revlog_count == 2

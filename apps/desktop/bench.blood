@@ -294,7 +294,7 @@ priv fn seed_bench_vault(
     })?
 }
 
-/// Runs all 8 reproducible Recolo v0.5 performance benchmarks (wall-clock monotonic ms)
+/// Runs the eight reproducible workloads and two UI scaling cases (monotonic ms)
 /// inside an isolated temp directory and removes all temp artifacts before returning.
 pub fn run_all_benchmarks() -> u8
     needs {
@@ -361,6 +361,36 @@ pub fn run_all_benchmarks() -> u8
             "1_refresh_ui_state_2k_ms=${refresh_med_ms} (decks=${session.ui.decks.len()}, cards=${session.ui.stats.total_cards}, events=${session.ui.stats.total_effective_events})\n",
         )?
 
+        // 1b. Large hierarchy, including a path-only child for every folded group.
+        let deck_rows: Vec<recolo.ui.DeckListItem> = Vec.with_capacity(2_000u64)
+        for j in 0u64..1_000u64 {
+            deck_rows.push(recolo.ui.DeckListItem {
+                uid: "group-${j}", full_path: "Group${j}", name: "Group${j}",
+                depth: 0, due_count: 0u64, new_count: 0u64, total_count: 0u64,
+                collapsed: j % 2u64 == 0u64, has_children: true,
+            })
+            deck_rows.push(recolo.ui.DeckListItem {
+                uid: "child-${j}", full_path: "Group${j}::Child", name: "Child",
+                depth: 1, due_count: 0u64, new_count: 0u64, total_count: 0u64,
+                parent_uid: if j % 3u64 == 0u64 { .None } else { .Some("group-${j}") },
+            })
+        }
+        let deck_samples: Vec<f64> = Vec.new()
+        let vis_count = 0u64
+        for _ in 0u64..5u64 {
+            let t0 = std.sys.Clock.now()
+            let visible = recolo.ui.visible_decks(deck_rows.view_of())
+            let t1 = std.sys.Clock.now()
+            vis_count = visible.len()
+            deck_samples.push(bench_elapsed_ms(t0, t1))
+        }
+        if vis_count != 1_500u64 {
+            std.sys.Stdio.eprintln("Unexpected visible deck count")
+            return 1u8
+        }
+        let deck_ms = bench_median_ms(mut deck_samples)
+        std.sys.Stdio.write_out("1b_visible_decks_2k_ms=${deck_ms} (visible=${vis_count})\n")?
+
         // 2. query_card_browser (filtered search + deck prefix + state + tag on 2,000-card vault — median of 5)
         let meta = recolo.storage.read_vault_meta(mut session.db)?
         let current_day = recolo.domain.day_offset_since_epoch(
@@ -393,6 +423,29 @@ pub fn run_all_benchmarks() -> u8
         std.sys.Stdio.write_out(
             "2_query_card_browser_2k_ms=${browser_med_ms} (matched=${browser_rows_len})\n",
         )?
+
+        // 2b. A wide tag filter retaining 50 rows near the end of 1,000 matches.
+        let wide_filter = recolo.storage.CardBrowserFilter {
+            tag_filter: .Some("exam"), now_ms: base_ms, current_day,
+            limit: 50u64, offset: 900u64,
+        }
+        let wide_samples: Vec<f64> = Vec.new()
+        let wide_count = 0u64
+        let wide_total = 0u64
+        for _ in 0u64..5u64 {
+            let t0 = std.sys.Clock.now()
+            let page = recolo.storage.query_card_browser_with_total(mut session.db, wide_filter)?
+            let t1 = std.sys.Clock.now()
+            wide_count = page.rows.len()
+            wide_total = page.total_matching
+            wide_samples.push(bench_elapsed_ms(t0, t1))
+        }
+        if wide_count != 50u64 || wide_total != 1_000u64 {
+            std.sys.Stdio.eprintln("Unexpected filtered card count")
+            return 1u8
+        }
+        let wide_ms = bench_median_ms(mut wide_samples)
+        std.sys.Stdio.write_out("2b_tag_page_2k_ms=${wide_ms} (shown=${wide_count}, matched=${wide_total})\n")?
 
         // 3. queue_snapshot_from_db_for_deck (2,000 cards, 2,000 events — median of 5)
         let policy = recolo.sched.QueuePolicy.default(base_ms, current_day)

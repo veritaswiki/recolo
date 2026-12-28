@@ -4,7 +4,8 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
     provide { std.sys.Host, SurfaceSys, SurfaceHostLive, AudioSys, AudioPlayerLive } {
         let test_root = "/tmp/recolo-platform-test-vault"
         let media_dir = std.path.join(test_root, "media")
-        std.sys.Fs.make_dir_all(media_dir)?
+        // Refuse to clean up any directory that did not originate in this test.
+        std.sys.Fs.create_dir_mode(test_root, 448u32)?
         defer {
             let _ = try {
                 std.sys.Fs.remove_tree(test_root)?
@@ -13,6 +14,8 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
                 std.sys.IoError { .. } => false,
             }
         }
+        std.sys.Fs.make_dir_all(media_dir)?
+        assert SurfaceSys.controls_leading(0u64) == 0u32
         let wav_path = std.path.join(media_dir, "sample.wav")
         let wav_bytes = minimal_silent_wav_bytes()
         std.sys.Fs.write(wav_path, wav_bytes)?
@@ -80,11 +83,34 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
         assert SurfaceSys.inject_key(8) == 0
         assert SurfaceSys.inject_key(9) == 0
         assert SurfaceSys.inject_key(10) == 0
+        assert SurfaceSys.inject_key(11) == 0
+        assert SurfaceSys.inject_key(12) == 0
+        assert SurfaceSys.inject_key(13) == 0
+        assert SurfaceSys.inject_key(14) == 0
+        assert SurfaceSys.inject_key(15) == 0
+        assert SurfaceSys.inject_key(16) == 0
         assert recolo.ui.SurfaceHost.poll_key() == .Space
         assert recolo.ui.SurfaceHost.poll_key() == .ReplayAudio
         assert recolo.ui.SurfaceHost.poll_key() == .CmdK
         assert recolo.ui.SurfaceHost.poll_key() == .Suspend
         assert recolo.ui.SurfaceHost.poll_key() == .Bury
+        assert recolo.ui.SurfaceHost.poll_key() == .CmdS
+        assert recolo.ui.SurfaceHost.poll_key() == .Cmd1
+        assert recolo.ui.SurfaceHost.poll_key() == .Cmd2
+        assert recolo.ui.SurfaceHost.poll_key() == .Cmd3
+        assert recolo.ui.SurfaceHost.poll_key() == .Cmd4
+        assert recolo.ui.SurfaceHost.poll_key() == .Cmd5
+        assert recolo.ui.SurfaceHost.poll_key() == .None
+        for code in 17..25 { assert SurfaceSys.inject_key(code.to_i32()) == 0 }
+        assert SurfaceSys.inject_key(25) == -2
+        assert recolo.ui.SurfaceHost.poll_key() == .CmdN
+        assert recolo.ui.SurfaceHost.poll_key() == .CmdB
+        assert recolo.ui.SurfaceHost.poll_key() == .CmdI
+        assert recolo.ui.SurfaceHost.poll_key() == .CmdBack
+        assert recolo.ui.SurfaceHost.poll_key() == .CmdForward
+        assert recolo.ui.SurfaceHost.poll_key() == .CmdShiftF
+        assert recolo.ui.SurfaceHost.poll_key() == .Escape
+        assert recolo.ui.SurfaceHost.poll_key() == .Cmd6
         assert recolo.ui.SurfaceHost.poll_key() == .None
 
         // AudioPlayer requires explicit vault_root and rejects traversal or non-media paths.
@@ -112,6 +138,17 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
             e => fail e,
         }
         assert bad_traversal
+        let malformed: [str; 3] = ["media//sample.wav", "media/./sample.wav", "media/"]
+        for path in malformed {
+            let rejected = try {
+                recolo.ui.AudioPlayer.play_vault_media(path, 1.0)?
+                false
+            } catch {
+                recolo.ui.PlatformError.InvalidArgument => true,
+                e => fail e,
+            }
+            assert rejected
+        }
 
         let bad_prefix = try {
             recolo.ui.AudioPlayer.play_vault_media("outside.mp3", 1.0)?
@@ -125,7 +162,10 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
 }
 
 test "file dialog layer delegates through ui.desktop.Host.Memory including Anki packages" {
-    provide { ui.desktop.Host.Memory, FileDialogLive } {
+    provide { ui.desktop.Host.Memory, SurfaceSys, FileDialogLive } {
+        SurfaceSys.preferences(1u8, 0u8)
+        defer SurfaceSys.preferences(1u8, 0u8)
+        assert SurfaceSys.chinese() == 1u8
         let picked = recolo.ui.FileDialog.pick_gguf_file(.None)?
         assert picked is .None
         let dir = recolo.ui.FileDialog.pick_export_dir(.None)?
@@ -141,11 +181,23 @@ test "file dialog layer delegates through ui.desktop.Host.Memory including Anki 
 
         let opens = ui.desktop.MemoryDesktopCtrl.open_calls()
         assert opens.len() == 3u64
+        assert opens[0u64].prompt == .Some("导入")
+        assert opens[1u64].prompt == .Some("导出")
         assert opens[2u64].allowed_extensions == ["apkg", "colpkg"]
 
         let saves = ui.desktop.MemoryDesktopCtrl.save_calls()
         assert saves.len() == 1u64
         assert saves[0u64].default_name == .Some("deck.apkg")
         assert saves[0u64].allowed_extensions == ["apkg", "colpkg"]
+        assert saves[0u64].prompt == .Some("导出")
+        let _ = recolo.ui.FileDialog.pick_folder(.RestoreLocation, .None)?
+        SurfaceSys.preferences(0u8, 1u8)
+        assert SurfaceSys.chinese() == 0u8
+        let _ = recolo.ui.FileDialog.pick_folder(.RestoreLocation, .None)?
+        let folders = ui.desktop.MemoryDesktopCtrl.open_calls()
+        assert folders.len() == 5u64
+        assert folders[3u64].prompt == .Some("恢复到这里")
+        assert folders[4u64].prompt == .Some("Restore here")
+        assert folders[3u64].can_choose_directories && !folders[4u64].can_choose_files
     }
 }

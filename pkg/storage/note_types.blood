@@ -81,6 +81,8 @@ pub struct NewNoteType {
 
 /// Input specification for creating a typed note and generating all its cards atomically.
 pub struct NewTypedNote {
+    /// Interactive saves must not leave a note unreachable from the card browser.
+    pub require_cards: bool = false,
     pub uid: Option<str> = .None,
     pub deck_uid: str,
     pub note_type_uid: str,
@@ -93,6 +95,8 @@ pub struct NewTypedNote {
 
 /// Input specification for updating a typed note and synchronizing its cards atomically.
 pub struct UpdateTypedNote {
+    /// Interactive saves must not leave a note unreachable from the card browser.
+    pub require_cards: bool = false,
     pub deck_uid: str,
     pub note_type_uid: str,
     pub fields: Vec<str>,
@@ -716,24 +720,8 @@ priv fn list_cards_for_note_in_tx(
     out
 }
 
-priv fn sync_note_cards_in_tx(
-    mut tx: bsqlite.Database,
-    note_uid: str,
-    now_ms: i64,
-) -> Vec<CardRecord>
-    needs { std.sys.Fs, std.sys.Random }
-    fails { bsqlite.Error, std.os.Errno, Error }
-{
-    let note = match get_note(mut tx, note_uid)? {
-        .Some(n) => {
-            if n.deleted_at_ms is .Some(_) {
-                fail Error.NotFound { entity: "note", uid: note_uid.clone() }
-            }
-            n
-        }
-        .None => fail Error.NotFound { entity: "note", uid: note_uid.clone() },
-    }
-    let nt_uid: str = match note.note_type_uid {
+priv fn sync_note_type_uid(note: NoteRecord) -> str {
+    match note.note_type_uid {
         .Some(u) => if u.is_empty() {
             if note.note_kind == "cloze" { BUILTIN_NOTETYPE_CLOZE_UID } else { BUILTIN_NOTETYPE_BASIC_UID }
         } else {
@@ -741,11 +729,9 @@ priv fn sync_note_cards_in_tx(
         },
         .None => if note.note_kind == "cloze" { BUILTIN_NOTETYPE_CLOZE_UID } else { BUILTIN_NOTETYPE_BASIC_UID },
     }
-    let bundle = match get_note_type_bundle(mut tx, nt_uid)? {
-        .Some(b) => b,
-        .None => fail Error.NotFound { entity: "note_type", uid: nt_uid },
-    }
+}
 
+priv fn desired_card_ordinals(note: NoteRecord, bundle: NoteTypeBundle) -> Vec<u32> {
     let values = note_field_values(note)
     let t_fields: Vec<recolo.domain.TemplateField> = Vec.with_capacity(bundle.fields.len())
     let fi: u64 = 0
@@ -762,11 +748,38 @@ priv fn sync_note_cards_in_tx(
         t_specs.push((t.ord.to_u32(), t.qfmt.clone()))
     }
 
-    let desired_u32 = recolo.domain.compute_note_card_ordinals(
+    recolo.domain.compute_note_card_ordinals(
         bundle.note_type.kind,
         t_fields.view_of(),
         t_specs.view_of(),
     )
+}
+
+priv fn sync_note_cards_in_tx(
+    mut tx: bsqlite.Database,
+    note_uid: str,
+    now_ms: i64,
+    previous: Option<NoteRecord>,
+) -> Vec<CardRecord>
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error }
+{
+    let note = match get_note(mut tx, note_uid)? {
+        .Some(n) => {
+            if n.deleted_at_ms is .Some(_) {
+                fail Error.NotFound { entity: "note", uid: note_uid.clone() }
+            }
+            n
+        }
+        .None => fail Error.NotFound { entity: "note", uid: note_uid.clone() },
+    }
+    let nt_uid = sync_note_type_uid(note)
+    let bundle = match get_note_type_bundle(mut tx, nt_uid)? {
+        .Some(b) => b,
+        .None => fail Error.NotFound { entity: "note_type", uid: nt_uid },
+    }
+
+    let desired_u32 = desired_card_ordinals(note, bundle)
     let desired_map: Map<i64, bool> = Map.new()
     for ord_u in desired_u32 {
         desired_map.insert(ord_u.to_i64(), true)
@@ -774,16 +787,29 @@ priv fn sync_note_cards_in_tx(
 
     let existing_all = list_cards_for_note_in_tx(mut tx, note_uid, true)?
     let existing_by_ord: Map<i64, CardRecord> = Map.new()
+    let has_deleted = false
     for c in existing_all {
+        if c.deleted_at_ms is .Some(_) { has_deleted = true }
         existing_by_ord.insert(c.ordinal, c.clone())
     }
 
-    // Create missing cards or restore previously soft-deleted cards matching desired ordinals.
+    // If the previous fields already generated this ordinal, its tombstone
+    // represents a separate deletion. Editing a sibling must not undo it.
+    // Removing and then reintroducing an ordinal still restores its original UID.
+    let previous_ordinals: Map<i64, bool> = Map.new()
+    if has_deleted && previous is .Some(old) {
+        if sync_note_type_uid(old) == bundle.note_type.uid {
+            for ord in desired_card_ordinals(old, bundle) {
+                previous_ordinals.insert(ord.to_i64(), true)
+            }
+        }
+    }
+
     for ord_u in desired_u32 {
         let ord = ord_u.to_i64()
         match existing_by_ord.lookup(ord) {
             .Some(existing_card) => {
-                if existing_card.deleted_at_ms is .Some(_) {
+                if existing_card.deleted_at_ms is .Some(_) && !previous_ordinals.contains(ord) {
                     let p_res: Vec<bsqlite.OwnedVal> = [
                         bsqlite.OwnedVal.text(note.deck_uid),
                         bsqlite.OwnedVal.Int(now_ms),
@@ -840,7 +866,7 @@ pub fn sync_note_cards(mut db: bsqlite.Database, note_uid: str, now_ms: i64) -> 
     fails { bsqlite.Error, std.os.Errno, Error }
 {
     db.transaction_immediate(|mut tx: bsqlite.Database| -> Vec<CardRecord> {
-        sync_note_cards_in_tx(mut tx, note_uid.clone(), now_ms)?
+        sync_note_cards_in_tx(mut tx, note_uid.clone(), now_ms, .None)?
     })?
 }
 
@@ -907,7 +933,10 @@ pub fn create_typed_note_with_cards(
             p_ins.view_of(),
         )?
 
-        let cards = sync_note_cards_in_tx(mut tx, note_uid.clone(), input.created_at_ms)?
+        let cards = sync_note_cards_in_tx(mut tx, note_uid.clone(), input.created_at_ms, .None)?
+        if input.require_cards && cards.is_empty() {
+            fail Error.InvalidArgument { msg: "No cards generated. Check the question fields and cloze markers." }
+        }
         let note = match get_note(mut tx, note_uid.clone())? {
             .Some(n) => n,
             .None => fail Error.NotFound { entity: "note", uid: note_uid.clone() },
@@ -939,6 +968,7 @@ pub fn update_typed_note_with_cards(
     let search_norm = compute_note_fields_search_norm(upd.fields.view_of(), upd.tags.view_of())
 
     db.transaction_immediate(|mut tx: bsqlite.Database| -> TypedNoteOutcome {
+        let previous = get_note(mut tx, note_uid.clone())?
         let bundle = match get_note_type_bundle(mut tx, upd.note_type_uid.clone())? {
             .Some(b) => {
                 if b.note_type.deleted_at_ms is .Some(_) {
@@ -974,7 +1004,10 @@ pub fn update_typed_note_with_cards(
         if changed == 0 {
             fail Error.NotFound { entity: "note", uid: note_uid.clone() }
         }
-        let cards = sync_note_cards_in_tx(mut tx, note_uid.clone(), upd.updated_at_ms)?
+        let cards = sync_note_cards_in_tx(mut tx, note_uid.clone(), upd.updated_at_ms, previous)?
+        if upd.require_cards && cards.is_empty() {
+            fail Error.InvalidArgument { msg: "No cards generated. Check the question fields and cloze markers." }
+        }
         let note = match get_note(mut tx, note_uid.clone())? {
             .Some(n) => n,
             .None => fail Error.NotFound { entity: "note", uid: note_uid.clone() },

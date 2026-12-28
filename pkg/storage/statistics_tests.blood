@@ -1,0 +1,119 @@
+namespace recolo.storage
+
+test "statistics stream handles repeated ratings, undo, missing time and past study days" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/report/vault.sqlite3")?
+        defer bsqlite.Database.close(move db)
+        let base: i64 = 1_700_000_000_000
+        let later = base + 21 * 86_400_000
+        seed_replay_fixture(mut db, base, "00000000-0000-4000-8000-000000000006")?
+        let clock = ReportClock {
+            now_ms: later + 5000, today: 21, epoch_day: recolo.domain.study_day_index(base, 0, 4),
+            rollover_hour: 4, offset_s: 0,
+        }
+        let empty = study_report(mut db, clock, .None)?
+        assert empty.days.is_empty() && empty.cards.total == 2u64 && empty.cards.counts[0] == 2u64
+        assert empty.additions.len() == 1u64 && empty.additions[0u64].notes == 2u64
+        let _ = commit_review(mut db, CommitReviewRequest {
+            card_uid: "card-r1", rating: .Good, reviewed_at_ms: base,
+            event_uid: .Some("first"), duration_ms: 1100,
+        })?
+        let _ = commit_review(mut db, CommitReviewRequest {
+            card_uid: "card-r1", rating: .Again, reviewed_at_ms: later,
+            event_uid: .Some("failed"), duration_ms: 2700,
+        })?
+        let _ = commit_review(mut db, CommitReviewRequest {
+            card_uid: "card-r1", rating: .Good, reviewed_at_ms: later + 1000,
+            event_uid: .Some("retry"), duration_ms: 1800,
+        })?
+        let _ = commit_review(mut db, CommitReviewRequest {
+            card_uid: "card-r2", rating: .Hard, reviewed_at_ms: later + 2000,
+            event_uid: .Some("second"), duration_ms: 0,
+        })?
+        let rep = study_report(mut db, clock, .Some("ReplayDeck"))?
+        assert rep.days.len() == 2u64
+        let d = rep.days[0u64]
+        assert d.day == 21 && d.distinct_cards == 2u64
+        assert d.totals.duration_ms == 4500u64 && d.totals.timed == 2u64
+        assert d.totals.new_cards == 1u64 && d.totals.answers == 3u64
+        assert d.totals.ratings[0] == 1u64 && d.totals.ratings[1] == 1u64 && d.totals.ratings[2] == 1u64
+        assert d.hours[22] == 3u64 && d.passed[22] == 2u64
+        assert d.totals.recall.all.seen == 1u64 && d.totals.recall.all.remembered == 0u64
+        assert d.totals.recall.long_gap.seen == 1u64 && d.totals.recall.short_gap.seen == 0u64
+        assert rep.days[1u64].day == 0 && rep.days[1u64].totals.new_cards == 1u64
+        assert rep.cards.modeled == 2u64 && rep.cards.interval_count == 2u64
+        let _ = retract_review_event(mut db, "second", "undo", later + 3000, 0, .Some("undo-second"))?
+        let fresh = study_report(mut db, clock, .None)?
+        assert fresh.days[0u64].totals.answers == 2u64
+        assert fresh.days[0u64].totals.new_cards == 0u64 && fresh.days[0u64].distinct_cards == 1u64
+        assert fresh.cards.total == 2u64 && fresh.cards.counts[0] == 1u64
+        let a = card_history(mut db,"card-r1",0u64,clock)?
+        let b = card_history(mut db,"card-r2",0u64,clock)?
+        assert a.entries.len() == 3u64 && !a.older && b.entries.is_empty()
+        assert a.entries[0].rating is .Good && a.entries[0].duration_ms == 1800u64
+        assert a.entries[1].rating is .Again && a.entries[2].first
+        assert count_effective_events_u64(mut db)? == 3u64
+    }
+}
+
+test "statistics scope uses literal deck path boundaries and historical day survives travel" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/statscope/vault.sqlite3")?
+        defer bsqlite.Database.close(move db)
+        let base: i64 = 1_700_000_000_000
+        seed_replay_fixture(mut db, base, "00000000-0000-4000-8000-000000000006")?
+        let _ = create_deck(mut db, NewDeck {
+            name: "A_%", uid: .Some("nested"), parent_uid: .Some("deck-replay"),
+            preset_uid: "preset-replay", updated_at_ms: base,
+        })?
+        let _ = create_note(mut db, NewNote {
+            uid: .Some("more"), deck_uid: "nested", front_md: "多", back_md: "More", created_at_ms: base,
+        })?
+        let _ = create_card(mut db, NewCard {
+            uid: .Some("card-c"), note_uid: "more", deck_uid: "nested", ordinal: 0, updated_at_ms: base,
+        })?
+        let _ = commit_review(mut db, CommitReviewRequest {
+            card_uid: "card-c", rating: .Good, duration_ms: 800,
+            reviewed_at_ms: base, event_uid: .Some("travel"),
+        })?
+        let clock = ReportClock {
+            now_ms: base + 1000, today: 1, epoch_day: recolo.domain.study_day_index(base, 0, 4),
+            rollover_hour: 4, offset_s: 28_800,
+        }
+        let child = study_report(mut db, clock, .Some("ReplayDeck::A_%"))?
+        assert child.days.len() == 1u64 && child.cards.total == 1u64
+        assert child.days[0u64].day == 0 && child.days[0u64].hours[6] == 1u64
+        let parent = study_report(mut db, clock, .Some("ReplayDeck"))?
+        assert parent.cards.total == 3u64 && parent.days[0u64].totals.answers == 1u64
+        assert parent.additions[0u64].notes == 3u64
+        let other = study_report(mut db, clock, .Some("Replay"))?
+        assert other.cards.total == 0u64 && other.days.is_empty() && other.additions.is_empty()
+    }
+}
+
+test "statistics inspector pages are ordered, exclude retractions and use local civil time" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/history/vault.sqlite3")?
+        defer bsqlite.Database.close(move db)
+        let base: i64 = 1_700_000_000_000
+        seed_replay_fixture(mut db,base,"00000000-0000-4000-8000-000000000006")?
+        for i in 0u64..11u64 {
+            let _ = commit_review(mut db,CommitReviewRequest {
+                event_uid: .Some("history-${i}"), card_uid: "card-r1", rating: .Good,
+                reviewed_at_ms: base+i.to_i64()*60_000, duration_ms: 500u32+i.to_u32(),
+            })?
+        }
+        let _ = retract_review_event(mut db,"history-10","undo",base+800_000,0,.Some("undo-10"))?
+        let clock = ReportClock { now_ms: base+800_000, today: 1,
+            epoch_day: recolo.domain.study_day_index(base,0,4), rollover_hour: 4, offset_s: 20700 }
+        let recent = card_history(mut db,"card-r1",0u64,clock)?
+        let prior = card_history(mut db,"card-r1",8u64,clock)?
+        assert recent.older && recent.entries.len() == 8u64 && recent.entries[0].duration_ms == 509u64
+        assert !prior.older && prior.entries.len() == 2u64 && prior.entries[0].duration_ms == 501u64
+        assert prior.entries[1].duration_ms == 500u64 && prior.entries[1].first
+        assert prior.entries[1].local_day == clock.epoch_day+1 && prior.entries[1].minute == 238u64
+        assert recent.entries[0].minute == 247u64
+        assert card_history(mut db,"card-r2",0u64,clock)?.entries.is_empty()
+        assert card_history(mut db,"card-r1",16u64,clock)?.entries.is_empty()
+    }
+}

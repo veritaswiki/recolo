@@ -1,0 +1,222 @@
+namespace recolo.storage
+
+/// Read-only projection. A new query is needed only for a different scope or
+/// changed vault. Chart interactions operate on the compact per-day results.
+@derive(Copy, Eq, Show)
+pub struct ReportClock {
+    pub now_ms: i64,
+    pub today: i64,
+    pub epoch_day: i64,
+    pub rollover_hour: i64,
+    pub offset_s: i64,
+    pub follow_system_zone: bool = false,
+}
+
+priv fn ReportClock.offset(clock: ReportClock, stamp: i64) -> i64 needs { std.sys.Clock } {
+    if clock.follow_system_zone { local_offset_at(stamp) ?? clock.offset_s } else { clock.offset_s }
+}
+
+priv fn ReportClock.day(clock: ReportClock, stamp: i64) -> i64 needs { std.sys.Clock } {
+    recolo.domain.day_offset_since_epoch(stamp, clock.epoch_day, clock.offset(stamp), clock.rollover_hour)
+}
+
+pub fn ReportClock.hour(clock: ReportClock, stamp: i64) -> u64 needs { std.sys.Clock } {
+    let ms = stamp % 86_400_000 + clock.offset(stamp) * 1000
+    (((ms % 86_400_000 + 86_400_000) % 86_400_000) / 3_600_000).to_u64()
+}
+
+priv fn report_filter(prefix: Option<str>) -> str {
+    if prefix is .Some(p) && !p.is_empty() {
+        " AND (d.full_path = ? OR (d.full_path >= ? AND d.full_path < ?))"
+    } else { "" }
+}
+
+priv fn bind_report_scope(mut st: bsqlite.Statement, prefix: Option<str>) fails { bsqlite.Error } {
+    if prefix is .Some(p) && !p.is_empty() {
+        // Binary path bounds use literal names even for decks containing % or _.
+        st.bind(1u32, bsqlite.OwnedVal.text(p))?
+        st.bind(2u32, bsqlite.OwnedVal.text("${p}::"))?
+        st.bind(3u32, bsqlite.OwnedVal.text("${p}:;"))?
+    }
+}
+
+priv fn report_history(mut db: bsqlite.Database, clock: ReportClock, prefix: Option<str>)
+    -> Vec<recolo.domain.StudyDay> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    let join = if prefix is .Some(p) && !p.is_empty() {
+        " JOIN decks d ON d.uid = e.deck_uid AND d.deleted_at_ms IS NULL"
+    } else { "" }
+    let sql = "SELECT e.day_offset, e.card_uid, e.reviewed_at_ms, e.rating, e.state_before, e.duration_ms, e.is_first_review, e.elapsed_days FROM review_events e${join}"
+    sql.push(" WHERE NOT EXISTS (SELECT 1 FROM event_retractions r WHERE r.target_event_uid = e.event_uid)")
+    sql.push(report_filter(prefix))
+    sql.push(" ORDER BY e.day_offset DESC, e.card_uid, e.reviewed_at_ms, e.hlc_ms, e.hlc_counter, e.device_uid, e.event_uid")
+    let out: Vec<recolo.domain.StudyDay> = Vec.new()
+    let st = db.prepare(sql)?
+    let done: Result<(), bsqlite.Error> = try {
+        bind_report_scope(mut st, prefix)?
+        let day = recolo.domain.StudyDay {}
+        let previous = ""
+        while true {
+            match st.step(mut db)? {
+                .Done => break,
+                .Row => {
+                    let offset = st.column(0)?.as_i64() ?? 0
+                    if offset > clock.today { continue }
+                    let card = st.column(1)?.as_str() ?? ""
+                    if offset != day.day {
+                        if day.totals.answers > 0u64 { out.push(move day) }
+                        day = recolo.domain.StudyDay { day: offset }
+                    }
+                    day.record(recolo.domain.StatAnswer {
+                        first_today: day.totals.answers == 0u64 || previous != card,
+                        hour: clock.hour(st.column(2)?.as_i64() ?? 0),
+                        rating: st.column(3)?.as_i64() ?? 0,
+                        state_before: st.column(4)?.as_i64() ?? 0,
+                        duration_ms: st.column(5)?.as_i64() ?? 0,
+                        first_ever: (st.column(6)?.as_i64() ?? 0) != 0,
+                        elapsed_days: st.column(7)?.as_f64(),
+                    })
+                    previous = move card
+                }
+            }
+        }
+        if day.totals.answers > 0u64 { out.push(move day) }
+    }
+    finish_prepared_stmt_bsqlite(move st, mut db, done)?
+    out
+}
+
+priv fn report_additions(mut db: bsqlite.Database, clock: ReportClock, prefix: Option<str>)
+    -> Vec<recolo.domain.AddedDay> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    let sql = "SELECT n.created_at_ms FROM notes n JOIN decks d ON d.uid = n.deck_uid WHERE n.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL"
+    sql.push(report_filter(prefix))
+    sql.push(" ORDER BY n.created_at_ms DESC")
+    let out: Vec<recolo.domain.AddedDay> = Vec.new()
+    let st = db.prepare(sql)?
+    let done: Result<(), bsqlite.Error> = try {
+        bind_report_scope(mut st, prefix)?
+        while true {
+            match st.step(mut db)? {
+                .Done => break,
+                .Row => {
+                    let day = clock.day(st.column(0)?.as_i64() ?? 0)
+                    if day > clock.today { continue }
+                    if !out.is_empty() && out[out.len() - 1u64].day == day {
+                        let i = out.len() - 1u64
+                        out[i].notes = out[i].notes + 1u64
+                    } else { out.push(recolo.domain.AddedDay { day, notes: 1u64 }) }
+                }
+            }
+        }
+    }
+    finish_prepared_stmt_bsqlite(move st, mut db, done)?
+    out
+}
+
+priv fn report_cards(mut db: bsqlite.Database, clock: ReportClock, prefix: Option<str>)
+    -> recolo.domain.CardProfile needs { std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error }
+{
+    let presets = list_presets(mut db, false)?
+    let models: Map<str, recolo.sched.Fsrs7Model> = Map.new()
+    for p in presets { models.insert(p.uid.clone(), parse_fsrs7_params_json(p.fsrs7_params_json)?) }
+    let sql = r#"SELECT c.state, c.suspended, c.buried_until_day, c.due_at_ms, c.last_review_ms,
+                        c.fsrs_s, c.fsrs_s_fast, c.fsrs_d, d.preset_uid
+                   FROM cards c JOIN decks d ON d.uid = c.deck_uid
+                  WHERE c.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL"#
+    sql.push(report_filter(prefix))
+    let profile = recolo.domain.CardProfile {}
+    let st = db.prepare(sql)?
+    let done: Result<(), bsqlite.Error> = try {
+        bind_report_scope(mut st, prefix)?
+        while true {
+            match st.step(mut db)? {
+                .Done => break,
+                .Row => {
+                    let state = st.column(0)?.as_i64() ?? 0
+                    let suspended = (st.column(1)?.as_i64() ?? 0) != 0
+                    let until = st.column(2)?.as_i64() ?? -1
+                    let buried = until >= 0 && until >= clock.today
+                    let due = st.column(3)?.as_i64() ?? 0
+                    let last = st.column(4)?.as_i64()
+                    let interval: Option<f64> = if last is .Some(stamp) && due >= stamp {
+                        .Some((due.to_f64() - stamp.to_f64()) / 86_400_000.0)
+                    } else { .None }
+                    let gap = if state == 0 || suspended { 0 } else { clock.day(due) - clock.today }
+                    if buried && gap <= until - clock.today { gap = until - clock.today + 1 }
+                    profile.record_card(recolo.domain.CardSample { state, suspended, buried, due_in: gap, interval })
+                    if state == 0 || suspended || buried { continue }
+                    let .Some(previous) = last else { continue }
+                    let .Some(s) = st.column(5)?.as_f64() else { continue }
+                    let .Some(fast) = st.column(6)?.as_f64() else { continue }
+                    let .Some(d) = st.column(7)?.as_f64() else { continue }
+                    let .Some(model) = models.lookup(st.column(8)?.as_str() ?? "") else { continue }
+                    if fast <= 0.0 || s <= 0.0 || !std.f64.is_finite(fast) { continue }
+                    let elapsed = if clock.now_ms > previous {
+                        ((clock.now_ms.to_f64() - previous.to_f64()) / 86_400_000.0).to_f32()
+                    } else { 0.0f32 }
+                    let r = recolo.sched.fsrs7_forgetting_curve(model, elapsed, recolo.sched.Fsrs7State {
+                        stability: s.to_f32(), stability_fast: fast.to_f32(), difficulty: d.to_f32(),
+                    })
+                    profile.record_memory(s, d, r.to_f64())
+                }
+            }
+        }
+    }
+    finish_prepared_stmt_bsqlite(move st, mut db, done)?
+    profile
+}
+
+pub fn study_report(mut db: bsqlite.Database, clock: ReportClock, prefix: Option<str>)
+    -> recolo.domain.StudyReport needs { std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error }
+{
+    let days = report_history(mut db, clock, prefix)?
+    let cards = report_cards(mut db, clock, prefix)?
+    let additions = report_additions(mut db, clock, prefix)?
+    recolo.domain.StudyReport {
+        today: clock.today, epoch_day: clock.epoch_day, days: move days, cards, additions: move additions,
+    }
+}
+
+/// Pull a single page by card ID. No note text, template, or media is loaded.
+pub fn card_history(mut db: bsqlite.Database, card_uid: str, offset: u64, clock: ReportClock)
+    -> recolo.domain.CardHistory needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    let history = recolo.domain.CardHistory { card_uid: card_uid.clone(), offset }
+    let st = db.prepare(r#"SELECT e.reviewed_at_ms, e.rating, e.duration_ms, e.elapsed_days, e.is_first_review
+        FROM review_events e WHERE e.card_uid = ?
+        AND NOT EXISTS (SELECT 1 FROM event_retractions r WHERE r.target_event_uid = e.event_uid)
+        ORDER BY e.reviewed_at_ms DESC, e.hlc_ms DESC, e.hlc_counter DESC, e.device_uid DESC, e.event_uid DESC
+        LIMIT ? OFFSET ?"#)?
+    let done: Result<(), bsqlite.Error> = try {
+        st.bind(1u32, bsqlite.OwnedVal.text(card_uid))?
+        st.bind(2u32, bsqlite.OwnedVal.Int(recolo.domain.HISTORY_PAGE_SIZE.to_i64()+1))?
+        st.bind(3u32, bsqlite.OwnedVal.Int(offset.to_i64()))?
+        while true {
+            match st.step(mut db)? {
+                .Done => break,
+                .Row => {
+                    if history.entries.len() >= recolo.domain.HISTORY_PAGE_SIZE {
+                        history.older = true
+                        break
+                    }
+                    let stamp = st.column(0)?.as_i64() ?? 0
+                    let zone = clock.offset(stamp)
+                    let local_ms = stamp % 86_400_000 + zone*1000
+                    let minute = ((local_ms%86_400_000 + 86_400_000)%86_400_000)/60_000
+                    let .Some(rating) = recolo.domain.Rating.from_i64(st.column(1)?.as_i64() ?? 0) else { continue }
+                    history.entries.push(recolo.domain.HistoryEntry {
+                        local_day: recolo.domain.study_day_index(stamp,zone,0), minute: minute.to_u64(),
+                        rating, duration_ms: (st.column(2)?.as_i64() ?? 0).to_u64(),
+                        elapsed_days: st.column(3)?.as_f64(),
+                        first: (st.column(4)?.as_i64() ?? 0) != 0,
+                    })
+                }
+            }
+        }
+    }
+    finish_prepared_stmt_bsqlite(move st, mut db, done)?
+    history
+}

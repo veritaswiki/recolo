@@ -1,5 +1,7 @@
 # Recolo macOS 15+ Apple Silicon Layer C Verification Kit
 
+> For QA3 follow the [pinned Mac acceptance instructions](GROK-MAC-ACCEPTANCE.md). Physical Macs use the [12-item report](MAC-ACCEPTANCE-RESULT.md). VMs use [separate diagnostics](MAC-DIAGNOSTIC-RESULT.md). Keep the checkout unchanged and report proposed fixes separately.
+
 > **Target environment**: Real **macOS 15+ Apple Silicon (`arm64`)** hardware with Xcode Command Line Tools 16.3+ and the latest official Blood toolchain.
 > **Purpose**: Execute and sign off all 7 mandatory **Layer C** hardware verification items from Recolo Architecture RFC v2 §6.3.
 > **Honesty rule**: Never fabricate or extrapolate macOS results from Linux. Any item not executed on real Apple Silicon macOS hardware MUST be recorded as `NOT RUN`.
@@ -15,7 +17,8 @@ sw_vers
 uname -m                                  # Must be: arm64
 sysctl -n machdep.cpu.brand_string        # Apple M1/M2/M3/M4...
 xcode-select -p
-clang --version                           # Xcode CLT 16.3+
+clang --version                           # Xcode or CLT 16.3+
+python3 -c 'import sqlite3'               # Standard library for the crash drill
 blood --version                           # Latest official Blood (run `blood update` if needed)
 git rev-parse --short HEAD
 ```
@@ -35,15 +38,15 @@ blood --version
 Run the turnkey verification script from the repository root:
 
 ```bash
-./scripts/mac-layer-c-verify.sh
+./scripts/mac-layer-c-verify.sh --physical-mac
 ```
 
 Useful flags:
 - `--dry-run`: Print the execution plan and validate environment/script syntax without executing hardware tests (safe on Linux or macOS; reports `NOT RUN`).
-- `--out-dir <path>`: Write raw command logs and the generated `layer-c-report.md` to a custom directory (default: `./build/layer-c-verify-<timestamp>`).
+- `--out-dir <path>` writes logs and the generated `layer-c-report.md` to a new or empty directory (default: `./build/layer-c-verify-<timestamp>`).
 - `--skip-sigkill`: Skip the automated APFS `SIGKILL` stress drill during quick build iteration.
 
-The script automatically executes Items 1–3 (toolchain/native build/linkage, RWKV backend microbenchmark hook, and APFS `SIGKILL` crash drill), captures raw stdout/stderr logs, and writes a pre-filled Markdown sign-off report to `<out-dir>/layer-c-report.md` with structured checkboxes for GUI Items 4–7.
+The runner writes a status table and logs for Items 1–3. A failed command, empty test selection, missing benchmark series, or failed recovery returns a nonzero exit status. If Item 1 fails, the runner leaves dependent checks at `NOT RUN`. A successful run with `--skip-sigkill` still leaves Item 3 at `NOT RUN`. Complete Items 4–7 manually before signing off.
 
 ---
 
@@ -52,12 +55,12 @@ The script automatically executes Items 1–3 (toolchain/native build/linkage, R
 ### Item 1 — Latest Blood + Xcode CLT 16.3+ Native Build & Link (`recolo.app.main`)
 - **Automated by**: `./scripts/mac-layer-c-verify.sh`
 - **What is verified**:
-  1. `workspace.blood` has no outdated `toolchain` pin; `blood --version` reports the latest official release.
+  1. The script checks for an unpinned `workspace.blood` and Xcode or CLT 16.3+. Compare the recorded `blood --version` with the latest official release before sign-off.
   2. Zero `pkg/objc` dependency across `workspace.blood` and all `package.blood` manifests.
-  3. `blood pkg fetch`, `blood check`, `blood lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac` (`0 lint findings`), and `BLOOD_NO_VERDICT_CACHE=1 blood test --show-output` all exit `0`.
+  3. `scripts/fetch-locked.sh`, `blood --frozen check`, `blood --frozen lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac` (`0 lint findings`), and `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --show-output` all exit `0`.
   4. `blood build recolo.app.main -o <out>/recolo-macos` compiles `pkg/platform_mac/mac/surface_mac.m` and `pkg/platform_mac/mac/audio_mac.m` with `-std=c23 -fobjc-arc -Wall -Wextra` and zero compiler/linker warnings.
   5. `otool -L <out>/recolo-macos` confirms linkage against macOS frameworks (`AppKit`, `CoreFoundation`, `CoreGraphics`, `CoreVideo`, `Foundation`, `QuartzCore`, `WebKit`, `AVFoundation`, and `Accelerate` when BLAS CBLAS is linked).
-  6. Running `<out>/recolo-macos` twice consecutively (idempotent headless end-to-end vault smoke check, also selectable via `--smoke`) exits `0` with zero `/tmp/recolo-smoke-*` residue.
+  6. Run `<out>/recolo-macos --smoke` twice. Each invocation checks its disposable vault, removes it and exits `0`. Launching without flags opens the GUI.
 - **Pass criteria**: All 6 sub-checks exit `0` with zero warnings and zero `pkg/objc` references.
 
 ### Item 2 — 128×128 Operator Backend Hardware Microbenchmark (`std.simd.f32x4` vs `blas.cblas.Live` Accelerate)
@@ -77,22 +80,31 @@ The script automatically executes Items 1–3 (toolchain/native build/linkage, R
 ### Item 3 — Real APFS `SIGKILL` Crash & Recovery Drill
 - **Automated by**: `./scripts/mac-layer-c-verify.sh` (unless `--skip-sigkill` is passed)
 - **What is verified on a real APFS volume** (not `MemFs` and not a RAM disk):
-  1. Confirm the test directory resides on APFS (`diskutil info .` or `df -T .` shows `apfs`).
-  2. Spawn a live workload performing review commits, `tail_undo_ring.bin` writes, and checkpoint switches, and inject `kill -9` (`SIGKILL`) mid-flight across multiple iterations (e.g. 5–10 kills).
-  3. On restart / post-kill inspection:
-     - `sqlite3 <vault>/recolo.sqlite3 "PRAGMA integrity_check;"` returns `ok`.
-     - `manifest.bin` prefix SHA-256 self-heals (Case A exact match, Case B strict-prefix tail catch-up, or Case C checkpoint replay) with zero data loss of committed `review_events`.
-     - Every live slot in `cards.shard`, `notes.shard`, `decks.shard`, `presets.shard`, `user.state` passes 64-byte `SlotHeader` CRC32C and `payload_crc32c` validation with zero corruption.
-- **Pass criteria**: Zero SQLite corruption (`integrity_check == ok`), zero unrecoverable `StateStore` corruption, and deterministic recovery after every `SIGKILL`.
+  1. The runner resolves the output directory's filesystem device with `df -P` and checks `diskutil info` for APFS. Confirm the device is backed by physical storage.
+  2. `scripts/check-crash-recovery.py` starts five isolated `--drill-write` children in separate, empty scratch directories. Each writes SQLite review events, RWKV shards, undo data and checkpoints using a synthetic model. The parent waits for acknowledged commits, varies the interruption point, and checks that the child exited from `SIGKILL`.
+  3. Before restarting Recolo, the Python driver opens **the interrupted database** read-only, runs `PRAGMA integrity_check`, and checks the ordered event IDs against all acknowledgements. One additional in-flight transaction may have committed.
+  4. `--drill-check` reopens the same vault and performs normal reconciliation. The verifier checks the manifest prefix, slot index, CRCs and entity count, clears the LRU, and compares every recovered entity bit for bit against replay from zero. The driver repeats the SQLite checks after recovery.
+  5. In the first recovered vault, the driver also checks link rejection and writes 16 MiB of synthetic media under a non-ASCII directory. It kills the backup and restore processes separately during a partial file copy, verifies the final names are absent, then retries each operation. It verifies that repeated writes leave the successful outputs intact, compares the media byte for byte and independently checks SHA-256 and both SQLite databases.
+  6. Keep the scratch vaults and logs for diagnosis. The precise interruption points vary. Combine these runs with deterministic fault injection for individual recovery cases. Process termination does not test a physical power failure.
+
+The portable command `python3 scripts/check-crash-recovery.py ./build/recolo-linux ./build/linux-recovery` runs as Layer B on Linux. It makes no APFS or Apple Silicon claim.
+
+- **Pass criteria**: Zero SQLite corruption (`integrity_check == ok`), zero unrecoverable `StateStore` corruption, and deterministic recovery after every `SIGKILL`. Both archive retries must pass. Killed processes may leave a private `.recolo-stage-*` sibling for inspection. Only a completed folder is a restore source.
 
 ### Item 4 — `WKWebView` + `UiOverlayMetalView` Focus, Hotkeys & Modal Click-Through
-- **Manual interactive check** (launch `<out>/recolo-macos --gui --vault <dir>`, or `--gui` for default `$HOME/.recolo/vault`):
+- **Manual interactive check** (launch `<out>/recolo-macos --gui --vault <disposable-dir>` with an isolated test vault):
   1. Enter `ReviewSession` with a rendered card in `WKWebView`.
   2. Click blank areas of the card surface, then press `Space` (reveal), `1`/`2`/`3`/`4` (rate), `R` (replay audio), `Cmd+Z` (undo), and `Cmd+K` (command palette). Verify **100% hotkey hit rate** with zero swallowed keys.
   3. Drag-select text inside the card, copy with `Cmd+C`, then press `Space` or `1-4`. Verify focus returns cleanly to `metal_view` and review hotkeys still fire.
   4. Open a blocking modal (`Cmd+K` command palette or GGUF import dialog):
      - Confirm the modal renders cleanly above `WKWebView` (Z-order via `UiOverlayMetalView`).
      - Click and scroll directly over the region covering `WKWebView`: confirm **zero click-through** and **zero scroll bleed** into the underlying card.
+  5. Start a multi-cloze or reversed card and verify the question reveals neither raw fields nor answer-only audio. Flip, rate and undo without moving the mouse. Hold a shortcut and confirm it cannot rate, bury or suspend the next unseen card. Check the empty deck and return to Review after editing.
+  6. Open a long card list. Check paging, scroll, tag and deck filters, and delete confirmation. Verify selection stays on the visible page. Edit a note, navigate away, and try opening another note. The unsaved draft must survive until saved or explicitly discarded.
+  7. Resize the window to 520 × 440, 800 × 600 and 1080 × 720 in both themes. Check the selected row's Study button, long CJK deck names, tab order, the narrow editor preview toggle, fixed rating controls and typed answers. In WebKit and native controls, try `Cmd+1` through `Cmd+5`, `Cmd+S`, `Cmd+K` and Escape. A digit before reveal must leave the review history unchanged. Close the window with an unsaved note or template, cancel, and verify the draft.
+  8. With a local user-supplied model that passes all import gates, enable Hybrid. Flip while the indicator changes from ranking to ranked. Check that the document, selection, audio and elapsed time stay stable. Rate, undo and change decks quickly. Try an Anki import and then switch to FSRS. Check responsiveness and the absence of stale scores. Record time to the first card, worker latency and the chosen backend. Without a suitable model, leave the live model run pending.
+  9. Set the parent deck to one new card and one review per day. Verify the sibling and all-decks balances before and after answering and undoing. On an isolated test Mac, check local time and the displayed UTC offset before and after a system zone change, sleep/wake and a local study-day boundary. A still-eligible revealed answer should remain visible. An empty session should refill when a card becomes due.
+  10. Select **Settings → Vault**, cancel each picker, then back up a disposable vault with nested media to another folder. Continue reviewing, wait for verification, and restore to a new location. Check that the source stays open until **Open restored vault**. Exercise restore with a damaged file and confirm that the original remains usable. During a backup, cancel a close request and then exercise the wait-and-quit option.
 - **Fallback trigger criteria**: If on any macOS 15+ version cursor click-through, scroll bleed, or Metal/WebKit compositing jitter occurs under blocking modals, mark Item 4 `FAIL (Fallback Required)` and switch modal handling to `[WKWebView takeSnapshotWithConfiguration:]` + `blood_mac_set_external_texture` while hiding `WKWebView`.
 
 ### Item 5 — Offline Security Sandbox, MIT KaTeX & Dark/Light Theme Zero White Flash
@@ -102,7 +114,7 @@ The script automatically executes Items 1–3 (toolchain/native build/linkage, R
      - Raw HTML `<script>window.__xss=1</script>`;
      - Complex MIT KaTeX inline (`$E=mc^2$`) and display (`$$\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}$$`) formulas;
      - Cloze deletions (`{{c1::answer::hint}}`).
-  2. Confirm **zero outbound network requests** (verified via Web Inspector / `lsof -i` / firewall or offline Wi-Fi toggle): `WKContentRuleList` + `WKNavigationDelegate` block all `http://`, `https://`, and `file://` loads, while `recolo-asset://` serves local KaTeX and `<vault>/media/` assets.
+  2. Confirm **zero outbound network requests** by observing this application and its WebKit processes throughout the operation. A single socket snapshot or a disabled interface gives incomplete evidence. `WKContentRuleList` and `WKNavigationDelegate` restrict navigation while `recolo-asset://` serves local KaTeX and `<vault>/media/` assets.
   3. Confirm raw HTML is escaped (no script execution), KaTeX formulas and Cloze render cleanly.
   4. Rapidly flip 10+ cards in Dark Mode and toggle macOS Dark ↔ Light appearance: confirm **zero white flash** on card transitions and theme switches (record short screen capture if visual verification is needed).
 
@@ -115,13 +127,14 @@ The script automatically executes Items 1–3 (toolchain/native build/linkage, R
      - The macOS IME candidate popup tracks the caret position accurately (no top-left/origin drift);
      - Pre-edit (marked text) underline renders and commits cleanly;
      - Right-pane live preview stays in sync without dropped keystrokes or frame stutter.
+  4. Edit one line in a note and in a shared template with CRLF, tabs and mixed scripts. Test **+ Line**, **Join ↑** and the line pager. Reopen to compare the unchanged parts byte for byte. Check field-local undo while typing. Ordinary ⌘V in a single-line field still normalizes line breaks. In an empty field click **Paste lines**. Then click **Paste at end** with a second multiline block. Verify no content was replaced, that the original tabs and line endings survive a save and reopen, and that a single gesture triggers only one paste. Repeat with a template and CSS, an empty clipboard and a change of page.
 
 ### Item 7 — `AVFoundation` Multi-Format Audio & Idle `CADisplayLink` Power
 - **Manual interactive check**:
   1. Play local vault media files in all 5 formats: **MP3**, **M4A (AAC)**, **WAV**, **FLAC**, and **Opus** at `1.0x` and `1.5x` playback rates.
   2. Rapidly flip cards / rate / press `Cmd+Z` mid-playback: verify previous audio stops immediately with **zero overlap / cross-card bleed**.
   3. Trigger playback on a deliberately truncated/corrupt audio file and on a path-traversal attempt (`../secret.mp3`): verify graceful non-blocking error toast and zero crash.
-  4. Leave the app window open and idle (no input, no audio, no background rebuild) for 60 seconds and inspect Activity Monitor (or `top -pid <pid> -l 5 -s 2`): verify **`CADisplayLink` zero wakeup** with idle CPU near `0%` (`< 0.5%`).
+  4. Verify that the 16 ms ranking timer and 150 ms file progress timer stop after processing. The study clock checks the day once a minute. Leave the app window open and idle (no input, no audio, no background rebuild) for 60 seconds and inspect Activity Monitor (or `top -pid <pid> -l 5 -s 2`): verify **`CADisplayLink` zero wakeup** with idle CPU near `0%` (`< 0.5%`).
 
 ---
 

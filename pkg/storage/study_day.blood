@@ -1,0 +1,129 @@
+namespace recolo.storage
+
+/// Immutable charges follow the deck and study day captured at review time.
+/// Moving a card today cannot restore a slot. Retracting the event can.
+@derive(Copy, Eq, Show)
+pub struct DailyUse {
+    pub learned: u64 = 0,
+    pub reviewed: u64 = 0,
+}
+
+pub struct StudyPlan {
+    pub indices: Map<str, u64>,
+    pub usage: Vec<DailyUse>,
+    pub balances: Vec<recolo.sched.DeckAllowance>,
+}
+
+priv fn smaller_balance(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn remaining(limit: i64, spent: u64) -> u64 {
+    if limit <= 0 || spent >= limit.to_u64() { 0u64 } else { limit.to_u64() - spent }
+}
+
+// Paths are the canonical SQL scoping key. Imported decks may omit
+// parent_uid or an intermediate group, so use the nearest live ancestor.
+priv fn nearest_parent(path: str, paths: Map<str, u64>) -> Option<u64> {
+    let end = path.len()
+    while end > 1u64 {
+        end = end - 1u64
+        if std.text.byte(path, end) == 58u8 && std.text.byte(path, end - 1u64) == 58u8 {
+            let name: view str = path[0u64..end - 1u64]
+            if paths.lookup(name.to_owned()) is .Some(idx) { return .Some(idx) }
+            end = end - 1u64
+        }
+    }
+    .None
+}
+
+/// Input is the complete, live full_path-sorted deck list, even when only a
+/// child is selected. Aggregate usage bottom up, then constrain top down.
+pub fn study_plan(mut db: bsqlite.Database, decks: [DeckRecord], current_day: i64) -> StudyPlan
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(current_day)]
+    let rows = db.query_params(
+        r#"SELECT e.deck_uid, SUM(e.is_first_review), COUNT(*) - SUM(e.is_first_review)
+           FROM review_events e
+           WHERE e.day_offset = ?
+             AND NOT EXISTS (SELECT 1 FROM event_retractions r WHERE r.target_event_uid = e.event_uid)
+           GROUP BY e.deck_uid"#,
+        params.view_of(),
+    )?
+    let paths: Map<str, u64> = Map.new()
+    let indices: Map<str, u64> = Map.new()
+    let usage: Vec<DailyUse> = Vec.with_capacity(decks.len())
+    let parents: Vec<Option<u64>> = Vec.with_capacity(decks.len())
+    for i in 0u64..decks.len() {
+        let deck = decks[i]
+        let parent: Option<u64> = match nearest_parent(deck.full_path, paths) {
+            .Some(index) => Option<u64>.Some(index),
+            .None => match deck.parent_uid {
+                .Some(id) => indices.lookup(id),
+                .None => .None,
+            },
+        }
+        parents.push(parent)
+        paths.insert(deck.full_path.clone(), i)
+        indices.insert(deck.uid.clone(), i)
+        usage.push(DailyUse {})
+    }
+    for i in 0u64..rows.len() {
+        if indices.lookup(cell_str(rows, i, 0)) is .Some(index) {
+            usage[index] = DailyUse {
+                learned: nonneg_i64_to_u64(cell_i64(rows, i, 1)),
+                reviewed: nonneg_i64_to_u64(cell_i64(rows, i, 2)),
+            }
+        }
+    }
+    let i = decks.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if parents[i] is .Some(parent) {
+            usage[parent] = DailyUse {
+                learned: usage[parent].learned + usage[i].learned,
+                reviewed: usage[parent].reviewed + usage[i].reviewed,
+            }
+        }
+    }
+    let balances: Vec<recolo.sched.DeckAllowance> = Vec.with_capacity(decks.len())
+    for j in 0u64..decks.len() {
+        let new_left = remaining(decks[j].daily_new_limit, usage[j].learned)
+        let review_left = remaining(decks[j].daily_review_limit, usage[j].reviewed)
+        if parents[j] is .Some(p) {
+            new_left = smaller_balance(new_left, balances[p].new_left)
+            review_left = smaller_balance(review_left, balances[p].review_left)
+        }
+        balances.push(recolo.sched.DeckAllowance { parent: parents[j], new_left, review_left })
+    }
+    StudyPlan { indices, usage, balances }
+}
+
+/// Only touch the requested deck. Do not overwrite its name, preset, or hierarchy.
+pub fn set_deck_limits(
+    mut db: bsqlite.Database, deck_uid: str, daily_new: i64, daily_review: i64, now_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    if daily_new < 0 || daily_review < 0 || daily_new > 999_999 || daily_review > 999_999 {
+        fail Error.InvalidArgument { msg: "Use a whole number from 0 to 999,999." }
+    }
+    let values: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(daily_new), bsqlite.OwnedVal.Int(daily_review),
+        bsqlite.OwnedVal.Int(now_ms), bsqlite.OwnedVal.text(deck_uid),
+    ]
+    let n = db.exec_params(
+        "UPDATE decks SET daily_new_limit=?, daily_review_limit=?, updated_at_ms=? WHERE uid=? AND deleted_at_ms IS NULL",
+        values.view_of(),
+    )?
+    if n == 0 { fail Error.NotFound { entity: "deck", uid: deck_uid.clone() } }
+}
+
+/// Query the system zone at the event's timestamp, including historical DST.
+/// Ignore timestamps outside std.time's nanosecond range instead of wrapping.
+pub fn local_offset_at(ms: i64) -> Option<i64> needs { std.sys.Clock } {
+    if ms < -9_223_372_036_854 || ms > 9_223_372_036_854 { return .None }
+    let stamp = std.time.Timestamp { ns: ms * 1_000_000 }
+    let seconds = try { std.sys.Clock.zone_offset(stamp)? } catch { std.sys.IoError { .. } => return .None }
+    if seconds < -86_400 || seconds > 86_400 { .None } else { .Some(seconds) }
+}

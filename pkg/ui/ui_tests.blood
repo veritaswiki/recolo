@@ -106,7 +106,7 @@ test "all four routes render cleanly in FakeShell and expose real SurfacePlaceme
     assert scene.surfaces().len() == 0u64
 
     // 2. Navigate to ReviewSession via real nav button Activate: exposes hosted CardSurface slot 0.
-    let nav_root = ui.key("recolo-root").child("shell").child("body").child("nav")
+    let nav_root = ui.key("recolo-root").child("shell").child("sidebar").child("rail")
     scene.input_with(mut app, .Activate { id: nav_root.child("nav-review") }, draw, on_for_scene)
     let _ = scene.step_with(app, mut shell, text, draw)
     assert app.route == .ReviewSession
@@ -174,7 +174,7 @@ test "DeckOverview search and CardEditor front/back are real interactive TextFie
         .child("shell")
         .child("body")
         .child("content")
-        .child("search-input")
+        .child("today").child("hero").child("quick").child("search-input")
     let .Some(search_node) = scene.a11y.node(search_id) else {
         assert false
         return
@@ -188,7 +188,7 @@ test "DeckOverview search and CardEditor front/back are real interactive TextFie
         ui.FieldChange {
             operation: .Type,
             text: "RWKV 遗忘曲线",
-            selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 },
+            selection: ui.doc.Selection { anchor: 0u64, caret: 0u64 },
         },
         draw,
         on_for_scene,
@@ -201,7 +201,7 @@ test "DeckOverview search and CardEditor front/back are real interactive TextFie
     assert saw_search_cmd
 
     // Switch to CardEditor via nav button and edit real front field with an XSS payload.
-    let nav_editor = ui.key("recolo-root").child("shell").child("body").child("nav").child("nav-editor")
+    let nav_editor = ui.key("recolo-root").child("shell").child("sidebar").child("rail").child("nav-editor")
     scene.input_with(mut app, .Activate { id: nav_editor }, draw, on_for_scene)
     let _ = scene.step_with(app, mut shell, text, draw)
     let front_id = ui.key("recolo-root")
@@ -224,7 +224,7 @@ test "DeckOverview search and CardEditor front/back are real interactive TextFie
         ui.FieldChange {
             operation: .Type,
             text: "**safe** {{c1::<script>alert(1)</script>}}",
-            selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 },
+            selection: ui.doc.Selection { anchor: 0u64, caret: 0u64 },
         },
         draw,
         on_for_scene,
@@ -358,6 +358,25 @@ test "P1-9: SwitchRwkvCurve lands on RwkvCurve and SwitchRwkvHybrid lands on Rwk
     assert app.scheduler == .Fsrs7
 }
 
+test "Review only queues one rating, suspension, burial or undo for a single displayed frame" {
+    let app = sample_review_state()?
+    let cmds = ui.Cmds.new<Msg>()
+    app.card_revealed = true
+    on(mut app, .Rate { rating: .Good }, mut cmds)
+    on(mut app, .Rate { rating: .Again }, mut cmds)
+    on(mut app, .SuspendCurrentCard, mut cmds)
+    on(mut app, .BuryCurrentCard, mut cmds)
+    let pending = drain_commands(mut app)
+    assert pending.len() == 2u64
+    assert pending[0u64] == .AudioStop
+    assert pending[1u64] == .CommitRating { card_uid: "card-01", rating: .Good }
+    on(mut app, .Undo, mut cmds)
+    on(mut app, .Undo, mut cmds)
+    let undo = drain_commands(mut app)
+    assert undo.len() == 2u64
+    assert undo[1u64] == .UndoLastReview
+}
+
 test "surface key bridge respects modal and route gating and real FSRS-7 previews carry is_estimated" {
     let app = sample_review_state()?
     assert app.previews.len() == 4u64
@@ -369,6 +388,8 @@ test "surface key bridge respects modal and route gating and real FSRS-7 preview
 
     assert msg_from_surface_key(app, .Space) == .Some(.ToggleCard)
     assert msg_from_surface_key(app, .ReplayAudio) == .Some(.ReplayAudio)
+    assert msg_from_surface_key(app, .Rating3) is .None
+    app.card_revealed = true
     assert msg_from_surface_key(app, .Rating3) == .Some(.Rate { rating: .Good })
     assert msg_from_surface_key(app, .Suspend) == .Some(.SuspendCurrentCard)
     assert msg_from_surface_key(app, .Bury) == .Some(.BuryCurrentCard)
@@ -541,7 +562,7 @@ test "visible_decks hierarchy hides collapsed descendants without affecting sibl
     let scene = ui.Scene.open<Msg>(256u64, 1080.0, 720.0)
     let shell = ui.FakeShell {}
     let text = ui.TestText.default_fractional()
-    app.last_anki_status = "Imported 42 cards from deck.apkg"
+    app.last_anki_status = notice("Imported 42 cards from deck.apkg", "Imported 42 cards from deck.apkg")
     let _ = scene.step_with(app, mut shell, text, draw)
     assert shell.presented >= 1u64
     assert scene.surfaces().len() == 0u64
@@ -572,7 +593,7 @@ test "CardBrowser renders in FakeShell, filters, selects, emits bulk commands, a
     let _ = drain_commands(mut app)
 
     // Navigate to CardBrowser via nav button.
-    let nav_browser = ui.key("recolo-root").child("shell").child("body").child("nav").child("nav-browser")
+    let nav_browser = ui.key("recolo-root").child("shell").child("sidebar").child("rail").child("nav-browser")
     scene.input_with(mut app, .Activate { id: nav_browser }, draw, on_for_scene)
     let _ = scene.step_with(app, mut shell, text, draw)
     assert app.route == .CardBrowser
@@ -628,6 +649,7 @@ test "CardBrowser renders in FakeShell, filters, selects, emits bulk commands, a
     assert !app.status_notice.is_empty()
 
     // Filter updates emit QueryCardBrowser and clear selection.
+    let page_rows = app.browser.rows.clone()
     on(mut app, .BrowserToggleSelectCard { card_uid: "c-1" }, mut cmds)
     assert app.browser.selected_card_uids.len() == 1u64
     on(mut app, .BrowserStateFilterChanged { filter: .Suspended }, mut cmds)
@@ -639,19 +661,27 @@ test "CardBrowser renders in FakeShell, filters, selects, emits bulk commands, a
         deck_prefix: .None,
         tag_filter: "",
         state_filter: .Suspended,
+        offset: 0u64,
     }
 
     on(mut app, .BrowserDeckPrefixChanged { deck_prefix: .Some("Languages::Japanese") }, mut cmds)
     on(mut app, .BrowserTagFilterChanged { value: "jlpt-n5" }, mut cmds)
     on(mut app, .BrowserSearchChanged { value: "猫" }, mut cmds)
     let f2 = drain_commands(mut app)
-    assert f2.len() == 3u64
-    assert f2[2u64] == .QueryCardBrowser {
+    assert f2.len() == 1u64
+    assert f2[0u64] == .QueryCardBrowser {
         search_query: "猫",
         deck_prefix: .Some("Languages::Japanese"),
         tag_filter: "jlpt-n5",
         state_filter: .Suspended,
+        offset: 0u64,
     }
+
+    // No stale rows may be reselected between the change and the session reply.
+    on(mut app, .BrowserSelectAll, mut cmds)
+    assert app.browser.selected_card_uids.is_empty()
+    app.browser.rows = page_rows
+    app.browser.total_matching = 2u64
 
     // Select all, toggle off one, re-select all, run all bulk operations.
     on(mut app, .BrowserSelectAll, mut cmds)
@@ -670,6 +700,9 @@ test "CardBrowser renders in FakeShell, filters, selects, emits bulk commands, a
     on(mut app, .BrowserBulkModifyTags { remove: false }, mut cmds)
     on(mut app, .BrowserBulkModifyTags { remove: true }, mut cmds)
     on(mut app, .BrowserBulkSoftDelete, mut cmds)
+    assert app.browser.confirming_delete
+    assert app.browser.selected_card_uids.len() == 2u64
+    on(mut app, .BrowserConfirmDelete, mut cmds)
     assert app.browser.selected_card_uids.is_empty()
 
     let b_cmds = drain_commands(mut app)
@@ -689,6 +722,14 @@ test "CardBrowser renders in FakeShell, filters, selects, emits bulk commands, a
         if c == (Command.LoadNoteForEditor { note_uid: "n-1" }) { break true }
     } else { false }
     assert saw_load
+}
+
+test "Editor inserts a valid cloze number when the highest number is already in use" {
+    let app = AppState { route: .CardEditor }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut app, .EditorFrontChanged { value: "{{c1::a}} {{c9999::b}}" }, mut cmds)
+    on(mut app, .EditorInsertCloze { field_index: 0u64 }, mut cmds)
+    assert app.editor.front_md.ends_with("{{c2::...}}")
 }
 
 test "CardEditor NoteType selector, Multi-Cloze insertion, live Mustache preview, and template saving" {
@@ -720,6 +761,11 @@ test "CardEditor NoteType selector, Multi-Cloze insertion, live Mustache preview
     ]
 
     let cmds = ui.Cmds.new<Msg>()
+    // An auto-detected draft has no template target yet.
+    on(mut app, .EditorToggleTemplateEditor, mut cmds)
+    assert !app.editor.show_template_editor
+    assert app.status_notice.en.contains("Select a note type")
+
     // Select Cloze note type.
     on(mut app, .EditorSelectNoteType { note_type_uid: "nt-cloze" }, mut cmds)
     assert app.editor.note_type_uid == "nt-cloze"
@@ -755,6 +801,17 @@ test "CardEditor NoteType selector, Multi-Cloze insertion, live Mustache preview
     assert !app.editor.show_template_editor
     on(mut app, .EditorToggleTemplateEditor, mut cmds)
     assert app.editor.show_template_editor
+    let original = app.editor.front_md.clone()
+    on(mut app, .EditorTemplateQfmtChanged { value: " " }, mut cmds)
+    let _ = drain_commands(mut app)
+    on(mut app, .SaveNoteTypeTemplate, mut cmds)
+    assert drain_commands(mut app).is_empty()
+    assert app.editor.template_dirty
+    on(mut app, .RevertNoteTypeTemplate, mut cmds)
+    assert app.editor.qfmt == "{{cloze:Text}}"
+    assert app.editor.dirty
+    assert !app.editor.template_dirty
+    assert app.editor.front_md == original
     on(mut app, .EditorTemplateCssChanged { value: ".card { font-weight: bold; }" }, mut cmds)
     assert app.editor.preview_html.contains(".recolo-note-scope")
     let _ = drain_commands(mut app)
@@ -804,6 +861,17 @@ test "ReviewSession Suspend (@), Bury (-), Edit, and Type-Answer work via Tape a
     on(mut app, .TypedAnswerChanged { value: "cat" }, mut cmds)
     assert app.typed_answer == "cat"
 
+    // Unfocused text still belongs to this answer. Even losing focus must
+    // not convert the next character into a destructive shortcut.
+    for k in [64u32, 45u32, 51u32, 114u32] {
+        scene.input_with(mut app, .Key { key: .Char { ch: k }, mods: ui.Mods {} }, draw, on_for_scene)
+    }
+    assert app.typed_answer == "cat" && app.pending_commands.is_empty()
+    on(mut app, .ToggleCard, mut cmds)
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let _ = drain_commands(mut app)
+
     // Press '@' (64) -> SuspendCard + AudioStop and resets typed_answer.
     let tape_suspend = ui.Tape {
         steps: [
@@ -819,6 +887,11 @@ test "ReviewSession Suspend (@), Bury (-), Edit, and Type-Answer work via Tape a
     assert saw_suspend
     assert has_audio_stop(susp_cmds.view_of())
 
+    // Show the answer on the next typed card before using shortcuts.
+    on(mut app, .ToggleCard, mut cmds)
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let _ = drain_commands(mut app)
     // Press '-' (45) -> BuryCard + AudioStop.
     let tape_bury = ui.Tape {
         steps: [
@@ -881,7 +954,7 @@ test "browser_cache_revision bumps on filter, selection, bulk, refresh, and them
             due_label: "Today",
         })
     }
-    app.browser.rows = rows
+    app.browser.rows = rows.clone()
     app.browser.total_matching = 64u64
 
     let cmds = ui.Cmds.new<Msg>()
@@ -903,6 +976,10 @@ test "browser_cache_revision bumps on filter, selection, bulk, refresh, and them
     assert app.browser_cache_revision == rev + 1u64
     rev = app.browser_cache_revision
 
+    // Simulate the result of the coalesced filter request.
+    assert drain_commands(mut app).len() == 1u64
+    app.browser.rows = rows
+    app.browser.total_matching = 64u64
     on(mut app, .BrowserToggleSelectCard { card_uid: "card-0" }, mut cmds)
     assert app.browser_cache_revision == rev + 1u64
     rev = app.browser_cache_revision
@@ -957,7 +1034,7 @@ test "polished toolbar keeps stable nav ids: theme toggle and palette button wor
     let _ = scene.step_with(app, mut shell, text, draw)
     assert app.theme == .Light
 
-    scene.input_with(mut app, .Activate { id: nav.child("nav-decks") }, draw, on_for_scene)
+    scene.input_with(mut app, .Activate { id: ui.key("recolo-root").child("shell").child("sidebar").child("rail").child("nav-decks") }, draw, on_for_scene)
     let _ = scene.step_with(app, mut shell, text, draw)
     assert app.route == .DeckOverview
 
@@ -986,7 +1063,7 @@ test "empty and caught-up states render in Light and Dark for every route withou
 
         // Caught-up review queue (no current card) with notice bar visible.
         app.route = .ReviewSession
-        app.status_notice = "Queue complete."
+        app.status_notice = notice("Queue complete.", "Queue complete.")
         let _ = scene.step_with(app, mut shell, text, draw)
         assert app.current_card is .None
 
@@ -1047,4 +1124,65 @@ test "browser bulk bar surfaces selection count and rows render status pills" {
     let _ = scene.step_with(app, mut shell, text, draw)
     assert shell.presented >= 1u64
     assert shell.runs > 0u64
+}
+
+test "Review scene does not display raw cloze answers alongside the hosted card" {
+    let app = sample_review_state()?
+    if app.current_card is .Some(orig) {
+        let card = orig.clone()
+        card.front_md = "Paris is in {{c1::France}}"
+        card.front_html = "<p>Paris is in [...]</p>"
+        app.current_card = .Some(card)
+    }
+    let scene = ui.Scene.open<Msg>(256u64, 1080.0, 720.0)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let root = ui.key("recolo-root").child("shell").child("body").child("content").child("surface-card")
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert scene.surfaces().len() == 1u64
+    assert scene.a11y.node(root.child("card-actions").child("flip-btn")) is .Some(_)
+    assert scene.a11y.node(root.child("card-fallback-text")) is .None
+}
+
+test "Browser page, deck picker and delete confirmation buttons dispatch through the scene" {
+    let app = sample_review_state()?
+    app.route = .CardBrowser
+    app.browser.total_matching = BROWSER_PAGE_SIZE + 1u64
+    for i in 0u64..BROWSER_PAGE_SIZE {
+        app.browser.rows.push(BrowserCardItem {
+            card_uid: "c-${i}", note_uid: "n-${i}", deck_uid: "deck-01", deck_full_path: "Languages::Japanese",
+            note_type_name: "Basic", template_name: "Card 1", ordinal: 0u32, front_preview: "Card ${i}",
+            tags_csv: "", state_label: "New", due_label: "New",
+        })
+    }
+    let scene = ui.Scene.open<Msg>(1024u64, 1080.0, 720.0)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let root = ui.key("recolo-root").child("shell").child("body").child("content")
+    let bar = root.child("browser-bulk-bar")
+    let select = bar.child("bulk-selection-row")
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: select.child("bulk-select-all") }, draw, on_for_scene)
+    assert app.browser.selected_card_uids.len() == BROWSER_PAGE_SIZE
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: select.child("bulk-delete") }, draw, on_for_scene)
+    assert app.browser.confirming_delete
+    assert drain_commands(mut app).is_empty()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: bar.child("confirm-row").child("cancel") }, draw, on_for_scene)
+    assert !app.browser.confirming_delete
+    assert app.browser.selected_card_uids.len() == BROWSER_PAGE_SIZE
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: root.child("browser-header").child("next") }, draw, on_for_scene)
+    assert app.browser.offset == BROWSER_PAGE_SIZE
+    assert app.browser.selected_card_uids.is_empty()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let filters = root.child("browser-filters").child("browser-deck-filters")
+    scene.input_with(mut app, .Activate { id: filters.child("filter-deck") }, draw, on_for_scene)
+    assert app.browser.deck_picker == .Filter
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: root.child("deck-options").child("deck-0") }, draw, on_for_scene)
+    assert app.browser.deck_prefix == .Some("Languages::Japanese")
+    assert app.browser.deck_picker == .Closed
+    assert app.browser.offset == 0u64
 }

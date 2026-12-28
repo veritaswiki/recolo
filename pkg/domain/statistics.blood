@@ -1,0 +1,217 @@
+namespace recolo.domain
+
+/// Outcomes for the first eligible answer to an existing review card each study day.
+/// No denominator means "no observations", never a measured 0% retention.
+@derive(Copy, Eq, Show)
+pub struct RecallRate {
+    pub seen: u64 = 0,
+    pub remembered: u64 = 0,
+}
+
+pub fn RecallRate.record(mut r: RecallRate, pass: bool) {
+    r.seen = r.seen + 1u64
+    if pass { r.remembered = r.remembered + 1u64 }
+}
+
+pub fn RecallRate.include(mut r: RecallRate, other: RecallRate) {
+    r.seen = r.seen + other.seen
+    r.remembered = r.remembered + other.remembered
+}
+
+@derive(Copy, Eq, Show)
+pub struct FirstAnswers {
+    pub all: RecallRate = RecallRate {},
+    pub short_gap: RecallRate = RecallRate {},
+    pub long_gap: RecallRate = RecallRate {},
+}
+
+pub fn FirstAnswers.include(mut r: FirstAnswers, other: FirstAnswers) {
+    r.all.include(other.all)
+    r.short_gap.include(other.short_gap)
+    r.long_gap.include(other.long_gap)
+}
+
+/// Historical days use the recorded study day. Only the hour-of-day chart
+/// reinterprets timestamps in the display zone. Counts never include undo events.
+@derive(Eq, Show)
+pub struct StudyTotals {
+    pub answers: u64 = 0,
+    pub new_cards: u64 = 0,
+    pub timed: u64 = 0,
+    pub duration_ms: u64 = 0,
+    pub ratings: [u64; 4] = [0u64; 4],
+    pub states: [u64; 4] = [0u64; 4],
+    pub recall: FirstAnswers = FirstAnswers {},
+}
+
+pub fn StudyTotals.include(mut a: StudyTotals, other: StudyTotals) {
+    a.answers = a.answers + other.answers
+    a.new_cards = a.new_cards + other.new_cards
+    a.timed = a.timed + other.timed
+    a.duration_ms = a.duration_ms + other.duration_ms
+    for i in 0u64..4u64 {
+        a.ratings[i] = a.ratings[i] + other.ratings[i]
+        a.states[i] = a.states[i] + other.states[i]
+    }
+    a.recall.include(other.recall)
+}
+
+@derive(Eq, Show)
+pub struct StudyDay {
+    pub day: i64 = 0,
+    pub totals: StudyTotals = StudyTotals {},
+    pub distinct_cards: u64 = 0,
+    pub hours: [u64; 24] = [0u64; 24],
+    pub passed: [u64; 24] = [0u64; 24],
+}
+
+@derive(Copy, Eq, Show)
+pub struct StatAnswer {
+    pub rating: i64,
+    pub state_before: i64,
+    pub duration_ms: i64 = 0,
+    pub hour: u64,
+    pub first_ever: bool,
+    pub first_today: bool,
+    pub elapsed_days: Option<f64> = .None,
+}
+
+pub fn StudyDay.record(mut d: StudyDay, answer: StatAnswer) {
+    if answer.rating < 1 || answer.rating > 4 || answer.state_before < 0 || answer.state_before > 3 || answer.hour >= 24u64 { return }
+    let rating = (answer.rating - 1).to_u64()
+    let state = answer.state_before.to_u64()
+    d.totals.answers = d.totals.answers + 1u64
+    d.totals.ratings[rating] = d.totals.ratings[rating] + 1u64
+    d.totals.states[state] = d.totals.states[state] + 1u64
+    if answer.first_ever { d.totals.new_cards = d.totals.new_cards + 1u64 }
+    if answer.duration_ms > 0 {
+        d.totals.timed = d.totals.timed + 1u64
+        d.totals.duration_ms = d.totals.duration_ms + answer.duration_ms.to_u64()
+    }
+    let pass = answer.rating > 1
+    d.hours[answer.hour] = d.hours[answer.hour] + 1u64
+    if pass { d.passed[answer.hour] = d.passed[answer.hour] + 1u64 }
+    if answer.first_today {
+        d.distinct_cards = d.distinct_cards + 1u64
+        if state == 2u64 && !answer.first_ever {
+            d.totals.recall.all.record(pass)
+            // v2 records actual elapsed time but not the previous planned interval.
+            // Unknown gaps contribute to the total only.
+            if answer.elapsed_days is .Some(gap) && std.f64.is_finite(gap) && gap >= 0.0 {
+                if gap >= 21.0 { d.totals.recall.long_gap.record(pass) }
+                else { d.totals.recall.short_gap.record(pass) }
+            }
+        }
+    }
+}
+
+/// Current live cards. The seven exclusive counts are new, learning, relearning,
+/// young, mature, suspended and buried. Histograms omit suspended and buried cards.
+@derive(Eq, Show)
+pub struct CardProfile {
+    pub total: u64 = 0,
+    pub counts: [u64; 7] = [0u64; 7],
+    pub overdue: u64 = 0,
+    pub due: [u64; 90] = [0u64; 90],
+    pub intervals: [u64; 8] = [0u64; 8],
+    pub stability: [u64; 8] = [0u64; 8],
+    pub difficulty: [u64; 10] = [0u64; 10],
+    pub probability: [u64; 10] = [0u64; 10],
+    pub interval_count: u64 = 0,
+    pub modeled: u64 = 0,
+    pub interval_days: f64 = 0.0,
+    pub stability_days: f64 = 0.0,
+    pub difficulty_sum: f64 = 0.0,
+    pub probability_sum: f64 = 0.0,
+}
+
+/// Bins in days: <1, [1,3), [3,7), [7,14), [14,21), [21,30), [30,90), 90+.
+pub fn interval_bucket(days: f64) -> u64 {
+    let edges: [f64; 7] = [1.0, 3.0, 7.0, 14.0, 21.0, 30.0, 90.0]
+    for i in 0u64..7u64 {
+        if days < edges[i] { return i }
+    }
+    7u64
+}
+
+pub fn CardProfile.record_memory(mut c: CardProfile, stability: f64, difficulty: f64, probability: f64) {
+    if !std.f64.is_finite(stability) || stability <= 0.0 || !std.f64.is_finite(difficulty)
+        || difficulty < 1.0 || difficulty > 10.0 || !std.f64.is_finite(probability)
+        || probability < 0.0 || probability > 1.0 { return }
+    let s = interval_bucket(stability)
+    let d = difficulty.to_u64() - 1u64
+    let p = if probability == 1.0 { 9u64 } else { (probability * 10.0).to_u64() }
+    c.stability[s] = c.stability[s] + 1u64
+    c.difficulty[d] = c.difficulty[d] + 1u64
+    c.probability[p] = c.probability[p] + 1u64
+    c.modeled = c.modeled + 1u64
+    c.stability_days = c.stability_days + stability
+    c.difficulty_sum = c.difficulty_sum + difficulty
+    c.probability_sum = c.probability_sum + probability
+}
+
+@derive(Copy, Eq, Show)
+pub struct CardSample {
+    pub state: i64,
+    pub suspended: bool = false,
+    pub buried: bool = false,
+    pub due_in: i64,
+    pub interval: Option<f64> = .None,
+}
+
+pub fn CardProfile.record_card(mut c: CardProfile, sample: CardSample) {
+    let CardSample { state, suspended, buried, due_in, interval } = sample
+    let kind: u64 = if suspended { 5u64 } else if buried { 6u64 } else if state == 0 { 0u64 }
+        else if state == 1 { 1u64 } else if state == 3 { 2u64 }
+        else if interval is .Some(t) && t >= 21.0 { 4u64 } else { 3u64 }
+    c.counts[kind] = c.counts[kind] + 1u64
+    c.total = c.total + 1u64
+    if suspended || state == 0 { return }
+    if due_in < 0 { c.overdue = c.overdue + 1u64 }
+    else if due_in < 90 {
+        let idx = due_in.to_u64()
+        c.due[idx] = c.due[idx] + 1u64
+    }
+    if buried { return }
+    if interval is .Some(days) && days >= 0.0 && std.f64.is_finite(days) {
+        let idx = interval_bucket(days)
+        c.intervals[idx] = c.intervals[idx] + 1u64
+        c.interval_count = c.interval_count + 1u64
+        c.interval_days = c.interval_days + days
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AddedDay {
+    pub day: i64,
+    pub notes: u64,
+}
+
+/// Newest first, one aggregate per active study day, with no card text or IDs.
+pub struct StudyReport {
+    pub today: i64 = 0,
+    pub epoch_day: i64 = 0,
+    pub days: Vec<StudyDay> = Vec.new(),
+    pub additions: Vec<AddedDay> = Vec.new(),
+    pub cards: CardProfile = CardProfile {},
+}
+
+/// One browser inspector page, newest effective answers first.
+pub const HISTORY_PAGE_SIZE: u64 = 8u64
+
+@derive(Copy, Eq, Show)
+pub struct HistoryEntry {
+    pub local_day: i64,
+    pub minute: u64,
+    pub rating: Rating,
+    pub duration_ms: u64,
+    pub elapsed_days: Option<f64>,
+    pub first: bool,
+}
+
+pub struct CardHistory {
+    pub card_uid: str = "",
+    pub offset: u64 = 0,
+    pub older: bool = false,
+    pub entries: Vec<HistoryEntry> = Vec.new(),
+}

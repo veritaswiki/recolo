@@ -66,6 +66,79 @@ pub fn QueueHistory.empty() -> QueueHistory {
     QueueHistory { last_card_uid: .None, same_card_streak: 0, again_cards: Vec.new() }
 }
 
+// The single-writer actor and the desktop session share one interleave policy.
+// Keep a bounded history for tail undo, independent of the on-disk RWKV undo ring.
+priv const QUEUE_UNDO_CAP: u64 = 64
+
+priv struct QueueCheckpoint {
+    event_uid: str,
+    history: QueueHistory,
+    reviews_since_new: u64,
+}
+
+pub struct QueueProgress {
+    pub history: QueueHistory,
+    pub reviews_since_new: u64,
+    checkpoints: Vec<QueueCheckpoint>,
+    cursor: u64,
+    available: u64,
+}
+
+pub fn QueueProgress.empty() -> QueueProgress {
+    QueueProgress {
+        history: QueueHistory.empty(),
+        reviews_since_new: 0u64,
+        checkpoints: Vec.new(),
+        cursor: 0u64,
+        available: 0u64,
+    }
+}
+
+/// Advance only after a successful review. Move the previous history into
+/// the bounded ring so a full ring never requires copying all 64 snapshots.
+pub fn QueueProgress.record_commit(
+    mut p: QueueProgress,
+    event_uid: str,
+    card_uid: str,
+    rating: recolo.domain.Rating,
+    was_new: bool,
+) {
+    let next = p.history.record_review(card_uid, rating)
+    let saved = QueueCheckpoint {
+        event_uid: event_uid.clone(),
+        history: std.mem.replace(mut p.history, next),
+        reviews_since_new: p.reviews_since_new,
+    }
+    if p.cursor < p.checkpoints.len() {
+        p.checkpoints[p.cursor] = move saved
+    } else {
+        p.checkpoints.push(move saved)
+    }
+    p.cursor = (p.cursor + 1u64) % QUEUE_UNDO_CAP
+    if p.available < QUEUE_UNDO_CAP { p.available = p.available + 1u64 }
+    p.reviews_since_new = if was_new { 0u64 } else { p.reviews_since_new + 1u64 }
+}
+
+pub fn QueueProgress.latest_event_uid(p: QueueProgress) -> Option<str> {
+    if p.available == 0u64 { return .None }
+    let idx = (p.cursor + QUEUE_UNDO_CAP - 1u64) % QUEUE_UNDO_CAP
+    .Some(p.checkpoints[idx].event_uid.clone())
+}
+
+/// Only a matching tail retraction can restore the saved counters. An older
+/// event or a different session invalidates the in-memory sequence.
+pub fn QueueProgress.retract(mut p: QueueProgress, event_uid: str) {
+    let idx = (p.cursor + QUEUE_UNDO_CAP - 1u64) % QUEUE_UNDO_CAP
+    if p.available == 0u64 || p.checkpoints[idx].event_uid != event_uid {
+        p = QueueProgress.empty()
+        return
+    }
+    p.history = p.checkpoints[idx].history.clone_history()
+    p.reviews_since_new = p.checkpoints[idx].reviews_since_new
+    p.cursor = idx
+    p.available = p.available - 1u64
+}
+
 pub struct QueueSnapshot {
     pub candidate_pool: Vec<QueueCard>,
     pub new_cards: Vec<QueueCard>,
@@ -209,61 +282,152 @@ priv fn select_top_urgent_indices(items: [QueueCard], idxs: [u64], limit: u64) -
     heap
 }
 
-priv fn sibling_is_buried(item: QueueCard, day: i64) -> bool {
-    item.buried_until_day >= day
-}
-
-priv fn is_visible(item: QueueCard, policy: QueuePolicy) -> bool {
-    !item.suspended
-        && !sibling_is_buried(item, policy.current_day)
-}
-
 /// Builds the four deterministic fairness buckets. Bucket 2 is deliberately kept out
 /// of `candidate_pool`; callers release it through `next_fair_card`'s 1:5 quota.
 pub fn build_queue_snapshot(items: [QueueCard], policy: QueuePolicy) -> QueueSnapshot {
-    let b0: Vec<u64> = Vec.new()
-    let b1: Vec<u64> = Vec.new()
+    let decks: Vec<DeckAllowance> = Vec.new()
+    let indices: Vec<u64> = Vec.new()
+    build_scoped_queue(items, policy, decks.view_of(), indices.view_of())
+}
+
+/// Parent indices always precede their children (materialized path order).
+/// Balances describe the whole subtree, including siblings outside the scope.
+@derive(Copy, Eq, Show)
+pub struct DeckAllowance {
+    pub parent: Option<u64>,
+    pub new_left: u64,
+    pub review_left: u64,
+}
+
+priv fn has_slot(balances: [DeckAllowance], deck: u64, new_card: bool) -> bool {
+    if deck >= balances.len() { return false }
+    let index = deck
+    loop {
+        let row = balances[index]
+        if (new_card && row.new_left == 0u64) || (!new_card && row.review_left == 0u64) {
+            return false
+        }
+        let .Some(parent) = row.parent else { break }
+        if parent >= index { return false }
+        index = parent
+    }
+    true
+}
+
+priv fn reserve_slot(mut balances: Vec<DeckAllowance>, deck: u64, new_card: bool) -> bool {
+    // Check the entire chain first. A failed reservation costs no other deck a slot.
+    if !has_slot(balances.view_of(), deck, new_card) { return false }
+    let index = deck
+    loop {
+        if new_card {
+            balances[index].new_left = balances[index].new_left - 1u64
+        } else {
+            balances[index].review_left = balances[index].review_left - 1u64
+        }
+        let .Some(parent) = balances[index].parent else { break }
+        index = parent
+    }
+    true
+}
+
+priv fn choose_with_allowances(
+    items: [QueueCard], indices: [u64], cap: u64,
+    mut balances: Vec<DeckAllowance>, card_decks: [u64], new_card: bool,
+) -> Vec<u64> {
+    let top = select_top_urgent_indices(items, indices, cap)
+    if balances.is_empty() || top.is_empty() { return top }
+    let selected: Vec<u64> = Vec.with_capacity(top.len())
+    for idx in top {
+        if idx < card_decks.len() && reserve_slot(mut balances, card_decks[idx], new_card) {
+            selected.push(idx)
+        }
+    }
+    // Exhausted siblings must not starve another deck below the heap.
+    // Skip exhausted subtrees before sorting the remaining candidates.
+    if selected.len() < cap && top.len() < indices.len() {
+        let boundary = top[top.len() - 1u64]
+        let remaining: Vec<u64> = Vec.new()
+        for idx in indices {
+            if idx >= card_decks.len() || !has_slot(balances.view_of(), card_decks[idx], new_card) { continue }
+            if idx_more_urgent(items, boundary, idx) { remaining.push(idx) }
+        }
+        sort_urgent_indices(items, mut remaining)
+        for idx in remaining {
+            if reserve_slot(mut balances, card_decks[idx], new_card) {
+                selected.push(idx)
+                if selected.len() == cap { break }
+            }
+        }
+    }
+    selected
+}
+
+priv struct ReviewBuckets {
+    debt: Vec<u64> = Vec.new(),
+    due: Vec<u64> = Vec.new(),
+    ahead: Vec<u64> = Vec.new(),
+}
+
+priv fn fill_review_bucket(
+    items: [QueueCard], indices: [u64], mut dest: Vec<u64>, limit: u64,
+    mut balances: Vec<DeckAllowance>, card_decks: [u64], available: u64,
+) -> u64 {
+    if indices.is_empty() || dest.len() >= limit || available == 0u64 { return available }
+    let quota = limit - dest.len()
+    let cap = if quota < available { quota } else { available }
+    let picked = choose_with_allowances(items, indices, cap, mut balances, card_decks, false)
+    for idx in picked { dest.push(idx) }
+    available - picked.len()
+}
+
+/// Reserve slots in urgency order before limiting the candidate pool. Only
+/// committed events consume the real balance. A refresh recomputes reservations.
+pub fn build_scoped_queue(
+    items: [QueueCard], policy: QueuePolicy,
+    allowances: [DeckAllowance], card_decks: [u64],
+    history: QueueHistory = QueueHistory.empty(),
+) -> QueueSnapshot {
+    let balances: Vec<DeckAllowance> = Vec.with_capacity(allowances.len())
+    for a in allowances { balances.push(a) }
+    let tiers: [ReviewBuckets; 3] = [ReviewBuckets {}, ReviewBuckets {}, ReviewBuckets {}]
     let b2: Vec<u64> = Vec.new()
-    let b3: Vec<u64> = Vec.new()
     for i in 0u64..items.len() {
         let item = items[i]
-        if !is_visible(item, policy) { continue }
-        let overdue = item.due_at_ms <= policy.now_ms
-        let retention_severe = match item.retention_now {
-            .Some(r) => std.f32.is_finite(r) && r < policy.target_retention - 0.15,
-            .None => false,
+        let bucket = classify_queue_bucket(item, policy)
+        if bucket == .Ineligible { continue }
+        if !balances.is_empty() {
+            if i >= card_decks.len() || card_decks[i] >= balances.len() { continue }
+            let budget = balances[card_decks[i]]
+            if (item.state == .New && budget.new_left == 0u64)
+                || (item.state != .New && budget.review_left == 0u64) { continue }
         }
-        let overdue_severe = overdue && policy.now_ms - item.due_at_ms > 3 * 86_400_000
-        let severe = item.state != .New && overdue && (retention_severe || overdue_severe)
-        if (item.state == .Learning || item.state == .Relearning) && overdue || severe {
-            b0.push(i)
-        } else if item.state == .Review && overdue {
-            b1.push(i)
-        } else if item.state == .New {
-            b2.push(i)
-        } else if item.due_at_ms > policy.now_ms
-            && item.due_at_ms <= policy.now_ms + 86_400_000
-            && match item.retention_now { .Some(r) => std.f32.is_finite(r) && r <= policy.target_retention + 0.05, .None => false }
-        {
-            b3.push(i)
+        if bucket == .Bucket2New { b2.push(i); continue }
+        // A cooling or consecutive card must not take the last daily slot
+        // from a playable card. Keep both fallback tiers for small pools.
+        let tier = if balances.is_empty() { 0u64 }
+            else if is_streak_blocked(item, history) { 2u64 }
+            else if is_again_blocked(item, policy, history) { 1u64 }
+            else { 0u64 }
+        match bucket {
+            .Bucket0Debt => tiers[tier].debt.push(i),
+            .Bucket1Review => tiers[tier].due.push(i),
+            .Bucket3Lookahead => tiers[tier].ahead.push(i),
+            _ => (),
         }
     }
 
-    let b0_idxs = select_top_urgent_indices(items, b0.view_of(), 48u64)
-    let rem_after_b0 = if b0_idxs.len() < 48u64 { 48u64 - b0_idxs.len() } else { 0u64 }
-    let b1_cap_raw = if policy.daily_review_limit < 36u64 { policy.daily_review_limit } else { 36u64 }
-    let b1_cap = if b1_cap_raw < rem_after_b0 { b1_cap_raw } else { rem_after_b0 }
-    let b1_idxs = select_top_urgent_indices(items, b1.view_of(), b1_cap)
-
-    let rem_after_b1 = if b0_idxs.len() + b1_idxs.len() < 48u64 {
-        48u64 - b0_idxs.len() - b1_idxs.len()
-    } else {
-        0u64
+    let b0_idxs: Vec<u64> = Vec.new()
+    let b1_idxs: Vec<u64> = Vec.new()
+    let b3_idxs: Vec<u64> = Vec.new()
+    let b1_limit = if policy.daily_review_limit < 36u64 { policy.daily_review_limit } else { 36u64 }
+    let left = 48u64
+    for tier in tiers {
+        left = fill_review_bucket(items, tier.debt.view_of(), mut b0_idxs, 48u64, mut balances, card_decks, left)
+        left = fill_review_bucket(items, tier.due.view_of(), mut b1_idxs, b1_limit, mut balances, card_decks, left)
+        left = fill_review_bucket(items, tier.ahead.view_of(), mut b3_idxs, 12u64, mut balances, card_decks, left)
+        if left == 0u64 { break }
     }
-    let b3_cap = if 12u64 < rem_after_b1 { 12u64 } else { rem_after_b1 }
-    let b3_idxs = select_top_urgent_indices(items, b3.view_of(), b3_cap)
-
-    let b2_idxs = select_top_urgent_indices(items, b2.view_of(), policy.daily_new_limit)
+    let b2_idxs = choose_with_allowances(items, b2.view_of(), policy.daily_new_limit, mut balances, card_decks, true)
 
     let pool: Vec<QueueCard> = Vec.with_capacity(b0_idxs.len() + b1_idxs.len() + b3_idxs.len())
     for i in 0u64..b0_idxs.len() {

@@ -1,0 +1,92 @@
+namespace recolo.ui
+
+priv fn report_scope_name(s: AppState) -> str {
+    if s.statistics.scope is .Some(uid) {
+        for d in s.decks {
+            if d.uid == uid { return d.full_path.clone() }
+        }
+    }
+    tr(s, "全部卡组", "All decks")
+}
+
+priv fn stats_header(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
+    let t = pal(th)
+    let expanded = s.statistics.pick_scope
+    let title = report_scope_name(s)
+    let scope_width = bounded(w - (if s.chinese { 251.0 } else { 317.0 }), 112.0, if w > 630.0 { 246.0 } else { 150.0 })
+    v.row("tool", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let tabs: [StatisticsTab;4] = [.Overview,.Calendar,.Reviews,.Cards]
+        v.row("tabs", ui.Box { w: .Fixed { pt: if s.chinese { 222.0 } else { 308.0 } }, gap: 2.0 }) { mut v =>
+            for i in 0u64..4u64 {
+                let tab = tabs[i]
+                stats_segment(mut v, "tab-${i}", stats_tab_name(s,tab), !expanded && s.statistics.tab == tab, th, .Tab { tab }, true, true)
+            }
+        }
+        v.spacer("push",.Fill,.Fixed { pt: 1.0 })
+        if w >= 616.0 {
+            icon_button(mut v, "refresh", "refresh", tr(s, "重新计算统计", "Refresh statistics"), false, th, .Stats { action: .Refresh })
+        }
+        let id = v.scope_id().child("scope")
+        let style = v.style(ui.Style {
+            bg: .Some(if expanded { t.bg } else { t.surface }), radius: 10.0,
+            hover_bg: .Some(t.bg), border: .Some(if expanded { t.subtle } else { t.border }), border_w: 1.0,
+            pad: ui.Insets.xy(11.0,4.0), focus_for: id,
+        })
+        let minimal = w < 471.0 && !s.chinese
+        let amount = if s.statistics.scope is .None { if s.chinese { 132.0 } else { 146.0 } } else { scope_width }
+        v.row("scope",ui.Box { w: .Fixed { pt: if minimal { 56.0 } else { amount } }, h: .Fixed { pt: 34.0 }, gap: 7.0, style, align: .Center }) { mut v =>
+            symbol(mut v,"scope-symbol","deck",16.0,t.muted)
+            v.decorative()
+            if !minimal {
+                fill_text(mut v,"value",deck_title(title,amount-58.0,7.5),13.0,ui.FACE_MEDIUM,t.text,.Left)
+            }
+            symbol(mut v,"dropdown",if expanded { "close" } else { "down" },14.0,t.muted)
+            v.decorative()
+        }
+        v.on_click(.Stats { action: .ToggleScope })
+        v.describe_click_label(tr(s, "选择统计范围，当前为${title}", "Filter decks, currently ${title}"))
+    }
+}
+
+priv fn stats_scope_picker(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
+    section_title(mut v,"title",tr(s,"统计范围","Choose decks"),th)
+    detail(mut v,"hint",tr(s,"包含子卡组。切换范围会保留当前复习队列。","Includes subdecks. Your review queue stays the same."),th)
+    if s.decks.len() > 6u64 {
+        let spec = field_spec(mut v,"filter",th,35.0)
+        v.field("filter",tr(s,"搜索卡组…","Find a deck…"),s.statistics.scope_query,spec,|move text| Msg.Stats { action: .SearchScope { text: move text } })
+    }
+    let query = recolo.domain.normalize_search(s.statistics.scope_query.trim())
+    let found = false
+    row_action(mut v,"all",tr(s,"全部卡组","All decks"),s.statistics.scope is .None,th,.Stats { action: .Scope { uid: .None } },w-24.0)
+    stats_rule(mut v,"rule",th)
+    for i in 0u64..s.decks.len() {
+        let d = s.decks[i]
+        if !query.is_empty() && !recolo.domain.normalize_search(d.full_path).contains(query) { continue }
+        found = true
+        row_action(mut v, "deck-${i}", deck_title(d.full_path,w-40.0,8.5), s.statistics.scope == .Some(d.uid.clone()), th,
+            .Stats { action: .Scope { uid: .Some(d.uid.clone()) } }, w-24.0)
+        v.describe_click_label(d.full_path)
+    }
+    if !found && !query.is_empty() { detail(mut v,"empty",tr(s,"找不到匹配的卡组。","No matching decks."),th) }
+}
+
+priv fn draw_statistics(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
+    let w = page_width(mut v, s)
+    stats_header(mut v, s, th, w)
+    let box = ui.Box { h: .Fill, gap: if short_window(mut v) { 10.0 } else { 14.0 } }
+    if s.statistics.pick_scope {
+        v.scroll("scope-picker", ui.Box { h: .Fill, gap: 6.0 }, |mut v| stats_scope_picker(mut v,s,th,w))
+        return
+    }
+    if !s.statistics.loaded {
+        detail(mut v,"no-data",tr(s, "统计暂时不可用，学习记录保持不变。", "Statistics are unavailable. Your history is unchanged."),th)
+        act_btn(mut v,"retry",tr(s,"重试","Retry"),.Secondary,th,.Stats { action: .Refresh })
+        return
+    }
+    match s.statistics.tab {
+        .Overview => v.scroll("overview",box,|mut v| stats_overview(mut v,s,th,w)),
+        .Calendar => v.scroll("calendar",box,|mut v| stats_calendar(mut v,s,th,w)),
+        .Reviews => v.scroll("reviews",box,|mut v| stats_reviews(mut v,s,th,w)),
+        .Cards => v.scroll("cards",box,|mut v| stats_cards(mut v,s,th,w)),
+    }
+}

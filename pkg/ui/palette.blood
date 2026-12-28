@@ -1,0 +1,186 @@
+namespace recolo.ui
+
+@derive(Eq, Show)
+struct PaletteEntry {
+    label: str,
+    hint: str,
+    action: Msg,
+}
+
+fn palette_field_id() -> ui.Id {
+    ui.key("recolo-root").child("command-palette").child("center").child("panel").child("query")
+}
+
+priv fn add_entry(mut out: Vec<PaletteEntry>, query: str, keywords: str, move item: PaletteEntry) {
+    if query.is_empty() || recolo.domain.normalize_search("${item.label} ${keywords}").contains(query) {
+        out.push(move item)
+    }
+}
+
+fn palette_rows(s: AppState) -> Vec<PaletteEntry> {
+    let q = recolo.domain.normalize_search(s.palette_query.trim())
+    let rows: Vec<PaletteEntry> = Vec.new()
+    add_entry(mut rows, q, "deck 卡组 首页", PaletteEntry {
+        label: tr(s, "查看卡组", "My decks"), hint: shortcut(s, "1"), action: .Navigate { route: .DeckOverview },
+    })
+    add_entry(mut rows, q, "study review 学习 复习", PaletteEntry {
+        label: tr(s, "开始复习", "Start review"), hint: shortcut(s, "2"), action: .StartReview,
+    })
+    add_entry(mut rows, q, "browse search cards 搜索 浏览 卡片", PaletteEntry {
+        label: tr(s, "浏览卡片", "Browse cards"), hint: shortcut(s, "3"), action: .Navigate { route: .CardBrowser },
+    })
+    add_entry(mut rows, q, "edit 编辑", PaletteEntry {
+        label: tr(s, "打开编辑器", "Open editor"), hint: shortcut(s, "4"), action: .Navigate { route: .CardEditor },
+    })
+    add_entry(mut rows, q, "new add create 新建 添加 笔记", PaletteEntry {
+        label: tr(s, "新建笔记", "New note"), hint: shortcut(s, "N"), action: .StartNewNote,
+    })
+    add_entry(mut rows, q, "settings preferences 设置", PaletteEntry {
+        label: tr(s, "打开设置", "Settings"), hint: shortcut(s, "5"), action: .Navigate { route: .SettingsAndStats },
+    })
+    add_entry(mut rows, q, "statistics stats graphs progress forecast retention memory heatmap 统计 图表 进度 预测 记忆 留存 热力图", PaletteEntry {
+        label: tr(s, "学习统计", "Study statistics"), hint: shortcut(s, "6"), action: .Navigate { route: .Statistics },
+    })
+    // A request by name is idempotent. Searching for the active language
+    // must never silently change to the other one.
+    let zh = if q == "简体中文" || q == "中文" || q == "chinese" { true }
+        else if q == "english" || q == "英文" { false }
+        else { !s.chinese }
+    let current = zh == s.chinese
+    let language = if zh { "简体中文" } else { "English" }
+    let tags = if zh { "chinese 简体中文 language 语言" } else { "english 英文 language 语言" }
+    add_entry(mut rows, q, tags, PaletteEntry {
+        label: if current { language } else { tr(s, "切换到 ${language}", "Switch to ${language}") },
+        hint: if current { tr(s, "当前语言", "Current language") } else { tr(s, "语言", "Language") },
+        action: .SetLanguage { chinese: zh },
+    })
+    add_entry(mut rows, q, "theme dark light 深色 浅色 主题", PaletteEntry {
+        label: if s.theme is .Dark { tr(s, "切换到浅色", "Use light mode") } else { tr(s, "切换到深色", "Use dark mode") },
+        hint: "", action: .ToggleTheme,
+    })
+    let shown = s.inspector_open && (!s.compact_host || s.detached) && !s.focus_mode
+    add_entry(mut rows, q, "inspector study list 右栏 学习清单 详情", PaletteEntry {
+        label: if shown { tr(s, "关闭学习清单", "Hide study list") } else { tr(s, "打开学习清单", "Show study list") },
+        hint: shortcut(s, "I"), action: .ToggleInspector { separate: s.compact_host },
+    })
+    if s.route is .ReviewSession {
+        if s.undo_available {
+            add_entry(mut rows, q, "undo rating 撤销评分", PaletteEntry {
+                label: tr(s, "撤销上次评分", "Undo last rating"), hint: "", action: .Undo,
+            })
+        }
+        add_entry(mut rows, q, "focus 专注", PaletteEntry {
+            label: if s.focus_mode { tr(s, "退出专注", "Leave focus mode") } else { tr(s, "专注复习", "Focus mode") },
+            hint: if s.linux_desktop { "Ctrl+Shift+F" } else { "⇧⌘F" }, action: .ToggleFocusMode,
+        })
+    }
+    add_entry(mut rows, q, "motion 减少动态效果 动画 显示", PaletteEntry {
+        label: tr(s, "外观与语言", "Appearance and language"), hint: "", action: .SettingsTab { page: .Appearance },
+    })
+    if !s.linux_desktop && (s.updates is .Manual || s.updates is .Daily || s.updates is .Restart) {
+        let restart = s.updates is .Restart
+        add_entry(mut rows, q, "check for updates software upgrade 版本 软件更新 检查更新 升级", PaletteEntry {
+            label: if restart { tr(s, "安装更新并重新启动", "Install and restart") } else { tr(s, "检查更新…", "Check for updates…") },
+            hint: s.app_version.clone(),
+            action: .SoftwareUpdate { request: if restart { .Restart } else { .Check } },
+        })
+    }
+    add_entry(mut rows, q, "backup vault 备份 媒体", PaletteEntry {
+        label: tr(s, "完整备份学习库与媒体…", "Back up vault and media…"), hint: "", action: .Vault { action: .BackUp },
+    })
+    add_entry(mut rows, q, "import 导入 anki apkg", PaletteEntry {
+        label: tr(s, "导入 Anki 牌组…", "Import Anki package…"), hint: "", action: .ImportAnkiPackage,
+    })
+    if !q.is_empty() {
+        for d in s.decks {
+            if rows.len() == 36u64 { break }
+            if recolo.domain.normalize_search(d.full_path).contains(q) {
+                rows.push(PaletteEntry {
+                    label: d.full_path.clone(), hint: tr(s, "卡组", "Deck"), action: .JumpDeck { uid: d.uid.clone() },
+                })
+            }
+        }
+    }
+    rows
+}
+
+fn move_palette(mut s: AppState, down: bool) {
+    if !s.modal_open || s.sidebar_sheet || s.confirming_quit { return }
+    let rows = palette_rows(s)
+    if rows.is_empty() { return }
+    let n = rows.len()
+    s.palette_cursor = if down { (s.palette_cursor + 1u64) % n } else { (s.palette_cursor + n - 1u64) % n }
+}
+
+priv fn palette_keyboard(move e: ui.InputEvent, index: u64) -> ui.Reply<Msg> {
+    if e.kind is .Key { key, repeat } {
+        if key is .Up { return .Send(.PaletteMove { down: false }) }
+        if key is .Down { return .Send(.PaletteMove { down: true }) }
+        if key is .Enter && !repeat { return .Send(.PaletteRun { index }) }
+        if key is .Escape { return .Send(.SetModalOpen { open: false }) }
+        if e.mods.cmd && key is .Char { ch } && ch == 107u32 && repeat { return .Take }
+    }
+    .Pass
+}
+
+fn draw_palette(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
+    let t = pal(th)
+    let rows = palette_rows(s)
+    let w = bounded(v.width() - 48.0, 284.0, 560.0)
+    let count = if v.height() >= 610.0 { 10u64 } else { 6u64 }
+    // The search field stays anchored as the list narrows to a single result.
+    let top = bounded((v.height() - 118.0 - count.to_f32()*40.0) / 2.0, 10.0, 184.0)
+    let first = if s.palette_cursor < count { 0u64 } else { s.palette_cursor + 1u64 - count }
+    let last = if first + count > rows.len() { rows.len() } else { first + count }
+    let scrim = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(rgb(0x181716u32).with_alpha(if th is .Dark { 0.6 } else { 0.22 })),
+    })
+    v.stack("command-palette", ui.Box { h: .Fill, style: scrim }) { mut v =>
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.SetModalOpen { open: false })
+        v.decorative()
+        v.col("center", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top, left: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let style = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border),
+                radius: 19.0, pad: ui.Insets.all(14.0), shadow_alpha: 0.18, shadow_dy: 9.0, shadow_blur: 26.0,
+                fade_enter: !s.reduce_motion, enter_dy: if s.reduce_motion { 0.0 } else { 6.0 },
+                transition: .Curve(motion.Spring { duration: 0.15, bounce: 0.0 }),
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: w }, style, gap: 6.0 }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .SetModalOpen { open: false })
+                v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .SetModalOpen { open: false })
+                let spec = field_spec(mut v, "query", th, 42.0)
+                v.field("query", tr(s, "搜索命令或卡组…", "Find a command or deck…"), s.palette_query, spec, |move query| Msg.PaletteChanged { query: move query })
+                v.on_input(|move e| palette_keyboard(move e, s.palette_cursor))
+                if rows.is_empty() {
+                    fill_text(mut v, "none", tr(s, "没有匹配项，试试其他关键词。", "No matches. Try a different search."), 14.0, ui.FACE_REGULAR, t.muted, .Center)
+                }
+                for i in first..last {
+                    let item = rows[i]
+                    let active = i == s.palette_cursor
+                    let st = v.style(ui.Style {
+                        bg: .Some(if active { peach(th) } else { ui.Color.clear() }),
+                        hover_bg: .Some(t.bg), radius: 8.0, pad: ui.Insets.xy(12.0, 2.0),
+                    })
+                    v.row_at("option", i, ui.Box { style: st, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                        fill_text(mut v, "label", short_line(item.label, w-162.0, 8.0), 14.0, ui.FACE_MEDIUM, t.text, .Left)
+                        label_text(mut v, "hint", item.hint, 12.0, ui.FACE_REGULAR, if active { t.text } else { t.muted })
+                    }
+                    v.on_click(.PaletteRun { index: i })
+                    v.describe_click_label(item.label)
+                }
+                ui.kit.divider_h(mut v, "rule", th)
+                v.row("foot", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    if !rows.is_empty() {
+                        label_text(mut v, "pos", "${s.palette_cursor+1u64} / ${rows.len()}", 12.0, ui.FACE_MEDIUM, t.muted)
+                        act_btn(mut v, "prev", tr(s, "上一个", "Previous"), .Ghost, th, .PaletteMove { down: false })
+                        act_btn(mut v, "next", tr(s, "下一个", "Next"), .Ghost, th, .PaletteMove { down: true })
+                    }
+                    v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+                    act_btn(mut v, "close", tr(s, "关闭   Esc", "Close   Esc"), .Ghost, th, .SetModalOpen { open: false })
+                }
+            }
+        }
+    }
+}

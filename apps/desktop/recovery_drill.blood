@@ -1,0 +1,133 @@
+namespace recolo.app
+
+/// Only the recovery harness invokes this mode. Its argument is a fresh scratch
+/// directory, never the GUI vault or the --vault option. No automatic cleanup:
+/// the harness needs the interrupted SQLite WAL and shards in the same directory.
+priv fn run_recovery_drill(root: str, verify: bool) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, blas.Blas }
+{
+    try {
+        let marker = std.path.join(root, "recolo-drill-v1")
+        let db_path = std.path.join(root, "recolo.sqlite3")
+        if verify {
+            if !std.sys.Fs.exists(db_path)? || std.sys.Fs.read_text(marker)? != "synthetic" {
+                std.sys.Stdio.eprintln("Recovery check requires an existing drill vault.")
+                return 1u8
+            }
+        } else {
+            if !std.sys.Fs.list(root)?.is_empty() {
+                std.sys.Stdio.eprintln("Recovery writer requires an empty scratch directory.")
+                return 1u8
+            }
+            std.sys.write_text(marker, "synthetic")?
+        }
+        let model = bench_synthetic_rwkv_model()
+        let db = recolo.storage.open_vault_db(db_path)?
+        defer recolo.storage.close_vault_db(move db)
+        if verify {
+            let events = recolo.storage.list_effective_events(mut db)?
+            if events.len() < 2u64 || events.len() > 64u64 {
+                std.sys.Stdio.eprintln("Unexpected recovery drill event count.")
+                return 1u8
+            }
+            for i in 0u64..events.len() {
+                if events[i].event_uid != "drill-${i}" {
+                    std.sys.Stdio.eprintln("Missing or reordered review event.")
+                    return 1u8
+                }
+            }
+            let (store, action) = recolo.storage.open_and_reconcile_state_store(
+                mut db, root, model, .SimdF32x4, recolo.storage.StateLruConfig {},
+            )?
+            let (manifest, index) = recolo.storage.verify_store_directory(store.store_dir, model.identity)?
+            let replay = recolo.storage.replay_rwkv_from_zero_in_memory(events.view_of(), model, .SimdF32x4)?
+            let expected = replay.cards.len() + replay.notes.len() + replay.decks.len() + replay.presets.len() + 1u64
+            if manifest.applied_event_count != events.len()
+                || manifest.effective_prefix_sha256 != replay.effective_prefix_sha256
+                || index.entries.len() != expected
+            {
+                std.sys.Stdio.eprintln("Recovered manifest or entity count differs from replay.")
+                return 1u8
+            }
+            recolo.storage.StateLruCache.clear(mut store.lru)
+            for entry in index.entries {
+                let got = recolo.storage.StateStore.load_entity(mut store, entry.kind, entry.uid)?
+                let want = recolo.storage.InMemoryRwkvReplay.get_entity(replay, entry.kind, entry.uid)?
+                if entry.tombstone || !recolo.sched.RwkvEntityState.equals_bitwise(got, want) {
+                    std.sys.Stdio.eprintln("Recovered shard differs from replay.")
+                    return 1u8
+                }
+            }
+            std.sys.Stdio.write_out("verified=${events.len()} slots=${index.entries.len()} action=${action}\n")?
+            return 0u8
+        }
+
+        let base_ms = now_unix_ms()
+        let preset = recolo.storage.create_preset(mut db, recolo.storage.NewPreset {
+            name: "Drill", updated_at_ms: base_ms,
+        })?
+        seed_bench_vault(mut db, preset.uid, 1u64, 2u64, 4u64, 0u64, base_ms, false)?
+        let cards = recolo.storage.list_cards(mut db, false)?
+        let store = recolo.storage.StateStore.open_or_create_default(root, model.identity)?
+        for i in 0u64..64u64 {
+            let result = recolo.storage.commit_review_rwkv(
+                mut db, mut store, model, .SimdF32x4,
+                recolo.storage.CommitReviewRequest {
+                    card_uid: cards[i % cards.len()].uid.clone(),
+                    rating: if i % 3u64 == 0u64 { .Again } else { .Good },
+                    duration_ms: 1500u32,
+                    reviewed_at_ms: base_ms + i.to_i64() * 60_000,
+                    event_uid: .Some("drill-${i}"),
+                },
+                .None,
+            )?
+            if !result.completed_all_steps { return 1u8 }
+            let n = i + 1u64
+            if n == 2u64 || n % 8u64 == 0u64 {
+                let _ = recolo.storage.StateStore.create_checkpoint(store)?
+            }
+            std.sys.Stdio.write_out("committed=${n}\n")?
+        }
+        std.sys.Stdio.eprintln("Recovery writer completed without interruption.")
+        1u8
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Recovery drill failed while reading or updating the scratch vault.")
+            1u8
+        }
+    }
+}
+
+// Reuse the synthetic vault in the existing SIGKILL harness. Both outputs
+// are fresh sibling directories, even when rerunning after a killed process.
+priv fn run_archive_drill(root: str, restore: bool) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    try {
+        let source = std.path.join(root, "vault")
+        let marker = std.path.join(source, "recolo-drill-v1")
+        let db_path = std.path.join(source, "recolo.sqlite3")
+        if !(std.sys.Fs.lstat(source)?.kind is .Dir)
+            || !(std.sys.Fs.lstat(marker)?.kind is .File)
+            || !(std.sys.Fs.lstat(db_path)?.kind is .File)
+            || std.sys.Fs.read_text(marker)? != "synthetic" {
+            std.sys.Stdio.eprintln("Archive drill requires a marked synthetic recovery vault.")
+            return 1u8
+        }
+        let backup = std.path.join(root, "backup")
+        let report = if restore {
+            recolo.storage.restore_backup(backup, std.path.join(root, "restored"), 0)?
+        } else {
+            let db = recolo.storage.open_vault_db(db_path)?
+            defer recolo.storage.close_vault_db(move db)
+            recolo.storage.create_full_backup(mut db, source, backup)?
+        }
+        std.sys.Stdio.write_out("files=${report.files} bytes=${report.media_bytes} events=${report.events}\n")?
+        0u8
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Archive drill failed. Check the synthetic files and destination.")
+            1u8
+        }
+    }
+}

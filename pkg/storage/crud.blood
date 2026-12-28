@@ -1190,6 +1190,7 @@ pub fn list_daily_counters(mut db: bsqlite.Database) -> Vec<DailyCounterRecord>
 @derive(Eq, Show, std.Json)
 pub struct DeckCardCounts {
     pub deck_uid: str,
+    pub next_due_ms: Option<i64> = .None,
     pub due_count: u64,
     pub new_count: u64,
     pub total_count: u64,
@@ -1200,37 +1201,43 @@ priv fn nonneg_i64_to_u64(v: i64) -> u64 {
 }
 
 /// Aggregates active (`deleted_at_ms IS NULL`, `suspended = 0`, not buried on `current_day`)
-/// per-deck `due_count`, `new_count`, and `total_count` in a single `GROUP BY deck_uid` query.
+/// per-deck counts in a single query. The library displays all live cards in
+/// the total so a deck with only suspended or buried cards never looks empty.
 pub fn deck_card_counts(
     mut db: bsqlite.Database,
     now_ms: i64,
     current_day: i64,
+    include_inactive_total: bool = false,
 ) -> Vec<DeckCardCounts>
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.Int(now_ms),
-        bsqlite.OwnedVal.Int(current_day),
+        // Negative burial values always mean unburied, including before the vault epoch.
+        bsqlite.OwnedVal.Int(if current_day > 0 { current_day } else { 0i64 }),
     ]
-    let rows = db.query_params(
-        r#"SELECT deck_uid,
-                  COUNT(*),
-                  COALESCE(SUM(CASE WHEN state = 0 THEN 1 ELSE 0 END), 0),
-                  COALESCE(SUM(CASE WHEN state != 0 AND due_at_ms <= ? THEN 1 ELSE 0 END), 0)
-           FROM cards
-           WHERE deleted_at_ms IS NULL
-             AND suspended = 0
-             AND (buried_until_day < 0 OR buried_until_day < ?)
-           GROUP BY deck_uid"#,
-        params.view_of(),
-    )?
+    // Test state/time before the visibility flags. Each live card can contribute
+    // to at most one of these three conditional aggregates.
+    let sql = r#"SELECT deck_uid, COUNT(*),
+                        COUNT(CASE WHEN state = 0 AND suspended = 0 AND buried_until_day < ?2 THEN 1 END),
+                        COUNT(CASE WHEN due_at_ms <= ?1 AND state != 0
+                                   AND suspended = 0 AND buried_until_day < ?2 THEN 1 END),
+                        MIN(CASE WHEN due_at_ms > ?1 AND state != 0
+                                 AND suspended = 0 AND buried_until_day < ?2 THEN due_at_ms END)
+                 FROM cards WHERE deleted_at_ms IS NULL"#
+    if !include_inactive_total {
+        sql.push(" AND suspended = 0 AND buried_until_day < ?2")
+    }
+    sql.push(" GROUP BY deck_uid")
+    let rows = db.query_params(sql, params.view_of())?
     let out: Vec<DeckCardCounts> = Vec.with_capacity(rows.len())
     let i: u64 = 0
     while i < rows.len() {
         out.push(DeckCardCounts {
             deck_uid: cell_str(rows, i, 0),
             due_count: nonneg_i64_to_u64(cell_i64(rows, i, 3)),
+            next_due_ms: cell_opt_i64(rows, i, 4),
             new_count: nonneg_i64_to_u64(cell_i64(rows, i, 2)),
             total_count: nonneg_i64_to_u64(cell_i64(rows, i, 1)),
         })
@@ -1338,6 +1345,24 @@ test "crud SQL aggregate helpers match active deck counts, live counts, and effe
             }
         }
 
+        for day in [-5i64, 0i64, 10i64, 11i64] {
+            let library = deck_card_counts(mut db, now_ms, day, true)?
+            let total = 0u64
+            for row in library {
+                total = total + row.total_count
+                if row.deck_uid == "d1" {
+                    assert row.total_count == 5u64
+                    let fresh = if day > 10 { 2u64 } else { 1u64 }
+                    assert row.new_count == fresh && row.due_count == 1u64
+                    assert row.next_due_ms == .Some(1_700_000_900_000)
+                } else {
+                    assert row.deck_uid == "d2" && row.total_count == 1u64
+                    // Exactly at now_ms counts as due, never as a future wakeup.
+                    assert row.due_count == 1u64 && row.next_due_ms is .None
+                }
+            }
+            assert total == count_live_cards(mut db)?
+        }
         // On current_day = 11: c5 unburies -> d1 has 4 active, 2 new, 1 due.
         let counts_d11 = deck_card_counts(mut db, now_ms, 11)?
         for row in counts_d11 {

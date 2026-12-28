@@ -2,6 +2,15 @@ namespace recolo.platform.mac
 
 /// Raw POD C ABI bindings for the macOS SurfaceHost (Linux links `stub/platform_stub.c`).
 pub extern service SurfaceSys {
+    fn desktop_init(tick: u32) -> i32 = "recolo_mac_surface_desktop_init"
+    fn updater(action: u32, blocked: u8) -> u32 = "recolo_mac_surface_updater"
+    fn app_version(mut bytes: [u8]) -> i32 = "recolo_mac_surface_app_version"
+    fn controls_leading(win_handle: u64) -> u32 = "recolo_mac_surface_controls_leading"
+    fn preferences(chinese: u8, reduced_motion: u8) = "recolo_mac_surface_preferences"
+    fn chinese() -> u8 = "recolo_mac_surface_chinese"
+    fn prepare(revision: u64, html: [u8]) = "recolo_mac_surface_prepare"
+    fn take_frame(mut meta: [u64]) -> i32 = "recolo_mac_surface_take_frame"
+    fn choose(purpose: u32, start: std.ffi.CStr, name: std.ffi.CStr, mut path: [u8]) -> i32 = "recolo_mac_surface_choose"
     fn set_vault_root(path_utf8: std.ffi.CStr) -> i32 = "recolo_mac_surface_set_vault_root"
     fn set_katex_root(path_utf8: std.ffi.CStr) -> i32 = "recolo_mac_surface_set_katex_root"
     fn attach(win_handle: u64, slot_id: u32) -> i32 = "recolo_mac_surface_attach"
@@ -22,6 +31,40 @@ pub extern service SurfaceSys {
     fn inject_key(key_code: i32) -> i32 = "recolo_mac_surface_inject_key"
     fn capture_snapshot(external_slot: u32) -> i32 = "recolo_mac_surface_capture_snapshot"
     fn dispose() = "recolo_mac_surface_dispose"
+}
+
+/// A development executable has no bundle or update source.
+pub fn bundle_version() -> str needs { SurfaceSys } {
+    let bytes: [u8; 64] = [0u8; 64]
+    let n = SurfaceSys.app_version(mut bytes)
+    if n <= 0 || n.to_u64() > bytes.len() { return "" }
+    std.text.from_utf8_lossy(bytes[0u64..n.to_u64()])
+}
+
+pub fn sync_updater(mut s: recolo.ui.AppState) -> bool needs { SurfaceSys } {
+    if s.linux_desktop || s.app_version.is_empty() { return false }
+    let action = match s.update_request {
+        .None => 0u32,
+        .Check => 1u32,
+        .EnableDaily => 2u32,
+        .DisableDaily => 3u32,
+        .Restart => 4u32,
+    }
+    s.update_request = .None
+    let status: recolo.ui.UpdateStatus = match SurfaceSys.updater(action, if recolo.ui.update_blocked(s) { 1u8 } else { 0u8 }) {
+        0 => .Absent,
+        1 => .ReadOnly,
+        3 => .Manual,
+        4 => .Daily,
+        5 => .Restart,
+        _ => .Failed,
+    }
+    if s.updates == status { return false }
+    s.updates = status
+    if status is .Restart {
+        s.status_notice = recolo.ui.notice("更新已就绪。保存后可在设置中安装并重启。", "Update ready. Save your work, then restart from Settings.")
+    }
+    true
 }
 
 /// Raw POD C ABI bindings for the macOS offline AudioPlayer (Linux links `stub/platform_stub.c`).
@@ -63,6 +106,20 @@ priv fn decode_surface_key(code: i32) -> recolo.ui.SurfaceKeyEvent {
         8 => recolo.ui.SurfaceKeyEvent.CmdK,
         9 => recolo.ui.SurfaceKeyEvent.Suspend,
         10 => recolo.ui.SurfaceKeyEvent.Bury,
+        11 => recolo.ui.SurfaceKeyEvent.CmdS,
+        12 => recolo.ui.SurfaceKeyEvent.Cmd1,
+        13 => recolo.ui.SurfaceKeyEvent.Cmd2,
+        14 => recolo.ui.SurfaceKeyEvent.Cmd3,
+        15 => recolo.ui.SurfaceKeyEvent.Cmd4,
+        16 => recolo.ui.SurfaceKeyEvent.Cmd5,
+        17 => recolo.ui.SurfaceKeyEvent.CmdN,
+        18 => recolo.ui.SurfaceKeyEvent.CmdB,
+        19 => recolo.ui.SurfaceKeyEvent.CmdI,
+        20 => recolo.ui.SurfaceKeyEvent.CmdBack,
+        21 => recolo.ui.SurfaceKeyEvent.CmdForward,
+        22 => recolo.ui.SurfaceKeyEvent.CmdShiftF,
+        23 => recolo.ui.SurfaceKeyEvent.Escape,
+        24 => recolo.ui.SurfaceKeyEvent.Cmd6,
         _ => recolo.ui.SurfaceKeyEvent.None,
     }
 }
@@ -172,6 +229,9 @@ pub layer AudioPlayerLive: recolo.ui.AudioPlayer needs { AudioSys } {
         {
             fail recolo.ui.PlatformError.InvalidArgument
         }
+        for segment in rel_path.split("/") {
+            if segment.is_empty() || segment == "." { fail recolo.ui.PlatformError.InvalidArgument }
+        }
         map_status(AudioSys.play(std.bytes.of_str(rel_path), rate))?
     }
 
@@ -189,12 +249,40 @@ pub layer AudioPlayerLive: recolo.ui.AudioPlayer needs { AudioSys } {
     }
 }
 
-/// Live `recolo.ui.FileDialog` provider wrapping `ui.desktop.Host`.
-pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host } {
+/// Outer None delegates to ui.desktop (AppKit and memory tests).
+/// An accepted cancellation is Some(None), never a second file picker.
+priv fn choose_native(purpose: u32, start: Option<str>, name: str) -> Option<Option<str>>
+    needs { SurfaceSys }
+    fails { recolo.ui.PlatformError }
+{
+    provide { std.mem.Arena } {
+        let root = match start { .Some(dir) => dir, .None => "" }
+        let dir = try { std.ffi.CStr.from_str(root)? } catch {
+            std.Malformed { .. } => fail recolo.ui.PlatformError.InvalidArgument,
+        }
+        let proposed = try { std.ffi.CStr.from_str(name)? } catch {
+            std.Malformed { .. } => fail recolo.ui.PlatformError.InvalidArgument,
+        }
+        let path: [u8] = std.slice.new<u8>(4096u64, 0u8)
+        let size = SurfaceSys.choose(purpose, dir, proposed, mut path)
+        if size == -1 { return .None }
+        if size == 0 { return .Some(.None) }
+        if size < 0 { map_status(size)? }
+        if size.to_u64() > path.len() { fail recolo.ui.PlatformError.IoFailed }
+        let chosen = try { std.text.from_utf8_slice(path[0u64..size.to_u64()])? } catch {
+            _ => fail recolo.ui.PlatformError.IoFailed,
+        }
+        .Some(.Some(chosen))
+    }
+}
+
+pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host, SurfaceSys } {
     fn pick_gguf_file(start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
+        if choose_native(4u32, start_dir, "")? is .Some(result) { return result }
+        let zh = SurfaceSys.chinese() != 0u8
         let opts = ui.desktop.OpenFileOptions {
-            title: .Some("Import SrsRWKV GGUF Model"),
-            prompt: .Some("Import"),
+            title: .Some(if zh { "导入本地 SrsRWKV GGUF 模型" } else { "Import SrsRWKV GGUF model" }),
+            prompt: .Some(if zh { "导入" } else { "Import" }),
             directory: start_dir.clone(),
             can_choose_files: true,
             can_choose_directories: false,
@@ -210,10 +298,46 @@ pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host } {
         }
     }
 
-    fn pick_export_dir(start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
+    fn pick_folder(purpose: recolo.ui.FolderPurpose, start_dir: Option<str>) -> Option<str>
+        fails { recolo.ui.PlatformError }
+    {
+        let code = match purpose {
+            .BackupLocation => 0u32, .RestoreSource => 1u32, .RestoreLocation => 2u32, .ExistingVault => 3u32,
+        }
+        if choose_native(code, start_dir, "")? is .Some(result) { return result }
+        let (title, prompt) = if SurfaceSys.chinese() != 0u8 {
+            match purpose {
+                .BackupLocation => ("选择新备份的存放位置", "备份到这里"),
+                .RestoreSource => ("选择 Recolo 备份或数据导出文件夹", "选择文件夹"),
+                .RestoreLocation => ("选择新学习库的存放位置", "恢复到这里"),
+                .ExistingVault => ("选择含有 recolo.sqlite3 的学习库文件夹", "打开学习库"),
+            }
+        } else { match purpose {
+            .BackupLocation => ("Choose where to save a new Recolo backup", "Save backup here"),
+            .RestoreSource => ("Select a Recolo backup or data export", "Select folder"),
+            .RestoreLocation => ("Choose where to create a restored vault", "Restore here"),
+            .ExistingVault => ("Choose a Recolo vault containing recolo.sqlite3", "Open vault"),
+        } }
         let opts = ui.desktop.OpenFileOptions {
-            title: .Some("Choose Recolo Export Directory"),
-            prompt: .Some("Export"),
+            title: .Some(title), prompt: .Some(prompt), directory: start_dir.clone(),
+            can_choose_files: false, can_choose_directories: true,
+            allows_multiple: false, allowed_extensions: [],
+        }
+        let picked = try { ui.desktop.open_files(opts)? } catch {
+            e => fail map_desktop_error(e)
+        }
+        match picked {
+            .Some(paths) => paths.get_cloned(0),
+            .None => .None,
+        }
+    }
+
+    fn pick_export_dir(start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
+        if choose_native(5u32, start_dir, "")? is .Some(result) { return result }
+        let zh = SurfaceSys.chinese() != 0u8
+        let opts = ui.desktop.OpenFileOptions {
+            title: .Some(if zh { "选择导出数据的存放位置" } else { "Choose Recolo export directory" }),
+            prompt: .Some(if zh { "导出" } else { "Export" }),
             directory: start_dir.clone(),
             can_choose_files: false,
             can_choose_directories: true,
@@ -230,9 +354,11 @@ pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host } {
     }
 
     fn pick_anki_package(start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
+        if choose_native(6u32, start_dir, "")? is .Some(result) { return result }
+        let zh = SurfaceSys.chinese() != 0u8
         let opts = ui.desktop.OpenFileOptions {
-            title: .Some("Import Anki Package (.apkg / .colpkg)"),
-            prompt: .Some("Import"),
+            title: .Some(if zh { "导入 Anki 文件（.apkg / .colpkg）" } else { "Import Anki package (.apkg / .colpkg)" }),
+            prompt: .Some(if zh { "导入" } else { "Import" }),
             directory: start_dir.clone(),
             can_choose_files: true,
             can_choose_directories: false,
@@ -249,14 +375,16 @@ pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host } {
     }
 
     fn pick_save_anki_package(start_dir: Option<str>, default_name: str) -> Option<str> fails { recolo.ui.PlatformError } {
+        if choose_native(7u32, start_dir, if default_name.is_empty() { "recolo-export.apkg" } else { default_name })? is .Some(result) { return result }
         let suggested: Option<str> = if default_name.is_empty() {
             .Some("recolo-export.apkg")
         } else {
             .Some(default_name.clone())
         }
+        let zh = SurfaceSys.chinese() != 0u8
         let opts = ui.desktop.SaveFileOptions {
-            title: .Some("Export Anki Package (.apkg)"),
-            prompt: .Some("Export"),
+            title: .Some(if zh { "导出 Anki 文件（.apkg）" } else { "Export Anki package (.apkg)" }),
+            prompt: .Some(if zh { "导出" } else { "Export" }),
             directory: start_dir.clone(),
             default_name: suggested,
             allowed_extensions: ["apkg", "colpkg"],

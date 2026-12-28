@@ -2,147 +2,201 @@ name: Release macOS
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without leading v (e.g. 0.5.0)'
-        required: false
-        default: ''
+        description: 'Version without v. Leave the two publishing fields empty for a build only.'
+        required: true
+        type: string
+      macos:
+        description: macOS ARM64 runner
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
+      verify_live_update:
+        description: 'Test a published update from an isolated, simulated previous app. No release changes.'
+        type: boolean
+        default: false
+      candidate_run:
+        description: 'Publish an already tested build from this exact release branch and SHA (run ID)'
+        type: string
+      signed_feed:
+        description: 'For candidate_run only. Base64 of the PUBLIC signed appcast.xml. Never enter a key.'
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release-macos-arm64:
-    name: Build & Package macOS 15 ARM64 DMG
-    runs-on: macos-15
-    timeout-minutes: 45
+  live:
+    if: inputs.verify_live_update
+    name: Verify published Sparkle installation and relaunch
+    runs-on: ${{ inputs.macos == 'macos-15' && 'macos-15' || 'macos-26' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Resolve release version
-        id: meta
-        shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Verify live appcast and update a disposable host
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          sw_vers
+          python3 -m pip install --no-deps --only-binary=:all: --require-hashes -r scripts/update-requirements.txt
+          scripts/test-live-update.sh
+
+  build:
+    if: ${{ !inputs.verify_live_update && !inputs.candidate_run && !inputs.signed_feed }}
+    name: Test and package macOS ARM64
+    runs-on: ${{ inputs.macos == 'macos-15' && 'macos-15' || 'macos-26' }}
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check target and version
+        id: meta
+        env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_VERSION" ]; then
-            ver="$INPUT_VERSION"
-          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
-            ver="${GITHUB_REF_NAME#v}"
-          else
-            ver="0.0.0-${GITHUB_SHA::7}"
-          fi
-          if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "error: invalid release version '$ver'" >&2
-            exit 1
-          fi
-          echo "version=${ver}" >> "$GITHUB_OUTPUT"
-          echo "dmg_name=Recolo-${ver}-arm64.dmg" >> "$GITHUB_OUTPUT"
-
-      - name: Install latest official blood
+          test "$(uname -m)" = arm64
+          sw_vers
+          ver="${INPUT_VERSION:-${GITHUB_REF_NAME#v}}"
+          [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$ver" >> "$GITHUB_ENV"
+          echo "RECOLO_SPARKLE_ARCHIVE=$RUNNER_TEMP/sdk/Sparkle.tar.xz" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Verify Sparkle SDK and cross-check signed feeds with sign_update
+        run: |
+          mkdir "$RUNNER_TEMP/sdk"
+          env -u RECOLO_SPARKLE_ARCHIVE scripts/fetch-sparkle.sh "$RUNNER_TEMP/sdk"
+          python3 -m pip install --no-deps --only-binary=:all: --require-hashes -r scripts/update-requirements.txt
+          python3 -B scripts/test-update-feed.py --sparkle-tool "$RUNNER_TEMP/sdk/bin/sign_update"
+      - name: Install latest official Blood
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-
-      - name: Verify toolchain version
-        run: blood --version
-
-      - name: Fetch locked Blood packages
-        run: blood pkg fetch
-
-      - name: Workspace check
-        run: blood check
-
-      - name: Workspace lint
-        run: blood lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac
-
-      - name: Workspace tests (cold)
-        run: BLOOD_NO_VERDICT_CACHE=1 blood test
-
-      - name: Import Apple signing certificate (optional)
+      - name: Check locked packages and run both cold suites
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: |
+          blood --version
+          scripts/fetch-locked.sh
+          blood --frozen check
+          blood --frozen lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac
+          blood --frozen test
+          blood --frozen test --release
+          git diff --exit-code -- package.lock
+      - name: Check Apple configuration and import temporary certificate
+        id: apple
         env:
           APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
           APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
           APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
-        run: |
-          if [ -n "$APPLE_DEVELOPER_ID" ] && [ -n "$APPLE_CERT_P12_BASE64" ] && [ -n "$APPLE_CERT_PASSWORD" ]; then
-            KEYCHAIN_PATH="$RUNNER_TEMP/recolo-signing.keychain-db"
-            KEYCHAIN_PW="$(openssl rand -hex 24)"
-            CERT_P12="$RUNNER_TEMP/recolo-cert.p12"
-            printf '%s' "$APPLE_CERT_P12_BASE64" | base64 --decode > "$CERT_P12"
-            security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
-            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-            security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
-            security import "$CERT_P12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-            security list-keychain -d user -s "$KEYCHAIN_PATH"
-            security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
-            rm -f "$CERT_P12"
-          fi
-
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: scripts/import-macos-signing.sh
       - name: Build Recolo.app and DMG
         env:
           APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: |
-          chmod +x ./scripts/build-macos-dmg.sh
-          ./scripts/build-macos-dmg.sh --version "${{ steps.meta.outputs.version }}" --out-dir ./build/release
-          BIN_BYTES="$(stat -f%z ./build/release/Recolo.app/Contents/MacOS/recolo)"
-          DMG_BYTES="$(stat -f%z "./build/release/${{ steps.meta.outputs.dmg_name }}")"
-          {
-            echo "### Recolo macOS ARM64 Release Artifacts"
-            echo "- **Binary** (\`Recolo.app/Contents/MacOS/recolo\`): \`${BIN_BYTES}\` bytes"
-            echo "- **DMG** (\`${{ steps.meta.outputs.dmg_name }}\`, ULMO LZMA): \`${DMG_BYTES}\` bytes"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Clean up temporary signing keychain
+        run: scripts/build-macos-dmg.sh --version "$VERSION" --out-dir build/release
+      - name: Remove temporary signing keychain
         if: always()
         run: |
-          if [ -f "$RUNNER_TEMP/recolo-signing.keychain-db" ]; then
-            security delete-keychain "$RUNNER_TEMP/recolo-signing.keychain-db" || true
-          fi
-
-      - name: Upload DMG artifact
-        uses: actions/upload-artifact@v4
+          path="$RUNNER_TEMP/recolo-signing.keychain-db"
+          if [[ -f "$path" ]]; then security delete-keychain "$path"; fi
+      - name: Verify read-only image, app bundle and native updater
+        env:
+          RECOLO_EXPECT_NOTARIZED: ${{ steps.apple.outputs.notarized }}
+        run: |
+          scripts/verify-macos-release.sh "$VERSION" build/release
+          echo "$RECOLO_EXPECT_NOTARIZED" > build/release/notarized.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: recolo-macos-arm64-${{ steps.meta.outputs.version }}
           path: |
-            build/release/${{ steps.meta.outputs.dmg_name }}
-            build/release/${{ steps.meta.outputs.dmg_name }}.sha256
+            build/release/Recolo-${{ steps.meta.outputs.version }}-arm64.dmg
+            build/release/Recolo-${{ steps.meta.outputs.version }}-arm64.dmg.sha256
+            build/release/notarized.txt
           if-no-files-found: error
 
-      - name: Create or update GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish:
+    needs: build
+    if: >-
+      !cancelled() && !inputs.verify_live_update && github.repository == 'veritaswiki/recolo' &&
+      ((github.event_name == 'push' && needs.build.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && (inputs.candidate_run || inputs.signed_feed)))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    concurrency: recolo-macos-release
+    env:
+      VERSION: ${{ needs.build.outputs.version || inputs.version }}
+      RUN_ID: ${{ inputs.candidate_run || github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Match the tested build to the release commit
         env:
           GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          FEED_PROVIDED: ${{ inputs.signed_feed != '' }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          DMG="build/release/${{ steps.meta.outputs.dmg_name }}"
-          SHA="${DMG}.sha256"
-          NOTES_FILE="$(mktemp)"
-          cat > "$NOTES_FILE" <<'EOF'
-          ## Recolo macOS 15+ (Apple Silicon `arm64`)
-
-          ### Installation
-          1. Download `Recolo-<version>-arm64.dmg` and verify its `.sha256` checksum.
-          2. Open the `.dmg` and drag **Recolo.app** to **Applications**.
-
-          ### First-Launch Note (Ad-Hoc Signed Builds on macOS 15+)
-          If this release is ad-hoc signed (without Apple notarization), macOS 15 Gatekeeper may block the first launch. To open it:
-          - Attempt to open **Recolo.app**, then go to **System Settings › Privacy & Security › Open Anyway**, or
-          - Run `xattr -cr /Applications/Recolo.app` in Terminal.
-          EOF
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$DMG" "$SHA" --clobber
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
+            [[ "$CANDIDATE_RUN" =~ ^[1-9][0-9]+$ && "$FEED_PROVIDED" == true ]]
+            [[ "$GITHUB_REF" == "refs/heads/release/v$VERSION" ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e '
+              .conclusion == "success" and .event == "workflow_dispatch" and
+              .path == ".github/workflows/release-macos.yml" and .head_sha == env.GITHUB_SHA and
+              .head_branch == env.GITHUB_REF_NAME and .head_repository.full_name == env.GITHUB_REPOSITORY'
           else
-            gh release create "$TAG" "$DMG" "$SHA" \
-              --title "Recolo ${TAG}" \
-              --notes-file "$NOTES_FILE"
+            [[ "$GITHUB_REF" == "refs/tags/v$VERSION" ]]
           fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.RUN_ID }}
+          name: recolo-macos-arm64-${{ env.VERSION }}
+          path: build/release
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install pinned signing dependencies
+        run: |
+          python3 -m pip install --no-deps --only-binary=:all: --require-hashes -r scripts/update-requirements.txt
+      - name: Prepare update signatures
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.SPARKLE_PRIVATE_KEY || '' }}
+          SIGNED_FEED: ${{ inputs.signed_feed }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            printf '%s' "$SIGNED_FEED" | base64 --decode > build/release/appcast.xml
+          elif [[ -n "$SPARKLE_PRIVATE_KEY" ]]; then
+            printf '%s\n' "$SPARKLE_PRIVATE_KEY" | python3 -B scripts/update_feed.py sign "$VERSION" \
+              "build/release/Recolo-$VERSION-arm64.dmg"
+          else
+            echo "::warning::No update signing key. The release will remain a draft."
+          fi
+      - name: Verify the exact bytes and publish or leave a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/publish-macos.sh

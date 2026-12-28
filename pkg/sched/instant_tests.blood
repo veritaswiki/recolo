@@ -473,3 +473,65 @@ test "wave3b_cooperative_atomic_cancellation_aborts_immediately" {
         InstantBatchOutcome.Completed { .. } => assert false,
     }
 }
+
+test "Daily limits fill beyond the heap, share debt and lookahead slots, and preserve streak guards" {
+    let policy = QueuePolicy.default(400_000_000, -1)
+    let cards: Vec<QueueCard> = Vec.new()
+    let ids: Vec<u64> = Vec.new()
+    for i in 0u64..70u64 {
+        cards.push(instant_test_card("a-${i}", .New, 0, 100.0f32, .None, .None))
+        ids.push(1u64)
+    }
+    cards.push(instant_test_card("sibling", .New, 10, 3.0f32, .None, .None))
+    ids.push(2u64)
+    cards.push(instant_test_card("independent", .New, 20, 1.0f32, .None, .None))
+    ids.push(3u64)
+    cards.push(instant_test_card("debt", .Review, 0, 2.0f32, .None, .None))
+    ids.push(2u64)
+    cards.push(instant_test_card("due", .Review, 399_999_999, 1.0f32, .None, .None))
+    ids.push(1u64)
+    cards.push(instant_test_card("lookahead", .Review, 400_000_001, 0.1f32, .Some(0.8f32), .None))
+    ids.push(1u64)
+    let budgets: Vec<DeckAllowance> = [
+        DeckAllowance { parent: .None, new_left: 2, review_left: 1 },
+        DeckAllowance { parent: .Some(0), new_left: 1, review_left: 1 },
+        DeckAllowance { parent: .Some(0), new_left: 2, review_left: 1 },
+        DeckAllowance { parent: .None, new_left: 5, review_left: 5 },
+    ]
+    let snap = build_scoped_queue(cards.view_of(), policy, budgets.view_of(), ids.view_of())
+    assert snap.new_cards.len() == 3u64
+    assert snap.new_cards[1].card_uid == "sibling"
+    assert snap.new_cards[2].card_uid == "independent"
+    assert snap.candidate_pool.len() == 1u64 && snap.candidate_pool[0].card_uid == "debt"
+    assert budgets[0].new_left == 2u64
+    let again: Vec<QueueCard> = [
+        instant_test_card("a", .Review, 399_999_999, 2.0f32, .None, .Some(399_999_900)),
+        instant_test_card("b", .Review, 399_999_999, 1.0f32, .None, .Some(399_999_950)),
+    ]
+    let cooled = build_queue_snapshot(again.view_of(), policy)
+    let history = QueueHistory { last_card_uid: .Some("a"), same_card_streak: 2u8, again_cards: Vec.new() }
+    assert build_ordered_base_queue(cooled, policy, history)[0].card_uid == "b"
+}
+
+test "Daily limits reserve the last shared slot for an unblocked sibling before a cooled debt" {
+    let policy = QueuePolicy.default(400_000_000, 1)
+    let budgets: Vec<DeckAllowance> = [
+        DeckAllowance { parent: .None, new_left: 0, review_left: 1 },
+        DeckAllowance { parent: .Some(0), new_left: 0, review_left: 1 },
+        DeckAllowance { parent: .Some(0), new_left: 0, review_left: 1 },
+    ]
+    let ids: Vec<u64> = [1u64, 2u64]
+    let cards: Vec<QueueCard> = [
+        instant_test_card("debt", .Relearning, 0, 9.0f32, .None, .Some(399_995_000)),
+        instant_test_card("due", .Review, 399_999_000, 1.0f32, .None, .None),
+    ]
+    let eligible = build_scoped_queue(cards.view_of(), policy, budgets.view_of(), ids.view_of())
+    assert eligible.candidate_pool.len() == 1u64 && eligible.candidate_pool[0].card_uid == "due"
+    let history = QueueHistory.empty().record_review("debt", .Again).record_review("x", .Good).record_review("y", .Good)
+    let ready = build_scoped_queue(cards.view_of(), policy, budgets.view_of(), ids.view_of(), history)
+    assert ready.candidate_pool.len() == 1u64 && ready.candidate_pool[0].card_uid == "debt"
+    cards[1].last_again_at_ms = .Some(399_999_000)
+    let streak = QueueHistory { last_card_uid: .Some("debt"), same_card_streak: 2u8, again_cards: Vec.new() }
+    let fallback = build_scoped_queue(cards.view_of(), policy, budgets.view_of(), ids.view_of(), streak)
+    assert fallback.candidate_pool.len() == 1u64 && fallback.candidate_pool[0].card_uid == "due"
+}
