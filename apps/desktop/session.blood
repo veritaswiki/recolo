@@ -2215,6 +2215,24 @@ pub fn DesktopSession.sync_surface(
         recolo.ui.SurfaceHost.attach(win_handle, recolo.ui.CARD_SURFACE_SLOT_ID)?
         s.surface_attached = true
     }
+    // Gate on the live route, not only Scene.surfaces(). A lagging placement
+    // from Review/Editor must not keep WKWebView painted over Decks, Browser,
+    // Settings, or a caught-up review queue.
+    let wants_surface = match s.ui.route {
+        .ReviewSession => s.ui.current_card is .Some(_),
+        .CardEditor => true,
+        .DeckOverview | .CardBrowser | .SettingsAndStats => false,
+    }
+    if !wants_surface {
+        recolo.ui.SurfaceHost.sync_placement(
+            recolo.ui.CARD_SURFACE_SLOT_ID,
+            recolo.ui.SurfaceRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+            0.0,
+            false,
+            false,
+        )?
+        return
+    }
     let found = for p in placements {
         if p.slot_id == recolo.ui.CARD_SURFACE_SLOT_ID {
             let vis = p.visible && !s.ui.modal_open

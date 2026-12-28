@@ -412,6 +412,8 @@ priv fn run_gui(vault_dir: str) -> u8
         { mut s, move msg, mut cmds => recolo.ui.on(mut s, move msg, mut cmds) },
     ) {
         let had_cmds = !session.ui.pending_commands.is_empty()
+        let route_before = session.ui.route
+        let card_before = session.ui.current_card is .Some(_)
         let cmd_ok = try {
             session.process_commands()?
             session.poll_surface_keys()?
@@ -423,10 +425,19 @@ priv fn run_gui(vault_dir: str) -> u8
                 false
             }
         }
-        if had_cmds || !cmd_ok {
-            runner.invalidate(ui.app.MAIN)
-        }
+        let route_or_card_changed = session.ui.route != route_before
+            || (session.ui.current_card is .Some(_)) != card_before
         let handle = runner.window_handle(ui.app.MAIN)
+        if had_cmds || !cmd_ok || route_or_card_changed {
+            // `invalidate` marks the next frame dirty, but macOS `WindowHost.poll`
+            // stays asleep until an OS event. Wake it so Review can place WKWebView
+            // without waiting for mouse movement.
+            runner.invalidate(ui.app.MAIN)
+            runner.wake_now()
+            if handle != 0u64 {
+                let _ = ui.WindowHost.post_event(handle, ui.engine.EV_TICK.to_u64(), 0u64, 0i64, 0i64)
+            }
+        }
         if handle != 0u64 {
             match runner.find_slot(ui.app.MAIN) {
                 .Some(ix) => {
