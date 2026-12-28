@@ -1,0 +1,113 @@
+namespace recolo.storage
+
+test "Full backup preserves nested, unreferenced, empty and multichunk files plus review history" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let root = "/safe/source"
+        let archive = "/safe/archive"
+        let restore = "/safe/new-vault"
+        std.sys.Fs.make_dir_all("${root}/media/课程")?
+        let bytes: Vec<u8> = std.Vec.filled(300_001u64, 127u8)
+        bytes[131_072] = 2u8
+        bytes[300_000] = 0u8
+        std.sys.Fs.write("${root}/media/课程/问答.wav", bytes)?
+        std.sys.write_text("${root}/media/extra.bin", "keep")?
+        std.sys.write_text("${root}/media/empty", "")?
+        std.sys.write_text("${root}/media/manifest.json", "asset")?
+        let db = open_vault_db("${root}/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        let t = 1_700_000_000_000i64
+        let preset = create_preset(mut db, NewPreset { name: "Default", updated_at_ms: t })?
+        let deck = create_deck(mut db, NewDeck {
+            name: "Chemistry", preset_uid: preset.uid.clone(), updated_at_ms: t, daily_new_limit: 7,
+        })?
+        let _ = ensure_deck_path(mut db, "Chemistry.md::Lab", preset.uid, t)?
+        let note = create_typed_note_with_cards(mut db, NewTypedNote {
+            deck_uid: deck.uid, note_type_uid: BUILTIN_NOTETYPE_BASIC_UID,
+            fields: ["Question", "Answer", ""],
+            media_refs: ["media/课程/问答.wav", "media/课程/问答.wav", "extra.bin"], created_at_ms: t,
+        })?
+        let _ = commit_review(mut db, CommitReviewRequest {
+            card_uid: note.cards[0].uid.clone(), rating: .Good, reviewed_at_ms: t + 20, duration_ms: 1_350u32,
+        })?
+        let saved = create_full_backup(mut db, root, archive)?
+        assert saved.includes_media && saved.files == 4u64 && saved.media_bytes == 300_010u64
+        assert saved.cards == 1u64 && saved.events == 1u64
+        let manifest = std.json.decode<MediaManifest>(std.sys.Fs.read_text("${archive}/records/media/manifest.json")?)?
+        assert manifest.entries.len() == 2u64
+        assert manifest.entries[1].note_uids.len() == 1u64
+        assert std.sys.Fs.exists("${archive}/records/decks/Chemistry.md/Lab.md")?
+        let restored = restore_backup(archive, restore, 0)?
+        assert restored == saved
+        assert std.sys.Fs.read("${restore}/media/课程/问答.wav")? == bytes
+        assert std.sys.Fs.read_text("${restore}/media/extra.bin")? == "keep"
+        assert std.sys.Fs.read("${restore}/media/empty")?.is_empty()
+        assert std.sys.Fs.read_text("${restore}/media/manifest.json")? == "asset"
+        assert !std.sys.Fs.exists("${restore}/.records")?
+        let copy = open_vault_db("${restore}/recolo.sqlite3")?
+        defer close_vault_db(move copy)
+        assert list_effective_events(mut copy)? == list_effective_events(mut db)?
+        assert list_notes(mut copy, true)? == list_notes(mut db, true)?
+        assert list_decks(mut copy, true)? == list_decks(mut db, true)?
+        assert list_cards(mut copy, true)? == list_cards(mut db, true)?
+        assert list_daily_counters(mut copy)? == list_daily_counters(mut db)?
+        let _ = export_vault(mut db, "/safe/light", .None)?
+        assert try { let _ = restore_backup("/safe/light", "/safe/light-copy", 0)?; false } catch { Error.CorruptExport { .. } => true, e => fail e }
+        assert !std.sys.Fs.exists("/safe/light-copy")?
+        let light = restore_backup("/safe/light", "/safe/light-copy", 0, true)?
+        assert !light.includes_media && light.files == 0u64 && light.cards == 1u64
+    }
+}
+
+test "Full backup refuses malformed, missing and corrupt files without disturbing an existing vault" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let root = "/cases/original"
+        let archive = "/cases/good"
+        let target = "/cases/restored"
+        std.sys.Fs.make_dir_all("${root}/media")?
+        let db = open_vault_db("${root}/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        let p = create_preset(mut db, NewPreset { name: "Default", updated_at_ms: 5 })?
+        let d = create_deck(mut db, NewDeck { name: "Deck", preset_uid: p.uid, updated_at_ms: 10 })?
+        let _ = create_note(mut db, NewNote {
+            deck_uid: d.uid, front_md: "Q [sound:voice.wav]", back_md: "A",
+            media_refs: ["media/picture.png"], created_at_ms: 20,
+        })?
+        assert try { let _ = create_full_backup(mut db, root, archive)?; false } catch { Error.CorruptExport { .. } => true, e => fail e }
+        assert !std.sys.Fs.exists(archive)?
+        std.sys.write_text("${root}/media/picture.png", "image")?
+        assert try { let _ = create_full_backup(mut db, root, archive)?; false } catch { Error.CorruptExport { .. } => true, e => fail e }
+        std.sys.write_text("${root}/media/voice.wav", "audio")?
+        std.sys.write_text("${root}/media/VOICE.wav", "other")?
+        assert try { let _ = create_full_backup(mut db, root, archive)?; false } catch { Error.Conflict { .. } => true, e => fail e }
+        std.sys.Fs.remove("${root}/media/VOICE.wav")?
+        assert try { let _ = create_full_backup(mut db, root, "${root}/media/loop")?; false } catch { Error.InvalidPath { .. } => true, e => fail e }
+        let saved = create_full_backup(mut db, root, archive)?
+        assert saved.files == 2u64
+        let index_path = "${archive}/backup.json"
+        let raw = std.sys.Fs.read_text(index_path)?
+        assert try { let _ = create_full_backup(mut db, root, archive)?; false } catch { Error.Conflict { .. } => true, e => fail e }
+        assert try { let _ = restore_backup(archive, root, 0)?; false } catch { Error.Conflict { .. } => true, e => fail e }
+        assert std.sys.Fs.read_text(index_path)? == raw
+        let bad = std.json.decode<BackupIndex>(raw)?
+        bad.media[0].path = "media/../../outside"
+        std.sys.write_text(index_path, std.json.encode<BackupIndex>(bad))?
+        assert try { let _ = restore_backup(archive, target, 0)?; false } catch { Error.InvalidPath { .. } => true, e => fail e }
+        assert !std.sys.Fs.exists(target)? && !std.sys.Fs.exists("/cases/outside")?
+        let dupe = std.json.decode<BackupIndex>(raw)?
+        dupe.media.push(dupe.media[0].clone())
+        std.sys.write_text(index_path, std.json.encode<BackupIndex>(dupe))?
+        assert try { let _ = restore_backup(archive, target, 0)?; false } catch { Error.Conflict { .. } => true, e => fail e }
+        std.sys.Fs.remove(index_path)?
+        assert try { let _ = restore_backup(archive, target, 0, true)?; false } catch { Error.CorruptExport { .. } => true, e => fail e }
+        std.sys.write_text(index_path, raw)?
+        std.sys.write_text("${archive}/media/voice.wav", "other")?
+        assert try { let _ = restore_backup(archive, target, 0)?; false } catch { Error.CorruptExport { .. } => true, e => fail e }
+        std.sys.write_text("${archive}/media/voice.wav", "audio")?
+        std.sys.write_text("${archive}/records/review_events.jsonl", "unexpected")?
+        assert try { let _ = restore_backup(archive, target, 0)?; false } catch { Error.CorruptExport { .. } => true, e => fail e }
+        assert !std.sys.Fs.exists(target)?
+        assert std.sys.Fs.list("/cases")?.len() == 2u64
+        assert std.sys.Fs.read_text("${root}/media/voice.wav")? == "audio"
+        assert count_live_notes(mut db)? == 1u64
+    }
+}

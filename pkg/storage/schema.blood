@@ -398,6 +398,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_review_events_total_order
 CREATE INDEX IF NOT EXISTS idx_review_events_card
     ON review_events(card_uid, hlc_ms, hlc_counter);
 
+CREATE INDEX IF NOT EXISTS idx_review_events_study_day
+    ON review_events(day_offset, deck_uid, is_first_review, event_uid);
+CREATE INDEX IF NOT EXISTS idx_review_events_rating_time
+    ON review_events(rating, reviewed_at_ms);
+
 CREATE TABLE IF NOT EXISTS event_retractions (
     seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
     retraction_uid      TEXT NOT NULL UNIQUE,
@@ -727,7 +732,7 @@ pub fn write_vault_meta(mut db: bsqlite.Database, m: VaultMeta)
 }
 
 /// Opens a Recolo vault database with per-connection SipKey, explicit wall clock, WAL PRAGMAs, schema, and meta.
-pub fn open_vault_db(path: str) -> bsqlite.Database
+pub fn open_vault_db(path: str, tz_offset_s: i64 = 0) -> bsqlite.Database
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { bsqlite.Error, std.os.Errno }
 {
@@ -736,11 +741,11 @@ pub fn open_vault_db(path: str) -> bsqlite.Database
     let wall_ns = std.sys.Clock.wall().ns
     let now_ms = wall_ns / 1_000_000
     db.set_clock_wall_ns(wall_ns)
-    db.set_zone_offset_s(0)
+    db.set_zone_offset_s(tz_offset_s)
     try {
         apply_startup_pragmas(mut db)?
         init_schema(mut db)?
-        let _ = ensure_vault_meta(mut db, now_ms, 0)?
+        let _ = ensure_vault_meta(mut db, now_ms, tz_offset_s)?
         migrate_schema_to_current(mut db, now_ms)?
     } catch {
         e => {

@@ -80,11 +80,23 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
         assert SurfaceSys.inject_key(8) == 0
         assert SurfaceSys.inject_key(9) == 0
         assert SurfaceSys.inject_key(10) == 0
+        assert SurfaceSys.inject_key(11) == 0
+        assert SurfaceSys.inject_key(12) == 0
+        assert SurfaceSys.inject_key(13) == 0
+        assert SurfaceSys.inject_key(14) == 0
+        assert SurfaceSys.inject_key(15) == 0
+        assert SurfaceSys.inject_key(16) == 0
         assert recolo.ui.SurfaceHost.poll_key() == .Space
         assert recolo.ui.SurfaceHost.poll_key() == .ReplayAudio
         assert recolo.ui.SurfaceHost.poll_key() == .CmdK
         assert recolo.ui.SurfaceHost.poll_key() == .Suspend
         assert recolo.ui.SurfaceHost.poll_key() == .Bury
+        assert recolo.ui.SurfaceHost.poll_key() == .CmdS
+        assert recolo.ui.SurfaceHost.poll_key() == .Cmd1
+        assert recolo.ui.SurfaceHost.poll_key() == .Cmd2
+        assert recolo.ui.SurfaceHost.poll_key() == .Cmd3
+        assert recolo.ui.SurfaceHost.poll_key() == .Cmd4
+        assert recolo.ui.SurfaceHost.poll_key() == .Cmd5
         assert recolo.ui.SurfaceHost.poll_key() == .None
 
         // AudioPlayer requires explicit vault_root and rejects traversal or non-media paths.

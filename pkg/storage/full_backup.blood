@@ -1,0 +1,437 @@
+namespace recolo.storage
+
+// A full bundle deliberately nests the old export under records/. Losing
+// backup.json cannot silently turn a partial bundle into a valid old export.
+// assets are stored at media/<original name>, including unreferenced files.
+// Weights, paths to models and the live SQLite / WAL files are never copied.
+@derive(Eq, Show, std.Json)
+struct BackupFile {
+    path: str,
+    bytes: u64,
+    sha256: str,
+}
+
+@derive(Eq, Show, std.Json)
+struct BackupIndex {
+    format: str,
+    version: i64,
+    records: Vec<BackupFile>,
+    media: Vec<BackupFile>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BackupReport {
+    pub cards: u64,
+    pub events: u64,
+    pub files: u64,
+    pub media_bytes: u64,
+    pub includes_media: bool,
+}
+
+priv fn record_names() -> Vec<str> {
+    ["snapshot.json", "review_events.jsonl", "event_retractions.jsonl",
+     "rwkv_manifest_ref.json", "media/manifest.json"]
+}
+
+priv fn reject_link_or_special(path: str, directory: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    let kind = std.sys.Fs.lstat(path)?.kind
+    if (directory && !(kind is .Dir)) || (!directory && !(kind is .File)) {
+        fail Error.InvalidPath { path: path.clone() }
+    }
+}
+
+// Only allow relative paths in their designated subtree. Validate before
+// joining and check each source component rather than just the final file.
+priv fn check_backup_path(path: str, media: bool) fails { Error } {
+    let clean = validate_media_rel_path(path)?
+    let in_scope = if media { path.starts_with("media/") } else {
+        record_names().contains(path) || (path.starts_with("decks/") && path.ends_with(".md"))
+    }
+    if !in_scope || clean != path || path.contains(":") {
+        fail Error.InvalidPath { path: path.clone() }
+    }
+    for i in 0u64..path.len() {
+        let c = std.text.byte(path, i)
+        if c < 32u8 || c == 127u8 { fail Error.InvalidPath { path: path.clone() } }
+    }
+}
+
+priv fn checked_file(root: str, rel: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    let parts = rel.split("/")
+    let path = root.clone()
+    for i in 0u64..parts.len() {
+        path = std.path.join(path, parts[i])
+        reject_link_or_special(path, i + 1u64 < parts.len())?
+    }
+    path
+}
+
+/// Stream in bounded chunks. Open no-follow, create destinations exclusively
+/// and verify the bytes at their destination before publishing the directory.
+priv fn stream_backup_file(src: str, rel: str, dest: Option<str>) -> BackupFile
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    let from = std.sys.Fs.open(src, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move from)
+    let before = std.sys.Fs.stat_fd(from)?
+    if !(before.kind is .File) { fail Error.InvalidPath { path: rel.clone() } }
+    let out: Option<std.os.Fd> = match dest {
+        .Some(path) => {
+            if parent_dir_str(path) is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
+            .Some(std.sys.Fs.open(path, .CreateNew)?)
+        }
+        .None => .None,
+    }
+    defer { if move out is .Some(fd) { std.sys.close_quiet(move fd) } }
+    let hash = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(131_072u64)
+    let done = 0u64
+    while done < before.len {
+        buf.clear()
+        let len = if before.len - done > 131_072u64 { 131_072u64 } else { before.len - done }
+        let n = std.sys.Fs.read_at(from, done, len, mut buf)?
+        if n == 0u64 { fail Error.CorruptExport { msg: "Unexpected end of ${rel}" } }
+        hash.update(buf.view_of())
+        if out is .Some(fd) { std.sys.Fs.write_all(fd, buf.view_of())? }
+        done = done + n
+    }
+    let after = std.sys.Fs.stat_fd(from)?
+    if after.len != before.len || before.modified != after.modified || before.changed != after.changed {
+        fail Error.Conflict { msg: "File changed while copying ${rel}. Try again." }
+    }
+    if out is .Some(fd) { std.sys.Fs.sync(fd, .Stable)? }
+    BackupFile { path: rel.clone(), bytes: done, sha256: recolo.domain.sha256_to_hex(hash.finish()) }
+}
+
+priv fn copy_verified_file(src: str, rel: str, dest: str) -> BackupFile
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    let file = stream_backup_file(src, rel, .Some(dest.clone()))?
+    if stream_backup_file(dest, rel, .None)? != file {
+        fail Error.CorruptExport { msg: "Copy failed verification for ${rel}" }
+    }
+    file
+}
+
+/// Iterative walk includes nested and unreferenced files. Detect ambiguous
+/// names at each level, even when the current volume is case sensitive.
+priv fn media_inventory(root: str) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    let dirs: Vec<str> = ["media"]
+    let paths: Vec<str> = Vec.new()
+    let index = 0u64
+    while index < dirs.len() {
+        let dir = dirs[index].clone()
+        let full = std.path.join(root, dir)
+        reject_link_or_special(full, true)?
+        let listing = std.sys.Fs.list_lossless(full)?
+        if !listing.invalid.is_empty() { fail Error.InvalidPath { path: dir.clone() } }
+        let seen: Map<str, bool> = Map.new()
+        for entry in listing.entries {
+            let rel = "${dir}/${entry.name}"
+            check_backup_path(rel, true)?
+            let folded = fold_media_key(entry.name)
+            if seen.contains(folded) {
+                fail Error.Conflict { msg: "Two media names may collide on another volume: ${rel}" }
+            }
+            seen.insert(folded, true)
+            match entry.kind {
+                .Dir => dirs.push(rel),
+                .File => paths.push(rel),
+                _ => fail Error.InvalidPath { path: rel },
+            }
+        }
+        index = index + 1u64
+    }
+    paths.sort()
+    paths
+}
+
+priv fn backup_stage(source: str, destination: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, Error }
+{
+    reject_link_or_special(source, true)?
+    if destination.is_empty() || std.sys.Fs.exists(destination)? {
+        fail Error.Conflict { msg: "Choose a new destination. Existing files are never replaced." }
+    }
+    let parent = parent_dir_str(destination) ?? "."
+    let src = std.sys.Fs.resolve(source)?
+    let out = std.sys.Fs.resolve(parent)?
+    if out == src || out.starts_with("${src}/") {
+        fail Error.InvalidPath { path: destination.clone() }
+    }
+    let stage = std.path.join(parent, ".recolo-stage-${generate_uuid_v4()?}")
+    std.sys.Fs.create_dir_mode(stage, 448u32)?
+    stage
+}
+
+priv fn discard_stage(stage: str) needs { std.sys.Fs } {
+    // Preserve the original error. Only the unpublished, private stage
+    // may be left behind if the filesystem is no longer writable.
+    try { std.sys.Fs.remove_tree(stage)? } catch { std.sys.IoError { .. } => return }
+}
+
+priv fn publish_backup(stage: str, destination: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    sync_backup_tree(stage)?
+    if std.sys.Fs.exists(destination)? {
+        fail Error.Conflict { msg: "Destination already exists." }
+    }
+    std.sys.Fs.rename(stage, destination)?
+    let parent = parent_dir_str(destination) ?? "."
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+}
+
+/// Older exports also use paths relative to media/. Playback and backup
+/// must resolve a manifest entry to the same file under the vault root.
+pub fn media_ref_path(reference: str) -> str fails { Error } {
+    let clean = validate_media_rel_path(reference)?
+    let path = if clean.starts_with("media/") { clean } else { "media/${clean}" }
+    check_backup_path(path, true)?
+    path
+}
+
+priv fn require_media(files: Map<str, bool>, reference: str) fails { Error } {
+    let path = media_ref_path(reference)?
+    if !files.contains(recolo.domain.normalize_nfc(path)) {
+        fail Error.CorruptExport { msg: "Missing media file ${path}" }
+    }
+}
+
+// Check the exported snapshot, not a second read of the live database.
+// Markdown notes can refer to sound or src files not listed in media_refs.
+priv fn verify_references(records: str, media: [BackupFile])
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, Error }
+{
+    let files: Map<str, bool> = Map.new()
+    for item in media { files.insert(recolo.domain.normalize_nfc(item.path), true) }
+    let raw = std.sys.Fs.read_text(std.path.join(records, "snapshot.json"))?
+    let snap = std.json.decode<VaultSnapshot>(raw)?
+    let names: Vec<str> = Vec.new()
+    let seen: Map<str, bool> = Map.new()
+    for note in snap.notes {
+        for path in decode_str_list_json(note.media_refs_json)? { require_media(files, path)? }
+        for field in note_field_values(note) {
+            collect_field_media_names(field, mut seen, mut names)
+        }
+    }
+    for name in names { require_media(files, "media/${name}")? }
+    let refs = std.sys.Fs.read_text(std.path.join(records, "media/manifest.json"))?
+    let manifest = std.json.decode<MediaManifest>(refs)?
+    for entry in manifest.entries { require_media(files, entry.rel_path)? }
+}
+
+priv fn sync_backup_tree(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: Vec<str> = [root.clone()]
+    let i = 0u64
+    while i < dirs.len() {
+        let dir = dirs[i].clone()
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.kind is .Dir { dirs.push(std.path.join(dir, entry.name)) }
+        }
+        i = i + 1u64
+    }
+    while i > 0u64 {
+        i = i - 1u64
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dirs[i]))?
+    }
+}
+
+/// Create a new, versioned directory next to a private staging directory.
+/// Errors before publication cannot replace a previous backup or a live vault.
+pub fn create_full_backup(
+    mut db: bsqlite.Database, vault_dir: str, destination: str,
+    rwkv_ref: Option<RwkvManifestRef> = .None,
+) -> BackupReport
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.sys.IoError, std.os.Errno, std.Malformed, Error, std.json.Bad }
+{
+    let data = capture_export(mut db)?
+    write_full_backup(move data, vault_dir, destination, rwkv_ref)?
+}
+
+/// The data-only option remains compatible with the old export format. The
+/// GUI always publishes it as a fresh folder, never into the user's parent.
+pub fn write_data_export(
+    move data: ExportReadData, vault_dir: str, destination: str,
+    rwkv_ref: Option<RwkvManifestRef>,
+) -> ExportReport
+    needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, Error, std.json.Bad }
+{
+    let stage = backup_stage(vault_dir, destination)?
+    errdefer discard_stage(stage)
+    let summary = write_export(move data, stage, rwkv_ref)?
+    let _ = sync_records(stage, summary, false)?
+    publish_backup(stage, destination)?
+    summary
+}
+
+priv fn sync_records(records_dir: str, summary: ExportReport, checksum: bool) -> Vec<BackupFile>
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    let records: Vec<BackupFile> = Vec.new()
+    let paths = record_names()
+    for rel in summary.deck_files { paths.push(rel.clone()) }
+    for rel in paths {
+        check_backup_path(rel, false)?
+        let path = checked_file(records_dir, rel)?
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+        if checksum { records.push(stream_backup_file(path, rel, .None)?) }
+    }
+    records
+}
+
+/// The GUI sends only a captured snapshot, never its database handle.
+pub fn write_full_backup(
+    move data: ExportReadData, vault_dir: str, destination: str,
+    rwkv_ref: Option<RwkvManifestRef>,
+) -> BackupReport
+    needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Error, std.json.Bad }
+{
+    let stage = backup_stage(vault_dir, destination)?
+    errdefer discard_stage(stage)
+    let records_dir = std.path.join(stage, "records")
+    let summary = write_export(move data, records_dir, rwkv_ref)?
+    let records = sync_records(records_dir, summary, true)?
+    std.sys.Fs.make_dir_all(std.path.join(stage, "media"))?
+    let media: Vec<BackupFile> = Vec.new()
+    let bytes = 0u64
+    let source = std.path.join(vault_dir, "media")
+    if std.sys.Fs.exists(source)? {
+        let files = media_inventory(vault_dir)?
+        for rel in files {
+            let src = checked_file(vault_dir, rel)?
+            let file = copy_verified_file(src, rel, std.path.join(stage, rel))?
+            bytes = bytes + file.bytes
+            media.push(move file)
+        }
+        if media_inventory(vault_dir)? != files {
+            fail Error.Conflict { msg: "Media changed during backup. Try again." }
+        }
+    }
+    verify_references(records_dir, media.view_of())?
+    let count = media.len()
+    let index = BackupIndex { format: "recolo.full", version: 1, records, media }
+    let text = std.json.encode<BackupIndex>(index)
+    let index_path = std.path.join(stage, "backup.json")
+    {
+        let file = std.sys.Fs.open(index_path, .CreateNew)?
+        defer std.sys.close_quiet(move file)
+        std.sys.Fs.write_all(file, text)?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    if std.sys.Fs.read_text(index_path)? != text {
+        fail Error.CorruptExport { msg: "Backup index did not verify." }
+    }
+    publish_backup(stage, destination)?
+    BackupReport {
+        cards: summary.card_count, events: summary.review_event_count, files: count,
+        media_bytes: bytes, includes_media: true,
+    }
+}
+
+priv fn checked_index_file(
+    source: str, destination: str, file: BackupFile, media: bool, mut seen: Map<str, bool>,
+) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    check_backup_path(file.path, media)?
+    let key = fold_media_key(file.path)
+    if seen.contains(key) { fail Error.Conflict { msg: "Duplicate entry ${file.path}" } }
+    seen.insert(key, true)
+    let src = checked_file(source, file.path)?
+    let copied = copy_verified_file(src, file.path, std.path.join(destination, file.path))?
+    if copied != file { fail Error.CorruptExport { msg: "Size or checksum mismatch for ${file.path}" } }
+}
+
+/// Verify in a private copy so SQLite never reopens an unchecked input path.
+/// The old RFC export is accepted only on an explicit references-only restore.
+pub fn restore_backup(
+    source: str, destination: str, tz_offset_s: i64, allow_references_only: bool = false,
+) -> BackupReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails {
+        bsqlite.Error, std.sys.IoError, std.os.Errno, std.Malformed, Error, std.json.Bad, recolo.sched.Error,
+    }
+{
+    let stage = backup_stage(source, destination)?
+    errdefer discard_stage(stage)
+    let records = std.path.join(stage, ".records")
+    std.sys.Fs.make_dir_all(std.path.join(stage, "media"))?
+    let full = std.sys.Fs.exists(std.path.join(source, "backup.json"))?
+    let bytes = 0u64
+    let count = 0u64
+    if full {
+        let path = checked_file(source, "backup.json")?
+        let local_index = std.path.join(records, "backup.json")
+        let _ = copy_verified_file(path, "backup.json", local_index)?
+        let index = std.json.decode<BackupIndex>(std.sys.Fs.read_text(local_index)?)?
+        if index.format != "recolo.full" || index.version != 1 {
+            fail Error.CorruptExport { msg: "Unsupported backup format or version." }
+        }
+        let record_source = std.path.join(source, "records")
+        reject_link_or_special(record_source, true)?
+        let seen: Map<str, bool> = Map.new()
+        for item in index.records {
+            checked_index_file(record_source, records, item, false, mut seen)?
+        }
+        for rel in record_names() {
+            if !seen.contains(rel) { fail Error.CorruptExport { msg: "Missing record ${rel}" } }
+        }
+        let inventory = media_inventory(source)?
+        let media_seen: Map<str, bool> = Map.new()
+        for file in index.media {
+            checked_index_file(source, stage, file, true, mut media_seen)?
+            count = count + 1u64
+            bytes = bytes + file.bytes
+        }
+        for rel in inventory {
+            if !media_seen.contains(fold_media_key(rel)) && !rel.ends_with("/.DS_Store") {
+                fail Error.CorruptExport { msg: "Unlisted media file ${rel}" }
+            }
+        }
+        verify_references(records, index.media.view_of())?
+    } else {
+        if !allow_references_only || std.sys.Fs.exists(std.path.join(source, "records"))? {
+            fail Error.CorruptExport { msg: "Missing full backup index. Choose the outer backup folder." }
+        }
+        for rel in record_names() {
+            let src = checked_file(source, rel)?
+            let _ = copy_verified_file(src, rel, std.path.join(records, rel))?
+        }
+    }
+
+    let db = open_vault_db(std.path.join(stage, "recolo.sqlite3"), tz_offset_s)?
+    let report = try {
+        let imported = import_vault_into_db(mut db, records, tz_offset_s)?
+        // BYO model paths and machine-specific state stores are not portable.
+        // Project from the event log and start in the built-in scheduler.
+        switch_scheduler_to_fsrs7(mut db, tz_offset_s)?
+        let integrity = db.query("PRAGMA integrity_check")?
+        if integrity.len() != 1u64 || cell_str(integrity, 0, 0) != "ok"
+            || !db.query("PRAGMA foreign_key_check")?.is_empty() {
+            fail Error.CorruptExport { msg: "Restored database failed integrity checks." }
+        }
+        imported
+    } catch {
+        e => {
+            close_vault_db(move db)
+            fail e
+        }
+    }
+    let _ = close_vault_db_checked(move db)?
+    std.sys.Fs.remove_tree(records)?
+    publish_backup(stage, destination)?
+    BackupReport {
+        cards: report.card_count, events: report.review_event_count, files: count,
+        media_bytes: bytes, includes_media: full,
+    }
+}

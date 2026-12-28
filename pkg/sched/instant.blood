@@ -580,7 +580,7 @@ pub fn run_instant_rerank(
 
 /// Classifies a `QueueCard` into the exact 4-tier fairness buckets defined in RFC v2 §4.4.
 pub fn classify_queue_bucket(item: QueueCard, policy: QueuePolicy) -> QueueBucket {
-    if item.suspended || item.buried_until_day >= policy.current_day {
+    if item.suspended || (item.buried_until_day >= 0 && item.buried_until_day >= policy.current_day) {
         return .Ineligible
     }
     let overdue = item.due_at_ms <= policy.now_ms
@@ -655,6 +655,18 @@ pub fn build_ordered_base_queue(
             blocked.push(instant_clone_queue_card(item))
         } else {
             unblocked.push(instant_clone_queue_card(item))
+        }
+    }
+    // When every candidate is cooling down, the non-streak fallback
+    // still takes precedence. Keep this head identical to next_base_card.
+    if unblocked.is_empty() && blocked.len() > 1u64 && history.same_card_streak >= 2u8 {
+        if history.last_card_uid is .Some(last) && blocked[0].card_uid == last {
+            for i in 1u64..blocked.len() {
+                if blocked[i].card_uid != last {
+                    blocked.swap(0u64, i)
+                    break
+                }
+            }
         }
     }
     let out: Vec<QueueCard> = Vec.with_capacity(unblocked.len() + blocked.len())

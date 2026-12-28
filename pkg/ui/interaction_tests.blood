@@ -1,0 +1,570 @@
+namespace recolo.ui
+
+priv fn body_id() -> ui.Id { ui.key("recolo-root").child("shell").child("body") }
+
+priv fn in_view(scene: ui.Scene<Msg>, id: ui.Id, width: f32, height: f32) -> ui.Rect {
+    let .Some(r) = scene.rect_of(id) else { assert false; return ui.Rect.zero() }
+    assert r.w > 0.0 && r.h > 0.0
+    assert r.x >= 0.0 && r.y >= 0.0
+    assert r.x + r.w <= width + 0.5 && r.y + r.h <= height + 0.5
+    r
+}
+
+@derive(Eq, Show)
+priv enum LayoutError {
+    Finding { page: AppRoute, w: f32, h: f32, node: u32, label: str, detail: str, measured: f32 },
+}
+
+priv fn check_layout(app: AppState, width: f32, height: f32) fails { LayoutError } {
+    let scene = ui.Scene.open<Msg>(512u64, width, height)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let th = kit_theme_mode(app)
+    let issues = ui.lint_layout(scene, ui.LayoutLintConfig { theme: th })
+    ui.lint_contrast(scene, ui.ContrastConfig { theme: th }, mut issues)
+    if !issues.is_empty() {
+        let issue = issues[0]
+        let i = issue.node.to_u64()
+        let a = scene.slab.v.decl.text_at[i].to_u64()
+        let b = a + scene.slab.v.decl.text_len[i].to_u64()
+        let label = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()[a..b])
+        fail LayoutError.Finding {
+            page: app.route, w: width, h: height, node: issue.node, label,
+            detail: issue.detail.clone(), measured: issue.measured,
+        }
+    }
+    let root = body_id()
+    let content = root.child("content")
+    let _ = in_view(scene, root.child("nav").child("cmd-palette-btn"), width, height)
+    if app.route is .ReviewSession && app.current_card is .Some(_) {
+        let panel = content.child("surface-card")
+        let surf = in_view(scene, panel.child("card-surface"), width, height)
+        assert scene.surfaces().len() == 1u64 && scene.surfaces()[0].visible
+        assert surf.h >= 90.0 && surf.w >= width * 0.64
+        let dock = in_view(scene, panel.child("card-actions"), width, height)
+        assert surf.y + surf.h <= dock.y && dock.h >= 44.0
+        if app.card_revealed {
+            let _ = in_view(scene, panel.child("card-actions").child("rate-1"), width, height)
+            let _ = in_view(scene, panel.child("card-actions").child("rate-4"), width, height)
+        } else {
+            assert scene.rect_of(panel.child("card-actions").child("rate-3")) is .None
+            let _ = in_view(scene, panel.child("card-actions").child("flip-btn"), width, height)
+        }
+    } else if app.route is .CardEditor {
+        let _ = in_view(scene, content.child("editor-header").child("save-card-btn"), width, height)
+        if width >= 828.0 || app.editor_preview_only {
+            let preview = content.child("editor-columns").child("preview-pane")
+            let surf = in_view(scene, preview.child("editor-surface"), width, height)
+            assert surf.h >= 130.0 && scene.surfaces().len() == 1u64 && scene.surfaces()[0].visible
+        } else {
+            assert scene.surfaces().is_empty()
+        }
+    } else {
+        assert scene.surfaces().is_empty()
+    }
+}
+
+test "Responsive UI keeps review, editing, daily limits and vault actions usable at desktop sizes" {
+    let app = sample_review_state()?
+    app.stats.ready_due = 1
+    app.decks[0].ready_due = 1
+    app.selected_deck_uid = .Some("deck-01")
+    app.editor.deck_uid = "deck-01"
+    app.scheduler = .RwkvHybrid
+    app.hybrid = .Ranked { count: 12 }
+    app.vault_path = "/Users/learner/Library/Application Support/Recolo"
+    app.browser.total_matching = 52
+    for i in 0u64..4u64 {
+        app.browser.rows.push(BrowserCardItem {
+            card_uid: "c-${i}", note_uid: "n-${i}", deck_uid: "deck-01", deck_full_path: "Languages::Japanese",
+            note_type_name: "Basic", template_name: "Card 1", ordinal: 0u32, front_preview: "Practice question ${i}",
+            tags_csv: "grammar", state_label: "Review", due_label: "Due",
+        })
+    }
+    let dims: [(f32, f32); 5] = [(520.0, 440.0), (640.0, 480.0), (800.0, 600.0), (1080.0, 720.0), (1440.0, 900.0)]
+    for dim in dims {
+        let (w, h) = dim
+        app.theme = if w == 800.0 || w == 1440.0 { .Dark } else { .Light }
+        app.route = .ReviewSession
+        app.card_revealed = false
+        check_layout(app, w, h)?
+        app.card_revealed = true
+        check_layout(app, w, h)?
+        app.route = .DeckOverview
+        check_layout(app, w, h)?
+        app.limits = .Some(LimitDraft { deck_uid: "deck-01", new_count: "0", review_count: "200" })
+        check_layout(app, w, h)?
+        app.limits = .None
+        app.route = .CardEditor
+        app.editor_preview_only = false
+        check_layout(app, w, h)?
+        app.editor_preview_only = true
+        check_layout(app, w, h)?
+        app.route = .CardBrowser
+        app.browser.selected_card_uids.clear()
+        check_layout(app, w, h)?
+        app.browser.selected_card_uids.push("c-0")
+        app.bulk_panel = .Actions
+        check_layout(app, w, h)?
+        app.bulk_panel = .Organize
+        app.browser.move_target_deck_uid = ""
+        check_layout(app, w, h)?
+        app.browser.move_target_deck_uid = "deck-01"
+        check_layout(app, w, h)?
+        app.route = .SettingsAndStats
+        app.archive = .Restored
+        app.archive_note = "New vault ready. 1 card, 12 reviews, 3 verified media files."
+        app.restored_path = "/Users/learner/Restored vault"
+        for tab in [SettingsPage.Vault, SettingsPage.Scheduling, SettingsPage.Exchange] {
+            app.settings_page = tab
+            check_layout(app, w, h)?
+        }
+        app.modal_open = true
+        check_layout(app, w, h)?
+        app.modal_open = false
+    }
+}
+
+test "Responsive UI offers deck creation and import from an empty library" {
+    let app = AppState { route: .ReviewSession }
+    let scene = ui.Scene.open<Msg>(512u64, 520.0, 440.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let content = body_id().child("content")
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let review = content.child("queue-empty").child("queue-empty-actions")
+    let _ = in_view(scene, review.child("import"), 520.0, 440.0)
+    scene.input_with(mut app, .Activate { id: review.child("back-decks-btn") }, draw, on_for_scene)
+    assert app.route is .DeckOverview
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert scene.rect_of(content.child("search-input")) is .None
+    let welcome = content.child("decks-empty")
+    let row = welcome.child("new-deck-row")
+    let _ = in_view(scene, welcome.child("actions").child("restore"), 520.0, 440.0)
+    let _ = in_view(scene, row.child("create-deck-btn"), 520.0, 440.0)
+    let input = row.child("new-deck-input")
+    scene.input_with(mut app, .Focus { id: input }, draw, on_for_scene)
+    assert scene.edit_field_with(mut app, input, ui.FieldChange {
+        operation: .Type, text: "Science::Biology", selection: ui.FieldSelection {},
+    }, draw, on_for_scene)
+    let count = app.pending_commands.len()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: row.child("create-deck-btn") }, draw, on_for_scene)
+    assert app.pending_commands.len() == count + 1u64
+    assert app.pending_commands[count] == .CreateDeck { name: "Science::Biology" }
+    app.route = .CardBrowser
+    check_layout(app, 520.0, 440.0)?
+}
+
+test "Responsive UI keeps a typed answer and the card still until a deliberate rating" {
+    let scene = ui.Scene.open<Msg>(400u64, 640.0, 480.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let app = sample_review_state()?
+    let .Some(card) = app.current_card.clone() else { assert false; return }
+    card.has_type_answer = true
+    card.type_answer_expected = .Some("日本 3")
+    app.current_card = .Some(move card)
+    let root = body_id().child("content").child("surface-card")
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let question = in_view(scene, root.child("card-surface"), 640.0, 480.0)
+    let dock = in_view(scene, root.child("card-actions"), 640.0, 480.0)
+    scene.input_with(mut app, .Key { key: .Char { ch: 51 }, mods: ui.Mods {} }, draw, on_for_scene)
+    assert app.pending_commands.is_empty()
+    let input = root.child("type-answer-input")
+    scene.input_with(mut app, .Focus { id: input }, draw, on_for_scene)
+    assert scene.edit_field_with(mut app, input, ui.FieldChange {
+        operation: .Type, text: "日本 3", selection: ui.FieldSelection {},
+    }, draw, on_for_scene)
+    assert app.typed_answer == "日本 3"
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: root.child("card-actions").child("flip-btn") }, draw, on_for_scene)
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert app.card_revealed && app.typed_answer == "日本 3"
+    assert in_view(scene, root.child("card-surface"), 640.0, 480.0) == question
+    assert in_view(scene, root.child("card-actions"), 640.0, 480.0) == dock
+    let _ = drain_commands(mut app)
+    scene.input_with(mut app, .Activate { id: root.child("card-actions").child("rate-3") }, draw, on_for_scene)
+    let result = drain_commands(mut app)
+    assert has_commit_rating(result.view_of(), .Good)
+    assert app.typed_answer.is_empty()
+}
+
+test "Deck limits use local time, preserve corrected input and focus real fields" {
+    let app = sample_review_state()?
+    app.route = .DeckOverview
+    app.selected_deck_uid = .Some("deck-01")
+    app.decks[0].ready_due = 1
+    app.decks[0].new_left = 1
+    app.zone_offset_s = 20_700
+    assert day_label(app) == "04:00  UTC+05:45"
+    app.zone_offset_s = -12_600
+    app.zone_available = false
+    assert day_label(app) == "04:00  UTC−03:30 (fallback)"
+    assert limit_summary(app.decks[0]).contains("Parent limit")
+    let scene = ui.Scene.open<Msg>(384u64, 800.0, 600.0)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let content = body_id().child("content")
+    let edit = content.child("today").child("scope").child("limits")
+    scene.input_with(mut app, .Activate { id: edit }, draw, on_for_scene)
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert app.limits is .Some(l) && l.deck_uid == "deck-01"
+    let limits = content.child("limits")
+    let field = limits.child("values").child("new").child("value")
+    let _ = in_view(scene, field, 800.0, 600.0)
+    scene.input_with(mut app, .Focus { id: field }, draw, on_for_scene)
+    assert scene.edit_field_with(mut app, field, ui.FieldChange {
+        operation: .Type, text: "x", selection: ui.FieldSelection {},
+    }, draw, on_for_scene)
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let save = limits.child("actions").child("save")
+    scene.input_with(mut app, .Activate { id: save }, draw, on_for_scene)
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert app.limits is .Some(l) && !l.error.is_empty() && l.new_count.contains("x")
+    assert app.pending_commands.is_empty()
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut app, .DailyNewChanged { value: "0" }, mut cmds)
+    on(mut app, .DailyReviewChanged { value: " 42 " }, mut cmds)
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: save }, draw, on_for_scene)
+    assert app.pending_commands.len() == 1u64
+    assert app.pending_commands[0] == .SetLimits { deck_uid: "deck-01", daily_new: 0, daily_review: 42 }
+    assert short_line("café au lait", 42.0, 8.0) == "café…"
+}
+
+test "Vault UI disables concurrent transfers and requires a separate open action after restore" {
+    let app = AppState { route: .SettingsAndStats, vault_path: "/learn" }
+    let scene = ui.Scene.open<Msg>(384u64, 1080.0, 720.0)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let settings = body_id().child("settings")
+    let backup = settings.child("vault").child("backup")
+    let save = backup.child("actions").child("save")
+    let restore = backup.child("actions").child("restore")
+    let _ = in_view(scene, save, 1080.0, 720.0)
+    let _ = in_view(scene, restore, 1080.0, 720.0)
+    scene.input_with(mut app, .Activate { id: save }, draw, on_for_scene)
+    let jobs = drain_commands(mut app)
+    assert jobs.len() == 1u64 && jobs[0] == .Vault { action: .BackUp }
+    app.archive = .Saving
+    app.archive_note = "Verifying"
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert scene.rect_of(save) is .None && scene.rect_of(restore) is .None
+    app.archive = .Restored
+    app.restored_path = "/vault-copy"
+    app.archive_path = app.restored_path.clone()
+    app.archive_note = "Ready"
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert app.pending_commands.is_empty()
+    let open = backup.child("result").child("open")
+    let _ = in_view(scene, open, 1080.0, 720.0)
+    app.editor.template_dirty = true
+    scene.input_with(mut app, .Activate { id: open }, draw, on_for_scene)
+    assert app.pending_commands.is_empty() && app.status_notice.contains("Save or discard")
+    app.editor.template_dirty = false
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: open }, draw, on_for_scene)
+    assert app.pending_commands.len() == 1u64 && app.pending_commands[0] == .Vault { action: .OpenRestored }
+}
+
+test "Responsive UI edits individual Markdown and CSS lines without flattening imported content" {
+    let app = sample_review_state()?
+    app.route = .CardEditor
+    app.editor.deck_uid = "deck-01"
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut app, .EditorFrontChanged { value: "# 猫\r\n\tcat\r\n\r\n犬" }, mut cmds)
+    let scene = ui.Scene.open<Msg>(512u64, 1080.0, 720.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let pane = body_id().child("content").child("editor-columns").child("editor-pane")
+    let second = pane.child("editor-front-line-1").child("text")
+    let _ = in_view(scene, second, 1080.0, 720.0)
+    scene.input_with(mut app, .Focus { id: second }, draw, on_for_scene)
+    assert scene.edit_field_with(mut app, second, ui.FieldChange {
+        operation: .Type, text: "s", selection: ui.FieldSelection { anchor: 4u64, caret: 4u64 },
+    }, draw, on_for_scene)
+    assert app.editor.front_md == "# 猫\r\n\tcats\r\n\r\n犬"
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: pane.child("editor-front-line-2").child("join") }, draw, on_for_scene)
+    assert app.editor.front_md == "# 猫\r\n\tcats\r\n犬"
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: pane.child("editor-front-label").child("append") }, draw, on_for_scene)
+    assert app.editor.front_md == "# 猫\r\n\tcats\r\n犬\r\n"
+    assert app.editor.field_values[0] == app.editor.front_md
+    let _ = drain_commands(mut app)
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Key { key: .Char { ch: 115u32 }, mods: ui.Mods { cmd: true } }, draw, on_for_scene)
+    let .SaveTypedNote { field_values, .. } = app.pending_commands[0] else { assert false; return }
+    assert field_values[0] == app.editor.front_md
+
+    app.editor.dirty = false
+    app.editor.css = ".front {\n\tcolor: teal;\n}\n\n.back {\n\tcolor: blue;\n}"
+    app.editor.show_template_editor = true
+    on(mut app, .EditorLine { source: .Css, action: .Page { first: 6u64 } }, mut cmds)
+    assert !app.editor.template_dirty
+    check_layout(app, 520.0, 440.0)?
+    on(mut app, .EditorLine { source: .Css, action: .Update { row: 5u64, value: " color: red;" } }, mut cmds)
+    assert app.editor.css == ".front {\n\tcolor: teal;\n}\n\n.back {\n\tcolor: red;\n}"
+    assert !app.editor.dirty && app.editor.template_dirty
+    on(mut app, .EditorLine { source: .Css, action: .Join { row: 6u64 } }, mut cmds)
+    assert app.editor.css.ends_with("red;}")
+    assert app.editor.source_page == .Some(SourcePage { source: .Css, first: 0u64 })
+    check_layout(app, 850.0, 540.0)?
+}
+
+test "Responsive UI protects a draft across search, picker, preview, navigation and quit" {
+    let app = sample_review_state()?
+    let cmds = ui.Cmds.new<Msg>()
+    assert msg_from_surface_key(app, .Cmd1) == .Some(.Navigate { route: .DeckOverview })
+    assert msg_from_surface_key(app, .Cmd2) == .Some(.Navigate { route: .ReviewSession })
+    assert msg_from_surface_key(app, .Cmd3) == .Some(.Navigate { route: .CardBrowser })
+    assert msg_from_surface_key(app, .Cmd4) == .Some(.Navigate { route: .CardEditor })
+    assert msg_from_surface_key(app, .Cmd5) == .Some(.Navigate { route: .SettingsAndStats })
+    app.route = .CardEditor
+    assert msg_from_surface_key(app, .CmdS) == .Some(.SaveEditorCard)
+    assert msg_from_surface_key(app, .CmdZ) is .None
+    on(mut app, .EditorFrontChanged { value: "Unsaved" }, mut cmds)
+    on(mut app, .EditorPick { picker: .Deck }, mut cmds)
+    on(mut app, .EditorSelectDeck { deck_uid: "missing" }, mut cmds)
+    assert app.editor_picker is .Deck
+    on(mut app, .EditorSelectDeck { deck_uid: "deck-01" }, mut cmds)
+    assert app.editor_picker is .Closed && app.editor.deck_uid == "deck-01"
+    on(mut app, .EditorTogglePreview, mut cmds)
+    assert app.editor_preview_only
+    on(mut app, .Navigate { route: .DeckOverview }, mut cmds)
+    app.search_hits = [SearchHitView {
+        note_uid: "found", deck_uid: "deck-01", deck_full_path: "Languages::Japanese",
+        front_preview: "Question", back_preview: "Answer",
+    }]
+    let _ = drain_commands(mut app)
+    on(mut app, .OpenSearchHit { note_uid: "missing" }, mut cmds)
+    assert app.route is .DeckOverview
+    on(mut app, .OpenSearchHit { note_uid: "found" }, mut cmds)
+    assert app.route is .CardEditor && !app.editor_preview_only && app.status_notice.contains("draft")
+    for cmd in drain_commands(mut app) { assert !(cmd is .LoadNoteForEditor { .. }) }
+    on(mut app, .StartNewNote, mut cmds)
+    assert app.editor.front_md == "Unsaved"
+    on(mut app, .RequestQuit, mut cmds)
+    assert cmds.is_empty() && app.confirming_quit && app.modal_open
+    assert msg_from_surface_key(app, .Cmd5) is .None
+    on(mut app, .BackgroundTick, mut cmds)
+    on(mut app, .ConfirmEditorReset, mut cmds)
+    assert app.editor.front_md == "Unsaved" && app.confirming_quit
+    check_layout(app, 520.0, 440.0)?
+    on(mut app, .SetModalOpen { open: false }, mut cmds)
+    assert !app.confirming_quit && !app.modal_open && app.editor.dirty
+    on(mut app, .NewEditorCard, mut cmds)
+    on(mut app, .ConfirmEditorReset, mut cmds)
+    assert !has_unsaved_work(app)
+    app.archive = .Restoring
+    on(mut app, .RequestQuit, mut cmds)
+    assert cmds.is_empty() && app.confirming_quit
+    on(mut app, .ConfirmQuit, mut cmds)
+    assert cmds.len() == 1u64
+}
+
+test "Responsive UI clears every filter and stale selection together" {
+    let app = sample_review_state()?
+    app.route = .CardBrowser
+    app.browser.deck_prefix = .Some("Languages")
+    app.browser.tag_filter = "word"
+    app.browser.search_query = "猫"
+    app.browser.state_filter = .Review
+    app.browser.offset = 50u64
+    app.browser.selected_card_uids = ["stale"]
+    app.browser.move_target_deck_uid = "deck-01"
+    app.browser.confirming_delete = true
+    app.bulk_panel = .Organize
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut app, .BrowserClearFilters, mut cmds)
+    assert app.browser.deck_prefix is .None && app.browser.tag_filter.is_empty()
+    assert app.browser.state_filter == .All && app.browser.search_query.is_empty()
+    assert app.browser.offset == 0u64 && app.browser.selected_card_uids.is_empty()
+    assert app.bulk_panel is .Actions && !app.browser.confirming_delete
+    assert app.browser.move_target_deck_uid.is_empty()
+    assert app.pending_commands.len() == 1u64
+    app.route = .ReviewSession
+    app.card_revealed = true
+    app.status_notice = "Could not open the selected file /Users/test/Documents/長いファイル名/非常长的目录名称/课程/备份核对/notes/attachment.pdf. Check the folder and try again."
+    check_layout(app, 520.0, 440.0)?
+}
+
+test "Browser requires an explicit, live move target for the current selection" {
+    let app = sample_review_state()?
+    app.route = .CardBrowser
+    app.bulk_panel = .Organize
+    app.decks.push(DeckListItem {
+        uid: "deck-02", full_path: "Zoology", name: "Zoology", depth: 0,
+        due_count: 0, new_count: 0, total_count: 0,
+    })
+    app.browser.total_matching = 52
+    app.browser.rows.push(BrowserCardItem {
+        card_uid: "c", note_uid: "n", deck_uid: "deck-01", deck_full_path: "Languages::Japanese",
+        note_type_name: "Basic", template_name: "Card 1", ordinal: 0u32, front_preview: "Cat",
+        tags_csv: "grammar", state_label: "Review", due_label: "Due",
+    })
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut app, .BrowserSelectAll, mut cmds)
+    let scene = ui.Scene.open<Msg>(512u64, 520.0, 440.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let content = body_id().child("content")
+    let row = content.child("browser-bulk-bar").child("bulk-move-row")
+    let apply = row.child("bulk-move-apply")
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert scene.rect_of(apply) is .None
+    scene.input_with(mut app, .Activate { id: row.child("pick-target") }, draw, on_for_scene)
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let choice = content.child("deck-options").child("deck-1")
+    let _ = in_view(scene, choice, 520.0, 440.0)
+    scene.input_with(mut app, .Activate { id: choice }, draw, on_for_scene)
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert app.browser.move_target_deck_uid == "deck-02" && app.browser.deck_picker is .Closed
+    let _ = in_view(scene, apply, 520.0, 440.0)
+    scene.input_with(mut app, .Activate { id: apply }, draw, on_for_scene)
+    assert app.pending_commands.len() == 1u64
+    assert app.pending_commands[0] == .BulkMoveCards { card_uids: ["c"], target_deck_uid: "deck-02" }
+    assert app.browser.move_target_deck_uid.is_empty()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert scene.rect_of(apply) is .None
+    on(mut app, .BrowserMoveTargetChanged { deck_uid: "removed" }, mut cmds)
+    on(mut app, .BrowserBulkMoveDeck, mut cmds)
+    assert app.pending_commands.len() == 1u64 && app.status_notice.contains("Choose a destination")
+    on(mut app, .BrowserMoveTargetChanged { deck_uid: "deck-02" }, mut cmds)
+    on(mut app, .BrowserClearSelection, mut cmds)
+    assert app.browser.move_target_deck_uid.is_empty()
+    on(mut app, .BrowserSelectAll, mut cmds)
+    on(mut app, .BrowserMoveTargetChanged { deck_uid: "deck-02" }, mut cmds)
+    on(mut app, .BrowserNextPage, mut cmds)
+    assert app.browser.move_target_deck_uid.is_empty() && app.browser.selected_card_uids.is_empty()
+}
+
+test "Responsive UI delays only live typing in large vaults and ignores crossed search timers" {
+    let app = sample_review_state()?
+    app.stats.total_cards = 20_000u64
+    app.route = .CardBrowser
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut app, .BrowserSearchChanged { value: "biol" }, mut cmds)
+    assert app.awaiting_search && app.pending_commands.is_empty()
+    let .Some(.After { delay_ns, msg: stale }) = cmds.pop() else { assert false; return }
+    assert delay_ns == 160_000_000u64
+    on(mut app, .BrowserTagFilterChanged { value: "语言" }, mut cmds)
+    let .Some(.After { msg: latest, .. }) = cmds.pop() else { assert false; return }
+    check_layout(app, 520.0, 440.0)?
+    on(mut app, move stale, mut cmds)
+    assert app.awaiting_search && app.pending_commands.is_empty()
+    on(mut app, move latest, mut cmds)
+    assert !app.awaiting_search && app.pending_commands.len() == 1u64
+    assert app.pending_commands[0] is .QueryCardBrowser { search_query, tag_filter, .. }
+        && search_query == "biol" && tag_filter == "语言"
+    let _ = drain_commands(mut app)
+    on(mut app, .BrowserTagFilterChanged { value: "语言::日本語" }, mut cmds)
+    let .Some(.After { msg: late, .. }) = cmds.pop() else { assert false; return }
+    on(mut app, .BrowserClearFilters, mut cmds)
+    assert !app.awaiting_search && app.pending_commands.len() == 1u64
+    on(mut app, .Navigate { route: .DeckOverview }, mut cmds)
+    let _ = drain_commands(mut app)
+    on(mut app, .SearchChanged { value: "重音" }, mut cmds)
+    check_layout(app, 520.0, 440.0)?
+    on(mut app, move late, mut cmds)
+    assert app.awaiting_search && app.pending_commands.is_empty()
+    let .Some(.After { msg: notes, .. }) = cmds.pop() else { assert false; return }
+    on(mut app, .SearchChanged { value: "" }, mut cmds)
+    on(mut app, move notes, mut cmds)
+    assert app.pending_commands.len() == 1u64 && !app.awaiting_search
+    assert app.pending_commands[0] is .RunSearch { query, .. } && query.is_empty()
+}
+
+test "Responsive UI starts from the selected deck row and retires its shortcut after reaching the limit" {
+    let app = sample_review_state()?
+    app.route = .DeckOverview
+    app.decks[0].ready_due = 1
+    app.stats.ready_due = 1
+    app.decks[0].depth = 0
+    let scene = ui.Scene.open<Msg>(384u64, 1080.0, 720.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let row = body_id().child("content").child("deck-tree-cached").child("deck-tree").child("deck-row").index(0u64)
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert scene.rect_of(row.child("study")) is .None
+    scene.input_with(mut app, .Activate { id: row.child("select") }, draw, on_for_scene)
+    assert app.selected_deck_uid == .Some("deck-01")
+    check_layout(app, 430.0, 510.0)?
+    check_layout(app, 520.0, 440.0)?
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let _ = in_view(scene, row.child("study"), 1080.0, 720.0)
+    let _ = drain_commands(mut app)
+    scene.input_with(mut app, .Activate { id: row.child("study") }, draw, on_for_scene)
+    assert app.route is .ReviewSession
+    let started = for cmd in drain_commands(mut app) { if cmd is .StartReview { break true } } else { false }
+    assert started
+    app.route = .DeckOverview
+    app.decks[0].ready_due = 0
+    app.deck_cache_revision = app.deck_cache_revision + 1u64
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert scene.rect_of(row.child("study")) is .None
+}
+
+test "Responsive UI pastes whole blocks only after a gesture and never over an existing draft" {
+    let app = sample_review_state()?
+    app.route = .CardEditor
+    app.editor.deck_uid = "deck-01"
+    let cmds = ui.Cmds.new<Msg>()
+    let scene = ui.Scene.open<Msg>(512u64, 1080.0, 720.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let pane = body_id().child("content").child("editor-columns").child("editor-pane")
+    let paste = pane.child("editor-front-label").child("paste")
+    let _ = in_view(scene, paste, 1080.0, 720.0)
+    let lines = "猫\r\n\tcat\r\n"
+    finish_paste_lines(mut app, .Some(lines.clone()))
+    assert app.editor.front_md.is_empty()
+    scene.input_with(mut app, .Activate { id: paste }, draw, on_for_scene)
+    assert app.pending_paste == .Some(.Field { index: 0u64 })
+    finish_paste_lines(mut app, .Some(lines.clone()))
+    assert app.editor.front_md == lines && app.editor.dirty
+    assert app.editor.field_values[0] == lines
+    assert app.pending_paste is .None
+    finish_paste_lines(mut app, .Some("must not apply"))
+    assert app.editor.front_md == lines
+    let source = EditorSource.Field { index: 0u64 }
+    on(mut app, .RequestPasteLines { source }, mut cmds)
+    finish_paste_lines(mut app, .Some("犬\n\tdog"))
+    assert app.editor.front_md == "猫\r\n\tcat\r\n犬\n\tdog"
+    on(mut app, .RequestPasteLines { source }, mut cmds)
+    finish_paste_lines(mut app, .Some("fish\n鳥"))
+    assert app.editor.front_md == "猫\r\n\tcat\r\n犬\n\tdog\r\nfish\n鳥"
+    on(mut app, .RequestPasteLines { source }, mut cmds)
+    finish_paste_lines(mut app, .None)
+    assert !app.status_notice.is_empty() && app.editor.front_md.ends_with("鳥")
+    app.editor.show_template_editor = true
+    app.editor.css = ".front {\n  margin: 0;\n}\n\n.back {\n}"
+    on(mut app, .RequestPasteLines { source: .Css }, mut cmds)
+    finish_paste_lines(mut app, .Some("\t/* 東京 */\n.card {color: teal;}"))
+    assert app.editor.css.ends_with("}\n\t/* 東京 */\n.card {color: teal;}")
+    assert app.editor.template_dirty
+    assert app.editor.source_page == .Some(SourcePage { source: .Css, first: 6u64 })
+    check_layout(app, 520.0, 440.0)?
+    check_layout(app, 830.0, 550.0)?
+    on(mut app, .RequestPasteLines { source }, mut cmds)
+    on(mut app, .Navigate { route: .DeckOverview }, mut cmds)
+    finish_paste_lines(mut app, .Some("stale text"))
+    assert app.pending_paste is .None && app.editor.front_md.ends_with("鳥")
+}

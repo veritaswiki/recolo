@@ -52,7 +52,7 @@ pub fn run_end_to_end_smoke(smoke_root: str) -> u8
         // 2. Open real DesktopSession (binds vault_root to SurfaceHost and AudioPlayer).
         let vault_dir = std.path.join(smoke_root, "vault")
         let export_dir = std.path.join(smoke_root, "export")
-        let session = DesktopSession.open(vault_dir, 0)?
+        let session = DesktopSession.open(vault_dir, 0, true)?
         defer session.close()
 
         // Attach headless surface slot to exercise real SurfaceHost placement & modal visibility.
@@ -150,9 +150,17 @@ pub fn run_end_to_end_smoke(smoke_root: str) -> u8
             return 1u8
         }
 
+        let answered = recolo.storage.list_effective_events(mut session.db)?
+        if answered.len() != 1u64 || session.study_day != .Some(answered[0].day_offset)
+            || session.ui.stats.learned_today != 1u64 || session.ui.decks[0].learned_today != 1u64 {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 5f (local daily balance) failed")
+            return 1u8
+        }
+        std.sys.Stdio.write_out("study_day=${answered[0].day_offset} offset_seconds=${session.tz_offset_s} zone_available=${session.ui.zone_available}\n")?
+
         // Undo via Cmd+Z path -> appends immutable event_retractions row -> effective count returns to 0.
         session.dispatch(.Undo)?
-        if recolo.storage.count_effective_events(mut session.db)? != 0 {
+        if recolo.storage.count_effective_events(mut session.db)? != 0 || session.ui.decks[0].learned_today != 0u64 {
             std.sys.Stdio.eprintln("recolo.app: smoke step 5g (undo retraction) failed")
             return 1u8
         }
@@ -189,6 +197,16 @@ pub fn run_end_to_end_smoke(smoke_root: str) -> u8
             || !std.sys.Fs.exists(std.path.join(export_dir, "media/manifest.json"))?
         {
             std.sys.Stdio.eprintln("recolo.app: smoke step 7b (export) failed")
+            return 1u8
+        }
+
+        let backup = std.path.join(smoke_root, "backup")
+        let restored = std.path.join(smoke_root, "restored")
+        let saved = recolo.storage.create_full_backup(mut session.db, vault_dir, backup)?
+        let loaded = recolo.storage.restore_backup(backup, restored, session.tz_offset_s)?
+        if saved != loaded || saved.files != 1u64 || saved.events != 1u64
+            || std.sys.Fs.read(std.path.join(restored, "media/sample.wav"))? != wav_bytes {
+            std.sys.Stdio.eprintln("recolo.app: smoke step 7c (full media restore) failed")
             return 1u8
         }
 
@@ -375,6 +393,47 @@ priv fn default_gui_vault_dir() -> str needs { std.sys.Env } {
 
 priv fn run_gui(vault_dir: str) -> u8
     needs {
+        std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
+        blas.Blas, ui.WindowHost, recolo.ui.SurfaceHost, recolo.ui.AudioPlayer, recolo.ui.FileDialog,
+    }
+{
+    let jobs: std.sync.Channel<HybridWork> = std.sync.Channel.new(1u64)
+    let replies: std.sync.Channel<HybridReply> = std.sync.Channel.unbounded()
+    defer {
+        std.sync.Channel.close_drain(move jobs) { move item => HybridWork.release(move item) }
+        std.sync.Channel.release(move replies)
+    }
+    let transfers: std.sync.Channel<ArchiveJob> = std.sync.Channel.new(1u64)
+    let results: std.sync.Channel<ArchiveReply> = std.sync.Channel.unbounded()
+    defer {
+        std.sync.Channel.release(move transfers)
+        std.sync.Channel.release(move results)
+    }
+    let client = HybridClient.new()
+    defer client.close()
+    let code = 1u8
+    scope {
+        let worker = fork { hybrid_worker(jobs, replies) }
+        let io_worker = fork { archive_worker(transfers, results) }
+        code = run_gui_loop(vault_dir, mut client, jobs, replies, transfers, results)
+        client.stop()
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(transfers)
+        std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move io_worker)
+    }
+    code
+}
+
+priv fn run_gui_loop(
+    vault_dir: str,
+    mut client: HybridClient,
+    jobs: std.sync.Channel<HybridWork>,
+    replies: std.sync.Channel<HybridReply>,
+    transfers: std.sync.Channel<ArchiveJob>,
+    results: std.sync.Channel<ArchiveReply>,
+) -> u8
+    needs {
         std.sys.Stdio,
         std.sys.Clock,
         std.sys.Fs,
@@ -387,7 +446,7 @@ priv fn run_gui(vault_dir: str) -> u8
     }
 {
     let session = try {
-        DesktopSession.open(vault_dir, 0)?
+        DesktopSession.open(vault_dir, 0, true)?
     } catch {
         _ => {
             std.sys.Stdio.eprintln("recolo.app: failed to open vault '$vault_dir'")
@@ -403,17 +462,37 @@ priv fn run_gui(vault_dir: str) -> u8
         mut session.ui,
         { s, mut sh =>
             let spec = ui.app.WindowSpec {
-                kind: .Standard { initial_size: ui.app.Size.new(1080.0, 720.0) },
+                kind: .Standard {
+                    initial_size: ui.app.Size.new(1080.0, 720.0),
+                    min: .Some(ui.app.Size.new(520.0, 440.0)),
+                    close: .Ask,
+                },
                 theme: if s.theme is .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },
             }
             sh.window_with(ui.app.MAIN, "Recolo", spec)
+            sh.on_close(.RequestQuit)
+            sh.every("local-day", std.time.millis(60_000), .BackgroundTick)
+            if s.archive is .Saving || s.archive is .Restoring {
+                sh.every("archive-ready", std.time.millis(150), .BackgroundTick)
+            }
+            if s.hybrid is .Pending {
+                sh.every("rank-ready", std.time.millis(16), .BackgroundTick)
+            }
         },
         { _w, s, mut v => recolo.ui.draw(s, mut v) },
         { mut s, move msg, mut cmds => recolo.ui.on(mut s, move msg, mut cmds) },
     ) {
-        let had_cmds = !session.ui.pending_commands.is_empty()
+        let ranked = receive_hybrid(mut session, replies)
+        let handle = runner.window_handle(ui.app.MAIN)
+        let paste_requested = session.ui.pending_paste is .Some(_)
+        if paste_requested {
+            recolo.ui.finish_paste_lines(mut session.ui, ui.engine.host_clipboard_read(handle))
+        }
+        let had_cmds = paste_requested || !session.ui.pending_commands.is_empty()
         let handled_key = false
+        let clock_changed = false
         let cmd_ok = try {
+            clock_changed = session.observe_clock(had_cmds)?
             session.process_commands()?
             handled_key = session.poll_surface_keys()?
             true
@@ -424,8 +503,9 @@ priv fn run_gui(vault_dir: str) -> u8
                 false
             }
         }
-        let handle = runner.window_handle(ui.app.MAIN)
-        if had_cmds || !cmd_ok || handled_key {
+        let archive_changed = pump_archives(mut session, transfers, results)
+        client.submit(mut session, jobs)
+        if archive_changed || clock_changed || ranked || had_cmds || !cmd_ok || handled_key {
             // `invalidate` marks the next frame dirty, but macOS `WindowHost.poll`
             // stays asleep until an OS event. Wake it so Review can place WKWebView
             // without waiting for mouse movement.
@@ -472,10 +552,14 @@ pub fn main() -> u8 {
         recolo.platform.mac.FileDialogLive,
     } {
         let args = std.os.args()
-        if !args.is_empty() && (args[0u64] == "--drill-write" || args[0u64] == "--drill-check") {
+        if !args.is_empty() && (args[0u64] == "--drill-write" || args[0u64] == "--drill-check"
+            || args[0u64] == "--drill-backup" || args[0u64] == "--drill-restore") {
             if args.len() != 2u64 || args[1u64].is_empty() || args[1u64].starts_with("-") {
                 std.sys.Stdio.eprintln("Expected a dedicated recovery drill directory.")
                 return 2u8
+            }
+            if args[0u64] == "--drill-backup" || args[0u64] == "--drill-restore" {
+                return run_archive_drill(args[1u64], args[0u64] == "--drill-restore")
             }
             return run_recovery_drill(args[1u64], args[0u64] == "--drill-check")
         }
@@ -486,7 +570,7 @@ pub fn main() -> u8 {
                     .Some(dir) => dir,
                     .None => default_gui_vault_dir(),
                 }
-                provide { ui.WindowHost } {
+                provide { ui.WindowHost, std.tasks.PoolTasks } {
                     return run_gui(vault_dir)
                 }
             }

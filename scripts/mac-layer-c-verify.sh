@@ -105,8 +105,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "Planned macOS 15+ Apple Silicon Layer C steps:"
   echo "  [Item 1] Latest Blood + Xcode CLT 16.3+ check/lint/test/build recolo.app.main + otool -L + double smoke run"
   echo "  [Item 2] 128x128 RWKV backend microbenchmark (--bench-rwkv: std.simd.f32x4 vs blas.cblas.Live Accelerate)"
-  echo "  [Item 3] Real APFS SIGKILL crash drill + PRAGMA integrity_check + manifest/CRC verification"
-  echo "  [Item 4] Manual GUI (--gui --vault <dir>): WKWebView + UiOverlayMetalView focus, hotkeys (Space/1-4/R/Cmd+Z/Cmd+K), modal click-through"
+  echo "  [Item 3] Real APFS SIGKILL drills for reviews, backup and restore + integrity_check + manifest, CRC and media verification"
+  echo "  [Item 4] Manual GUI (--gui --vault <dir>): WKWebView + UiOverlayMetalView focus, hotkeys, Hybrid, daily limits, time zones, backup and modal checks"
   echo "  [Item 5] Manual GUI: Offline WKContentRuleList sandbox, MIT KaTeX, Dark/Light zero white flash"
   echo "  [Item 6] Manual GUI: CoreText CJK rendering + native macOS CJK IME + live preview sync"
   echo "  [Item 7] Manual GUI: AVFoundation 5-format audio, flip interrupt, corrupt toast, idle CADisplayLink CPU (~0%)"
@@ -287,7 +287,7 @@ else
     echo "[Item 3] Interrupting live review commits on APFS..."
     if run_apfs_drill >"$OUT_DIR/item3-apfs-sigkill.log" 2>&1; then
       ITEM3_STATUS="PASS"
-      ITEM3_NOTE="Five interrupted vaults checked against full replay. See item3-apfs-sigkill.log"
+      ITEM3_NOTE="Five interrupted vaults checked against replay. Interrupted backup and restore verified. See item3-apfs-sigkill.log"
     else
       ITEM3_STATUS="FAIL"
       ITEM3_NOTE="APFS recovery failed. See item3-apfs-sigkill.log"
@@ -312,7 +312,7 @@ cat >"$REPORT_FILE" <<EOF
 | ---: | --- | --- | --- |
 | 1 | Native Blood + Xcode CLT build & link (\`recolo.app.main\`, zero \`pkg/objc\`) | $ITEM1_STATUS | $ITEM1_NOTE |
 | 2 | 128×128 backend bench (\`SimdF32x4\` vs \`blas.cblas.Live\` Accelerate) | $ITEM2_STATUS | $ITEM2_NOTE |
-| 3 | Real APFS \`SIGKILL\` crash & recovery (\`integrity_check\` + \`manifest.bin\` + CRC) | $ITEM3_STATUS | $ITEM3_NOTE |
+| 3 | Real APFS \`SIGKILL\` recovery for reviews, backups and restores | $ITEM3_STATUS | $ITEM3_NOTE |
 | 4 | \`WKWebView\` + \`UiOverlayMetalView\` focus, hotkeys & modal click-through | NOT RUN (manual GUI) | Launch \`$OUT_DIR/recolo-macos --gui --vault $OUT_DIR/gui-vault\` and follow \`docs/MAC-LAYER-C-VERIFICATION.md\` §3 Item 4 |
 | 5 | Offline sandbox (\`WKContentRuleList\`), MIT KaTeX & Dark/Light zero white flash | NOT RUN (manual GUI) | Follow \`docs/MAC-LAYER-C-VERIFICATION.md\` §3 Item 5 |
 | 6 | CoreText CJK rendering & native macOS CJK IME + live preview sync | NOT RUN (manual GUI) | Follow \`docs/MAC-LAYER-C-VERIFICATION.md\` §3 Item 6 |

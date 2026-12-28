@@ -387,6 +387,8 @@ test "surface key bridge respects modal and route gating and real FSRS-7 preview
 
     assert msg_from_surface_key(app, .Space) == .Some(.ToggleCard)
     assert msg_from_surface_key(app, .ReplayAudio) == .Some(.ReplayAudio)
+    assert msg_from_surface_key(app, .Rating3) is .None
+    app.card_revealed = true
     assert msg_from_surface_key(app, .Rating3) == .Some(.Rate { rating: .Good })
     assert msg_from_surface_key(app, .Suspend) == .Some(.SuspendCurrentCard)
     assert msg_from_surface_key(app, .Bury) == .Some(.BuryCurrentCard)

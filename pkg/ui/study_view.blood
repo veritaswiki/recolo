@@ -1,0 +1,306 @@
+namespace recolo.ui
+
+/// The dashboard and empty review state must describe the very same scope.
+priv struct StudyScope {
+    title: str,
+    deck: Option<u64> = .None,
+    due: u64, ahead: u64, fresh: u64, done: u64, backlog: u64, total: u64,
+}
+
+priv fn study_scope(state: AppState) -> StudyScope {
+    if state.selected_deck_uid is .Some(uid) {
+        for i in 0u64..state.decks.len() {
+            let d = state.decks[i]
+            if d.uid == uid {
+                return StudyScope {
+                    title: d.full_path.clone(), deck: .Some(i),
+                    due: d.ready_due, ahead: d.ready_ahead, fresh: d.ready_new,
+                    done: d.learned_today + d.reviewed_today,
+                    backlog: d.due_count + d.new_count, total: d.total_count,
+                }
+            }
+        }
+    }
+    // Do not sum sibling allowances here. They can share a single parent slot.
+    StudyScope {
+        title: "All decks", due: state.stats.ready_due, ahead: state.stats.ready_ahead, fresh: state.stats.ready_new,
+        done: state.stats.reviewed_today, backlog: state.stats.due_count + state.stats.new_count,
+        total: state.stats.total_cards,
+    }
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+priv fn day_label(state: AppState) -> str {
+    let sign = if state.zone_offset_s < 0 { "−" } else { "+" }
+    let seconds = if state.zone_offset_s < 0 { -state.zone_offset_s } else { state.zone_offset_s }
+    let zone = "UTC${sign}${two_digits(seconds / 3600)}:${two_digits((seconds / 60) % 60)}"
+    let fallback = if state.zone_available { "" } else { " (fallback)" }
+    "${two_digits(state.rollover_hour)}:00  ${zone}${fallback}"
+}
+
+priv fn limit_summary(d: DeckListItem) -> str {
+    let shared = (d.daily_new_limit > 0 && d.learned_today + d.new_left < d.daily_new_limit.to_u64())
+        || (d.daily_review_limit > 0 && d.reviewed_today + d.review_left < d.daily_review_limit.to_u64())
+    let suffix = if shared { "   ·   Parent limit applies" } else { "" }
+    "${d.learned_today} / ${d.daily_new_limit} new    ·    ${d.reviewed_today} / ${d.daily_review_limit} reviews${suffix}"
+}
+
+priv fn draw_limits(mut v: ui.View<Msg>, state: AppState, draft: LimitDraft, th: ui.tokens.Theme) {
+    let t = pal(th)
+    let box = panel(mut v, th, 10.0, 16.0)
+    let name = for d in state.decks {
+        if d.uid == draft.deck_uid { break d.full_path.clone() }
+    } else { "Deck" }
+    v.col("limits", box) { mut v =>
+        fill_text(mut v, "scope", "Daily limits   /   ${name}", 18.0, ui.FACE_SEMIBOLD, t.text, .Left)
+        v.describe_heading()
+        fill_text(mut v, "tip", "Limits include subdecks. Use 0 to pause new cards or reviews. Resets at ${day_label(state)}.", 13.0, ui.FACE_REGULAR, t.muted, .Left)
+        v.row("values", ui.Box { gap: 12.0 }) { mut v =>
+            v.col("new", ui.Box { gap: 5.0 }) { mut v =>
+                field_caption(mut v, "label", "New cards per day", th)
+                let spec = field_spec(mut v, "value", th, 36.0)
+                v.field("value", "New cards per day", draft.new_count, spec, |move val| Msg.DailyNewChanged { value: move val })
+            }
+            v.col("reviews", ui.Box { gap: 5.0 }) { mut v =>
+                field_caption(mut v, "label", "Reviews per day", th)
+                let spec = field_spec(mut v, "value", th, 36.0)
+                v.field("value", "Reviews per day", draft.review_count, spec, |move val| Msg.DailyReviewChanged { value: move val })
+            }
+        }
+        v.row("actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            if !draft.error.is_empty() {
+                fill_text(mut v, "problem", draft.error, 13.0, ui.FACE_MEDIUM, tone_color(th, .Red), .Left)
+                v.describe_live_polite()
+            } else {
+                fill_text(mut v, "history", "Today’s answers still count.", 12.5, ui.FACE_REGULAR, t.muted, .Left)
+            }
+            act_btn(mut v, "cancel", "Cancel", .Ghost, th, .CancelLimits)
+            act_btn(mut v, "save", "Save limits", .Primary, th, .SaveLimits)
+        }
+    }
+}
+
+priv fn draw_today(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    let t = pal(th)
+    let scope = study_scope(state)
+    let ready = scope.due + scope.ahead + scope.fresh
+    let early = if scope.ahead > 0u64 { "   ·   ${scope.ahead} ahead" } else { "" }
+    let small = compact(mut v)
+    let tight = short_window(mut v)
+    let pad = if tight { 12.0 } else { 18.0 }
+    let box = panel(mut v, th, if tight { 7.0 } else { 12.0 }, pad)
+    v.col("today", box) { mut v =>
+        v.row("scope", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            symbol(mut v, "symbol", "square.stack", 16.0, t.accent)
+            v.decorative()
+            fill_text(mut v, "deck", scope.title.clone(), 15.0, ui.FACE_SEMIBOLD, t.text, .Left)
+            if scope.deck is .Some(i) {
+                act_btn(mut v, "limits", "Daily limits…", .Secondary, th, .EditLimits { deck_uid: state.decks[i].uid.clone() })
+            } else if !small {
+                label_text(mut v, "rollover", "Resets at ${day_label(state)}", 12.5, ui.FACE_REGULAR, t.muted)
+            }
+        }
+        v.row("progress", ui.Box { gap: if small { 8.0 } else { 16.0 }, align: .Center }) { mut v =>
+            v.col("focus", ui.Box { gap: 4.0 }) { mut v =>
+                let headline = if ready > 0u64 { "${ready} ready" } else if scope.total == 0u64 {
+                    "Add a note"
+                } else if scope.backlog > 0u64 { "Daily limit reached" } else { "All caught up" }
+                fill_text(mut v, "ready", headline, if small { 22.0 } else { 30.0 }, ui.FACE_SEMIBOLD, t.text, .Left)
+                fill_text(mut v, "breakdown", "${scope.due} due${early}   ·   ${scope.fresh} new   ·   ${scope.done} answered", 13.0, ui.FACE_MEDIUM, t.muted, .Left)
+            }
+            if ready > 0u64 {
+                if !small { act_btn(mut v, "add-card", "+ Add note", .Ghost, th, .StartNewNote) }
+                primary_btn(mut v, "start-review", if scope.done > 0u64 { "Continue review" } else { "Start review" }, th, .StartReview)
+            } else {
+                if !small { act_btn(mut v, "browse", "Browse cards", .Ghost, th, .Navigate { route: .CardBrowser }) }
+                primary_btn(mut v, "add-card", "+ Add note", th, .StartNewNote)
+            }
+        }
+        // Current share completed, based on answered prompts plus cards ready now.
+        if scope.done + ready > 0u64 {
+            let ratio = scope.done.to_f32() / (scope.done + ready).to_f32()
+            let track = page_width(mut v, .DeckOverview) - pad * 2.0 - 2.0
+            let rail = v.style(ui.Style { bg: .Some(t.accent.with_alpha(0.13)), radius: 3.0 })
+            v.row("track", ui.Box { h: .Fixed { pt: 5.0 }, style: rail }) { mut v =>
+                if ratio > 0.0 {
+                    let fill = v.style(ui.Style { bg: .Some(t.accent), radius: 3.0 })
+                    v.rect("done", ui.Box { w: .Fixed { pt: track * ratio }, h: .Fill, style: fill })
+                }
+            }
+            v.describe_range(ratio * 100.0, 0.0, 100.0)
+        }
+        if scope.deck is .Some(i) {
+            let d = state.decks[i]
+            fill_text(mut v, "usage", limit_summary(d), 12.5, ui.FACE_MEDIUM, t.muted, .Left)
+        } else if scope.backlog > scope.due + scope.fresh {
+            fill_text(mut v, "usage", "${scope.backlog - scope.due - scope.fresh} more cards outside today’s limits. Select a deck to adjust its limits.", 12.5, ui.FACE_MEDIUM, t.muted, .Left)
+        }
+    }
+}
+
+priv fn deck_tree(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    let t = pal(th)
+    let small = compact(mut v)
+    let narrow = v.width() < 520.0
+    let width = page_width(mut v, .DeckOverview)
+    let rev = state.deck_cache_revision * 4096u64 + v.width().to_u64()
+    let pad = if small { 9.0 } else { 14.0 }
+    v.col_rev("deck-tree-cached", rev, ui.Box {}) { mut v =>
+        let vis = visible_decks(state.decks.view_of())
+        let box = panel(mut v, th, 4.0, pad)
+        let cw = if small { 56.0 } else { 78.0 }
+        v.col("deck-tree", box) { mut v =>
+            v.row("tree-columns", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 3.0) }) { mut v =>
+                fill_text(mut v, "name", "DECK", 11.5, ui.FACE_SEMIBOLD, t.muted, .Left)
+                cell_text(mut v, "due", if state.stats.ready_ahead > 0u64 { "REVIEW" } else { "DUE" }, cw, 11.5, ui.FACE_SEMIBOLD, t.muted, .Right)
+                cell_text(mut v, "new", "NEW", cw, 11.5, ui.FACE_SEMIBOLD, t.muted, .Right)
+                if !narrow { cell_text(mut v, "total", "TOTAL", cw, 11.5, ui.FACE_SEMIBOLD, t.muted, .Right) }
+            }
+            ui.kit.divider_h(mut v, "rule", th)
+            for i in 0u64..vis.len() {
+                let d = vis[i]
+                let active = match state.selected_deck_uid {
+                    .Some(uid) => uid == d.uid,
+                    .None => false,
+                }
+                let max_depth = if narrow { 2 } else if small { 6 } else { 12 }
+                let depth = if d.depth < 0 { 0 } else if d.depth > max_depth { max_depth } else { d.depth }
+                let row = v.style(ui.Style {
+                    bg: .Some(if active { t.accent.with_alpha(0.035) } else { ui.Color.clear() }),
+                    radius: 8.0, pad: ui.Insets.xy(8.0, 2.0),
+                })
+                v.row_at("deck-row", i, ui.Box { gap: 6.0, align: .Center, style: row }) { mut v =>
+                    v.spacer("indent", .Fixed { pt: depth.to_f32() * (if small { 11.0 } else { 17.0 }) }, .Fixed { pt: 1.0 })
+                    if d.has_children {
+                        let aid = v.scope_id().child("toggle")
+                        let st = v.style(ui.Style {
+                            font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center),
+                            bg: .Some(t.bg), color: .Some(t.muted), hover_bg: .Some(t.accent.with_alpha(0.12)),
+                            radius: 6.0, focus_for: aid,
+                        })
+                        v.button_box("toggle", if d.collapsed { "▸" } else { "▾" }, .Fixed { pt: 26.0 }, .Fixed { pt: 28.0 }, st, .ToggleDeckCollapse { deck_uid: d.uid.clone() })
+                        v.describe_click_label(if d.collapsed { "Expand ${d.full_path}" } else { "Collapse ${d.full_path}" })
+                    } else {
+                        v.row("leaf", ui.Box { w: .Fixed { pt: 26.0 }, justify: .Center }) { mut v =>
+                            symbol(mut v, "cards", "rectangle.stack", 16.0, if active { t.accent } else { t.subtle })
+                            v.decorative()
+                        }
+                    }
+                    let name = if d.depth > 0 && !d.name.is_empty() { d.name.clone() } else { d.full_path.clone() }
+                    let indent = depth.to_f32() * (if small { 11.0 } else { 17.0 })
+                    let columns = if narrow { 2.0 } else { 3.0 }
+                    let quick_start = active && d.ready_due + d.ready_ahead + d.ready_new > 0u64
+                    let extra = if !quick_start { 0.0 } else if small { 44.0 } else { 85.0 }
+                    let available = width - (pad * 2.0 + 60.0 + columns * (cw + 6.0) + indent + extra)
+                    row_action(mut v, "select", name, active, th, .SelectDeck { deck_uid: .Some(d.uid.clone()) }, available)
+                    v.describe_click_label("Select ${d.full_path}")
+                    if quick_start {
+                        let st = action_style(mut v, "study", .Secondary, th, false)
+                        v.button_box("study", if small { "→" } else { "Study →" },
+                            .Fixed { pt: extra - 6.0 }, .Fixed { pt: 30.0 }, st, .StartReview)
+                        v.describe_click_label("Review ${d.full_path}")
+                    }
+                    cell_text(mut v, "due", "${d.ready_due + d.ready_ahead}", cw, 13.5, ui.FACE_SEMIBOLD, deck_count_color(th, d.ready_due + d.ready_ahead, .Orange), .Right)
+                    cell_text(mut v, "new", "${d.ready_new}", cw, 13.5, ui.FACE_SEMIBOLD, deck_count_color(th, d.ready_new, .Blue), .Right)
+                    if !narrow { cell_text(mut v, "total", "${d.total_count}", cw, 13.0, ui.FACE_MEDIUM, t.muted, .Right) }
+                }
+            }
+        }
+    }
+}
+
+priv fn search_results(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    let t = pal(th)
+    let small = compact(mut v)
+    let width = page_width(mut v, .DeckOverview)
+    let preview = if small { width - 162.0 } else { (width - 236.0) / 2.0 }
+    let box = panel(mut v, th, 5.0, 12.0)
+    v.col("search-results", box) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let count = state.search_hits.len()
+            let summary = if state.awaiting_search { "Searching notes…" }
+                else if state.search_offset > 0u64 || state.more_notes {
+                "Notes ${state.search_offset + 1u64}–${state.search_offset + count}"
+            } else if count == 1u64 { "1 note found" } else { "${count} notes found" }
+            fill_text(mut v, "count", summary, 14.0, ui.FACE_SEMIBOLD, t.text, .Left)
+            v.describe_live_polite()
+            if state.search_offset > 0u64 {
+                act_btn(mut v, "prev", "Previous", .Ghost, th, .SearchPage { next: false })
+            }
+            if state.more_notes {
+                act_btn(mut v, "next", "Next", .Ghost, th, .SearchPage { next: true })
+            }
+            act_btn(mut v, "clear", "Clear search", .Secondary, th, .SearchChanged { value: "" })
+        }
+        if state.search_hits.is_empty() && !state.awaiting_search {
+            fill_text(mut v, "none", "Try fewer words or choose All decks to broaden the search.", 13.0, ui.FACE_REGULAR, t.muted, .Left)
+        }
+        for i in 0u64..state.search_hits.len() {
+            let hit = state.search_hits[i]
+            v.row_at("hit", i, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                let name = if hit.front_preview.is_empty() { "Open note" } else { hit.front_preview.clone() }
+                row_action(mut v, "open", name, false, th, .OpenSearchHit { note_uid: hit.note_uid.clone() }, preview)
+                if !small { fill_text(mut v, "back", short_line(hit.back_preview, preview, 8.0), 13.0, ui.FACE_REGULAR, t.muted, .Left) }
+                cell_text(mut v, "deck", hit.deck_full_path.clone(), if small { 124.0 } else { 188.0 }, 12.0, ui.FACE_MEDIUM, t.subtle, .Right)
+            }
+        }
+    }
+}
+
+priv fn draw_create_deck(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    v.row("new-deck-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let spec = field_spec(mut v, "new-deck-input", th, 36.0)
+        v.field("new-deck-input", "Deck name, e.g. Languages::Japanese", state.new_deck_name, spec, |move val| Msg.NewDeckNameChanged { value: move val })
+        act_btn(mut v, "create-deck-btn", "Create deck", .Primary, th, .CreateDeck)
+    }
+}
+
+priv fn draw_deck_overview(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    let t = pal(th)
+    let small = compact(mut v)
+    v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        fill_text(mut v, "today-label", if state.decks.is_empty() { "Welcome to Recolo" } else { "Today" }, if small { 22.0 } else { 26.0 }, ui.FACE_SEMIBOLD, t.text, .Left)
+        v.describe_heading()
+        if !state.decks.is_empty() {
+            if state.selected_deck_uid is .Some(_) || small {
+                label_text(mut v, "reset", "Resets at ${day_label(state)}", 12.0, ui.FACE_MEDIUM, t.muted)
+            } else {
+                label_text(mut v, "counts", "${state.stats.total_cards} cards   ·   ${state.stats.total_decks} decks", 13.0, ui.FACE_MEDIUM, t.muted)
+            }
+        }
+    }
+    if state.decks.is_empty() {
+        let box = panel(mut v, th, 9.0, 18.0)
+        v.col("decks-empty", box) { mut v =>
+            label_text(mut v, "heading", "Create your first deck", 18.0, ui.FACE_SEMIBOLD, t.text)
+            fill_text(mut v, "first", "Start with a subject. Use :: to group related decks.", 13.5, ui.FACE_REGULAR, t.muted, .Left)
+            draw_create_deck(mut v, state, th)
+            ui.kit.divider_h(mut v, "rule", th)
+            label_text(mut v, "existing", "Already have cards?", 13.5, ui.FACE_SEMIBOLD, t.text)
+            v.row("actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                act_btn(mut v, "import", "Import Anki…", .Secondary, th, .ImportAnkiPackage)
+                act_btn(mut v, "restore", "Open or restore vault", .Ghost, th, .SettingsTab { page: .Vault })
+            }
+        }
+        return
+    }
+    if state.limits is .Some(draft) {
+        draw_limits(mut v, state, draft, th)
+    } else {
+        draw_today(mut v, state, th)
+    }
+    v.row("library", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if !small { label_text(mut v, "title", "Library", 18.0, ui.FACE_SEMIBOLD, t.text) }
+        pill_button(mut v, "all-decks", "All decks", state.selected_deck_uid is .None, th, .SelectDeck { deck_uid: .None })
+        v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+        if !small { act_btn(mut v, "import", "Import Anki…", .Ghost, th, .ImportAnkiPackage) }
+        if small { act_btn(mut v, "add-note", "+ Note", .Ghost, th, .StartNewNote) }
+        act_btn(mut v, "add-deck", if state.creating_deck { "Close" } else { "+ New deck" }, .Secondary, th, .ToggleCreateDeck)
+    }
+    if state.creating_deck { draw_create_deck(mut v, state, th) }
+    let spec = field_spec(mut v, "search-input", th, 36.0)
+    v.field("search-input", "Search notes in this selection", state.search_query, spec, |move val| Msg.SearchChanged { value: move val })
+    if !state.search_query.trim().is_empty() { search_results(mut v, state, th) }
+    deck_tree(mut v, state, th)
+}

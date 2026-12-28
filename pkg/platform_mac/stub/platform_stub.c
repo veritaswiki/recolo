@@ -143,7 +143,7 @@ int32_t recolo_mac_surface_poll_key(void) {
 }
 
 int32_t recolo_mac_surface_inject_key(int32_t key_code) {
-    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_BURY) {
+    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_LAST) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
     uint32_t next_tail = (g_stub_key_tail + 1u) % RECOLO_STUB_KEY_RING_CAP;

@@ -1,0 +1,192 @@
+namespace recolo.ui
+
+priv fn section_title(mut v: ui.View<Msg>, key: str, title: str, th: ui.tokens.Theme) {
+    fill_text(mut v, key, title, 16.0, ui.FACE_SEMIBOLD, pal(th).text, .Left)
+    v.describe_heading()
+}
+
+priv fn detail(mut v: ui.View<Msg>, key: str, text: str, th: ui.tokens.Theme) {
+    fill_text(mut v, key, text, 13.0, ui.FACE_REGULAR, pal(th).muted, .Left)
+}
+
+priv fn kv_row(mut v: ui.View<Msg>, key: str, name: str, value: str, th: ui.tokens.Theme) {
+    let t = pal(th)
+    v.row(key, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        cell_text(mut v, "k", name, 116.0, 12.5, ui.FACE_MEDIUM, t.muted, .Left)
+        fill_text(mut v, "v", value, 12.0, ui.FACE_MONO, t.text, .Left)
+    }
+}
+
+priv fn archive_feedback(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    if state.archive is .Idle { return }
+    let t = pal(th)
+    let ink = if state.archive is .Failed { tone_color(th, .Red) } else { t.accent }
+    let st = v.style(ui.Style {
+        bg: .Some(ink.with_alpha(0.08)), pad: ui.Insets.all(12.0), radius: 10.0,
+    })
+    v.col("result", ui.Box { style: st, gap: 6.0 }) { mut v =>
+        fill_text(mut v, "summary", state.archive_note, 13.5, ui.FACE_MEDIUM, ink, .Left)
+        v.describe_live_polite()
+        if !state.archive_path.is_empty() {
+            fill_text(mut v, "folder", state.archive_path, 12.5, ui.FACE_MONO, t.text, .Left)
+        }
+        if state.archive is .Restored && !state.restored_path.is_empty() {
+            detail(mut v, "scheduler", "The restored vault uses FSRS-7. To resume Hybrid, import your own model again.", th)
+            act_btn(mut v, "open", "Open restored vault", .Primary, th, .Vault { action: .OpenRestored })
+        }
+    }
+}
+
+priv fn draw_vault_settings(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    let t = pal(th)
+    let busy = state.archive is .Saving || state.archive is .Restoring
+    let small = compact(mut v)
+    let box = panel(mut v, th, 11.0, if small { 13.0 } else { 18.0 })
+    v.col("backup", box) { mut v =>
+        v.row("heading", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+            symbol(mut v, "symbol", "externaldrive.badge.checkmark", 20.0, t.accent)
+            v.decorative()
+            section_title(mut v, "title", "Backup and restore", th)
+            if busy {
+                badge(mut v, "busy", if state.archive is .Saving { "Backing up…" } else { "Restoring…" }, .Link, th)
+            }
+        }
+        detail(mut v, "included", "Back up saved notes, templates, review history and every file in your media folder. Local model weights stay on this device.", th)
+        if !busy {
+            v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                act_btn(mut v, "save", "Back up vault…", .Primary, th, .Vault { action: .BackUp })
+                act_btn(mut v, "restore", "Restore backup…", .Secondary, th, .Vault { action: .Restore })
+            }
+            detail(mut v, "non-destructive", "Choose a destination folder. Recolo verifies the files and creates a new folder without replacing your current vault.", th)
+        }
+        archive_feedback(mut v, state, th)
+    }
+    v.col("active", box) { mut v =>
+        v.row("header", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            section_title(mut v, "title", "Current vault", th)
+            if !busy { act_btn(mut v, "open", "Open another vault…", .Secondary, th, .Vault { action: .OpenExisting }) }
+        }
+        if !state.vault_path.is_empty() { fill_text(mut v, "path", state.vault_path, 12.5, ui.FACE_MONO, t.muted, .Left) }
+        v.row("stats", ui.Box { gap: 8.0 }) { mut v =>
+            stat_tile(mut v, "decks", "${state.stats.total_decks}", "Decks", t.text, th)
+            stat_tile(mut v, "notes", "${state.stats.total_notes}", "Notes", t.text, th)
+            stat_tile(mut v, "cards", "${state.stats.total_cards}", "Cards", t.text, th)
+            if !small { stat_tile(mut v, "events", "${state.stats.total_effective_events}", "Reviews", t.accent, th) }
+        }
+        if small { detail(mut v, "events", "${state.stats.total_effective_events} effective reviews", th) }
+    }
+    v.col("daily", box) { mut v =>
+        section_title(mut v, "title", "Study day", th)
+        let learned = state.stats.learned_today
+        detail(mut v, "zone", "${state.stats.reviewed_today} answers today, including ${learned} new cards. Daily limits reset at ${day_label(state)}.", th)
+        if !state.zone_available {
+            fill_text(mut v, "warning", "Your system time zone is unavailable. The last known offset or UTC is in use.", 13.0, ui.FACE_MEDIUM, tone_color(th, .Orange), .Left)
+        }
+        detail(mut v, "hint", "Select a deck in Decks to adjust its limits. Subdecks share the parent’s allowance.", th)
+    }
+}
+
+priv fn draw_scheduler_settings(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    let box = panel(mut v, th, 10.0, 16.0)
+    v.col("engine", box) { mut v =>
+        v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            section_title(mut v, "title", "Review scheduler", th)
+            badge(mut v, "active", scheduler_label(state.scheduler), scheduler_tone(state.scheduler), th)
+        }
+        detail(mut v, "baseline", "FSRS-7 works immediately. Curve uses a local RWKV model. Hybrid also ranks upcoming reviews in the background, keeping the current question in place.", th)
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            pill_button(mut v, "sched-fsrs", "FSRS-7", state.scheduler is .Fsrs7, th, .SwitchFsrs)
+            if state.fingerprint.loaded {
+                pill_button(mut v, "sched-curve", "RWKV Curve", state.scheduler is .RwkvCurve, th, .SwitchRwkvCurve)
+                pill_button(mut v, "sched-hybrid", "RWKV Hybrid", state.scheduler is .RwkvHybrid, th, .SwitchRwkvHybrid)
+            } else {
+                act_btn(mut v, "import", "Import a model to use RWKV…", .Secondary, th, .ImportModel)
+            }
+        }
+        if state.scheduler is .RebuildingFallback {
+            let target = if state.rebuild_want_instant { "Hybrid" } else { "Curve" }
+            let pct = if state.rebuild_total > 0u64 { (state.rebuild_done * 100u64) / state.rebuild_total } else { 0u64 }
+            detail(mut v, "progress", "Preparing ${target}   ·   ${state.rebuild_done} of ${state.rebuild_total} reviews   ·   ${pct}%", th)
+            ui.kit.progress_bar(mut v, "progress-bar", pct.to_f32() / 100.0, 260.0, th)
+            act_btn(mut v, "step", "Process next 32 reviews", .Secondary, th, .StepRebuild { amount: 32u64 })
+        }
+    }
+    v.col("model", box) { mut v =>
+        v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            section_title(mut v, "label", "Local model", th)
+            if state.fingerprint.loaded {
+                badge(mut v, "verified", "Verified", .Ok, th)
+                act_btn(mut v, "replace", "Change model…", .Secondary, th, .ImportModel)
+            } else {
+                badge(mut v, "missing", "Not loaded", .Neutral, th)
+            }
+        }
+        if !state.fingerprint.loaded {
+            detail(mut v, "hint", "Choose a compatible SrsRWKV GGUF v3 file you have permission to use. Recolo verifies the model locally.", th)
+        } else {
+            kv_row(mut v, "model", "Model SHA-256", state.fingerprint.model_sha256.clone(), th)
+            kv_row(mut v, "manifest", "Manifest", state.fingerprint.manifest_sha256.clone(), th)
+            kv_row(mut v, "schema", "Feature schema", state.fingerprint.feature_schema_sha256.clone(), th)
+            kv_row(mut v, "converter", "Converter", state.fingerprint.converter_version.clone(), th)
+            kv_row(mut v, "sentinel", "Sentinel check", state.fingerprint.sentinel_check_status.clone(), th)
+        }
+    }
+}
+
+priv fn draw_exchange(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    let box = panel(mut v, th, 10.0, 16.0)
+    v.col("anki", box) { mut v =>
+        section_title(mut v, "title", "Anki packages", th)
+        if state.archive is .Saving {
+            detail(mut v, "busy", "Media import will be available when the backup finishes.", th)
+        } else {
+            detail(mut v, "import-hint", "Import cards and media from an .apkg or .colpkg file into your current vault.", th)
+            act_btn(mut v, "import", "Import Anki package…", .Primary, th, .ImportAnkiPackage)
+        }
+        ui.kit.divider_h(mut v, "rule", th)
+        detail(mut v, "export-hint", "Export the selected deck and its subdecks as an .apkg file. Choose All decks to export the entire collection.", th)
+        v.row("exports", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            act_btn(mut v, "scheduled", "With scheduling…", .Secondary, th, .ExportAnkiPackage { include_scheduling: true })
+            act_btn(mut v, "clean", "Cards only…", .Secondary, th, .ExportAnkiPackage { include_scheduling: false })
+        }
+        if !state.last_anki_status.is_empty() {
+            detail(mut v, "outcome", state.last_anki_status, th)
+            v.describe_live_polite()
+        }
+    }
+    v.col("records", box) { mut v =>
+        section_title(mut v, "title", "Data only", th)
+        detail(mut v, "warning", "Markdown and JSON exports contain media references only. Use Back up vault to include the files.", th)
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if state.archive is .Saving || state.archive is .Restoring {
+                detail(mut v, "busy", "A file transfer is in progress.", th)
+            } else {
+                act_btn(mut v, "export", "Export data…", .Secondary, th, .ExportVault)
+                act_btn(mut v, "restore", "Restore data only…", .Secondary, th, .Vault { action: .RestoreReferences })
+            }
+        }
+        if !(state.archive is .Idle) {
+            act_btn(mut v, "show-result", "View backup status", .Ghost, th, .SettingsTab { page: .Vault })
+        }
+    }
+}
+
+priv fn draw_settings_and_stats(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    let page = state.settings_page
+    let small = compact(mut v)
+    v.row("tabs", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        if !small {
+            fill_text(mut v, "label", "Settings", 22.0, ui.FACE_SEMIBOLD, pal(th).text, .Left)
+            v.describe_heading()
+        }
+        nav_tab(mut v, "vault", "Vault", page is .Vault, th, .SettingsTab { page: .Vault })
+        nav_tab(mut v, "scheduling", "Scheduling", page is .Scheduling, th, .SettingsTab { page: .Scheduling })
+        nav_tab(mut v, "exchange", "Import & export", page is .Exchange, th, .SettingsTab { page: .Exchange })
+    }
+    let box = ui.Box { h: .Fill, gap: 12.0 }
+    match page {
+        .Vault => v.scroll("vault", box, |mut v| draw_vault_settings(mut v, state, th)),
+        .Scheduling => v.scroll("scheduling", box, |mut v| draw_scheduler_settings(mut v, state, th)),
+        .Exchange => v.scroll("exchange", box, |mut v| draw_exchange(mut v, state, th)),
+    }
+}

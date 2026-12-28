@@ -1,0 +1,115 @@
+namespace recolo.app
+
+priv layer ArchiveFolders: recolo.ui.FileDialog {
+    fn pick_folder(purpose: recolo.ui.FolderPurpose, _start: Option<str>) -> Option<str>
+        fails { recolo.ui.PlatformError }
+    {
+        match purpose {
+            .BackupLocation => .Some("/copies"),
+            .RestoreSource => .Some("/copies/test"),
+            .RestoreLocation => .Some("/restored"),
+            .ExistingVault => .Some("/library"),
+        }
+    }
+    fn pick_gguf_file(_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } { .None }
+    fn pick_export_dir(_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } { .Some("/copies") }
+    fn pick_anki_package(_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } { .None }
+    fn pick_save_anki_package(_dir: Option<str>, _name: str) -> Option<str> fails { recolo.ui.PlatformError } { .None }
+}
+
+// One deterministic work cycle, exercising the same transfer and reply path as the GUI.
+priv fn finish_transfer(mut s: DesktopSession) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let jobs: std.sync.Channel<ArchiveJob> = std.sync.Channel.new(1u64)
+    let replies: std.sync.Channel<ArchiveReply> = std.sync.Channel.unbounded()
+    defer {
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move replies)
+    }
+    assert pump_archives(mut s, jobs, replies)
+    assert s.pending_archive is .None
+    scope {
+        let task = fork { archive_worker(jobs, replies) }
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move task)
+    }
+    assert pump_archives(mut s, jobs, replies)
+    assert !pump_archives(mut s, jobs, replies)
+}
+
+test "Archive worker backs up the chosen revision, reports failure and opens only a verified separate vault" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, ui.desktop.Host.Memory, recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive, recolo.app.AudioPlayer.Memory, ArchiveFolders,
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_772_999_999_000_000_000u64))
+        std.sys.Fs.make_dir_all("/copies")?
+        std.sys.Fs.make_dir_all("/restored")?
+        let s = DesktopSession.open("/library", -18_000)?
+        defer s.close()
+        let now = now_unix_ms()
+        seed_bench_vault(mut s.db, s.default_preset_uid, 1u64, 1u64, 6u64, 0u64, now, false)?
+        refresh_ui_state(mut s)?
+        let cards = s.ui.stats.total_cards
+        assert cards == 6u64
+        std.sys.write_text("/library/media/not-linked.jpg", "keep these bytes")?
+        s.dispatch(.ToggleTheme)?
+        let theme = s.ui.theme
+        s.dispatch(.Vault { action: .BackUp })?
+        assert s.ui.archive == .Saving && s.pending_archive is .Some(_)
+        s.dispatch(.Vault { action: .Restore })?
+        assert s.ui.archive == .Saving && s.ui.status_notice.contains("already running")
+        s.dispatch(.ImportAnkiPackage)?
+        assert s.ui.status_notice.contains("backup")
+        // A later review belongs to the live vault only.
+        s.dispatch(.StartReview)?
+        s.dispatch(.ToggleCard)?
+        s.dispatch(.Rate { rating: .Good })?
+        assert s.ui.stats.total_effective_events == 1u64
+        finish_transfer(mut s)
+        assert s.ui.archive == .Saved && s.ui.archive_note.contains("1 media")
+        assert std.sys.Fs.exists(std.path.join(s.ui.archive_path, "backup.json"))?
+        std.sys.Fs.rename(s.ui.archive_path, "/copies/test")?
+        s.dispatch(.Vault { action: .Restore })?
+        assert s.ui.archive == .Restoring
+        finish_transfer(mut s)
+        assert s.ui.archive == .Restored
+        assert s.vault_dir == "/library"
+        assert std.sys.Fs.read_text(std.path.join(s.ui.restored_path, "media/not-linked.jpg"))? == "keep these bytes"
+        let copy = s.ui.restored_path.clone()
+        let generation = s.hybrid.generation
+        s.ui.editor.dirty = true
+        s.dispatch(.Vault { action: .OpenRestored })?
+        assert s.vault_dir == "/library"
+        s.ui.editor.dirty = false
+        s.dispatch(.Vault { action: .OpenRestored })?
+        assert s.vault_dir == copy && s.ui.vault_path == copy
+        assert s.ui.theme == theme && s.tz_offset_s == -18_000
+        assert s.ui.stats.total_cards == cards && s.ui.stats.total_effective_events == 0u64
+        assert s.ui.scheduler == .Fsrs7 && s.hybrid.generation > generation
+        s.dispatch(.Vault { action: .OpenExisting })?
+        assert s.vault_dir == "/library" && s.ui.stats.total_effective_events == 1u64
+        s.dispatch(.Vault { action: .OpenExisting })?
+        assert s.ui.status_notice.contains("already open")
+        std.sys.write_text("/copies/test/media/not-linked.jpg", "bad data")?
+        s.dispatch(.Vault { action: .Restore })?
+        finish_transfer(mut s)
+        assert s.ui.archive == .Failed && !s.ui.archive_note.is_empty()
+        assert std.sys.Fs.list("/restored")?.len() == 1u64
+        assert s.vault_dir == "/library" && s.ui.stats.total_effective_events == 1u64
+        assert std.sys.Fs.read_text("/library/media/not-linked.jpg")? == "keep these bytes"
+        assert s.ui.restored_path.is_empty()
+        // A data-only export must not write known filenames directly into
+        // a picked parent directory that may already contain another export.
+        std.sys.write_text("/copies/snapshot.json", "original")?
+        s.dispatch(.SettingsTab { page: .Exchange })?
+        s.dispatch(.ExportVault)?
+        assert s.ui.archive == .Saving && s.ui.settings_page == .Vault
+        finish_transfer(mut s)
+        assert s.ui.archive == .Saved && s.ui.archive_note.contains("references only")
+        assert std.sys.Fs.read_text("/copies/snapshot.json")? == "original"
+        assert std.sys.Fs.exists(std.path.join(s.ui.archive_path, "snapshot.json"))?
+        assert !std.sys.Fs.exists(std.path.join(s.ui.archive_path, "media/not-linked.jpg"))?
+    }
+}

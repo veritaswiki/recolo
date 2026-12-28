@@ -1,0 +1,293 @@
+namespace recolo.app
+
+// The desktop owns the only writer. A generation ends at any refresh other
+// than a committed rating. A completed ranking can be consumed exactly once.
+struct DesktopHybrid {
+    generation: u64 = 0,
+    revision: u64 = 0,
+    epoch: Option<recolo.sched.QueueEpoch> = .None,
+    policy: recolo.sched.QueuePolicy = recolo.sched.QueuePolicy.default(0, 0),
+    queue: Vec<recolo.sched.QueueCard> = Vec.new(),
+    pending: Option<recolo.sched.QueueSnapshot> = .None,
+    deck: Option<str> = .None,
+}
+
+// Never carry a score across a commit. Carry only a preference among cards
+// that still qualify in the fresh queue, within the current fairness tier.
+fn promote_ranked_tail(
+    mut fresh: Vec<recolo.sched.QueueCard>,
+    previous: [recolo.sched.QueueCard],
+    policy: recolo.sched.QueuePolicy,
+    history: recolo.sched.QueueHistory,
+) {
+    if fresh.len() < 2u64 || previous.len() < 2u64 || fresh[0].state == .New
+        || recolo.sched.is_card_again_blocked(fresh[0], policy, history) {
+        return
+    }
+    let debt = recolo.sched.classify_queue_bucket(fresh[0], policy) == .Bucket0Debt
+    for i in 1u64..previous.len() {
+        for j in 0u64..fresh.len() {
+            if previous[i].card_uid != fresh[j].card_uid { continue }
+            if fresh[j].state == .New || recolo.sched.is_card_again_blocked(fresh[j], policy, history) { break }
+            if (recolo.sched.classify_queue_bucket(fresh[j], policy) == .Bucket0Debt) != debt { break }
+            fresh.swap(0u64, j)
+            return
+        }
+    }
+}
+
+@derive(Copy)
+struct HeadTransition {
+    after_rating: bool,
+    day_changed: bool,
+}
+
+fn select_session_head(
+    mut s: DesktopSession,
+    move snapshot: recolo.sched.QueueSnapshot,
+    policy: recolo.sched.QueuePolicy,
+    transition: HeadTransition,
+) -> Option<str> {
+    let HeadTransition { after_rating, day_changed } = transition
+    let advance = after_rating && s.ui.hybrid is .Ranked { .. }
+        && s.hybrid.deck == s.ui.selected_deck_uid && policy.current_day == s.hybrid.policy.current_day
+    s.hybrid.revision = s.hybrid.revision + 1u64
+    if !after_rating { s.hybrid.generation = s.hybrid.generation + 1u64 }
+    s.hybrid.epoch = .None
+    s.hybrid.pending = .None
+    s.ui.hybrid = .Idle
+    // On rollover keep the displayed card only if it still has a slot in
+    // the new day. Reset the interleave counter, never the active answer.
+    let pinned: Option<str> = if day_changed && !after_rating && s.ui.route is .ReviewSession
+        && s.review_started_ns is .Some(_) && s.ui.current_card is .Some(view) {
+        .Some(view.card_uid.clone())
+    } else { .None }
+    let since_new = s.queue_progress.reviews_since_new
+    if pinned is .Some(uid) {
+        for i in 0u64..snapshot.new_cards.len() {
+            if snapshot.new_cards[i].card_uid == uid {
+                snapshot.new_cards.swap(0u64, i)
+                since_new = policy.interleave_reviews
+                break
+            }
+        }
+    }
+    if !(s.ui.route is .ReviewSession) || !(s.active_scheduler is .RwkvHybrid { .. }) {
+        s.hybrid.queue.clear()
+        if pinned is .Some(uid) {
+            for card in snapshot.candidate_pool {
+                if card.card_uid == uid { return .Some(uid.clone()) }
+            }
+        }
+        return match recolo.sched.next_fair_card(
+            snapshot, policy, s.queue_progress.history, since_new,
+        ) {
+            .Some(card) => .Some(card.card_uid),
+            .None => .None,
+        }
+    }
+
+    let queue = recolo.sched.build_session_queue(
+        snapshot, policy, s.queue_progress.history, since_new,
+    )
+    if pinned is .Some(uid) {
+        for i in 0u64..queue.len() {
+            if queue[i].card_uid == uid { queue.swap(0u64, i); break }
+        }
+    }
+    if advance { promote_ranked_tail(mut queue, s.hybrid.queue.view_of(), policy, s.queue_progress.history) }
+    s.hybrid.queue = move queue
+    s.hybrid.policy = policy
+    s.hybrid.deck = s.ui.selected_deck_uid.clone()
+    if s.hybrid.queue.is_empty() { return .None }
+    if !snapshot.candidate_pool.is_empty() {
+        s.hybrid.epoch = .Some(recolo.sched.QueueEpoch.for_snapshot(s.hybrid.generation, s.hybrid.revision, snapshot))
+        s.hybrid.pending = .Some(move snapshot)
+        s.ui.hybrid = .Pending
+    }
+    .Some(s.hybrid.queue[0].card_uid.clone())
+}
+
+fn capture_desktop_job(mut s: DesktopSession) -> Option<recolo.sched.InstantJobSnapshot>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, recolo.storage.StateStoreError }
+{
+    let .Some(epoch) = s.hybrid.epoch else { return .None }
+    let .RwkvHybrid { id, pool_size } = s.active_scheduler else { return .None }
+    let .Some(m) = s.rwkv_model else { return .None }
+    if m.identity != id { return .None }
+    let .Some(pool) = std.mem.replace(mut s.hybrid.pending, .None) else { return .None }
+    let .Some(store) = std.mem.replace(mut s.rwkv_store, .None) else { return .None }
+    defer { s.rwkv_store = .Some(move store) }
+    if store.identity != id { return .None }
+    recolo.storage.capture_instant_snapshot(
+        mut s.db, mut store, pool, s.hybrid.policy, epoch, s.tz_offset_s, pool_size.to_u64(),
+    )?
+}
+
+// Only the score annotation and the *tail* may change. Do not rerender the
+// WebKit document, reset the answer, or restart the review stopwatch.
+fn accept_hybrid_result(mut s: DesktopSession, result: recolo.sched.InstantRerankResult) -> bool {
+    if !(s.ui.route is .ReviewSession) || !(s.ui.hybrid is .Pending)
+        || !(s.active_scheduler is .RwkvHybrid { .. }) || s.hybrid.queue.is_empty()
+        || s.hybrid.deck != s.ui.selected_deck_uid { return false }
+    let .Some(epoch) = s.hybrid.epoch else { return false }
+    let .Some(view) = s.ui.current_card else { return false }
+    if view.card_uid != s.hybrid.queue[0].card_uid || epoch != result.epoch { return false }
+    let outcome = recolo.sched.apply_instant_rerank(
+        s.hybrid.queue.view_of(), epoch, result, s.hybrid.policy, s.queue_progress.history,
+    )
+    let .Applied { queue, .. } = move outcome else { return false }
+    for score in result.scores {
+        if score.card_uid == view.card_uid {
+            let annotated = view.clone()
+            annotated.instant_p_imm = .Some(score.p_imm)
+            s.ui.current_card = .Some(move annotated)
+            break
+        }
+    }
+    s.hybrid.queue = move queue
+    s.ui.hybrid = .Ranked { count: result.evaluated_count }
+    true
+}
+
+linear struct HybridWork {
+    model: std.sync.Shared<recolo.sched.RwkvModel>,
+    job: recolo.storage.InstantRerankJob,
+}
+
+fn HybridWork.release(move work: HybridWork) {
+    let HybridWork { model, job } = move work
+    std.sync.Shared.release(move model)
+    recolo.storage.InstantRerankJob.release(move job)
+}
+
+enum HybridReply {
+    Ranked { result: recolo.sched.InstantRerankResult },
+    Failed { epoch: recolo.sched.QueueEpoch },
+}
+
+// One worker for the life of the GUI. Closed input wakes the blocked recv
+// before the scope joins. No polling, FFI, UI, filesystem or DB on this task.
+fn hybrid_worker(jobs: std.sync.Channel<HybridWork>, replies: std.sync.Channel<HybridReply>) {
+    loop {
+        let work = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        defer HybridWork.release(move work)
+        if work.job.is_cancelled() { continue }
+        let reply = std.sync.Shared.with(work.model) { model =>
+            try recolo.sched.run_instant_rerank_simd_shared(model, work.job.snapshot, work.job.cancel)
+        }
+        if work.job.is_cancelled() { continue }
+        let message = match move reply {
+            .Ok(.Completed { result }) => HybridReply.Ranked { result },
+            .Ok(.Cancelled { .. }) => continue,
+            .Err(_) => HybridReply.Failed { epoch: work.job.snapshot.epoch },
+        }
+        let _ = replies.try_send(move message)
+    }
+}
+
+linear struct HybridClient {
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    model: Option<std.sync.Shared<recolo.sched.RwkvModel>>,
+    submitted: Option<recolo.sched.QueueEpoch>,
+}
+
+fn HybridClient.new() -> HybridClient {
+    HybridClient { cancel: std.sync.Shared.new_atomic<bool>(false), model: .None, submitted: .None }
+}
+
+fn HybridClient.stop(client: HybridClient) {
+    std.sync.Shared.with(client.cancel, |c| c.store(true, .Release))
+}
+
+fn HybridClient.close(move client: HybridClient) {
+    client.stop()
+    let HybridClient { cancel, model, .. } = move client
+    std.sync.Shared.release_atomic(move cancel)
+    if move model is .Some(handle) { std.sync.Shared.release(move handle) }
+}
+
+fn HybridClient.submit(
+    mut client: HybridClient,
+    mut s: DesktopSession,
+    jobs: std.sync.Channel<HybridWork>,
+) needs { std.sys.Fs } {
+    if !(s.ui.route is .ReviewSession) {
+        s.hybrid.epoch = .None
+        s.hybrid.pending = .None
+        s.ui.hybrid = .Idle
+    }
+    // A vault or scheduler switch should release the idle worker's model.
+    // Active jobs keep their own shared handle until cancellation completes.
+    if client.model is .Some(model) {
+        let keep = match s.active_scheduler {
+            .RwkvHybrid { id, .. } => std.sync.Shared.with(model, |v| v.identity == id),
+            _ => false,
+        }
+        if !keep {
+            let old = std.mem.replace(mut client.model, .None)
+            if move old is .Some(m) { std.sync.Shared.release(move m) }
+        }
+    }
+    if client.submitted == s.hybrid.epoch { return }
+    client.stop()
+    client.submitted = s.hybrid.epoch
+    // Coalesce fast switches, including a queued snapshot not yet started.
+    if jobs.try_recv() is .Ok(stale) { HybridWork.release(move stale) }
+    if !(s.ui.hybrid is .Pending) { return }
+    // Both an unreadable state slot and an unavailable model require the
+    // same visible fallback. Never delay a review to retry inference.
+    let captured: Option<Option<recolo.sched.InstantJobSnapshot>> = try capture_desktop_job(mut s)
+    let .Some(.Some(snapshot)) = move captured else {
+        s.ui.hybrid = .Fallback
+        return
+    }
+    let .Some(weights) = s.rwkv_model else {
+        s.ui.hybrid = .Fallback
+        return
+    }
+    // One immutable worker copy per model, never a weight copy per rating.
+    let reuse = match client.model {
+        .Some(m) => std.sync.Shared.with(m, |v| v.identity == weights.identity),
+        .None => false,
+    }
+    if !reuse {
+        let old = std.mem.replace(mut client.model, .Some(std.sync.Shared.new(weights.clone())))
+        if move old is .Some(m) { std.sync.Shared.release(move m) }
+    }
+    let old_cancel = std.mem.replace(mut client.cancel, std.sync.Shared.new_atomic<bool>(false))
+    std.sync.Shared.release_atomic(move old_cancel)
+    if client.model is .Some(handle) {
+        let work = HybridWork {
+            model: std.sync.Shared.share(handle),
+            job: recolo.storage.InstantRerankJob.new(move snapshot, client.cancel),
+        }
+        match jobs.try_send(move work) {
+            .Ok(_) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                HybridWork.release(move item)
+                s.ui.hybrid = .Fallback
+            }
+        }
+    }
+}
+
+fn receive_hybrid(mut s: DesktopSession, replies: std.sync.Channel<HybridReply>) -> bool {
+    let changed = false
+    loop {
+        let .Ok(reply) = replies.try_recv() else { break }
+        match move reply {
+            .Ranked { result } => {
+                if accept_hybrid_result(mut s, result) { changed = true }
+            }
+            .Failed { epoch } => {
+                if s.hybrid.epoch == .Some(epoch) && s.ui.hybrid is .Pending {
+                    s.ui.hybrid = .Fallback
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}

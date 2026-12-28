@@ -82,11 +82,12 @@ The runner writes a status table and logs for Items 1–3. A failed command, emp
   2. `scripts/check-crash-recovery.py` starts five isolated `--drill-write` children in separate, empty scratch directories. Each writes SQLite review events, RWKV shards, undo data and checkpoints using a synthetic model. The parent waits for acknowledged commits, varies the interruption point, and checks that the child exited from `SIGKILL`.
   3. Before restarting Recolo, the Python driver opens **the interrupted database** read-only, runs `PRAGMA integrity_check`, and checks the ordered event IDs against all acknowledgements. One additional in-flight transaction may have committed.
   4. `--drill-check` reopens the same vault and performs normal reconciliation. The verifier checks the manifest prefix, slot index, CRCs and entity count, clears the LRU, and compares every recovered entity bit for bit against replay from zero. The driver repeats the SQLite checks after recovery.
-  5. Keep the scratch vaults and logs for diagnosis. The precise interruption points vary. Combine these runs with deterministic fault injection for individual recovery cases. Process termination does not test a physical power failure.
+  5. In the first recovered vault, the driver also checks link rejection and writes 16 MiB of synthetic media under a non-ASCII directory. It kills the backup and restore processes separately during a partial file copy, verifies the final names are absent, then retries each operation. It verifies that repeated writes leave the successful outputs intact, compares the media byte for byte and independently checks SHA-256 and both SQLite databases.
+  6. Keep the scratch vaults and logs for diagnosis. The precise interruption points vary. Combine these runs with deterministic fault injection for individual recovery cases. Process termination does not test a physical power failure.
 
 The portable command `python3 scripts/check-crash-recovery.py ./build/recolo-linux ./build/linux-recovery` runs as Layer B on Linux. It makes no APFS or Apple Silicon claim.
 
-- **Pass criteria**: Zero SQLite corruption (`integrity_check == ok`), zero unrecoverable `StateStore` corruption, and deterministic recovery after every `SIGKILL`.
+- **Pass criteria**: Zero SQLite corruption (`integrity_check == ok`), zero unrecoverable `StateStore` corruption, and deterministic recovery after every `SIGKILL`. Both archive retries must pass. Killed processes may leave a private `.recolo-stage-*` sibling for inspection. Only a completed folder is a restore source.
 
 ### Item 4 — `WKWebView` + `UiOverlayMetalView` Focus, Hotkeys & Modal Click-Through
 - **Manual interactive check** (launch `<out>/recolo-macos --gui --vault <dir>`, or `--gui` for default `$HOME/.recolo/vault`):
@@ -98,6 +99,10 @@ The portable command `python3 scripts/check-crash-recovery.py ./build/recolo-lin
      - Click and scroll directly over the region covering `WKWebView`: confirm **zero click-through** and **zero scroll bleed** into the underlying card.
   5. Start a multi-cloze or reversed card and verify the question reveals neither raw fields nor answer-only audio. Flip, rate and undo without moving the mouse. Hold a shortcut and confirm it cannot rate, bury or suspend the next unseen card. Check the empty deck and return to Review after editing.
   6. Open a long card list. Check paging, scroll, tag and deck filters, and delete confirmation. Verify selection stays on the visible page. Edit a note, navigate away, and try opening another note. The unsaved draft must survive until saved or explicitly discarded.
+  7. Resize the window to 520 × 440, 800 × 600 and 1080 × 720 in both themes. Check the selected row's Study button, long CJK deck names, tab order, the narrow editor preview toggle, fixed rating controls and typed answers. In WebKit and native controls, try `Cmd+1` through `Cmd+5`, `Cmd+S`, `Cmd+K` and Escape. A digit before reveal must leave the review history unchanged. Close the window with an unsaved note or template, cancel, and verify the draft.
+  8. With a local user-supplied model that passes all import gates, enable Hybrid. Flip while the indicator changes from ranking to ranked. Check that the document, selection, audio and elapsed time stay stable. Rate, undo and change decks quickly. Try an Anki import and then switch to FSRS. Check responsiveness and the absence of stale scores. Record time to the first card, worker latency and the chosen backend. Without a suitable model, leave the live model run pending.
+  9. Set the parent deck to one new card and one review per day. Verify the sibling and all-decks balances before and after answering and undoing. On an isolated test Mac, check local time and the displayed UTC offset before and after a system zone change, sleep/wake and a local study-day boundary. A still-eligible revealed answer should remain visible. An empty session should refill when a card becomes due.
+  10. Select **Settings → Vault**, cancel each picker, then back up a disposable vault with nested media to another folder. Continue reviewing, wait for verification, and restore to a new location. Check that the source stays open until **Open restored vault**. Exercise restore with a damaged file and confirm that the original remains usable. During a backup, cancel a close request and then exercise the wait-and-quit option.
 - **Fallback trigger criteria**: If on any macOS 15+ version cursor click-through, scroll bleed, or Metal/WebKit compositing jitter occurs under blocking modals, mark Item 4 `FAIL (Fallback Required)` and switch modal handling to `[WKWebView takeSnapshotWithConfiguration:]` + `blood_mac_set_external_texture` while hiding `WKWebView`.
 
 ### Item 5 — Offline Security Sandbox, MIT KaTeX & Dark/Light Theme Zero White Flash
@@ -120,13 +125,14 @@ The portable command `python3 scripts/check-crash-recovery.py ./build/recolo-lin
      - The macOS IME candidate popup tracks the caret position accurately (no top-left/origin drift);
      - Pre-edit (marked text) underline renders and commits cleanly;
      - Right-pane live preview stays in sync without dropped keystrokes or frame stutter.
+  4. Edit one line in a note and in a shared template with CRLF, tabs and mixed scripts. Test **+ Line**, **Join ↑** and the line pager. Reopen to compare the unchanged parts byte for byte. Check field-local undo while typing. Ordinary ⌘V in a single-line field still normalizes line breaks. In an empty field click **Paste lines**. Then click **Paste at end** with a second multiline block. Verify no content was replaced, that the original tabs and line endings survive a save and reopen, and that a single gesture triggers only one paste. Repeat with a template and CSS, an empty clipboard and a change of page.
 
 ### Item 7 — `AVFoundation` Multi-Format Audio & Idle `CADisplayLink` Power
 - **Manual interactive check**:
   1. Play local vault media files in all 5 formats: **MP3**, **M4A (AAC)**, **WAV**, **FLAC**, and **Opus** at `1.0x` and `1.5x` playback rates.
   2. Rapidly flip cards / rate / press `Cmd+Z` mid-playback: verify previous audio stops immediately with **zero overlap / cross-card bleed**.
   3. Trigger playback on a deliberately truncated/corrupt audio file and on a path-traversal attempt (`../secret.mp3`): verify graceful non-blocking error toast and zero crash.
-  4. Leave the app window open and idle (no input, no audio, no background rebuild) for 60 seconds and inspect Activity Monitor (or `top -pid <pid> -l 5 -s 2`): verify **`CADisplayLink` zero wakeup** with idle CPU near `0%` (`< 0.5%`).
+  4. Verify that the 16 ms ranking timer and 150 ms file progress timer stop after processing. The study clock checks the day once a minute. Leave the app window open and idle (no input, no audio, no background rebuild) for 60 seconds and inspect Activity Monitor (or `top -pid <pid> -l 5 -s 2`): verify **`CADisplayLink` zero wakeup** with idle CPU near `0%` (`< 0.5%`).
 
 ---
 

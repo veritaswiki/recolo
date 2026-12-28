@@ -46,6 +46,14 @@ pub linear struct InstantRerankJob {
     pub cancel: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
+/// Pair an immutable snapshot with its owner's cooperative cancellation flag.
+pub fn InstantRerankJob.new(
+    move snapshot: recolo.sched.InstantJobSnapshot,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> InstantRerankJob {
+    InstantRerankJob { snapshot, cancel: std.sync.Shared.share(cancel) }
+}
+
 /// Returns `true` if `SchedulerActor` has already signalled cooperative cancellation for this job.
 pub fn InstantRerankJob.is_cancelled(job: InstantRerankJob) -> bool {
     std.sync.Shared.with(job.cancel, |flag| flag.load(.Acquire))
@@ -316,14 +324,51 @@ priv fn actor_compute_overdue_severity(
 }
 
 /// Builds a live database-backed 4-tier `QueueSnapshot`, optionally scoped to a deck prefix.
-/// Uses a single SQL `LEFT JOIN` query (zero N+1 curve queries) with deck-prefix range and
-/// suspended/buried/due pushdown, plus a targeted 60-second `rating = 1` cooldown query
-/// (instead of scanning the entire `review_events` table).
+/// Only join decks for prefix filtering and curves for model-based review.
+/// Cooldown uses a rating + time range, independent of the study-day boundary.
 pub fn queue_snapshot_from_db_for_deck(
     mut db: bsqlite.Database,
     policy: recolo.sched.QueuePolicy,
     deck_prefix: Option<str>,
+    curves: StudyCurves = .Stored,
+    history: recolo.sched.QueueHistory = recolo.sched.QueueHistory.empty(),
 ) -> recolo.sched.QueueSnapshot
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let decks = list_decks(mut db, false)?
+    let plan = study_plan(mut db, decks.view_of(), policy.current_day)?
+    let result = project_study_queue(mut db, policy, deck_prefix, plan, curves, history)?
+    result.snapshot
+}
+
+/// The raw adapter reads the stored curves for tools and replay tests.
+/// Active sessions never score FSRS cards with a previous model's curve.
+pub enum StudyCurves {
+    Stored,
+    Disabled,
+    Matching { id: recolo.sched.ModelIdentity },
+}
+
+pub fn study_curves_for(scheduler: recolo.sched.ActiveScheduler) -> StudyCurves {
+    match scheduler {
+        .RwkvCurve { id } | .RwkvHybrid { id, .. } => .Matching { id: id.clone() },
+        _ => .Disabled,
+    }
+}
+
+pub struct StudyCandidates {
+    pub snapshot: recolo.sched.QueueSnapshot,
+    pub ahead_by_deck: Vec<u64>,
+}
+
+/// Return unbounded per-deck lookahead totals from the same calculation that
+/// qualifies candidates. The dashboard separately rolls them up under limits.
+pub fn project_study_queue(
+    mut db: bsqlite.Database, policy: recolo.sched.QueuePolicy,
+    deck_prefix: Option<str>, plan: StudyPlan, curves: StudyCurves,
+    history: recolo.sched.QueueHistory = recolo.sched.QueueHistory.empty(),
+) -> StudyCandidates
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
@@ -358,76 +403,60 @@ pub fn queue_snapshot_from_db_for_deck(
         policy.now_ms
     }
 
-    let rows = match deck_prefix {
-        .Some(prefix) => {
-            if prefix.len() > 0u64 {
-                let lo = "${prefix}::"
-                let hi = "${prefix}:;"
-                let p: Vec<bsqlite.OwnedVal> = [
-                    bsqlite.OwnedVal.Int(policy.current_day),
-                    bsqlite.OwnedVal.Int(policy.now_ms),
-                    bsqlite.OwnedVal.Int(near_due_cutoff_ms),
-                    bsqlite.OwnedVal.text(prefix),
-                    bsqlite.OwnedVal.text(lo),
-                    bsqlite.OwnedVal.text(hi),
-                ]
-                db.query_params(
-                    r#"SELECT c.uid, c.note_uid, c.state, c.due_at_ms, c.last_review_ms, cr.curve_blob
-                       FROM cards c
-                       JOIN decks d ON c.deck_uid = d.uid
-                       LEFT JOIN card_rwkv_curve cr ON c.uid = cr.card_uid
-                       WHERE c.deleted_at_ms IS NULL
-                         AND d.deleted_at_ms IS NULL
-                         AND c.suspended = 0
-                         AND c.buried_until_day < ?
-                         AND (c.state = 0 OR c.due_at_ms <= ? OR (c.due_at_ms <= ? AND cr.curve_blob IS NOT NULL))
-                         AND (d.full_path = ? OR (d.full_path >= ? AND d.full_path < ?))"#,
-                    p.view_of(),
-                )?
-            } else {
-                let p: Vec<bsqlite.OwnedVal> = [
-                    bsqlite.OwnedVal.Int(policy.current_day),
-                    bsqlite.OwnedVal.Int(policy.now_ms),
-                    bsqlite.OwnedVal.Int(near_due_cutoff_ms),
-                ]
-                db.query_params(
-                    r#"SELECT c.uid, c.note_uid, c.state, c.due_at_ms, c.last_review_ms, cr.curve_blob
-                       FROM cards c
-                       JOIN decks d ON c.deck_uid = d.uid
-                       LEFT JOIN card_rwkv_curve cr ON c.uid = cr.card_uid
-                       WHERE c.deleted_at_ms IS NULL
-                         AND d.deleted_at_ms IS NULL
-                         AND c.suspended = 0
-                         AND c.buried_until_day < ?
-                         AND (c.state = 0 OR c.due_at_ms <= ? OR (c.due_at_ms <= ? AND cr.curve_blob IS NOT NULL))"#,
-                    p.view_of(),
-                )?
-            }
-        }
-        .None => {
-            let p: Vec<bsqlite.OwnedVal> = [
-                bsqlite.OwnedVal.Int(policy.current_day),
-                bsqlite.OwnedVal.Int(policy.now_ms),
-                bsqlite.OwnedVal.Int(near_due_cutoff_ms),
-            ]
-            db.query_params(
-                r#"SELECT c.uid, c.note_uid, c.state, c.due_at_ms, c.last_review_ms, cr.curve_blob
-                   FROM cards c
-                   JOIN decks d ON c.deck_uid = d.uid
-                   LEFT JOIN card_rwkv_curve cr ON c.uid = cr.card_uid
-                   WHERE c.deleted_at_ms IS NULL
-                     AND d.deleted_at_ms IS NULL
-                     AND c.suspended = 0
-                     AND c.buried_until_day < ?
-                     AND (c.state = 0 OR c.due_at_ms <= ? OR (c.due_at_ms <= ? AND cr.curve_blob IS NOT NULL))"#,
-                p.view_of(),
-            )?
-        }
+    let params: Vec<bsqlite.OwnedVal> = Vec.new()
+    // A fresh study plan already indexes every live deck. For all decks
+    // the lookup below both filters deleted decks and supplies the budget.
+    let scoped = deck_prefix is .Some(p) && !p.is_empty()
+    let deck_join = if scoped { "JOIN decks d ON c.deck_uid=d.uid AND d.deleted_at_ms IS NULL" } else { "" }
+    let use_curves = !(curves is .Disabled) && !db.query("SELECT 1 FROM card_rwkv_curve LIMIT 1")?.is_empty()
+    let join = if use_curves { "LEFT JOIN card_rwkv_curve cr ON c.uid = cr.card_uid" } else { "" }
+    if use_curves && curves is .Matching { id } {
+        join = "${join} AND cr.model_sha256=? AND cr.feature_schema_hash=?"
+        params.push(bsqlite.OwnedVal.text(recolo.domain.sha256_to_hex(id.model_sha256)))
+        params.push(bsqlite.OwnedVal.text(recolo.domain.sha256_to_hex(id.feature_schema_sha256)))
     }
-
+    let curve_field = if use_curves { "cr.curve_blob" } else { "NULL" }
+    let include_other_future = scoped && use_curves && curves is .Matching { .. }
+    let scope_field = if include_other_future { "d.full_path" } else { "NULL" }
+    let sql = "SELECT c.uid, c.note_uid, c.state, c.due_at_ms, c.last_review_ms, ${curve_field}, c.deck_uid, ${scope_field} FROM cards c ${deck_join} ${join}"
+    sql.push(r#" WHERE c.deleted_at_ms IS NULL
+                    AND c.suspended = 0 AND (c.buried_until_day < 0 OR c.buried_until_day < ?)
+                    AND (c.state = 0 OR c.due_at_ms <= ?"#)
+    params.push(bsqlite.OwnedVal.Int(policy.current_day))
+    params.push(bsqlite.OwnedVal.Int(policy.now_ms))
+    if use_curves {
+        sql.push(" OR (c.due_at_ms <= ? AND cr.curve_blob IS NOT NULL)")
+        params.push(bsqlite.OwnedVal.Int(near_due_cutoff_ms))
+    }
+    sql.push(")")
+    if deck_prefix is .Some(prefix) && !prefix.is_empty() {
+        params.push(bsqlite.OwnedVal.text(prefix))
+        params.push(bsqlite.OwnedVal.text("${prefix}::"))
+        params.push(bsqlite.OwnedVal.text("${prefix}:;"))
+        sql.push(" AND (d.full_path = ? OR (d.full_path >= ? AND d.full_path < ?)")
+        if include_other_future {
+            // Count eligible future cards in other decks but never enqueue them.
+            sql.push(" OR (c.state != 0 AND c.due_at_ms > ?)")
+            params.push(bsqlite.OwnedVal.Int(policy.now_ms))
+        }
+        sql.push(")")
+    }
+    let ahead_by_deck = std.Vec.filled(plan.balances.len(), 0u64)
+    let rows = db.query_params(sql, params.view_of())?
+    let card_decks: Vec<u64> = Vec.with_capacity(rows.len())
     let items: Vec<recolo.sched.QueueCard> = Vec.with_capacity(rows.len())
     let i: u64 = 0u64
     while i < rows.len() {
+        let .Some(deck) = plan.indices.lookup(cell_str(rows, i, 6u64)) else {
+            i = i + 1u64
+            continue
+        }
+        let quota = plan.balances[deck]
+        let is_new = cell_i64(rows, i, 2u64) == 0
+        if (is_new && quota.new_left == 0u64) || (!is_new && quota.review_left == 0u64) {
+            i = i + 1u64
+            continue
+        }
         let card_uid = cell_str(rows, i, 0u64)
         let note_uid = cell_str(rows, i, 1u64)
         let state = recolo.domain.CardState.from_i64(cell_i64(rows, i, 2u64)) ?? .New
@@ -478,7 +507,7 @@ pub fn queue_snapshot_from_db_for_deck(
 
         let overdue_severity = actor_compute_overdue_severity(state, overdue_ms, retention_now, policy.target_retention)
         let last_again_at_ms = last_again_map.lookup(card_uid)
-        items.push(recolo.sched.QueueCard {
+        let candidate = recolo.sched.QueueCard {
             card_uid,
             note_uid,
             state,
@@ -488,10 +517,27 @@ pub fn queue_snapshot_from_db_for_deck(
             overdue_severity,
             retention_now,
             last_again_at_ms,
-        })
+        }
+        if state != .New && due_at_ms > policy.now_ms {
+            if recolo.sched.classify_queue_bucket(candidate, policy) == .Bucket3Lookahead {
+                ahead_by_deck[deck] = ahead_by_deck[deck] + 1u64
+            }
+            if include_other_future && deck_prefix is .Some(prefix) {
+                let path = cell_str(rows, i, 7u64)
+                if path != prefix && !path.starts_with("${prefix}::") {
+                    i = i + 1u64
+                    continue
+                }
+            }
+        }
+        card_decks.push(deck)
+        items.push(move candidate)
         i = i + 1u64
     }
-    recolo.sched.build_queue_snapshot(items.view_of(), policy)
+    StudyCandidates {
+        snapshot: recolo.sched.build_scoped_queue(items.view_of(), policy, plan.balances.view_of(), card_decks.view_of(), history),
+        ahead_by_deck,
+    }
 }
 
 priv fn SchedulerActor.rotate_cancel_flag(mut actor: SchedulerActor) {
@@ -513,6 +559,7 @@ priv fn SchedulerActor.rebuild_queue_and_epoch(mut actor: SchedulerActor)
             .Some(p) => .Some(p.clone()),
             .None => .None,
         },
+        study_curves_for(actor.active_scheduler), actor.progress.history,
     )?
     let queue = recolo.sched.build_session_queue(
         snap,
@@ -614,6 +661,7 @@ pub fn SchedulerActor.new(
                 .Some(p) => .Some(p.clone()),
                 .None => .None,
             },
+            study_curves_for(active), progress.history,
         )?
     } catch {
         e => {
@@ -823,29 +871,41 @@ pub fn SchedulerActor.capture_instant_job(mut actor: SchedulerActor) -> Option<I
         .Some(s) => s,
         .None => return .None,
     }
-    let meta_res = try read_vault_meta(mut actor.db)
-    let meta = match meta_res {
-        .Ok(m) => m,
-        .Err(e) => {
-            actor.store = .Some(st)
-            fail e
-        }
-    }
+    defer { actor.store = .Some(move st) }
+    let snapshot = capture_instant_snapshot(
+        mut actor.db, mut st, actor.current_snapshot, actor.policy, actor.current_epoch, actor.tz_offset_s, cap,
+    )?
+    let .Some(work) = move snapshot else { return .None }
+    actor.metrics.snapshots_captured = actor.metrics.snapshots_captured + 1u64
+    .Some(InstantRerankJob.new(move work, actor.active_cancel))
+}
+
+/// Shared by the actor and the desktop single writer. Only immutable values
+/// leave this call. Workers never borrow SQLite, the state cache, or the UI.
+pub fn capture_instant_snapshot(
+    mut db: bsqlite.Database,
+    mut st: StateStore,
+    snapshot: recolo.sched.QueueSnapshot,
+    policy: recolo.sched.QueuePolicy,
+    epoch: recolo.sched.QueueEpoch,
+    tz_offset_s: i64,
+    requested: u64,
+) -> Option<recolo.sched.InstantJobSnapshot>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, StateStoreError }
+{
+    let cap = if requested == 0u64 || requested > recolo.sched.RWKV_INSTANT_MAX_POOL_SIZE {
+        recolo.sched.RWKV_INSTANT_MAX_POOL_SIZE
+    } else { requested }
+    let meta = read_vault_meta(mut db)?
     let day_offset = recolo.domain.day_offset_since_epoch(
-        actor.policy.now_ms,
+        policy.now_ms,
         meta.epoch_day_utc,
-        actor.tz_offset_s,
+        tz_offset_s,
         meta.day_rollover_hour,
     )
 
-    let counters_res = try list_daily_counters(mut actor.db)
-    let counters = match counters_res {
-        .Ok(c) => c,
-        .Err(e) => {
-            actor.store = .Some(st)
-            fail e
-        }
-    }
+    let counters = list_daily_counters(mut db)?
     let global_new: i64 = 0
     let global_rev: i64 = 0
     let has_last_global_day = false
@@ -871,127 +931,102 @@ pub fn SchedulerActor.capture_instant_job(mut actor: SchedulerActor) -> Option<I
         0
     }
 
-    let decks_res = try list_decks(mut actor.db, false)
-    let decks = match decks_res {
-        .Ok(ds) => ds,
-        .Err(e) => {
-            actor.store = .Some(st)
-            fail e
-        }
-    }
+    let decks = list_decks(mut db, false)?
     let deck_preset_map: Map<str, str> = Map.new()
     for i in 0u64..decks.len() {
         deck_preset_map.insert(decks[i].uid.clone(), decks[i].preset_uid.clone())
     }
 
-    let pool_len = actor.current_snapshot.candidate_pool.len()
+    let pool_len = snapshot.candidate_pool.len()
     let limit = if pool_len < cap { pool_len } else { cap }
     let candidates: Vec<recolo.sched.InstantCandidate> = Vec.with_capacity(limit)
 
-    let build_err_restore = try {
-        for i in 0u64..limit {
-            let qcard = actor.current_snapshot.candidate_pool[i]
-            // Hard guard: Bucket 2 new cards NEVER enter Instant scoring.
-            if qcard.state == .New {
-                continue
-            }
-            let card_opt = get_card(mut actor.db, qcard.card_uid)?
-            let card = match card_opt {
-                .Some(c) => {
-                    if c.deleted_at_ms is .Some(_) {
-                        continue
-                    }
-                    c
-                }
-                .None => continue,
-            }
-            let state_before = recolo.domain.CardState.from_i64(card.state) ?? .New
-            if state_before == .New {
-                continue
-            }
-            let preset_uid = deck_preset_map.lookup(card.deck_uid) ?? ""
-            let is_first = card.review_count == 0
-            let elapsed_s: f64 = if is_first {
-                0.0
-            } else {
-                match card.last_review_ms {
-                    .Some(t) => if actor.policy.now_ms > t { (actor.policy.now_ms - t).to_f64() / 1000.0 } else { 0.0 },
-                    .None => 0.0,
-                }
-            }
-            let elapsed_d: f64 = elapsed_s / 86_400.0
-            let elapsed = if is_first {
-                recolo.sched.ElapsedKind.FirstReview
-            } else {
-                try { recolo.sched.ElapsedKind.subsequent_seconds(elapsed_s.to_f32())? } catch {
-                    e => fail StateStoreError.Scheduler { err: e }
-                }
-            }
-            let cum_s = if is_first { 0.0 } else { card.cum_elapsed_seconds + elapsed_s }
-            let cum_d = if is_first { 0.0 } else { card.cum_elapsed_days + elapsed_d }
-            let diff_new: u64 = if !is_first && global_new > card.last_global_new_seen {
-                (global_new - card.last_global_new_seen).to_u64()
-            } else {
-                0u64
-            }
-            let diff_rev: u64 = if !is_first && global_rev > card.last_global_rev_seen {
-                (global_rev - card.last_global_rev_seen).to_u64()
-            } else {
-                0u64
-            }
-            let target = recolo.sched.ReviewTarget {
-                card_uid: card.uid.clone(),
-                note_uid: card.note_uid.clone(),
-                deck_uid: card.deck_uid.clone(),
-                preset_uid: preset_uid.clone(),
-            }
-            let five_state = StateStore.load_five_state(mut st, target)?
-            candidates.push(recolo.sched.InstantCandidate {
-                card_uid: card.uid.clone(),
-                note_uid: card.note_uid.clone(),
-                deck_uid: card.deck_uid.clone(),
-                preset_uid: preset_uid.clone(),
-                state_before,
-                elapsed,
-                feature_ctx: recolo.sched.RwkvFeatureContext {
-                    elapsed_days_cumulative: cum_d,
-                    elapsed_seconds_cumulative: cum_s,
-                    day_offset,
-                    day_offset_diff: day_diff,
-                    first_review_day: card.first_review_day,
-                    diff_new_cards: diff_new,
-                    diff_reviews: diff_rev,
-                    cum_new_cards_today: if today_new > 0 { today_new.to_u64() } else { 0u64 },
-                    cum_reviews_today: if today_rev > 0 { today_rev.to_u64() } else { 0u64 },
-                    note_id_is_nan: card.note_uid.len() == 0u64,
-                    deck_id_is_nan: card.deck_uid.len() == 0u64,
-                    preset_id_is_nan: preset_uid.len() == 0u64,
-                },
-                five_state,
-            })
+    for i in 0u64..limit {
+        let qcard = snapshot.candidate_pool[i]
+        // Hard guard: Bucket 2 new cards NEVER enter Instant scoring.
+        if qcard.state == .New {
+            continue
         }
-    } catch {
-        e => {
-            actor.store = .Some(st)
-            fail e
+        let card_opt = get_card(mut db, qcard.card_uid)?
+        let card = match card_opt {
+            .Some(c) => {
+                if c.deleted_at_ms is .Some(_) {
+                    continue
+                }
+                c
+            }
+            .None => continue,
         }
+        let state_before = recolo.domain.CardState.from_i64(card.state) ?? .New
+        if state_before == .New {
+            continue
+        }
+        let preset_uid = deck_preset_map.lookup(card.deck_uid) ?? ""
+        let is_first = card.review_count == 0
+        let elapsed_s: f64 = if is_first {
+            0.0
+        } else {
+            match card.last_review_ms {
+                .Some(t) => if policy.now_ms > t { (policy.now_ms - t).to_f64() / 1000.0 } else { 0.0 },
+                .None => 0.0,
+            }
+        }
+        let elapsed_d: f64 = elapsed_s / 86_400.0
+        let elapsed = if is_first {
+            recolo.sched.ElapsedKind.FirstReview
+        } else {
+            try { recolo.sched.ElapsedKind.subsequent_seconds(elapsed_s.to_f32())? } catch {
+                e => fail StateStoreError.Scheduler { err: e }
+            }
+        }
+        let cum_s = if is_first { 0.0 } else { card.cum_elapsed_seconds + elapsed_s }
+        let cum_d = if is_first { 0.0 } else { card.cum_elapsed_days + elapsed_d }
+        let diff_new: u64 = if !is_first && global_new > card.last_global_new_seen {
+            (global_new - card.last_global_new_seen).to_u64()
+        } else {
+            0u64
+        }
+        let diff_rev: u64 = if !is_first && global_rev > card.last_global_rev_seen {
+            (global_rev - card.last_global_rev_seen).to_u64()
+        } else {
+            0u64
+        }
+        let target = recolo.sched.ReviewTarget {
+            card_uid: card.uid.clone(),
+            note_uid: card.note_uid.clone(),
+            deck_uid: card.deck_uid.clone(),
+            preset_uid: preset_uid.clone(),
+        }
+        let five_state = StateStore.load_five_state(mut st, target)?
+        candidates.push(recolo.sched.InstantCandidate {
+            card_uid: card.uid.clone(),
+            note_uid: card.note_uid.clone(),
+            deck_uid: card.deck_uid.clone(),
+            preset_uid: preset_uid.clone(),
+            state_before,
+            elapsed,
+            feature_ctx: recolo.sched.RwkvFeatureContext {
+                elapsed_days_cumulative: cum_d,
+                elapsed_seconds_cumulative: cum_s,
+                day_offset,
+                day_offset_diff: day_diff,
+                first_review_day: card.first_review_day,
+                diff_new_cards: diff_new,
+                diff_reviews: diff_rev,
+                cum_new_cards_today: if today_new > 0 { today_new.to_u64() } else { 0u64 },
+                cum_reviews_today: if today_rev > 0 { today_rev.to_u64() } else { 0u64 },
+                note_id_is_nan: card.note_uid.len() == 0u64,
+                deck_id_is_nan: card.deck_uid.len() == 0u64,
+                preset_id_is_nan: preset_uid.len() == 0u64,
+            },
+            five_state,
+        })
     }
-    let _ = build_err_restore
-    let identity_copy = actor_clone_model_identity(st.identity)
-    actor.store = .Some(st)
-
-    if candidates.len() == 0u64 {
-        return .None
-    }
-
-    actor.metrics.snapshots_captured = actor.metrics.snapshots_captured + 1u64
-    .Some(InstantRerankJob {
-        snapshot: recolo.sched.InstantJobSnapshot {
-            epoch: actor.current_epoch,
-            model_identity: identity_copy,
-            candidates,
-        },
-        cancel: std.sync.Shared.share(actor.active_cancel),
+    if candidates.is_empty() { return .None }
+    .Some(recolo.sched.InstantJobSnapshot {
+        epoch,
+        model_identity: actor_clone_model_identity(st.identity),
+        candidates,
     })
 }
 
@@ -1381,6 +1416,7 @@ pub fn SchedulerActor.refresh_pool(
             .Some(p) => .Some(p.clone()),
             .None => .None,
         },
+        study_curves_for(actor.active_scheduler), actor.progress.history,
     )?
     let new_epoch = recolo.sched.QueueEpoch.for_snapshot(
         actor.session_generation,

@@ -63,6 +63,12 @@ priv fn decode_surface_key(code: i32) -> recolo.ui.SurfaceKeyEvent {
         8 => recolo.ui.SurfaceKeyEvent.CmdK,
         9 => recolo.ui.SurfaceKeyEvent.Suspend,
         10 => recolo.ui.SurfaceKeyEvent.Bury,
+        11 => recolo.ui.SurfaceKeyEvent.CmdS,
+        12 => recolo.ui.SurfaceKeyEvent.Cmd1,
+        13 => recolo.ui.SurfaceKeyEvent.Cmd2,
+        14 => recolo.ui.SurfaceKeyEvent.Cmd3,
+        15 => recolo.ui.SurfaceKeyEvent.Cmd4,
+        16 => recolo.ui.SurfaceKeyEvent.Cmd5,
         _ => recolo.ui.SurfaceKeyEvent.None,
     }
 }
@@ -200,6 +206,29 @@ pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host } {
             can_choose_directories: false,
             allows_multiple: false,
             allowed_extensions: ["gguf"],
+        }
+        let picked = try { ui.desktop.open_files(opts)? } catch {
+            e => fail map_desktop_error(e)
+        }
+        match picked {
+            .Some(paths) => paths.get_cloned(0),
+            .None => .None,
+        }
+    }
+
+    fn pick_folder(purpose: recolo.ui.FolderPurpose, start_dir: Option<str>) -> Option<str>
+        fails { recolo.ui.PlatformError }
+    {
+        let (title, prompt) = match purpose {
+            .BackupLocation => ("Choose where to save a new Recolo backup", "Save backup here"),
+            .RestoreSource => ("Select a Recolo backup or data export", "Select folder"),
+            .RestoreLocation => ("Choose where to create a restored vault", "Restore here"),
+            .ExistingVault => ("Choose a Recolo vault containing recolo.sqlite3", "Open vault"),
+        }
+        let opts = ui.desktop.OpenFileOptions {
+            title: .Some(title), prompt: .Some(prompt), directory: start_dir.clone(),
+            can_choose_files: false, can_choose_directories: true,
+            allows_multiple: false, allowed_extensions: [],
         }
         let picked = try { ui.desktop.open_files(opts)? } catch {
             e => fail map_desktop_error(e)

@@ -97,3 +97,37 @@ priv fn run_recovery_drill(root: str, verify: bool) -> u8
         }
     }
 }
+
+// Reuse the synthetic vault in the existing SIGKILL harness. Both outputs
+// are fresh sibling directories, even when rerunning after a killed process.
+priv fn run_archive_drill(root: str, restore: bool) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    try {
+        let source = std.path.join(root, "vault")
+        let marker = std.path.join(source, "recolo-drill-v1")
+        let db_path = std.path.join(source, "recolo.sqlite3")
+        if !(std.sys.Fs.lstat(source)?.kind is .Dir)
+            || !(std.sys.Fs.lstat(marker)?.kind is .File)
+            || !(std.sys.Fs.lstat(db_path)?.kind is .File)
+            || std.sys.Fs.read_text(marker)? != "synthetic" {
+            std.sys.Stdio.eprintln("Archive drill requires a marked synthetic recovery vault.")
+            return 1u8
+        }
+        let backup = std.path.join(root, "backup")
+        let report = if restore {
+            recolo.storage.restore_backup(backup, std.path.join(root, "restored"), 0)?
+        } else {
+            let db = recolo.storage.open_vault_db(db_path)?
+            defer recolo.storage.close_vault_db(move db)
+            recolo.storage.create_full_backup(mut db, source, backup)?
+        }
+        std.sys.Stdio.write_out("files=${report.files} bytes=${report.media_bytes} events=${report.events}\n")?
+        0u8
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Archive drill failed. Check the synthetic files and destination.")
+            1u8
+        }
+    }
+}

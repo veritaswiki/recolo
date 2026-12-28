@@ -37,6 +37,12 @@ pub enum SurfaceKeyEvent {
     ReplayAudio,
     CmdZ,
     CmdK,
+    CmdS,
+    Cmd1,
+    Cmd2,
+    Cmd3,
+    Cmd4,
+    Cmd5,
     Suspend,
     Bury,
 }
@@ -78,8 +84,17 @@ pub service AudioPlayer {
     fn poll_state() -> AudioState
 }
 
+@derive(Copy, Eq, Show)
+pub enum FolderPurpose {
+    BackupLocation,
+    RestoreSource,
+    RestoreLocation,
+    ExistingVault,
+}
+
 /// Narrow platform contract #4 (RFC v2 §2.3): native file/folder picker for BYO GGUF, Anki packages, and exports.
 pub service FileDialog {
+    fn pick_folder(purpose: FolderPurpose, start_dir: Option<str>) -> Option<str> fails { PlatformError }
     fn pick_gguf_file(start_dir: Option<str>) -> Option<str> fails { PlatformError }
     fn pick_export_dir(start_dir: Option<str>) -> Option<str> fails { PlatformError }
     fn pick_anki_package(start_dir: Option<str>) -> Option<str> fails { PlatformError }
@@ -122,7 +137,18 @@ pub struct DeckListItem {
     pub own_due_count: u64 = 0,
     pub own_new_count: u64 = 0,
     pub own_total_count: u64 = 0,
+    pub daily_new_limit: i64 = 20,
+    pub daily_review_limit: i64 = 200,
+    pub learned_today: u64 = 0,
+    pub reviewed_today: u64 = 0,
+    pub new_left: u64 = 20,
+    pub review_left: u64 = 200,
+    pub ready_new: u64 = 0,
+    pub ready_due: u64 = 0,
+    pub ready_ahead: u64 = 0,
 }
+
+pub const NOTE_SEARCH_PAGE_SIZE: u64 = 20u64
 
 /// Real search hit projected from `recolo.storage.search_notes`.
 @derive(Eq, Show)
@@ -240,6 +266,29 @@ pub struct ReviewCardView {
     pub type_answer_expected: Option<str> = .None,
 }
 
+@derive(Copy, Eq, Show)
+pub enum EditorSource {
+    Field { index: u64 },
+    Question,
+    Answer,
+    Css,
+}
+
+@derive(Eq, Show)
+pub enum SourceAction {
+    Update { row: u64, value: str },
+    Append,
+    PasteLines { value: str },
+    Join { row: u64 },
+    Page { first: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct SourcePage {
+    pub source: EditorSource,
+    pub first: u64,
+}
+
 /// Editable draft state for `CardEditor` bound to real `ui.View.field` controls.
 /// `front_md`, `back_md`, and `extra_md` are kept synchronized with `field_values[0..3]`.
 @derive(Eq, Show)
@@ -254,6 +303,7 @@ pub struct EditorDraft {
     pub dirty: bool = false,
     pub template_dirty: bool = false,
     pub confirming_reset: bool = false,
+    pub source_page: Option<SourcePage> = .None,
     pub note_type_uid: str = "",
     pub note_type_kind: str = "normal",
     pub field_names: Vec<str> = Vec.new(),
@@ -277,7 +327,7 @@ pub struct ModelFingerprint {
 }
 
 /// Aggregate vault statistics displayed in `DeckOverview` and `SettingsAndStats`.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct StatsSummary {
     pub total_decks: u64 = 0,
     pub total_notes: u64 = 0,
@@ -286,6 +336,30 @@ pub struct StatsSummary {
     pub new_count: u64 = 0,
     pub reviewed_today: u64 = 0,
     pub total_effective_events: u64 = 0,
+    pub learned_today: u64 = 0,
+    pub ready_new: u64 = 0,
+    pub ready_due: u64 = 0,
+    pub ready_ahead: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub enum VaultAction {
+    BackUp,
+    ExportData,
+    Restore,
+    RestoreReferences,
+    OpenRestored,
+    OpenExisting,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ArchiveStatus {
+    Idle,
+    Saving,
+    Restoring,
+    Saved,
+    Restored,
+    Failed,
 }
 
 /// Side-effect intents emitted by pure `recolo.ui.on` for `recolo.app` to execute
@@ -293,6 +367,7 @@ pub struct StatsSummary {
 @derive(Eq, Show)
 pub enum Command {
     RefreshVault,
+    SetLimits { deck_uid: str, daily_new: i64, daily_review: i64 },
     RunSearch { query: str, deck_prefix: Option<str> },
     SelectDeck { deck_uid: Option<str> },
     ToggleDeckCollapse { deck_uid: str, collapsed: bool },
@@ -335,6 +410,7 @@ pub enum Command {
     StepRwkvRebuild { max_events: u64 },
     ImportGgufModel,
     ExportVault,
+    Vault { action: VaultAction },
     ImportAnkiPackage,
     ExportAnkiPackage { include_scheduling: bool },
     RenderSurface { doc_rev: u64, html: str, theme: ThemeMode },
@@ -343,22 +419,76 @@ pub enum Command {
     AudioStop,
 }
 
+@derive(Copy, Eq, Show)
+pub enum HybridStatus {
+    Idle,
+    Pending,
+    Ranked { count: u64 },
+    Fallback,
+}
+
+@derive(Eq, Show)
+pub struct LimitDraft {
+    pub deck_uid: str,
+    pub new_count: str,
+    pub review_count: str,
+    pub error: str = "",
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsPage {
+    Vault,
+    Scheduling,
+    Exchange,
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditorPicker {
+    Closed,
+    Deck,
+    NoteType,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BulkPanel {
+    Actions,
+    Organize,
+}
+
 /// Pure UI state model for all five routes (zero hardcoded decks/cards/intervals).
 pub struct AppState {
     pub route: AppRoute = .DeckOverview,
     pub theme: ThemeMode = .Dark,
     pub modal_open: bool = false,
+    pub confirming_quit: bool = false,
     pub text_input_focused: bool = false,
     pub search_query: str = "",
     pub selected_deck_uid: Option<str> = .None,
+    pub limits: Option<LimitDraft> = .None,
+    pub settings_page: SettingsPage = .Vault,
+    pub creating_deck: bool = false,
+    pub editor_picker: EditorPicker = .Closed,
+    pub pending_paste: Option<EditorSource> = .None,
+    pub editor_preview_only: bool = false,
+    pub editor_front_only: bool = false,
+    pub bulk_panel: BulkPanel = .Actions,
+    pub browser_more_filters: bool = false,
+    pub zone_offset_s: i64 = 0,
+    pub zone_available: bool = true,
+    pub rollover_hour: i64 = 4,
     pub new_deck_name: str = "",
     pub decks: Vec<DeckListItem> = Vec.new(),
     pub search_hits: Vec<SearchHitView> = Vec.new(),
+    pub search_offset: u64 = 0,
+    pub more_notes: bool = false,
+    pub search_revision: u64 = 0,
+    pub awaiting_search: bool = false,
     pub current_card: Option<ReviewCardView> = .None,
     pub card_revealed: bool = false,
     pub previews: Vec<ReviewPreviewItem> = Vec.new(),
     pub editor: EditorDraft = EditorDraft {},
     pub scheduler: SchedulerBadge = .Fsrs7,
+    pub hybrid: HybridStatus = .Idle,
     pub rebuild_want_instant: bool = false,
     pub rebuild_done: u64 = 0,
     pub rebuild_total: u64 = 0,
@@ -374,12 +504,41 @@ pub struct AppState {
     pub note_types: Vec<NoteTypeOption> = Vec.new(),
     pub browser: BrowserState = BrowserState {},
     pub typed_answer: str = "",
+    pub next_review_minute: Option<i64> = .None,
     pub last_anki_status: str = "",
+    pub vault_path: str = "",
+    pub archive: ArchiveStatus = .Idle,
+    pub archive_note: str = "",
+    pub archive_path: str = "",
+    pub restored_path: str = "",
 }
 
 /// Pure UI message enum driving all interactive controls and shortcuts.
 @derive(Eq, Show)
 pub enum Msg {
+    BackgroundTick,
+    RequestQuit,
+    ConfirmQuit,
+    SettingsTab { page: SettingsPage },
+    ToggleCreateDeck,
+    StartNewNote,
+    OpenSearchHit { note_uid: str },
+    SearchPage { next: bool },
+    SearchReady { revision: u64 },
+    EditorPick { picker: EditorPicker },
+    EditorSelectDeck { deck_uid: str },
+    EditorTogglePreview,
+    EditorToggleSide,
+    RequestPasteLines { source: EditorSource },
+    EditorLine { source: EditorSource, action: SourceAction },
+    BrowserClearFilters,
+    BrowserToggleFilters,
+    BrowserPanel { panel: BulkPanel },
+    EditLimits { deck_uid: str },
+    DailyNewChanged { value: str },
+    DailyReviewChanged { value: str },
+    SaveLimits,
+    CancelLimits,
     Navigate { route: AppRoute },
     ToggleTheme,
     SetModalOpen { open: bool },
@@ -444,9 +603,25 @@ pub enum Msg {
     SyncScheduler { badge: SchedulerBadge, want_instant: bool, done: u64, total: u64 },
     ImportModel,
     ExportVault,
+    Vault { action: VaultAction },
     ImportAnkiPackage,
     ExportAnkiPackage { include_scheduling: bool },
     DismissNotice,
+}
+
+fn limits_changed(state: AppState) -> bool {
+    let .Some(draft) = state.limits else { return false }
+    for deck in state.decks {
+        if deck.uid == draft.deck_uid {
+            return draft.new_count != "${deck.daily_new_limit}" || draft.review_count != "${deck.daily_review_limit}"
+        }
+    }
+    true
+}
+
+pub fn has_unsaved_work(state: AppState) -> bool {
+    state.editor.dirty || state.editor.template_dirty || limits_changed(state)
+        || !state.new_deck_name.trim().is_empty()
 }
 
 pub fn scheduler_label(s: SchedulerBadge) -> str {
@@ -621,11 +796,22 @@ pub fn review_hotkeys_enabled(state: AppState) -> bool {
 /// Maps a key event polled from the native `RecoloKeyBridge` into a `Msg`, respecting
 /// the exact same modal and focus gating rules as `draw()`.
 pub fn msg_from_surface_key(state: AppState, key: SurfaceKeyEvent) -> Option<Msg> {
+    if state.modal_open && key != .CmdK { return .None }
     match key {
+        SurfaceKeyEvent.CmdS => if state.route is .CardEditor {
+            .Some(.SaveEditorCard)
+        } else if state.route is .DeckOverview && state.limits is .Some(_) {
+            .Some(.SaveLimits)
+        } else { .None },
+        SurfaceKeyEvent.Cmd1 => .Some(.Navigate { route: .DeckOverview }),
+        SurfaceKeyEvent.Cmd2 => .Some(.Navigate { route: .ReviewSession }),
+        SurfaceKeyEvent.Cmd3 => .Some(.Navigate { route: .CardBrowser }),
+        SurfaceKeyEvent.Cmd4 => .Some(.Navigate { route: .CardEditor }),
+        SurfaceKeyEvent.Cmd5 => .Some(.Navigate { route: .SettingsAndStats }),
         SurfaceKeyEvent.None => .None,
         SurfaceKeyEvent.CmdK => .Some(.SetModalOpen { open: !state.modal_open }),
         SurfaceKeyEvent.CmdZ => {
-            if !state.modal_open && !state.text_input_focused {
+            if review_hotkeys_enabled(state) {
                 .Some(.Undo)
             } else {
                 .None
@@ -635,16 +821,16 @@ pub fn msg_from_surface_key(state: AppState, key: SurfaceKeyEvent) -> Option<Msg
             if review_hotkeys_enabled(state) { .Some(.ToggleCard) } else { .None }
         }
         SurfaceKeyEvent.Rating1 => {
-            if review_hotkeys_enabled(state) { .Some(.Rate { rating: .Again }) } else { .None }
+            if review_hotkeys_enabled(state) && state.card_revealed { .Some(.Rate { rating: .Again }) } else { .None }
         }
         SurfaceKeyEvent.Rating2 => {
-            if review_hotkeys_enabled(state) { .Some(.Rate { rating: .Hard }) } else { .None }
+            if review_hotkeys_enabled(state) && state.card_revealed { .Some(.Rate { rating: .Hard }) } else { .None }
         }
         SurfaceKeyEvent.Rating3 => {
-            if review_hotkeys_enabled(state) { .Some(.Rate { rating: .Good }) } else { .None }
+            if review_hotkeys_enabled(state) && state.card_revealed { .Some(.Rate { rating: .Good }) } else { .None }
         }
         SurfaceKeyEvent.Rating4 => {
-            if review_hotkeys_enabled(state) { .Some(.Rate { rating: .Easy }) } else { .None }
+            if review_hotkeys_enabled(state) && state.card_revealed { .Some(.Rate { rating: .Easy }) } else { .None }
         }
         SurfaceKeyEvent.ReplayAudio => {
             if review_hotkeys_enabled(state) { .Some(.ReplayAudio) } else { .None }

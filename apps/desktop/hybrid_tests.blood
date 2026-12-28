@@ -1,0 +1,126 @@
+namespace recolo.app
+
+test "Hybrid real worker ranks only the tail, consumes the next preference and rejects late replies" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, ui.desktop.Host.Memory, recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive, recolo.app.AudioPlayer.Memory, recolo.app.FileDialog.TestRoundtrip,
+        std.tasks.PoolTasks,
+    } {
+        let root = "/mem-hybrid-session"
+        let s = DesktopSession.open(root)?
+        defer s.close()
+        let now = now_unix_ms()
+        seed_bench_vault(mut s.db, s.default_preset_uid, 1u64, 2u64, 12u64, 0u64, now, false)?
+        let cards = recolo.storage.list_cards(mut s.db, false)?
+        let model = bench_synthetic_rwkv_model()
+        let store = recolo.storage.StateStore.open_or_create_default(root, model.identity)?
+        for i in 0u64..9u64 {
+            let out = recolo.storage.commit_review_rwkv(
+                mut s.db, mut store, model, .SimdF32x4,
+                recolo.storage.CommitReviewRequest {
+                    card_uid: cards[i].uid.clone(), rating: .Good,
+                    duration_ms: 2_200u32, reviewed_at_ms: now - 864_000_000 + i.to_i64(),
+                }, .None,
+            )?
+            assert out.completed_all_steps
+        }
+        s.rwkv_model = .Some(move model)
+        s.rwkv_store = .Some(move store)
+        s.dispatch(.SwitchRwkvHybrid)?
+        assert s.active_scheduler is .RwkvHybrid { .. }
+        let _ = s.db.exec("UPDATE cards SET state=2, due_at_ms=1 WHERE review_count>0")?
+        s.dispatch(.StartReview)?
+        assert s.hybrid.queue.len() == 9u64
+        assert s.ui.hybrid is .Pending
+        let .Some(current) = s.ui.current_card.clone() else { assert false; return }
+        let jobs: std.sync.Channel<HybridWork> = std.sync.Channel.new(1u64)
+        let replies: std.sync.Channel<HybridReply> = std.sync.Channel.unbounded()
+        defer {
+            std.sync.Channel.close_drain(move jobs) { move item => HybridWork.release(move item) }
+            std.sync.Channel.release(move replies)
+        }
+        let client = HybridClient.new()
+        defer client.close()
+        client.submit(mut s, jobs)
+        assert s.ui.hybrid is .Pending
+        assert s.hybrid.pending is .None
+        s.dispatch(.ToggleCard)?
+        let doc = s.ui.surface_doc_rev
+        let started = s.review_started_ns
+        scope {
+            let worker = fork { hybrid_worker(jobs, replies) }
+            // Closing an input drains the already queued item before exiting.
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert receive_hybrid(mut s, replies)
+        assert !receive_hybrid(mut s, replies)
+        assert s.ui.hybrid == .Ranked { count: 9u64 }
+        let .Some(scored) = s.ui.current_card else { assert false; return }
+        assert scored.card_uid == current.card_uid
+        assert scored.instant_p_imm is .Some(_)
+        assert s.review_started_ns == started
+        assert s.ui.surface_doc_rev == doc
+        assert s.ui.card_revealed
+        assert s.hybrid.queue[0].card_uid == current.card_uid
+        let expected = s.hybrid.queue[1].card_uid.clone()
+        let .Some(old_epoch) = s.hybrid.epoch else { assert false; return }
+        let stale = recolo.sched.InstantRerankResult {
+            epoch: old_epoch, scores: Vec.new(), evaluated_count: 0u64,
+        }
+        assert !accept_hybrid_result(mut s, stale)
+        s.dispatch(.Rate { rating: .Good })?
+        assert !accept_hybrid_result(mut s, stale)
+        let .Some(next) = s.ui.current_card else { assert false; return }
+        assert next.card_uid == expected
+        assert next.instant_p_imm is .None
+        let .Some(after) = s.hybrid.epoch else { assert false; return }
+        let late = recolo.sched.InstantRerankResult {
+            epoch: after, scores: Vec.new(), evaluated_count: 0u64,
+        }
+        s.dispatch(.Undo)?
+        assert !accept_hybrid_result(mut s, late)
+        // Force a different order instead of assuming two synthetic scores
+        // are unequal. The preferred card must become the next actual head.
+        let .Some(epoch) = s.hybrid.epoch else { assert false; return }
+        let preferred = s.hybrid.queue[3].card_uid.clone()
+        let forced = recolo.sched.InstantRerankResult {
+            epoch, evaluated_count: 1u64,
+            scores: [recolo.sched.InstantCardScore.from_p_imm(preferred, 0.01f32)],
+        }
+        assert accept_hybrid_result(mut s, forced)
+        assert s.hybrid.queue[1].card_uid == preferred
+        s.dispatch(.Rate { rating: .Good })?
+        assert s.hybrid.queue[0].card_uid == preferred
+        // The fifth review makes room for a new card, even with a
+        // completed ranking and an urgent tail.
+        for _ in 0u64..4u64 {
+            let .Some(e) = s.hybrid.epoch else { assert false; return }
+            assert accept_hybrid_result(mut s, recolo.sched.InstantRerankResult {
+                epoch: e, evaluated_count: 1u64,
+                scores: [recolo.sched.InstantCardScore.from_p_imm(s.hybrid.queue[1].card_uid, 0.01f32)],
+            })
+            s.dispatch(.Rate { rating: .Good })?
+        }
+        assert s.queue_progress.reviews_since_new == 5u64
+        assert s.hybrid.queue[0].state == .New
+        s.dispatch(.Undo)?
+        assert s.queue_progress.reviews_since_new == 4u64
+        assert s.hybrid.queue[0].state != .New
+        let .Some(before_deck) = s.hybrid.epoch else { assert false; return }
+        s.dispatch(.SelectDeck { deck_uid: .Some(s.ui.decks[1].uid.clone()) })?
+        assert !accept_hybrid_result(mut s, recolo.sched.InstantRerankResult {
+            epoch: before_deck, scores: Vec.new(), evaluated_count: 0u64,
+        })
+        // A closed queue degrades to the deterministic local order.
+        client.submit(mut s, jobs)
+        assert s.ui.hybrid is .Fallback
+        assert s.ui.current_card is .Some(_)
+        s.dispatch(.SwitchFsrs)?
+        assert s.ui.hybrid is .Idle
+        assert s.hybrid.epoch is .None
+        client.submit(mut s, jobs)
+        assert client.model is .None
+    }
+}

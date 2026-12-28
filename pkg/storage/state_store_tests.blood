@@ -1948,6 +1948,34 @@ test "Layer B [Wave 3A P0-4]: queue_snapshot_from_db filters soft-deleted cards,
         assert snap.new_cards[0].card_uid == "card-5"
         assert snap.new_cards[0].overdue_severity == 0.0f32
 
+        // A desktop FSRS session must ignore both the early review and the
+        // extra priority of a previous model. A scoped RWKV session still
+        // needs the all-deck counts, but must not leak the other deck's head.
+        let decks = list_decks(mut db, false)?
+        let plan = study_plan(mut db, decks.view_of(), policy.current_day)?
+        let .Some(deck_a) = plan.indices.lookup("deck-a") else { assert false; return }
+        let disabled = project_study_queue(mut db, policy, .None, plan, study_curves_for(.Fsrs7))?
+        let fallback = study_curves_for(.RwkvRebuildingFallbackFsrs7 {
+            target: model.identity.clone(), want_instant: true, done: 1, total: 2,
+        })
+        let during_rebuild = queue_snapshot_from_db_for_deck(mut db, policy, .None, fallback)?
+        assert during_rebuild.bucket0_count == 1u64 && during_rebuild.bucket3_count == 0u64
+        assert disabled.snapshot.bucket0_count == 1u64
+        assert disabled.snapshot.bucket3_count == 0u64 && disabled.ahead_by_deck[deck_a] == 0u64
+        let matching = study_curves_for(.RwkvHybrid { id: model.identity.clone(), pool_size: 48 })
+        let same = project_study_queue(mut db, policy, .Some("DeckA"), plan, matching)?
+        assert same.snapshot.bucket0_count == 1u64
+        assert same.snapshot.bucket3_count == 1u64 && same.ahead_by_deck[deck_a] == 1u64
+        let other = project_study_queue(mut db, policy, .Some("DeckB"), plan, matching)?
+        assert other.snapshot.candidate_pool.len() == 1u64
+        assert other.snapshot.candidate_pool[0].card_uid == "card-6"
+        assert other.snapshot.bucket3_count == 0u64 && other.ahead_by_deck[deck_a] == 1u64
+        let wrong = model.identity.clone()
+        wrong.feature_schema_sha256[0] = wrong.feature_schema_sha256[0] ^ 1u8
+        let stale = project_study_queue(mut db, policy, .None, plan, .Matching { id: wrong })?
+        assert stale.snapshot.bucket0_count == 1u64
+        assert stale.snapshot.bucket3_count == 0u64 && stale.ahead_by_deck[deck_a] == 0u64
+
         let c1_sev: f32 = -1.0
         let c2_sev: f32 = -1.0
         let saw_card4 = false

@@ -102,7 +102,7 @@ static NSURL *recolo_copy_katex_root(void) {
 }
 
 static void recolo_key_ring_push(int32_t key_code) {
-    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_BURY) {
+    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_LAST) {
         return;
     }
     os_unfair_lock_lock(&g_key_lock);
@@ -272,12 +272,12 @@ static NSData *recolo_read_confined_file(
 static NSString *recolo_bundle_css(void) {
     return
         @":root {\n"
-        @"  color-scheme: light dark;\n"
+        @"  color-scheme: light;\n"
         @"  --rc-bg: #ffffff;\n"
-        @"  --rc-fg: #1d1d1f;\n"
-        @"  --rc-muted: #6e6e73;\n"
+        @"  --rc-fg: #192d3c;\n"
+        @"  --rc-muted: #506476;\n"
         @"  --rc-border: rgba(60, 60, 67, 0.18);\n"
-        @"  --rc-accent: #007aff;\n"
+        @"  --rc-accent: #00695f;\n"
         @"  --rc-code-bg: rgba(120, 120, 128, 0.12);\n"
         @"  --rc-cloze-bg: rgba(0, 122, 255, 0.12);\n"
         @"  --rc-cloze-fg: #0060df;\n"
@@ -293,11 +293,11 @@ static NSString *recolo_bundle_css(void) {
         @"}\n"
         @":root[data-theme='dark'] {\n"
         @"  color-scheme: dark;\n"
-        @"  --rc-bg: #1c1c1e;\n"
-        @"  --rc-fg: #f5f5f7;\n"
-        @"  --rc-muted: #a1a1a6;\n"
+        @"  --rc-bg: #19232c;\n"
+        @"  --rc-fg: #f2f7f8;\n"
+        @"  --rc-muted: #b2c1cb;\n"
         @"  --rc-border: rgba(235, 235, 245, 0.16);\n"
-        @"  --rc-accent: #0a84ff;\n"
+        @"  --rc-accent: #64dfc3;\n"
         @"  --rc-code-bg: rgba(235, 235, 245, 0.10);\n"
         @"  --rc-cloze-bg: rgba(10, 132, 255, 0.22);\n"
         @"  --rc-cloze-fg: #8ec5ff;\n"
@@ -320,8 +320,8 @@ static NSString *recolo_bundle_css(void) {
         @"}\n"
         @"body { min-height: 100%; display: flex; align-items: center; justify-content: center; }\n"
         @"::selection { background: var(--rc-selection); }\n"
-        @"main.recolo-card { width: 100%; max-width: 680px; margin: 0 auto; padding: 32px; box-sizing: border-box; text-align: center; }\n"
-        @".recolo-note-scope { color: var(--rc-fg); overflow-wrap: break-word; word-break: normal; }\n"
+        @"main.recolo-card { width: 100%; max-width: 720px; min-width: 0; margin: auto; padding: clamp(12px, 4vw, 32px); box-sizing: border-box; text-align: center; }\n"
+        @".recolo-note-scope { color: var(--rc-fg); overflow-wrap: anywhere; word-break: normal; }\n"
         @".recolo-note-scope > :first-child { margin-top: 0; }\n"
         @".recolo-note-scope > :last-child { margin-bottom: 0; }\n"
         @".recolo-hint {\n"
@@ -354,7 +354,7 @@ static NSString *recolo_bundle_css(void) {
         @"strong, b { font-weight: 650; }\n"
         @"ul, ol { margin: 0 0 14px 0; padding-left: 1.5em; }\n"
         @"li { margin: 2px 0; }\n"
-        @"table { border-collapse: collapse; margin: 12px 0; font-size: 0.95em; }\n"
+        @"table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: 12px 0; font-size: 0.95em; }\n"
         @"th, td { border: 1px solid var(--rc-border); padding: 6px 12px; }\n"
         @"th { background: var(--rc-code-bg); font-weight: 600; }\n"
         @"code, pre, kbd { font-family: 'SF Mono', ui-monospace, Menlo, monospace; background: var(--rc-code-bg); border-radius: 6px; }\n"
@@ -378,8 +378,11 @@ static NSString *recolo_bundle_css(void) {
         @"}\n"
         @".katex { font-size: 1.06em; text-rendering: auto; }\n"
         @".katex-display > .katex { font-size: 1.12em; }\n"
-        @"img { max-width: 100%; height: auto; border-radius: 10px; }\n"
+        @"img, video { max-width: 100%; height: auto; border-radius: 10px; }\n"
         @"hr, hr.recolo-preview-sep { border: none; border-top: 1px solid var(--rc-border); margin: 22px 0; }\n"
+        @".katex-display { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }\n"
+        @":focus-visible { outline: 2px solid var(--rc-accent); outline-offset: 3px; }\n"
+        @"@media (max-height: 240px) { main.recolo-card { padding: 8px 12px; } html, body { font-size: 16px; line-height: 1.5; } }\n"
         @"@media (prefers-reduced-motion: reduce) { .recolo-hint > summary::before { transition: none; } }\n";
 }
 
@@ -562,6 +565,12 @@ static void recolo_return_focus_to_metal(void) {
     else if ([token isEqualToString:@"r"]) code = RECOLO_KEY_REPLAY_AUDIO;
     else if ([token isEqualToString:@"cmd+z"]) code = RECOLO_KEY_CMD_Z;
     else if ([token isEqualToString:@"cmd+k"]) code = RECOLO_KEY_CMD_K;
+    else if ([token isEqualToString:@"cmd+s"]) code = RECOLO_KEY_CMD_S;
+    else if ([token isEqualToString:@"cmd+1"]) code = RECOLO_KEY_CMD_1;
+    else if ([token isEqualToString:@"cmd+2"]) code = RECOLO_KEY_CMD_2;
+    else if ([token isEqualToString:@"cmd+3"]) code = RECOLO_KEY_CMD_3;
+    else if ([token isEqualToString:@"cmd+4"]) code = RECOLO_KEY_CMD_4;
+    else if ([token isEqualToString:@"cmd+5"]) code = RECOLO_KEY_CMD_5;
     else if ([token isEqualToString:@"@"]) code = RECOLO_KEY_SUSPEND;
     else if ([token isEqualToString:@"-"]) code = RECOLO_KEY_BURY;
 
@@ -758,7 +767,8 @@ static void recolo_prepare_webview_main(void) {
         @"  document.addEventListener('keydown', function(e){\n"
         @"    if (e.isComposing || e.repeat) return;\n"
         @"    var k = (e.key || '').toLowerCase();\n"
-        @"    if (e.metaKey && !e.ctrlKey && !e.altKey) {\n"
+        @"    if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {\n"
+        @"      if (k === 's' || /^[1-5]$/.test(k)) { clearSelection(); e.preventDefault(); postKey('cmd+' + k); return; }\n"
         @"      if (k === 'k') { clearSelection(); e.preventDefault(); postKey('cmd+k'); return; }\n"
         @"      if (k === 'z') { clearSelection(); e.preventDefault(); postKey('cmd+z'); return; }\n"
         @"      return;\n"
@@ -1031,7 +1041,7 @@ int32_t recolo_mac_surface_poll_key(void) {
 }
 
 int32_t recolo_mac_surface_inject_key(int32_t key_code) {
-    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_BURY) {
+    if (key_code <= RECOLO_KEY_NONE || key_code > RECOLO_KEY_LAST) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
     recolo_key_ring_push(key_code);

@@ -1,0 +1,195 @@
+namespace recolo.app
+
+test "Daily limits charge the reviewed deck and its parents, survive moves, and undo releases the slot" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, ui.desktop.Host.Memory, recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive, recolo.app.AudioPlayer.Memory, recolo.app.FileDialog.TestRoundtrip,
+    } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_772_999_999_000_000_000u64))
+        let s = DesktopSession.open("/mem-budget", 28_800)?
+        defer s.close()
+        let now = now_unix_ms()
+        seed_bench_vault(mut s.db, s.default_preset_uid, 2u64, 3u64, 30u64, 0u64, now, false)?
+        refresh_ui_state(mut s)?
+        assert s.study_day == .Some(0)
+        let parent = s.ui.decks[0].uid.clone()
+        let a = s.ui.decks[1].uid.clone()
+        let b = s.ui.decks[2].uid.clone()
+        let other = s.ui.decks[3].uid.clone()
+        s.dispatch(.EditLimits { deck_uid: parent })?
+        s.dispatch(.DailyNewChanged { value: "-1" })?
+        s.dispatch(.SaveLimits)?
+        assert s.ui.limits is .Some(error) && !error.error.is_empty()
+        assert s.ui.decks[0].daily_new_limit == 20
+        s.dispatch(.DailyNewChanged { value: "1" })?
+        s.dispatch(.DailyReviewChanged { value: "0" })?
+        s.dispatch(.SaveLimits)?
+        assert s.ui.limits is .None
+        assert s.ui.decks[0].ready_new == 1u64 && s.ui.decks[0].new_count == 15u64
+        assert s.ui.stats.ready_new == 16u64
+        let policy = recolo.sched.QueuePolicy.default(now, 0)
+        let scoped = recolo.storage.queue_snapshot_from_db_for_deck(mut s.db, policy, .Some("Group0"))?
+        assert scoped.new_cards.len() == 1u64
+        let all_cards = recolo.storage.queue_snapshot_from_db(mut s.db, policy)?
+        assert all_cards.new_cards.len() == 16u64
+        s.dispatch(.SelectDeck { deck_uid: .Some(a.clone()) })?
+        s.dispatch(.StartReview)?
+        let .Some(view) = s.ui.current_card.clone() else { assert false; return }
+        assert view.deck_uid == a
+        s.dispatch(.Rate { rating: .Good })?
+        assert s.ui.current_card is .None
+        assert s.ui.decks[0].learned_today == 1u64
+        assert s.ui.decks[2].new_left == 0u64
+        assert s.ui.stats.learned_today == 1u64
+        // New-card usage remains with the historical deck after a move.
+        let ids: Vec<str> = [view.card_uid.clone()]
+        let _ = recolo.storage.bulk_move_cards_to_deck(mut s.db, ids.view_of(), other, now)?
+        s.dispatch(.SelectDeck { deck_uid: .Some(b) })?
+        assert s.ui.current_card is .None
+        s.dispatch(.SelectDeck { deck_uid: .None })?
+        assert s.ui.current_card is .Some(another) && another.deck_full_path.starts_with("Group1")
+        assert s.ui.decks[0].new_left == 0u64
+        s.dispatch(.Undo)?
+        assert s.ui.decks[0].new_left == 1u64
+        assert s.ui.decks[1].learned_today == 0u64
+        assert s.ui.stats.learned_today == 0u64
+        // An older review arriving now belongs to yesterday, not this session.
+        let _ = recolo.storage.commit_review(mut s.db, recolo.storage.CommitReviewRequest {
+            card_uid: view.card_uid.clone(), rating: .Good, duration_ms: 700u32,
+            reviewed_at_ms: now - 86_400_000, tz_offset_s: 28_800,
+        })?
+        refresh_ui_state(mut s)?
+        assert s.ui.decks[3].learned_today == 0u64
+        assert s.ui.stats.learned_today == 0u64
+        let decks = recolo.storage.list_decks(mut s.db, false)?
+        let yesterday = recolo.storage.study_plan(mut s.db, decks.view_of(), -1)?
+        assert yesterday.usage[3].learned == 1u64
+    }
+}
+
+test "Daily limits refresh on local four AM, not midnight, and bound overdue reviews independently" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, ui.desktop.Host.Memory, recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive, recolo.app.AudioPlayer.Memory, recolo.app.FileDialog.TestRoundtrip,
+    } {
+        // 23:59:59 local. Study day zero runs until the next local 04:00.
+        std.sys.Clock.Test.advance(std.time.nanos(1_772_985_599_000_000_000u64))
+        let s = DesktopSession.open("/mem-clock", 28_800)?
+        defer s.close()
+        let now = now_unix_ms()
+        seed_bench_vault(mut s.db, s.default_preset_uid, 1u64, 1u64, 9u64, 6u64, now, false)?
+        let decks = recolo.storage.list_decks(mut s.db, false)?
+        recolo.storage.set_deck_limits(mut s.db, decks[0].uid, 0, 1, now)?
+        let _ = s.db.exec("UPDATE cards SET due_at_ms=1 WHERE state != 0")?
+        s.dispatch(.StartReview)?
+        assert s.ui.decks[0].ready_new == 0u64
+        assert s.ui.decks[0].ready_due == 1u64
+        let snap = recolo.storage.queue_snapshot_from_db(mut s.db, recolo.sched.QueuePolicy.default(now, 0))?
+        assert snap.candidate_pool.len() == 1u64 && snap.new_cards.is_empty()
+        s.dispatch(.Rate { rating: .Good })?
+        assert s.ui.current_card is .None
+        assert s.ui.decks[0].reviewed_today == 1u64
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        assert !s.observe_clock(true)?
+        assert s.ui.current_card is .None
+        std.sys.Clock.Test.advance(std.time.millis(14_399_999))
+        assert !s.observe_clock(true)?
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert s.observe_clock(true)?
+        assert s.study_day == .Some(1)
+        assert s.ui.decks[0].ready_due == 1u64
+        assert s.ui.decks[0].reviewed_today == 0u64
+        assert s.ui.current_card is .Some(_)
+        assert s.queue_progress.reviews_since_new == 0u64
+        s.tz_offset_s = -18_000
+        assert s.observe_clock(true)?
+        assert s.study_day == .Some(0)
+        assert s.ui.current_card is .None
+        assert s.ui.decks[0].reviewed_today == 1u64
+    }
+}
+
+test "Daily limits refresh an idle queue, then keep the current answer through rollover" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, ui.desktop.Host.Memory, recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive, recolo.app.AudioPlayer.Memory, recolo.app.FileDialog.TestRoundtrip,
+    } {
+        // 03:57 at UTC+8. One review becomes due at 03:58. A higher
+        // priority buried debt becomes eligible at 04:00.
+        std.sys.Clock.Test.advance(std.time.nanos(1_772_999_820_000_000_000u64))
+        let s = DesktopSession.open("/mem-clock-pinned", 28_800)?
+        defer s.close()
+        let now = now_unix_ms()
+        seed_bench_vault(mut s.db, s.default_preset_uid, 1u64, 1u64, 4u64, 4u64, now, false)?
+        let _ = s.db.exec("UPDATE cards SET due_at_ms=1, state=2, buried_until_day=0")?
+        let _ = s.db.exec("UPDATE cards SET due_at_ms=${now + 60_000}, buried_until_day=-1 WHERE uid=(SELECT MIN(uid) FROM cards)")?
+        s.dispatch(.StartReview)?
+        assert s.ui.current_card is .None && s.ui.next_review_minute == .Some(238)
+        std.sys.Clock.Test.advance(std.time.millis(59_999))
+        assert !s.observe_clock(false)?
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert s.observe_clock(false)?
+        assert s.ui.stats.ready_due == 1u64 && s.ui.next_review_minute is .None
+        let .Some(before) = s.ui.current_card.clone() else { assert false; return }
+        s.ui.typed_answer = "Keep my answer"
+        s.dispatch(.ToggleCard)?
+        let started = s.review_started_ns
+        let doc = s.ui.surface_doc_rev
+        std.sys.Clock.Test.advance(std.time.millis(120_000))
+        assert s.observe_clock(false)?
+        assert s.study_day == .Some(1)
+        assert s.ui.stats.ready_due == 4u64
+        assert s.ui.current_card is .Some(after) && after.card_uid == before.card_uid
+        assert s.ui.typed_answer == "Keep my answer" && s.ui.card_revealed
+        assert s.review_started_ns == started && s.ui.surface_doc_rev == doc
+        s.dispatch(.Rate { rating: .Good })?
+        assert s.ui.current_card is .Some(next) && next.card_uid != before.card_uid
+        assert s.ui.decks[0].reviewed_today == 1u64
+    }
+}
+
+test "Deck overview paginates note search, resets scope and protects daily limit changes" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, ui.desktop.Host.Memory, recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive, recolo.app.AudioPlayer.Memory, recolo.app.FileDialog.TestRoundtrip,
+    } {
+        let s = DesktopSession.open("/mem-search-pages")?
+        defer s.close()
+        seed_bench_vault(mut s.db, s.default_preset_uid, 2u64, 2u64, 55u64, 0u64, now_unix_ms(), false)?
+        refresh_ui_state(mut s)?
+        let cmds = ui.Cmds.new<recolo.ui.Msg>()
+        recolo.ui.on(mut s.ui, .SearchChanged { value: "abandoned" }, mut cmds)
+        recolo.ui.on(mut s.ui, .SearchChanged { value: "concept" }, mut cmds)
+        assert s.ui.pending_commands.len() == 1u64
+        s.process_commands()?
+        let full = recolo.storage.search_notes(mut s.db, recolo.storage.SearchQuery { text: "concept" })?
+        assert full.len() == 55u64 && s.ui.more_notes
+        for page in 0u64..3u64 {
+            let n = if page == 2u64 { 15u64 } else { 20u64 }
+            assert s.ui.search_offset == page * 20u64 && s.ui.search_hits.len() == n
+            for i in 0u64..n { assert full[page * 20u64 + i].note.uid == s.ui.search_hits[i].note_uid }
+            s.dispatch(.SearchPage { next: true })?
+        }
+        assert s.ui.search_offset == 40u64 && !s.ui.more_notes
+        s.dispatch(.SearchPage { next: false })?
+        assert s.ui.search_offset == 20u64
+        let target = s.ui.decks[1].uid.clone()
+        s.dispatch(.SelectDeck { deck_uid: .Some(target.clone()) })?
+        assert s.ui.search_offset == 0u64 && !s.ui.more_notes
+        for hit in s.ui.search_hits { assert hit.deck_uid == target }
+        s.dispatch(.EditLimits { deck_uid: target.clone() })?
+        assert !recolo.ui.has_unsaved_work(s.ui)
+        s.dispatch(.DailyNewChanged { value: "7" })?
+        s.dispatch(.SelectDeck { deck_uid: .None })?
+        assert s.ui.selected_deck_uid == .Some(target) && recolo.ui.has_unsaved_work(s.ui)
+        s.dispatch(.CancelLimits)?
+        s.dispatch(.SelectDeck { deck_uid: .None })?
+        assert s.ui.more_notes
+        s.dispatch(.SearchChanged { value: "   " })?
+        assert s.ui.search_hits.is_empty() && !s.ui.more_notes
+    }
+}

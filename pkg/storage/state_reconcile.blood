@@ -1549,6 +1549,7 @@ pub fn open_and_reconcile_state_store(
     model: recolo.sched.RwkvModel,
     backend: recolo.sched.RwkvBackend,
     lru_config: StateLruConfig,
+    tz_offset_s: i64 = 0,
 ) -> (StateStore, ReconcileAction)
     needs { std.sys.Fs, blas.Blas }
     fails { bsqlite.Error, StateStoreError }
@@ -1572,7 +1573,7 @@ pub fn open_and_reconcile_state_store(
             }
         }
     }
-    let action = reconcile_state_store_with_db(mut db, mut store, model, backend)?
+    let action = reconcile_state_store_with_db_tz(mut db, mut store, model, backend, tz_offset_s)?
     (store, action)
 }
 

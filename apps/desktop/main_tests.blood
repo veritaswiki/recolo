@@ -7,7 +7,7 @@ struct MemoryAudioState {
 
 /// Deterministic in-memory AudioPlayer layer for `MemFs` unit tests so macOS `blood test`
 /// does not ask `AVFoundation` to open non-existent in-memory `/mem-*` paths on APFS.
-priv layer AudioPlayer.Memory: recolo.ui.AudioPlayer {
+pub layer AudioPlayer.Memory: recolo.ui.AudioPlayer {
     let inner: std.sync.Shared<std.sync.Mutex<MemoryAudioState>> =
         std.sync.Shared.new_mutex(MemoryAudioState {})
 
@@ -135,9 +135,15 @@ priv const TEST_BAD_GGUF_PATH: str = "/mem-bad-model.gguf"
 priv const TEST_APKG_PATH: str = "/mem-apkg-export/deck.apkg"
 
 /// Deterministic in-memory `FileDialog` layer for end-to-end command tests.
-priv layer FileDialog.TestRoundtrip: recolo.ui.FileDialog {
+pub layer FileDialog.TestRoundtrip: recolo.ui.FileDialog {
     fn pick_gguf_file(_start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
         .Some(TEST_BAD_GGUF_PATH)
+    }
+
+    fn pick_folder(_purpose: recolo.ui.FolderPurpose, _start_dir: Option<str>) -> Option<str>
+        fails { recolo.ui.PlatformError }
+    {
+        .None
     }
 
     fn pick_export_dir(_start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
@@ -352,8 +358,12 @@ test "DesktopSession v0.5 handles subdecks, multi-cloze, templates, Card Browser
 
         session.dispatch(.BrowserTagFilterChanged { value: "" })?
         session.dispatch(.BrowserSelectAll)?
+        assert session.ui.browser.move_target_deck_uid.is_empty()
+        session.dispatch(.BrowserBulkMoveDeck)?
+        assert session.ui.status_notice.contains("Choose a destination")
         session.dispatch(.BrowserMoveTargetChanged { deck_uid: hist_uid.clone() })?
         session.dispatch(.BrowserBulkMoveDeck)?
+        assert session.ui.browser.move_target_deck_uid.is_empty()
         session.dispatch(.BrowserDeckPrefixChanged { deck_prefix: .Some("History") })?
         assert session.ui.browser.total_matching == 2u64
 
@@ -707,11 +717,20 @@ test "DesktopSession ImportAnkiPackage while RWKV is active reconciles StateStor
         dst.dispatch(.Rate { rating: .Good })?
         assert recolo.storage.count_effective_events(mut dst.db)? == 1
 
-        // 3. Import the .apkg (with revlog) while RWKV-Curve is active.
+        // 3. A pending Hybrid job must not survive a successful import
+        // even if the same card also appears in the refreshed pool.
+        dst.dispatch(.SwitchRwkvHybrid)?
+        let _ = dst.db.exec("UPDATE cards SET state = 2, due_at_ms = 1 WHERE review_count > 0")?
+        dst.dispatch(.StartReview)?
+        let .Some(before_import) = dst.hybrid.epoch else { assert false; return }
+        assert dst.ui.hybrid is .Pending
         dst.dispatch(.ImportAnkiPackage)?
         assert dst.ui.last_anki_status.contains("Imported Anki package:")
         assert recolo.storage.count_effective_events(mut dst.db)? == 2
-        assert dst.ui.scheduler == .RwkvCurve
+        assert dst.ui.scheduler == .RwkvHybrid
+        assert !accept_hybrid_result(mut dst, recolo.sched.InstantRerankResult {
+            epoch: before_import, scores: Vec.new(), evaluated_count: 0u64,
+        })
 
         // 4. Subsequent CommitRating under RWKV must succeed without StateStoreError.CorruptManifest!
         dst.dispatch(.StartReview)?
@@ -1057,4 +1076,12 @@ test "Browser pages past 500, scopes selection and recovers after deleting the l
         assert s.ui.browser.selected_card_uids.is_empty()
         assert recolo.storage.count_live_cards(mut s.db)? == 500u64
     }
+}
+
+test "Restored audio manifests accept media-relative paths and keep the original filename case" {
+    let refs = "[\"cover.png\",\"../bad.wav\",\"/tmp/bad.mp3\",\"file:bad.ogg\",\"audio/日本語.Mp3\"]"
+    assert first_audio_media_ref(refs) == .Some("media/audio/日本語.Mp3")
+    assert first_audio_media_ref("[\"media/a.WAV\"]") == .Some("media/a.WAV")
+    assert first_audio_media_ref("[\"media/../other.wav\",\"clip.mp3.bak\"]") is .None
+    assert first_audio_media_ref("bad data") is .None
 }

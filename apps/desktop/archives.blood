@@ -1,0 +1,221 @@
+namespace recolo.app
+
+// The only live connection stays on the GUI thread. The backup task owns a
+// transactionally captured snapshot. A restore opens a separate staging DB.
+enum ArchiveJob {
+    Save {
+        data: recolo.storage.ExportReadData,
+        reference: Option<recolo.storage.RwkvManifestRef>,
+        source: str,
+        destination: str,
+        data_only: bool,
+    },
+    Restore { source: str, destination: str, offset: i64, references_only: bool },
+}
+
+struct ArchiveReply {
+    status: recolo.ui.ArchiveStatus,
+    path: str = "",
+    note: str,
+}
+
+fn archive_failure(message: str) -> ArchiveReply {
+    ArchiveReply { status: .Failed, note: message.clone() }
+}
+
+fn execute_archive(move job: ArchiveJob) -> ArchiveReply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    try {
+        match move job {
+            .Save { data, reference, source, destination, data_only } => {
+                if data_only {
+                    let out = recolo.storage.write_data_export(move data, source, destination, reference)?
+                    return ArchiveReply {
+                        status: .Saved, path: destination,
+                        note: "Data export saved. ${out.card_count} cards, ${out.review_event_count} reviews. Media references only.",
+                    }
+                }
+                let report = recolo.storage.write_full_backup(move data, source, destination, reference)?
+                ArchiveReply {
+                    status: .Saved, path: destination,
+                    note: "Backup verified. ${report.cards} cards, ${report.events} reviews, ${report.files} media files.",
+                }
+            }
+            .Restore { source, destination, offset, references_only } => {
+                let report = recolo.storage.restore_backup(source, destination, offset, references_only)?
+                let description = if report.includes_media {
+                    "${report.files} verified media files"
+                } else { "media references only" }
+                ArchiveReply {
+                    status: .Restored, path: destination,
+                    note: "New vault ready. ${report.cards} cards, ${report.events} reviews, ${description}.",
+                }
+            }
+        }
+    } catch {
+        recolo.storage.Error.Conflict { msg } | recolo.storage.Error.CorruptExport { msg }
+        | recolo.storage.Error.InvalidArgument { msg } => archive_failure(msg),
+        recolo.storage.Error.InvalidPath { path } => archive_failure("Unsafe or nested location: ${path}"),
+        std.sys.IoError { .. } => archive_failure("Could not read or write a file. Check the folder, permissions and free space."),
+        std.json.Bad { .. } | std.Malformed { .. } => archive_failure("The backup contains unreadable data. Check the selected folder."),
+        std.os.Errno { .. } => archive_failure("Could not create a private working folder. Check access to the destination."),
+        recolo.storage.Error.NotFound { entity, .. } => archive_failure("Missing ${entity} in the exported data."),
+        recolo.sched.Error.InvalidElapsed | recolo.sched.Error.InvalidParameters | recolo.sched.Error.InvalidRetention
+        | recolo.sched.Error.InvalidState | recolo.sched.Error.InvalidInput =>
+            archive_failure("Could not replay the review history. Check the exported events and presets."),
+        bsqlite.Error.Full | bsqlite.Error.Io =>
+            archive_failure("Could not write the restored database. Check permissions and free space."),
+        bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Truncated | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction
+        | recolo.storage.Error.StatementWrongOwner | recolo.storage.Error.PoisonedDatabase =>
+            archive_failure("Could not validate or rebuild the database. The current vault is unchanged."),
+    }
+}
+
+fn archive_worker(jobs: std.sync.Channel<ArchiveJob>, replies: std.sync.Channel<ArchiveReply>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    loop {
+        let work = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let reply = execute_archive(move work)
+        let _ = replies.try_send(move reply)
+    }
+}
+
+fn show_archive_reply(mut s: DesktopSession, move reply: ArchiveReply) {
+    s.ui.archive = reply.status
+    s.ui.archive_note = reply.note.clone()
+    s.ui.status_notice = reply.note
+    s.ui.restored_path = if reply.status is .Restored { reply.path.clone() } else { "" }
+    s.ui.archive_path = reply.path
+}
+
+fn pump_archives(
+    mut s: DesktopSession, jobs: std.sync.Channel<ArchiveJob>, replies: std.sync.Channel<ArchiveReply>,
+) -> bool {
+    if std.mem.replace(mut s.pending_archive, .None) is .Some(job) {
+        if jobs.try_send(move job) is .Err(_) {
+            show_archive_reply(mut s, archive_failure("Backup is unavailable. Try again."))
+        }
+        return true
+    }
+    if replies.try_recv() is .Ok(reply) {
+        show_archive_reply(mut s, move reply)
+        return true
+    }
+    false
+}
+
+fn archive_destination(parent: str, label: str) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno }
+{
+    let utc = std.time.format_rfc3339(std.sys.Clock.wall())
+    let stamp: view str = utc[0u64..19u64]
+    let safe = std.text.join(stamp.to_owned().split(":"), "-")
+    let uid = recolo.storage.generate_uuid_v4()?
+    let short: view str = uid[0u64..8u64]
+    std.path.join(parent, "Recolo ${label} ${safe}Z ${short.to_owned()}")
+}
+
+/// The current vault remains open until the replacement has been verified
+/// and opened. On failure restore both host bindings before accepting input.
+fn switch_open_vault(mut s: DesktopSession, dir: str) -> bool
+    needs {
+        std.sys.Fs, std.sys.Random, std.sys.Clock, blas.Blas,
+        recolo.ui.SurfaceHost, recolo.ui.AudioPlayer,
+    }
+    fails { std.sys.IoError, recolo.ui.PlatformError }
+{
+    if recolo.ui.has_unsaved_work(s.ui) {
+        s.ui.status_notice = "Save or discard changes before switching vaults."
+        return false
+    }
+    let path = std.path.join(dir, "recolo.sqlite3")
+    if !std.sys.Fs.exists(path)? || !(std.sys.Fs.stat(path)?.kind is .File) {
+        s.ui.status_notice = "Choose a vault folder containing recolo.sqlite3."
+        return false
+    }
+    if std.sys.Fs.resolve(dir)? == std.sys.Fs.resolve(s.vault_dir)? {
+        s.ui.status_notice = "This vault is already open."
+        return false
+    }
+    let next = try { DesktopSession.open(dir, s.tz_offset_s, s.follow_system_zone)? } catch {
+        _ => {
+            recolo.ui.SurfaceHost.set_vault_root(s.vault_dir)?
+            recolo.ui.AudioPlayer.set_vault_root(s.vault_dir)?
+            s.ui.status_notice = "Could not open that vault. Your previous vault is still open."
+            return false
+        }
+    }
+    next.hybrid.generation = s.hybrid.generation + 1u64
+    next.ui.search_revision = s.ui.search_revision + 1u64
+    next.ui.theme = s.ui.theme
+    next.ui.status_notice = "Opened ${dir}"
+    let previous = std.mem.replace(mut s, move next)
+    previous.close()
+    true
+}
+
+fn handle_vault_action(mut s: DesktopSession, action: recolo.ui.VaultAction) -> bool
+    needs {
+        std.sys.Fs, std.sys.Random, std.sys.Clock, blas.Blas, recolo.ui.FileDialog,
+        recolo.ui.SurfaceHost, recolo.ui.AudioPlayer,
+    }
+    fails { std.sys.IoError, std.os.Errno, bsqlite.Error, recolo.ui.PlatformError }
+{
+    if s.ui.archive is .Saving || s.ui.archive is .Restoring { return false }
+    let initial = std.path.parent(s.vault_dir) ?? "."
+    match action {
+        .BackUp | .ExportData => {
+            let data_only = action == .ExportData
+            let picked = if data_only {
+                recolo.ui.FileDialog.pick_export_dir(.Some(initial))?
+            } else {
+                recolo.ui.FileDialog.pick_folder(.BackupLocation, .Some(initial))?
+            }
+            let .Some(parent) = picked else { return false }
+            let destination = archive_destination(parent, if data_only { "Data" } else { "Backup" })?
+            let data = recolo.storage.capture_export(mut s.db)?
+            s.pending_archive = .Some(ArchiveJob.Save {
+                data: move data, reference: vault_model_ref(s), source: s.vault_dir.clone(), destination, data_only,
+            })
+            s.ui.archive = .Saving
+            s.ui.archive_note = if data_only {
+                "Exporting saved notes and history. Media references only."
+            } else {
+                "Copying and verifying media. You can keep studying."
+            }
+        }
+        .Restore | .RestoreReferences => {
+            let .Some(source) = recolo.ui.FileDialog.pick_folder(.RestoreSource, .Some(initial.clone()))? else { return false }
+            if action == .Restore && !std.sys.Fs.exists(std.path.join(source, "backup.json"))? {
+                show_archive_reply(mut s, archive_failure("Choose a full backup folder, or use Restore data only for an older export."))
+                return false
+            }
+            let .Some(parent) = recolo.ui.FileDialog.pick_folder(.RestoreLocation, .Some(initial))? else { return false }
+            let destination = archive_destination(parent, "Restored")?
+            s.pending_archive = .Some(ArchiveJob.Restore {
+                source, destination, offset: s.tz_offset_s, references_only: action == .RestoreReferences,
+            })
+            s.ui.archive = .Restoring
+            s.ui.archive_note = "Verifying a separate vault. Your current vault stays open."
+        }
+        .OpenRestored => {
+            if !(s.ui.archive is .Restored) || s.ui.restored_path.is_empty() { return false }
+            let dir = s.ui.restored_path.clone()
+            return switch_open_vault(mut s, dir)?
+        }
+        .OpenExisting => {
+            let .Some(dir) = recolo.ui.FileDialog.pick_folder(.ExistingVault, .Some(initial))? else { return false }
+            return switch_open_vault(mut s, dir)?
+        }
+    }
+    s.ui.archive_path = ""
+    s.ui.restored_path = ""
+    s.ui.status_notice = ""
+    if s.ui.route is .SettingsAndStats { s.ui.settings_page = .Vault }
+    false
+}

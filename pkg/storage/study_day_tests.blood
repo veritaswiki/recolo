@@ -1,0 +1,31 @@
+namespace recolo.storage
+
+// Simulated Pacific offsets for 2026. The system-clock adapter is exercised
+// with the original timestamp, including the duplicated hour in November.
+layer Pacific2026: std.sys.Clock {
+    fn now() -> u64 { 0u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_772_967_600_000_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        if t.ns >= 1_772_964_000_000_000_000 && t.ns < 1_793_523_600_000_000_000 { -25_200 } else { -28_800 }
+    }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "Daily limits apply the offset at each instant across DST gaps and repeats" {
+    provide { Pacific2026 } {
+        let spring = 1_772_964_000_000i64
+        let autumn = 1_793_523_600_000i64
+        assert local_offset_at(spring - 1) == .Some(-28_800)
+        assert local_offset_at(spring) == .Some(-25_200)
+        assert local_offset_at(autumn - 1) == .Some(-25_200)
+        assert local_offset_at(autumn) == .Some(-28_800)
+        assert local_offset_at(std.i64.MAX) is .None
+        let boundaries: [i64; 2] = [spring + 3_600_000, autumn + 10_800_000]
+        for boundary in boundaries {
+            let day = recolo.domain.study_day_index(boundary, local_offset_at(boundary) ?? 0, 4)
+            assert recolo.domain.study_day_index(boundary - 1, local_offset_at(boundary - 1) ?? 0, 4) == day - 1
+            let earlier = boundary - 14_400_000
+            assert recolo.domain.study_day_index(earlier, local_offset_at(earlier) ?? 0, 4) == day - 1
+        }
+    }
+}
