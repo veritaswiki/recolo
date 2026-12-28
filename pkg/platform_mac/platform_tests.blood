@@ -137,7 +137,7 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
 }
 
 test "file dialog layer delegates through ui.desktop.Host.Memory including Anki packages" {
-    provide { ui.desktop.Host.Memory, FileDialogLive } {
+    provide { ui.desktop.Host.Memory, SurfaceSys, FileDialogLive } {
         let picked = recolo.ui.FileDialog.pick_gguf_file(.None)?
         assert picked is .None
         let dir = recolo.ui.FileDialog.pick_export_dir(.None)?

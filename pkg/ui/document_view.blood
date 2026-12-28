@@ -1,0 +1,23 @@
+namespace recolo.ui
+
+priv fn document_view(mut v: ui.View<Msg>, key: str, state: AppState, th: ui.tokens.Theme) {
+    if !state.linux_desktop {
+        v.surface(key, CARD_SURFACE_SLOT_ID, .Fill, .Fill)
+        return
+    }
+    let f = state.frame
+    let t = pal(th)
+    v.stack(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.surface("placement", CARD_SURFACE_SLOT_ID, .Fill, .Fill)
+        if f.revision == state.surface_doc_rev && f.texture != 0u32 {
+            v.scroll("body-${f.revision}", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.image("document", ui.Size { w: f.width, h: f.height }, ui.ImageId { raw: f.texture })
+            }
+        } else {
+            v.col("pending", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+                fill_text(mut v, "hint", if f.revision == state.surface_doc_rev { "Unable to display card" } else { "…" },
+                    14.0, ui.FACE_REGULAR, t.muted, .Center)
+            }
+        }
+    }
+}

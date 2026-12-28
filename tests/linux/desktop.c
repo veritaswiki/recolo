@@ -1,0 +1,138 @@
+/* Exercise the production compositor and media gate with a fake texture sink.
+ * Run only with scripts/test-linux-host.sh on a fresh, throwaway vault. */
+#define _GNU_SOURCE
+#include "linux_host.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if !RECOLO_LINUX_GUI
+#error "Linux desktop headers required. See docs/LINUX.md."
+#endif
+
+static GMutex lock;
+static GCond notified;
+static unsigned wakes, releases, uploads;
+static GThread *main_thread;
+uint64_t blood_linux_post_event(uint64_t win, uint64_t event, uint64_t mods, int64_t a, int64_t b) {
+    assert(win == 45 && event == 1 && !mods && !a && !b);
+    g_mutex_lock(&lock);
+    wakes++;
+    g_cond_signal(&notified);
+    g_mutex_unlock(&lock);
+    return 1;
+}
+uint64_t blood_linux_image(uint64_t win, uint64_t old, const uint8_t *data, uint64_t n, uint64_t w, uint64_t h) {
+    assert(main_thread == g_thread_self() && win == 45 && (!old || old == 7));
+    assert(n == w * h * 4 && w && h);
+    size_t opaque = 0;
+    for (size_t i = 3; i < n; i += 4) if (data[i]) opaque++;
+    assert(opaque > 25);
+    uploads++;
+    return 7;
+}
+uint64_t blood_linux_image_release(uint64_t win, uint64_t texture) {
+    assert(main_thread == g_thread_self() && win == 45 && texture == 7);
+    releases++;
+    return 1;
+}
+
+static void path_tests(const char *dir) {
+    const char *good = "media/中文/检查.png";
+    assert(!mkdir("media/中文", 0700));
+    GdkPixbuf *sample = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 120, 80);
+    gdk_pixbuf_fill(sample, 0xecbb9eff);
+    assert(gdk_pixbuf_save(sample, good, "png", NULL, NULL));
+    g_object_unref(sample);
+    assert(!link(good, "media/photo.png"));
+    assert(!symlink("中文", "media/link"));
+    assert(!symlink("中文/检查.png", "media/alias"));
+    assert(!mkfifo("media/pipe", 0600));
+    const char *invalid[] = {
+        "/media/abc", "../secret", "media/../secret", "media/./photo.png",
+        "media//photo.png", "media/photo.png/", "media/中文", "media/alias",
+        "media/link/检查.png", "media/missing", "media/pipe", "media/back\\slash"
+    };
+    int fd = rl_open_media(dir, good, strlen(good));
+    assert(fd >= 0);
+    close(fd);
+    assert(rl_open_media(dir, good, strlen(good)+1) == -1);
+    for (size_t i = 0; i < G_N_ELEMENTS(invalid); ++i)
+        assert(rl_open_media(dir, invalid[i], strlen(invalid[i])) == -1);
+    puts("PASS  media path, symlink, FIFO, NUL and directory checks");
+}
+
+static void release_pixels(RlPixels *p) {
+    g_free(p->rgba);
+    g_free(p);
+}
+static void render_tests(const char *dir) {
+    RlPixels *image = rl_render(dir, "<img src='recolo-asset://media/photo.png' />", 310, false);
+    assert(!image->warnings && image->height >= 80 && image->width == 310);
+    release_pixels(image);
+    RlPixels *blocked = rl_render(dir, "<img src='https://example.invalid/x' alt='offline'>", 250, true);
+    assert(blocked->warnings & 1);
+    release_pixels(blocked);
+    RlPixels *text = rl_render(dir, "<p>中文</p><pre>a\nb</pre>", 390, true);
+    assert(text->height >= 3*20);
+    release_pixels(text);
+    RlPixels *bad = rl_render(dir, "<span data-latex='\\nonexistentRecolo'>raw TeX</span>", 260, false);
+    assert((bad->warnings & 2) && bad->height > 20);
+    release_pixels(bad);
+    RlPixels *formula = rl_render(dir, "<div data-latex='\\sqrt{\\frac{a^2}{b}}'>sqrt</div>", 260, false);
+#ifdef RECOLO_TEST_MISSING_TEX
+    assert(formula->warnings == 2);
+    puts("PASS  readable fallback when math components are unavailable");
+#else
+    assert(formula->warnings == 0 && formula->height > 56);
+    puts("PASS  local image, Chinese layout, offline TeX and invalid formula fallback");
+#endif
+    release_pixels(formula);
+    rl_formula_clear();
+}
+
+static void worker_tests(const char *dir) {
+    uint64_t meta[5];
+    assert(!recolo_mac_surface_take_frame(meta, 5));
+    assert(!recolo_mac_surface_set_vault_root(dir));
+    assert(!recolo_mac_surface_attach(45, 0));
+    assert(!recolo_mac_surface_sync_placement(0, 0, 0, 750, 340, 0, 1, 1));
+    const char *old = "<div data-latex='\\frac{1}{2}'>old</div>";
+    assert(!rl_document(1, (const uint8_t *)old, strlen(old), false));
+    for (unsigned rev = 2; rev <= 100; rev++) {
+        rl_place(45, 700-rev, dir);
+        const char *s = rev == 100 ? "<b>当前卡片</b>" : "<p>previous</p>";
+        assert(!rl_document(rev, (const uint8_t *)s, strlen(s), true));
+    }
+    gint64 deadline = g_get_monotonic_time() + 8*G_TIME_SPAN_SECOND;
+    for (;;) {
+        g_mutex_lock(&lock);
+        while (!wakes) assert(g_cond_wait_until(&notified, &lock, deadline));
+        wakes = 0;
+        g_mutex_unlock(&lock);
+        if (recolo_mac_surface_take_frame(meta, 5)) break;
+    }
+    assert(meta[0] == 100 && meta[1] == 600 && meta[2] && meta[3] == 7 && !meta[4]);
+    assert(uploads == 1 && !recolo_mac_surface_take_frame(meta, 5));
+    recolo_mac_surface_dispose();
+    assert(releases == 1 && !recolo_mac_surface_take_frame(meta, 5));
+    puts("PASS  latest of 100 updates, one upload on the UI thread and one release");
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2 && !chdir(argv[1]));
+    main_thread = g_thread_self();
+    assert(recolo_mac_surface_desktop_init(1) == 1);
+    path_tests(argv[1]);
+    render_tests(argv[1]);
+    worker_tests(argv[1]);
+    const char *wav = "media/tone.wav";
+    assert(!rl_play(argv[1], (const uint8_t *)wav, strlen(wav), 1));
+    gint64 until = g_get_monotonic_time() + 5*G_TIME_SPAN_SECOND;
+    while (rl_audio_state() == RECOLO_AUDIO_PLAYING && g_get_monotonic_time() < until) g_usleep(10000);
+    assert(rl_audio_state() == RECOLO_AUDIO_IDLE);
+    assert(rl_play(argv[1], (const uint8_t *)"media/alias", 11, 1) == RECOLO_PLAT_ERR_IO);
+    rl_stop();
+    puts("PASS  PCM decode to a silent GStreamer sink, completion and invalid source");
+}

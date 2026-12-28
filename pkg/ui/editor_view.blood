@@ -141,7 +141,7 @@ priv fn draw_preview(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) 
             act_btn(mut v, "side", if state.editor_front_only { "Show answer" } else { "Show question" }, .Secondary, th, .EditorToggleSide)
         }
         ui.kit.divider_h(mut v, "preview-rule", th)
-        v.surface("editor-surface", CARD_SURFACE_SLOT_ID, .Fill, .Fill)
+        document_view(mut v, "editor-surface", state, th)
         if !editor_has_any_content(state.editor) {
             fill_text(mut v, "help", "Write a question to see it here. Markdown, cloze and LaTeX are supported.", 13.0, ui.FACE_REGULAR, t.muted, .Center)
         }

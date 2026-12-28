@@ -394,7 +394,7 @@ priv fn default_gui_vault_dir() -> str needs { std.sys.Env } {
 priv fn run_gui(vault_dir: str) -> u8
     needs {
         std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
-        blas.Blas, ui.WindowHost, recolo.ui.SurfaceHost, recolo.ui.AudioPlayer, recolo.ui.FileDialog,
+        blas.Blas, ui.WindowHost, recolo.platform.mac.SurfaceSys, recolo.ui.SurfaceHost, recolo.ui.AudioPlayer, recolo.ui.FileDialog,
     }
 {
     let jobs: std.sync.Channel<HybridWork> = std.sync.Channel.new(1u64)
@@ -439,12 +439,17 @@ priv fn run_gui_loop(
         std.sys.Fs,
         std.sys.Random,
         blas.Blas,
-        ui.WindowHost,
+        ui.WindowHost, recolo.platform.mac.SurfaceSys,
         recolo.ui.SurfaceHost,
         recolo.ui.AudioPlayer,
         recolo.ui.FileDialog,
     }
 {
+    let backend = recolo.platform.mac.SurfaceSys.desktop_init(ui.engine.EV_TICK)
+    if backend == 0 {
+        std.sys.Stdio.eprintln("This build has no desktop host. Build the Linux application with scripts/build-linux.sh.")
+        return 1u8
+    }
     let session = try {
         DesktopSession.open(vault_dir, 0, true)?
     } catch {
@@ -455,9 +460,11 @@ priv fn run_gui_loop(
     }
     defer session.close()
 
+    session.ui.linux_desktop = backend == 1
     let runner = ui.app.Runner.open<ui.app.Main, recolo.ui.Msg>()
     defer runner.close()
 
+    let focus_target = ui.Id.none()
     while runner.next(
         mut session.ui,
         { s, mut sh =>
@@ -474,6 +481,9 @@ priv fn run_gui_loop(
             sh.every("local-day", std.time.millis(60_000), .BackgroundTick)
             if s.archive is .Saving || s.archive is .Restoring {
                 sh.every("archive-ready", std.time.millis(150), .BackgroundTick)
+            }
+            if s.playing {
+                sh.every("audio-ready", std.time.millis(140), .BackgroundTick)
             }
             if s.hybrid is .Pending {
                 sh.every("rank-ready", std.time.millis(16), .BackgroundTick)
@@ -503,9 +513,38 @@ priv fn run_gui_loop(
                 false
             }
         }
+        let audio_changed = false
+        if session.ui.playing {
+            let audio = recolo.ui.AudioPlayer.poll_state()
+            if audio is .Failed || audio is .Idle {
+                session.ui.playing = false
+                audio_changed = true
+                if audio is .Failed { session.ui.status_notice = "Could not decode or play the audio." }
+            }
+        }
         let archive_changed = pump_archives(mut session, transfers, results)
         client.submit(mut session, jobs)
-        if archive_changed || clock_changed || ranked || had_cmds || !cmd_ok || handled_key {
+        // The scheduler resolves the actual next card outside the Elm update.
+        // Mount a type-answer field before dispatching the next text event.
+        let target = recolo.ui.review_focus_key(session.ui)
+        let focus_changed = target != focus_target && !target.is_none()
+        if focus_changed {
+            let _ = runner.send(mut session.ui, ui.app.MAIN, .FocusReview, recolo.ui.on)
+        }
+        focus_target = target
+        let fresh_frame = false
+        if session.ui.linux_desktop {
+            let meta: [u64; 5] = [0u64; 5]
+            let result = recolo.platform.mac.SurfaceSys.take_frame(mut meta)
+            if result != 0 && meta[0] == session.ui.surface_doc_rev {
+                session.ui.frame = recolo.ui.CardFrame {
+                    revision: meta[0], width: meta[1].to_f32(), height: meta[2].to_f32(),
+                    texture: meta[3].to_u32(), warnings: meta[4].to_u32(),
+                }
+                fresh_frame = true
+            }
+        }
+        if audio_changed || focus_changed || fresh_frame || archive_changed || clock_changed || ranked || had_cmds || !cmd_ok || handled_key {
             // `invalidate` marks the next frame dirty, but macOS `WindowHost.poll`
             // stays asleep until an OS event. Wake it so Review can place WKWebView
             // without waiting for mouse movement.

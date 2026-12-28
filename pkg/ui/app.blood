@@ -185,6 +185,7 @@ priv fn update_editor_preview(mut state: AppState) {
         tmpl_name,
         cloze_ord,
         .None,
+        state.editor.local_basic && !state.editor.imported,
     )
     if state.editor_front_only || state.editor.afmt.is_empty() {
         state.editor.preview_html = rendered.front_html
@@ -365,6 +366,7 @@ priv fn reset_editor(mut state: AppState) {
     }
     state.editor = EditorDraft {
         deck_uid,
+        local_basic: state.editor.local_basic,
         note_type_uid: keep_nt_uid,
         note_type_kind: keep_nt_kind,
         field_names: keep_names,
@@ -451,6 +453,10 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
     match move msg {
         Msg.BackgroundTick | Msg.SearchReady { .. } => (),
+        Msg.FocusReview => {
+            let target = review_focus_key(state)
+            if !target.is_none() { cmds.focus(target) }
+        }
         Msg.RequestQuit => {
             if has_unsaved_work(state) || state.archive is .Saving || state.archive is .Restoring {
                 if !state.confirming_quit {
@@ -668,13 +674,16 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             navigate(mut state, .ReviewSession, .None)
         }
         Msg.ToggleCard => {
-            if state.current_card is .Some(_) {
+            if state.route is .ReviewSession && !state.modal_open && state.current_card is .Some(_) {
                 state.card_revealed = !state.card_revealed
+                state.text_input_focused = false
+                cmds.focus(review_focus_key(state))
                 state.pending_commands.push(.AudioStop)
                 queue_surface_render(mut state)
             }
         }
         Msg.Rate { rating } => {
+            if !state.card_revealed || state.modal_open || !(state.route is .ReviewSession) { return }
             match state.current_card {
                 .Some(card) => {
                     state.card_revealed = false
@@ -746,6 +755,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         Msg.Undo => {
             if !state.modal_open {
+                if state.route is .ReviewSession { cmds.focus(review_focus_key(state)) }
                 state.pending_commands.push(.AudioStop)
                 state.pending_commands.push(.UndoLastReview)
             }
@@ -806,6 +816,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                         }
                     }
                     state.editor.source_page = .None
+                    state.editor.local_basic = nt.local_basic
                     state.editor.note_type_uid = nt.uid.clone()
                     state.editor.note_type_kind = nt.kind.clone()
                     state.editor.field_names = nt.field_names.clone()

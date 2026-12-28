@@ -2,6 +2,10 @@ namespace recolo.platform.mac
 
 /// Raw POD C ABI bindings for the macOS SurfaceHost (Linux links `stub/platform_stub.c`).
 pub extern service SurfaceSys {
+    fn desktop_init(tick: u32) -> i32 = "recolo_mac_surface_desktop_init"
+    fn language(chinese: u8) = "recolo_mac_surface_language"
+    fn take_frame(mut meta: [u64]) -> i32 = "recolo_mac_surface_take_frame"
+    fn choose(purpose: u32, start: std.ffi.CStr, name: std.ffi.CStr, mut path: [u8]) -> i32 = "recolo_mac_surface_choose"
     fn set_vault_root(path_utf8: std.ffi.CStr) -> i32 = "recolo_mac_surface_set_vault_root"
     fn set_katex_root(path_utf8: std.ffi.CStr) -> i32 = "recolo_mac_surface_set_katex_root"
     fn attach(win_handle: u64, slot_id: u32) -> i32 = "recolo_mac_surface_attach"
@@ -195,9 +199,36 @@ pub layer AudioPlayerLive: recolo.ui.AudioPlayer needs { AudioSys } {
     }
 }
 
-/// Live `recolo.ui.FileDialog` provider wrapping `ui.desktop.Host`.
-pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host } {
+/// Outer None delegates to ui.desktop (AppKit and memory tests).
+/// An accepted cancellation is Some(None), never a second file picker.
+priv fn choose_native(purpose: u32, start: Option<str>, name: str) -> Option<Option<str>>
+    needs { SurfaceSys }
+    fails { recolo.ui.PlatformError }
+{
+    provide { std.mem.Arena } {
+        let root = match start { .Some(dir) => dir, .None => "" }
+        let dir = try { std.ffi.CStr.from_str(root)? } catch {
+            std.Malformed { .. } => fail recolo.ui.PlatformError.InvalidArgument,
+        }
+        let proposed = try { std.ffi.CStr.from_str(name)? } catch {
+            std.Malformed { .. } => fail recolo.ui.PlatformError.InvalidArgument,
+        }
+        let path: [u8] = std.slice.new<u8>(4096u64, 0u8)
+        let size = SurfaceSys.choose(purpose, dir, proposed, mut path)
+        if size == -1 { return .None }
+        if size == 0 { return .Some(.None) }
+        if size < 0 { map_status(size)? }
+        if size.to_u64() > path.len() { fail recolo.ui.PlatformError.IoFailed }
+        let chosen = try { std.text.from_utf8_slice(path[0u64..size.to_u64()])? } catch {
+            _ => fail recolo.ui.PlatformError.IoFailed,
+        }
+        .Some(.Some(chosen))
+    }
+}
+
+pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host, SurfaceSys } {
     fn pick_gguf_file(start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
+        if choose_native(4u32, start_dir, "")? is .Some(result) { return result }
         let opts = ui.desktop.OpenFileOptions {
             title: .Some("Import SrsRWKV GGUF Model"),
             prompt: .Some("Import"),
@@ -219,6 +250,10 @@ pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host } {
     fn pick_folder(purpose: recolo.ui.FolderPurpose, start_dir: Option<str>) -> Option<str>
         fails { recolo.ui.PlatformError }
     {
+        let code = match purpose {
+            .BackupLocation => 0u32, .RestoreSource => 1u32, .RestoreLocation => 2u32, .ExistingVault => 3u32,
+        }
+        if choose_native(code, start_dir, "")? is .Some(result) { return result }
         let (title, prompt) = match purpose {
             .BackupLocation => ("Choose where to save a new Recolo backup", "Save backup here"),
             .RestoreSource => ("Select a Recolo backup or data export", "Select folder"),
@@ -240,6 +275,7 @@ pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host } {
     }
 
     fn pick_export_dir(start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
+        if choose_native(5u32, start_dir, "")? is .Some(result) { return result }
         let opts = ui.desktop.OpenFileOptions {
             title: .Some("Choose Recolo Export Directory"),
             prompt: .Some("Export"),
@@ -259,6 +295,7 @@ pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host } {
     }
 
     fn pick_anki_package(start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } {
+        if choose_native(6u32, start_dir, "")? is .Some(result) { return result }
         let opts = ui.desktop.OpenFileOptions {
             title: .Some("Import Anki Package (.apkg / .colpkg)"),
             prompt: .Some("Import"),
@@ -278,6 +315,7 @@ pub layer FileDialogLive: recolo.ui.FileDialog needs { ui.desktop.Host } {
     }
 
     fn pick_save_anki_package(start_dir: Option<str>, default_name: str) -> Option<str> fails { recolo.ui.PlatformError } {
+        if choose_native(7u32, start_dir, if default_name.is_empty() { "recolo-export.apkg" } else { default_name })? is .Some(result) { return result }
         let suggested: Option<str> = if default_name.is_empty() {
             .Some("recolo-export.apkg")
         } else {

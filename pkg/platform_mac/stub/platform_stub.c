@@ -3,13 +3,13 @@
  * Mirrors all validation, modal visibility, vault-root confinement, and key-ring semantics
  * for deterministic Linux headless tests.
  */
-#include "../platform_abi.h"
+#include "../linux/linux_host.h"
 
 #include <math.h>
 #include <string.h>
 
 #define RECOLO_STUB_KEY_RING_CAP 64u
-#define RECOLO_STUB_PATH_CAP 1024u
+#define RECOLO_STUB_PATH_CAP 4096u
 
 static char g_stub_surface_vault_root[RECOLO_STUB_PATH_CAP];
 static char g_stub_surface_katex_root[RECOLO_STUB_PATH_CAP];
@@ -107,6 +107,9 @@ int32_t recolo_mac_surface_sync_placement(
     if (g_stub_window == 0uLL || slot_id != g_stub_slot) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
+#if RECOLO_LINUX_GUI
+    if (rl_live() && visible && width > 0.0f) rl_place(g_stub_window, width, g_stub_surface_vault_root);
+#endif
     g_stub_visible = (visible != 0u);
     g_stub_interactive = (interactive != 0u);
     stub_update_effective_visible();
@@ -122,6 +125,9 @@ int32_t recolo_mac_surface_render_document(
     if (html_ptr == NULL && html_len > 0u) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
+#if RECOLO_LINUX_GUI
+    if (rl_live()) return rl_document(doc_rev, html_ptr, html_len, dark_mode != 0);
+#endif
     g_stub_doc_rev = doc_rev;
     g_stub_dark_mode = (dark_mode != 0u) ? 1u : 0u;
     return RECOLO_PLAT_OK;
@@ -164,6 +170,9 @@ int32_t recolo_mac_surface_capture_snapshot(uint32_t external_slot) {
 }
 
 void recolo_mac_surface_dispose(void) {
+#if RECOLO_LINUX_GUI
+    if (rl_live()) rl_dispose();
+#endif
     g_stub_window = 0uLL;
     g_stub_slot = 0u;
     g_stub_doc_rev = 0uLL;
@@ -196,15 +205,24 @@ int32_t recolo_mac_audio_play(
         g_stub_audio_state = RECOLO_AUDIO_FAILED;
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
+#if RECOLO_LINUX_GUI
+    if (rl_live()) return rl_play(g_stub_audio_vault_root, path_ptr, path_len, rate);
+#endif
     g_stub_audio_state = RECOLO_AUDIO_PLAYING;
     return RECOLO_PLAT_OK;
 }
 
 void recolo_mac_audio_stop(void) {
+#if RECOLO_LINUX_GUI
+    if (rl_live()) rl_stop();
+#endif
     g_stub_audio_state = RECOLO_AUDIO_IDLE;
 }
 
 int32_t recolo_mac_audio_poll_state(void) {
+#if RECOLO_LINUX_GUI
+    if (rl_live()) return rl_audio_state();
+#endif
     return g_stub_audio_state;
 }
 

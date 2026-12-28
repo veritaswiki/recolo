@@ -221,6 +221,7 @@ pub struct BrowserState {
 /// Selectable note type option for `CardEditor` (Basic, Basic & Reversed, Cloze, or imported Anki note types).
 @derive(Eq, Show)
 pub struct NoteTypeOption {
+    pub local_basic: bool = false,
     pub uid: str,
     pub name: str,
     pub kind: str,
@@ -293,6 +294,8 @@ pub struct SourcePage {
 /// `front_md`, `back_md`, and `extra_md` are kept synchronized with `field_values[0..3]`.
 @derive(Eq, Show)
 pub struct EditorDraft {
+    pub local_basic: bool = true,
+    pub imported: bool = false,
     pub editing_note_uid: Option<str> = .None,
     pub deck_uid: str = "",
     pub front_md: str = "",
@@ -455,8 +458,22 @@ pub enum BulkPanel {
     Organize,
 }
 
+/// CPU-composed Linux card uploaded into the window's texture table.
+/// The revision fences flips, edits and navigation against old worker output.
+@derive(Copy, Eq, Show)
+pub struct CardFrame {
+    pub revision: u64 = 0,
+    pub width: f32 = 0.0,
+    pub height: f32 = 0.0,
+    pub texture: u32 = 0,
+    pub warnings: u32 = 0,
+}
+
 /// Pure UI state model for all five routes (zero hardcoded decks/cards/intervals).
 pub struct AppState {
+    pub linux_desktop: bool = false,
+    pub playing: bool = false,
+    pub frame: CardFrame = CardFrame {},
     pub route: AppRoute = .DeckOverview,
     pub theme: ThemeMode = .Dark,
     pub modal_open: bool = false,
@@ -517,6 +534,7 @@ pub struct AppState {
 @derive(Eq, Show)
 pub enum Msg {
     BackgroundTick,
+    FocusReview,
     RequestQuit,
     ConfirmQuit,
     SettingsTab { page: SettingsPage },
@@ -789,8 +807,15 @@ pub fn badge_from_active_scheduler(active: recolo.sched.ActiveScheduler) -> (Sch
 
 /// Review single-key shortcuts (`Space`, `1-4`, `R`, `@`, `-`) are strictly enabled ONLY in
 /// `ReviewSession` when no blocking modal is open and no text input holds focus.
+pub fn answering_in_field(state: AppState) -> bool {
+    if state.route is .ReviewSession && !state.card_revealed && state.current_card is .Some(card) {
+        return card.has_type_answer
+    }
+    false
+}
+
 pub fn review_hotkeys_enabled(state: AppState) -> bool {
-    state.route is .ReviewSession && !state.modal_open && !state.text_input_focused
+    state.route is .ReviewSession && !state.modal_open && !state.text_input_focused && !answering_in_field(state)
 }
 
 /// Maps a key event polled from the native `RecoloKeyBridge` into a `Msg`, respecting

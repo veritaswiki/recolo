@@ -168,6 +168,10 @@ priv fn resolve_note_type_uid(note: recolo.storage.NoteRecord) -> str {
     }
 }
 
+priv fn local_basic_type(uid: str) -> bool {
+    uid == recolo.storage.BUILTIN_NOTETYPE_BASIC_UID || uid == recolo.storage.BUILTIN_NOTETYPE_BASIC_REVERSED_UID
+}
+
 priv fn build_template_fields_for_note(
     bundle_opt: Option<recolo.storage.NoteTypeBundle>,
     note: recolo.storage.NoteRecord,
@@ -291,6 +295,7 @@ priv fn render_card_with_bundle(
         tmpl_name.clone(),
         cloze_ord,
         typed_answer,
+        note.anki_guid is .None && local_basic_type(resolve_note_type_uid(note)),
     )
     (rendered, nt_name, tmpl_name)
 }
@@ -787,6 +792,7 @@ pub fn refresh_ui_state(mut s: DesktopSession, after_rating: bool = false)
             ("", "", 0u32, "Card 1")
         }
         nt_options.push(recolo.ui.NoteTypeOption {
+            local_basic: local_basic_type(b.note_type.uid),
             uid: b.note_type.uid.clone(),
             name: b.note_type.name.clone(),
             kind: b.note_type.kind.clone(),
@@ -1701,6 +1707,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                             tmpl_name,
                             cloze_ord,
                             .None,
+                            note.anki_guid is .None && local_basic_type(nt_uid),
                         )
                         let preview_html = if afmt.is_empty() {
                             rendered.front_html
@@ -1715,6 +1722,8 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                         s.ui.editor_front_only = false
                         s.ui.editor = recolo.ui.EditorDraft {
                             editing_note_uid: .Some(note.uid.clone()),
+                            local_basic: local_basic_type(nt_uid),
+                            imported: note.anki_guid is .Some(_),
                             deck_uid: note.deck_uid.clone(),
                             front_md: front_val,
                             back_md: back_val,
@@ -2252,6 +2261,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
             recolo.ui.Command.AudioPlay { rel_path, rate } => {
                 try {
                     recolo.ui.AudioPlayer.play_vault_media(rel_path, rate)?
+                    s.ui.playing = true
                 } catch {
                     recolo.ui.PlatformError.InvalidArgument => {
                         s.ui.status_notice = "Audio playback rejected: invalid media path or rate."
@@ -2268,6 +2278,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 }
             }
             recolo.ui.Command.AudioStop => {
+                s.ui.playing = false
                 recolo.ui.AudioPlayer.stop()
             }
         }
@@ -2398,7 +2409,7 @@ pub fn DesktopSession.sync_surface(
     let found = for p in placements {
         if p.slot_id == recolo.ui.CARD_SURFACE_SLOT_ID {
             let vis = p.visible && !s.ui.modal_open
-            let inter = vis && !s.ui.text_input_focused
+            let inter = vis && !s.ui.text_input_focused && !recolo.ui.answering_in_field(s.ui)
             recolo.ui.SurfaceHost.sync_placement(
                 p.slot_id,
                 recolo.ui.SurfaceRect {

@@ -37,6 +37,7 @@ test "Daily limits charge the reviewed deck and its parents, survive moves, and 
         s.dispatch(.StartReview)?
         let .Some(view) = s.ui.current_card.clone() else { assert false; return }
         assert view.deck_uid == a
+        s.dispatch(.ToggleCard)?
         s.dispatch(.Rate { rating: .Good })?
         assert s.ui.current_card is .None
         assert s.ui.decks[0].learned_today == 1u64
@@ -88,6 +89,7 @@ test "Daily limits refresh on local four AM, not midnight, and bound overdue rev
         assert s.ui.decks[0].ready_due == 1u64
         let snap = recolo.storage.queue_snapshot_from_db(mut s.db, recolo.sched.QueuePolicy.default(now, 0))?
         assert snap.candidate_pool.len() == 1u64 && snap.new_cards.is_empty()
+        s.dispatch(.ToggleCard)?
         s.dispatch(.Rate { rating: .Good })?
         assert s.ui.current_card is .None
         assert s.ui.decks[0].reviewed_today == 1u64

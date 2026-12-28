@@ -18,10 +18,7 @@ mkdir -p "$HOME/.local/bin"
 ln -sfn "$BLOOD_BIN" "$HOME/.local/bin/blood"
 
 # On Linux (Debian/Ubuntu), ensure clang (16+) and libopenblas-dev are present for native builds.
-# Also ensure libharfbuzz-dev is absent: latest Blood (verified on 0.0.23) still appends
-# `-fno-gnu-inline-asm` for external packages, which conflicts with `pkg/ui/linux/ui_linux.h`'s
-# `UI_LINUX_DEP_LIB` (`__asm__`) macro when HarfBuzz/FreeType/Fontconfig headers are all installed.
-# Without `libharfbuzz-dev`, `pkg/ui` cleanly compiles its intended headless Linux stubs.
+# Keep desktop development headers installed. Optional Linux GUI steps are in docs/LINUX.md.
 if [ "$(uname -s)" = "Linux" ] && command -v apt-get >/dev/null 2>&1; then
   run_apt() {
     if [ "$(id -u)" -eq 0 ]; then
@@ -40,9 +37,6 @@ if [ "$(uname -s)" = "Linux" ] && command -v apt-get >/dev/null 2>&1; then
   fi
   if [ "${#missing[@]}" -gt 0 ]; then
     run_apt update -qq && run_apt install -y -qq "${missing[@]}" || true
-  fi
-  if dpkg -s libharfbuzz-dev >/dev/null 2>&1; then
-    run_apt remove -y -qq libharfbuzz-dev || true
   fi
 fi
 

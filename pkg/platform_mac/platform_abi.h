@@ -45,6 +45,14 @@ enum {
     RECOLO_KEY_LAST = RECOLO_KEY_CMD_5,
 };
 
+/* GUI initialization is never called by --smoke, data tools, or platform tests.
+ * Returns 0 for headless, 1 for Linux, 2 for AppKit. */
+int32_t recolo_mac_surface_desktop_init(uint32_t tick);
+void recolo_mac_surface_language(uint8_t chinese);
+int32_t recolo_mac_surface_take_frame(uint64_t *metadata, size_t count);
+int32_t recolo_mac_surface_choose(uint32_t purpose, const char *start,
+                                  const char *suggested, uint8_t *path, size_t capacity);
+
 /* SurfaceHost POD C ABI */
 int32_t recolo_mac_surface_set_vault_root(const char *path_utf8);
 int32_t recolo_mac_surface_set_katex_root(const char *path_utf8);

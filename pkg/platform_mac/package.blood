@@ -18,8 +18,24 @@ Package {
             frameworks: ["AppKit", "CoreFoundation", "CoreGraphics", "CoreVideo", "Foundation", "QuartzCore", "WebKit", "AVFoundation"]
         }
         linux: Link {
-            c_sources: ["stub/platform_stub.c"]
-            c_flags: ["-std=c11", "-Oz", "-Wall", "-Wextra"]
+            c_sources: [
+                "stub/platform_stub.c", "linux/desktop.c", "linux/card.c", "linux/equations.c"
+            ]
+            libs: [
+                "optional=gtk-3", "optional=gdk-3", "optional=gdk_pixbuf-2.0",
+                "optional=glib-2.0", "optional=gio-2.0", "optional=gobject-2.0",
+                "optional=pangocairo-1.0", "optional=pango-1.0", "optional=cairo",
+                "optional=gstreamer-1.0", "optional=xml2", "optional=fontconfig",
+            ]
+            c_flags: [
+                "-std=c11", "-Oz", "-Wall", "-Wextra", "-I/usr/local/include",
+                "-I/usr/include/gtk-3.0", "-I/usr/include/atk-1.0", "-I/usr/include/pango-1.0",
+                "-I/usr/include/harfbuzz", "-I/usr/include/gdk-pixbuf-2.0",
+                "-I/usr/include/cairo", "-I/usr/include/gstreamer-1.0",
+                "-I/usr/include/freetype2", "-I/usr/include/libxml2", "-I/usr/include/glib-2.0",
+                "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include",
+                "-I/usr/lib/aarch64-linux-gnu/glib-2.0/include",
+            ]
         }
     }
 }

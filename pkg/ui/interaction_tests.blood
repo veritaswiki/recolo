@@ -568,3 +568,52 @@ test "Responsive UI pastes whole blocks only after a gesture and never over an e
     finish_paste_lines(mut app, .Some("stale text"))
     assert app.pending_paste is .None && app.editor.front_md.ends_with("鳥")
 }
+
+test "Typing ab 3 always belongs to a question even before focus or after a modal" {
+    let app = sample_review_state()?
+    let .Some(c) = app.current_card.clone() else { assert false; return }
+    c.has_type_answer = true
+    c.type_answer_expected = .Some("ab 3")
+    app.current_card = .Some(move c)
+    let cmds = ui.Cmds.new<Msg>()
+    let input = body_id().child("content").child("surface-card").child("type-answer-input")
+    assert review_focus_key(app) == input
+    assert !review_hotkeys_enabled(app)
+    assert msg_from_surface_key(app, .Rating3) is .None
+    assert msg_from_surface_key(app, .Space) is .None
+    assert msg_from_surface_key(app, .CmdZ) is .None
+    assert msg_from_surface_key(app, .Suspend) is .None
+    on(mut app, .Rate { rating: .Good }, mut cmds)
+    assert app.pending_commands.is_empty()
+    on(mut app, .TypedAnswerChanged { value: "ab 3" }, mut cmds)
+    on(mut app, .SetModalOpen { open: true }, mut cmds)
+    assert review_focus_key(app).is_none()
+    on(mut app, .ToggleCard, mut cmds)
+    assert !app.card_revealed && app.typed_answer == "ab 3"
+    on(mut app, .SetModalOpen { open: false }, mut cmds)
+    assert review_focus_key(app) == input
+    on(mut app, .ToggleCard, mut cmds)
+    assert app.card_revealed && app.typed_answer == "ab 3"
+    assert review_hotkeys_enabled(app)
+    on(mut app, .Rate { rating: .Good }, mut cmds)
+    let emitted = drain_commands(mut app)
+    assert has_commit_rating(emitted.view_of(), .Good)
+}
+
+test "Review consumes repeated flip and undo without debouncing deliberate taps or editing" {
+    let e = ui.InputEvent {
+        kind: .Key { key: .Space, repeat: true }, x: 0.0, y: 0.0,
+        rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 1u64,
+    }
+    assert review_input(e.clone()) is .Take
+    e.kind = .Key { key: .Space, repeat: false }
+    assert review_input(e.clone()) is .Pass
+    assert review_input(e.clone()) is .Pass
+    e.mods = ui.Mods { cmd: true }
+    e.kind = .Key { key: .Char { ch: 122u32 }, repeat: true }
+    assert review_input(e.clone()) is .Take
+    e.kind = .Key { key: .Char { ch: 122u32 }, repeat: false }
+    assert review_input(e.clone()) is .Pass
+    e.kind = .Text { text: "ab 3" }
+    assert review_input(e.clone()) is .Pass
+}

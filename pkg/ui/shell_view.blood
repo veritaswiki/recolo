@@ -95,7 +95,10 @@ priv fn bind_keys(mut v: ui.View<Msg>, state: AppState) {
             v.key(.Escape, ui.Mods {}, .BrowserCancelDelete)
         }
     }
-    if !state.text_input_focused && state.route is .ReviewSession {
+    if answering_in_field(state) {
+        v.key(.Enter, ui.Mods {}, .ToggleCard)
+    }
+    if review_hotkeys_enabled(state) {
         v.key(.Char { ch: 122u32 }, cmd, .Undo)
     }
     if !review_hotkeys_enabled(state) || state.current_card is .None { return }
@@ -168,7 +171,10 @@ pub fn draw(state: AppState, mut v: ui.View<Msg>) {
                 match state.route {
                     AppRoute.DeckOverview => v.scroll("content", page, |mut v| draw_deck_overview(mut v, state, th)),
                     AppRoute.SettingsAndStats => v.col("settings", page, |mut v| draw_settings_and_stats(mut v, state, th)),
-                    AppRoute.ReviewSession => v.col("content", page, |mut v| draw_review_session(mut v, state, th)),
+                    AppRoute.ReviewSession => {
+                        v.col("content", page, |mut v| draw_review_session(mut v, state, th))
+                        v.on_input(review_input)
+                    }
                     AppRoute.CardBrowser => v.col("content", page, |mut v| draw_card_browser(mut v, state, th)),
                     AppRoute.CardEditor => v.col("content", page, |mut v| draw_card_editor(mut v, state, th)),
                 }

@@ -662,6 +662,7 @@ test "DesktopSession ImportAnkiPackage while RWKV is active reconciles StateStor
                 },
             )?
             src.dispatch(.StartReview)?
+            src.dispatch(.ToggleCard)?
             src.dispatch(.Rate { rating: .Good })?
             assert recolo.storage.count_effective_events(mut src.db)? == 1
             src.dispatch(.ExportAnkiPackage { include_scheduling: true })?
@@ -714,6 +715,7 @@ test "DesktopSession ImportAnkiPackage while RWKV is active reconciles StateStor
         assert dst.ui.scheduler == .RwkvCurve
 
         dst.dispatch(.StartReview)?
+        dst.dispatch(.ToggleCard)?
         dst.dispatch(.Rate { rating: .Good })?
         assert recolo.storage.count_effective_events(mut dst.db)? == 1
 
@@ -735,6 +737,7 @@ test "DesktopSession ImportAnkiPackage while RWKV is active reconciles StateStor
         // 4. Subsequent CommitRating under RWKV must succeed without StateStoreError.CorruptManifest!
         dst.dispatch(.StartReview)?
         assert dst.ui.current_card is .Some(_)
+        dst.dispatch(.ToggleCard)?
         dst.dispatch(.Rate { rating: .Good })?
         assert recolo.storage.count_effective_events(mut dst.db)? == 3
     }
@@ -953,6 +956,7 @@ test "Review interleaves five due cards and one new card, restores the quota on 
         }
         assert next.state_label == "New"
         std.sys.Clock.Test.advance(std.time.nanos(65_123_000_000u64))
+        s.dispatch(.ToggleCard)?
         s.dispatch(.Rate { rating: .Good })?
         let .Some(after_new) = s.ui.current_card else {
             assert false
@@ -976,6 +980,7 @@ test "Review interleaves five due cards and one new card, restores the quota on 
         std.sys.Clock.Test.advance(std.time.nanos(30_000_000_000u64))
         s.dispatch(.StartReview)?
         std.sys.Clock.Test.advance(std.time.nanos(500_000_000u64))
+        s.dispatch(.ToggleCard)?
         s.dispatch(.Rate { rating: .Good })?
         let corrected = recolo.storage.list_effective_events(mut s.db)?
         assert corrected.len() == 26u64

@@ -91,6 +91,7 @@ test "Hybrid real worker ranks only the tail, consumes the next preference and r
         }
         assert accept_hybrid_result(mut s, forced)
         assert s.hybrid.queue[1].card_uid == preferred
+        s.dispatch(.ToggleCard)?
         s.dispatch(.Rate { rating: .Good })?
         assert s.hybrid.queue[0].card_uid == preferred
         // The fifth review makes room for a new card, even with a
@@ -101,6 +102,7 @@ test "Hybrid real worker ranks only the tail, consumes the next preference and r
                 epoch: e, evaluated_count: 1u64,
                 scores: [recolo.sched.InstantCardScore.from_p_imm(s.hybrid.queue[1].card_uid, 0.01f32)],
             })
+            s.dispatch(.ToggleCard)?
             s.dispatch(.Rate { rating: .Good })?
         }
         assert s.queue_progress.reviews_since_new == 5u64

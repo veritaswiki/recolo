@@ -361,6 +361,7 @@ test "P1-9: SwitchRwkvCurve lands on RwkvCurve and SwitchRwkvHybrid lands on Rwk
 test "Review only queues one rating, suspension, burial or undo for a single displayed frame" {
     let app = sample_review_state()?
     let cmds = ui.Cmds.new<Msg>()
+    app.card_revealed = true
     on(mut app, .Rate { rating: .Good }, mut cmds)
     on(mut app, .Rate { rating: .Again }, mut cmds)
     on(mut app, .SuspendCurrentCard, mut cmds)
@@ -860,6 +861,17 @@ test "ReviewSession Suspend (@), Bury (-), Edit, and Type-Answer work via Tape a
     on(mut app, .TypedAnswerChanged { value: "cat" }, mut cmds)
     assert app.typed_answer == "cat"
 
+    // Unfocused text still belongs to this answer. Even losing focus must
+    // not convert the next character into a destructive shortcut.
+    for k in [64u32, 45u32, 51u32, 114u32] {
+        scene.input_with(mut app, .Key { key: .Char { ch: k }, mods: ui.Mods {} }, draw, on_for_scene)
+    }
+    assert app.typed_answer == "cat" && app.pending_commands.is_empty()
+    on(mut app, .ToggleCard, mut cmds)
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let _ = drain_commands(mut app)
+
     // Press '@' (64) -> SuspendCard + AudioStop and resets typed_answer.
     let tape_suspend = ui.Tape {
         steps: [
@@ -875,6 +887,11 @@ test "ReviewSession Suspend (@), Bury (-), Edit, and Type-Answer work via Tape a
     assert saw_suspend
     assert has_audio_stop(susp_cmds.view_of())
 
+    // Show the answer on the next typed card before using shortcuts.
+    on(mut app, .ToggleCard, mut cmds)
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let _ = drain_commands(mut app)
     // Press '-' (45) -> BuryCard + AudioStop.
     let tape_bury = ui.Tape {
         steps: [

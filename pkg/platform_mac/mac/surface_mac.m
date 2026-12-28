@@ -15,6 +15,15 @@
 #import <QuartzCore/QuartzCore.h>
 #import <WebKit/WebKit.h>
 
+/* AppKit owns the view and open/save panels natively. */
+int32_t recolo_mac_surface_desktop_init(uint32_t tick) { (void)tick; return 2; }
+void recolo_mac_surface_language(uint8_t chinese) { (void)chinese; }
+int32_t recolo_mac_surface_take_frame(uint64_t *m, size_t n) { (void)m; (void)n; return 0; }
+int32_t recolo_mac_surface_choose(uint32_t p, const char *s, const char *d, uint8_t *v, size_t n) {
+    (void)p; (void)s; (void)d; (void)v; (void)n;
+    return RECOLO_PLAT_ERR_UNSUPPORTED;
+}
+
 #if !__has_feature(objc_arc)
 #error "pkg/platform_mac/mac/surface_mac.m must be compiled with -fobjc-arc"
 #endif

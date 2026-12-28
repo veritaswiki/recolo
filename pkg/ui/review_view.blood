@@ -1,5 +1,21 @@
 namespace recolo.ui
 
+/// Use OS repeat metadata before ordinary shortcuts discard it. Real second
+/// presses are independent, including two fast taps of Space or Cmd/Ctrl+Z.
+fn review_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Key { key, repeat } && repeat {
+        if key is .Space || (e.mods.cmd && key is .Char { ch } && ch == 122u32) { return .Take }
+    }
+    .Pass
+}
+
+pub fn review_focus_key(state: AppState) -> ui.Id {
+    if state.modal_open || !(state.route is .ReviewSession) { return ui.Id.none() }
+    let page = ui.key("recolo-root").child("shell").child("body").child("content")
+    if answering_in_field(state) { return page.child("surface-card").child("type-answer-input") }
+    page
+}
+
 priv fn ranking_status(state: AppState, card: ReviewCardView) -> str {
     let status = match state.hybrid {
         .Pending => "Hybrid   ·   Ranking next cards…",
@@ -139,7 +155,7 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
             }
         }
         // Never expose the raw fields. They can contain answers, even on the front.
-        v.surface("card-surface", CARD_SURFACE_SLOT_ID, .Fill, .Fill)
+        document_view(mut v, "card-surface", state, th)
         if card.has_type_answer { draw_answer_input(mut v, state, card, th) }
         ui.kit.divider_h(mut v, "card-rule", th)
         v.row("tools", ui.Box { gap: if small { 2.0 } else { 6.0 }, align: .Center }) { mut v =>
