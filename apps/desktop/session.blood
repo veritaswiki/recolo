@@ -2349,6 +2349,7 @@ pub fn DesktopSession.dispatch(mut s: DesktopSession, move msg: recolo.ui.Msg)
 
 /// Drain keys from one painted document. A newly revealed answer or a
 /// newly selected card must be visible before it can receive a rating.
+@derive(Copy)
 struct SurfaceKeyBatch {
     answer_was_visible: bool,
     advanced: bool = false,
@@ -2372,40 +2373,6 @@ fn SurfaceKeyBatch.next_action(mut keys: SurfaceKeyBatch, state: recolo.ui.AppSt
         return .Some(move msg)
     }
     .None
-}
-
-/// Programmatic sessions have no window command sink. The interactive
-/// session drains the same batch through Runner.send to preserve focus.
-pub fn DesktopSession.poll_surface_keys(mut s: DesktopSession) -> bool
-    needs {
-        std.sys.Fs,
-        std.sys.Clock,
-        std.sys.Random,
-        blas.Blas,
-        recolo.ui.SurfaceHost,
-        recolo.ui.AudioPlayer,
-        recolo.ui.FileDialog,
-    }
-    fails {
-        bsqlite.Error,
-        std.sys.IoError,
-        std.os.Errno,
-        recolo.storage.Error,
-        recolo.storage.StateStoreError,
-        std.json.Bad,
-        recolo.sched.Error,
-        recolo.domain.HlcError,
-        recolo.ui.PlatformError,
-    }
-{
-    let dispatched = false
-    let keys = SurfaceKeyBatch { answer_was_visible: s.ui.card_revealed }
-    while keys.remaining > 0u32 {
-        let .Some(msg) = keys.next_action(s.ui, 1080.0) else { break }
-        s.dispatch(move msg)?
-        dispatched = true
-    }
-    dispatched
 }
 
 /// Synchronizes native `SurfaceHost` attachment and placement from the committed `Scene.surfaces()`.

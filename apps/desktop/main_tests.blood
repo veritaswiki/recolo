@@ -75,6 +75,39 @@ test "Recovery drill refuses a nonempty or unmarked directory without changing u
     }
 }
 
+/// Drive the production key filter without a window command sink in MemFs tests.
+fn DesktopSession.poll_surface_keys(mut s: DesktopSession) -> bool
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+        recolo.ui.FileDialog,
+    }
+    fails {
+        bsqlite.Error,
+        std.sys.IoError,
+        std.os.Errno,
+        recolo.storage.Error,
+        recolo.storage.StateStoreError,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.domain.HlcError,
+        recolo.ui.PlatformError,
+    }
+{
+    let dispatched = false
+    let keys = SurfaceKeyBatch { answer_was_visible: s.ui.card_revealed }
+    while keys.remaining > 0u32 {
+        let .Some(msg) = keys.next_action(s.ui, 1080.0) else { break }
+        s.dispatch(move msg)?
+        dispatched = true
+    }
+    dispatched
+}
+
 test "DesktopSession polls RecoloKeyBridge events and gates them on modal state" {
     provide {
         std.sys.MemFs,
