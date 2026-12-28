@@ -1,5 +1,7 @@
 # Recolo macOS 15+ Apple Silicon Layer C Verification Kit
 
+> For the v0.5.2 second-round candidate, follow the [pinned Mac acceptance instructions](GROK-MAC-ACCEPTANCE.md) and return the [12-item report](MAC-ACCEPTANCE-RESULT.md). Keep the checkout unchanged and report proposed fixes separately.
+
 > **Target environment**: Real **macOS 15+ Apple Silicon (`arm64`)** hardware with Xcode Command Line Tools 16.3+ and the latest official Blood toolchain.
 > **Purpose**: Execute and sign off all 7 mandatory **Layer C** hardware verification items from Recolo Architecture RFC v2 §6.3.
 > **Honesty rule**: Never fabricate or extrapolate macOS results from Linux. Any item not executed on real Apple Silicon macOS hardware MUST be recorded as `NOT RUN`.

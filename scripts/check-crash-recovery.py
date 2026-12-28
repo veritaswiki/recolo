@@ -217,8 +217,8 @@ def damage_copy(folder, kind):
     index.write_text(json.dumps(data, ensure_ascii=False))
 
 
-def check_linux_media(binary, seed, acknowledged, events):
-    """Use a Linux filesystem capable of representing case/NFC collisions and raw bytes."""
+def check_media(binary, seed, acknowledged, events):
+    """Run portable media cases on APFS too. Some invalid names only coexist on Linux."""
     def new_case(label):
         case = Path(tempfile.mkdtemp(prefix=label + "-", dir=seed.parent))
         vault = case / "vault"
@@ -238,8 +238,9 @@ def check_linux_media(binary, seed, acknowledged, events):
                 or list(root.glob(".recolo-stage-*"))):
             raise RuntimeError(f"Unexpected {operation} result in {root}: {result}")
 
-    invalid = ("dangling-root", "linked-root", "file-link", "directory-link", "fifo",
-               "case", "normalization", "control", "colon", "invalid-utf8")
+    invalid = ("dangling-root", "linked-root", "file-link", "directory-link", "fifo", "control", "colon")
+    if sys.platform == "linux":
+        invalid += ("case", "normalization", "invalid-utf8")
     for kind in invalid:
         root = new_case(kind)
         unusual_media(root / "vault/media", kind)
@@ -282,7 +283,7 @@ def check_linux_media(binary, seed, acknowledged, events):
         raise RuntimeError(f"File names or bytes changed in {valid}")
     if check_database(valid / "restored/recolo.sqlite3", acknowledged) != events:
         raise RuntimeError(f"Review history changed in {valid}")
-    print(f"Linux media: {len(original)} files verified, {len(invalid)} invalid sources and "
+    print(f"{sys.platform.capitalize()} media: {len(original)} files verified, {len(invalid)} invalid sources and "
           f"{len(failures)} damaged backups rejected", flush=True)
 
 
@@ -310,8 +311,8 @@ def main():
         print(f"SIGKILL acknowledged={acknowledged} integrity_check=ok {result.stdout.strip()}", flush=True)
         if threshold == 2:
             check_archive(binary, case, acknowledged, before)
-            if sys.platform == "linux":
-                check_linux_media(binary, root, acknowledged, before)
+            if sys.platform in ("linux", "darwin"):
+                check_media(binary, root, acknowledged, before)
 
 
 if __name__ == "__main__":
