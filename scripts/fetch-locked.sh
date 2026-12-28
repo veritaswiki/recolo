@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Blood 0.0.25 cannot populate missing provenance receipts in frozen mode.
+# Frozen mode cannot populate missing provenance receipts, even in Blood 0.0.26.
 # Allow a first download in an isolated copy of the manifests only. Even a
 # failed fetch or unexpected lockfile rewrite must leave the checkout intact.
 set -euo pipefail

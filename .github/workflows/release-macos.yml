@@ -53,16 +53,16 @@ jobs:
         run: blood --version
 
       - name: Fetch locked Blood packages
-        run: blood pkg fetch
+        run: scripts/fetch-locked.sh
 
       - name: Workspace check
-        run: blood check
+        run: blood --frozen check
 
       - name: Workspace lint
-        run: blood lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac
+        run: blood --frozen lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac
 
       - name: Workspace tests (cold)
-        run: BLOOD_NO_VERDICT_CACHE=1 blood test
+        run: BLOOD_NO_VERDICT_CACHE=1 blood --frozen test
 
       - name: Import Apple signing certificate (optional)
         env:
