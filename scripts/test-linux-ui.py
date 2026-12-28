@@ -149,24 +149,30 @@ class Trial:
     @contextmanager
     def gui(self, vault):
         require(not windows(), "unexpected window before launch")
-        proc = subprocess.Popen([self.executable, "--gui", "--vault", vault],
-                                cwd=vault.parent, stdin=subprocess.DEVNULL)
-        try:
-            self.window = wait_for(windows, "no main window", 25)[0]
-            xdo("windowfocus", self.window, "mousemove", 1935, 1150)
-            time.sleep(0.7)
-            yield
-            xdo("windowfocus", self.window)
-            key("ctrl+q")
-            require(proc.wait(timeout=12) == 0, "abnormal exit")
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+        with tempfile.TemporaryFile() as diagnostics:
+            proc = subprocess.Popen([self.executable, "--gui", "--vault", vault],
+                                    cwd=vault.parent, stdin=subprocess.DEVNULL, stderr=diagnostics)
+            try:
+                self.window = wait_for(windows, "no main window", 25)[0]
+                xdo("windowfocus", self.window, "mousemove", 1935, 1150)
+                time.sleep(0.7)
+                yield
+                xdo("windowfocus", self.window)
+                key("ctrl+q")
+                require(proc.wait(timeout=12) == 0, "abnormal exit")
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                diagnostics.seek(0)
+                log = diagnostics.read().decode(errors="replace")
+                if log:
+                    print(log, file=sys.stderr, end="", flush=True)
+            require("ui linux: no Wayland" not in log, "display connection failed during window creation")
 
     def capture(self, name=None, window=None):
         raw = subprocess.check_output(["import", "-window", window or self.window, "png:-"], timeout=10)
@@ -385,7 +391,9 @@ def main():
     env.update(LANG="C.UTF-8", GDK_BACKEND="x11", LP_NUM_THREADS="3", OPENBLAS_NUM_THREADS="1")
     worker = ("import runpy,sys,pathlib; runpy.run_path(sys.argv[1])['run']"
               "(pathlib.Path(sys.argv[2]),pathlib.Path(sys.argv[3]))")
-    subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1960x1180x24 -nolisten tcp",
+    # xdotool and the app disconnect between trials. Do not let Xvfb reset
+    # its display while the next client is opening a connection.
+    subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1960x1180x24 -nolisten tcp -noreset",
                     sys.executable, "-c", worker, Path(__file__).resolve(), executable, output],
                    env=env, check=True, timeout=300)
 
