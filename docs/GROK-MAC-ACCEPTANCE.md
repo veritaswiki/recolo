@@ -1,6 +1,6 @@
-# Recolo 0.5.3 · Blood 0.0.26 · Grok Mac 验收任务书
+# Recolo 0.5.4 候选版 · Blood 0.0.26 · Grok Mac 验收任务书
 
-**先复测旧版三个问题。** 检查窄窗点击会不会最小化，长按会不会多次翻面或撤回，输入 `ab 3` 会不会误评分。再检查中文工作区、分离窗口、离线公式、调度与备份。请用中文提交脱敏报告和可访问的证据。全套脚本、合成素材和表格都在仓库中，不需要任何旧附件。
+**先复测旧版三个问题。** 检查窄窗点击会不会最小化，长按会不会多次翻面或撤回，输入 `ab 3` 会不会误评分。再检查中文工作区、统计与单卡历史、分离窗口、离线公式、调度与备份。请用中文提交脱敏报告和可访问的证据。全套脚本、合成素材和表格都在仓库中，不需要任何旧附件。
 
 **明确执行环境。** 物理 Mac 用 `run` 和[实机表](MAC-ACCEPTANCE-RESULT.md)。再次分到 Apple 虚拟机时继续用 `diagnose` 和[诊断表](MAC-DIAGNOSTIC-RESULT.md)，分别填 V01–V12 和固定的 Layer C 0 / 0 / 12。只有 Linux 或工具不足时用 `probe --out` 交付 HOLD 回执。环境分配不由仓库脚本控制。
 
@@ -8,11 +8,11 @@
 
 | 项目 | 指定内容 |
 | --- | --- |
-| 仓库与分支 | [veritaswiki/recolo](https://github.com/veritaswiki/recolo) 的 [release/v0.5.3](https://github.com/veritaswiki/recolo/tree/release/v0.5.3) |
+| 仓库与分支 | [veritaswiki/recolo](https://github.com/veritaswiki/recolo) 的 [feat/recolo-statistics-v0.5.4](https://github.com/veritaswiki/recolo/tree/feat/recolo-statistics-v0.5.4) |
 | 验收提交 | 任务发起人消息中的 40 位 `PIN`。包含本文件和验收脚本。禁止用当前 HEAD 推算 PIN |
-| 比较基线 | `v0.5.2` 解引用为 `08e83d29122c80a76e01a5358b9051a96dab7510` |
+| 比较基线 | `v0.5.3` 解引用为 `71349073e4b3d7fcc9e8b79cdb53592ec38d860e` |
 | 历史记录 | 旧 VM 回执 `f7b1c270e020c65fe89b428702426c7bcab27f29`。Linux 中间版 `153c674c9fcd793aa4e06c2f297ea3e6fbdc6623`。迁移前的 QA3 为 `49e6a0f6a150ad1497872832d8ceed4e50b02aaa`。历史数据只作复现线索 |
-| 产品核对 | `989b098443d0a2fa2cb6cdf36128e58bb0c24007` 已完成 [Blood 0.0.26 迁移](BLOOD-UPGRADE.md)。v0.5.3 新增应用内更新。核对发布标签与发起人指定的完整 PIN，勿以迁移提交代替 |
+| 产品核对 | `989b098443d0a2fa2cb6cdf36128e58bb0c24007` 已完成 [Blood 0.0.26 迁移](BLOOD-UPGRADE.md)。v0.5.3 引入应用内更新。本次核对[统计、单卡历史](STATISTICS.md)和桌面交互。PIN 应包含基线，0.5.4 仅用于测试包命名，无需对应发布标签 |
 | 验收依据 | [交互研究](DUET-INTERACTION-STUDY.md)、[工作区与快捷键](STUDY-WORKSPACE.md)、[第二轮行为与回归](ROUND-2.md)、[Layer C 详细清单第 3 节](MAC-LAYER-C-VERIFICATION.md) |
 
 **只验收和报告**。只需当前仓库代码读取权限和本地测试目录写权限。在自己的空白测试会话使用新克隆和合成数据。不要推送、改源码或锁文件、建 PR、合并、建标签、发 Release、触发发布流程、锁定后端、切换实现或使用任何签名账号。不要把测试结果发布到公开服务。已有清单中的修复和后端决策只作为建议返回。
@@ -34,7 +34,7 @@
 set -eu
 umask 077
 : "${PIN:?Set PIN from the assignment first}"
-BRANCH='release/v0.5.3'
+BRANCH='feat/recolo-statistics-v0.5.4'
 QA_ROOT="$(mktemp -d "$PWD/recolo-qa.XXXXXX")"
 git clone --no-tags --single-branch --branch "$BRANCH" \
   https://github.com/veritaswiki/recolo.git "$QA_ROOT/recolo"
@@ -43,7 +43,9 @@ git rev-parse HEAD
 test "$(git rev-parse HEAD)" = "$PIN"
 git checkout --detach "$PIN"
 test -z "$(git status --porcelain --untracked-files=all)"
-test "$(git ls-remote origin 'refs/tags/v0.5.3^{}' | cut -f1)" = "$PIN"
+BASE=71349073e4b3d7fcc9e8b79cdb53592ec38d860e
+test "$(git ls-remote origin 'refs/tags/v0.5.3^{}' | cut -f1)" = "$BASE"
+git merge-base --is-ancestor "$BASE" "$PIN"
 python3 -B -c 'import hashlib, pathlib, sys
 digest = hashlib.sha256(pathlib.Path("package.lock").read_bytes()).hexdigest()
 print("package.lock SHA-256", digest)
@@ -99,12 +101,12 @@ if test -f "$OUT/run.json"; then cat "$OUT/run.json"; fi
 
 | ID | 自动项与检查方法 | 通过依据与本地证据 |
 | --- | --- | --- |
-| C1 | 工具、清单、依赖、检查、lint、默认与发布全量测试、两种原生编译、各自 `otool -L` 和双次 `--smoke` | 用例结果缓存关闭，两套均应 picked = executed = passed = 196，failed / skipped / refused 均为 0。零 lint、零原生编译警告。逐一确认 AppKit、CoreFoundation、CoreGraphics、CoreVideo、Foundation、QuartzCore、WebKit、AVFoundation、Accelerate。实机见 `auto/item1-build.log`、`auto/tests.log`、`auto/linkage*.log`、`release-tests.log` |
+| C1 | 工具、清单、依赖、检查、lint、默认与发布全量测试、两种原生编译、各自 `otool -L` 和双次 `--smoke` | 用例结果缓存关闭，两套均应 picked = executed = passed = 208，failed / skipped / refused 均为 0。零 lint、零原生编译警告。逐一确认 AppKit、CoreFoundation、CoreGraphics、CoreVideo、Foundation、QuartzCore、WebKit、AVFoundation、Accelerate。实机见 `auto/item1-build.log`、`auto/tests.log`、`auto/linkage*.log`、`release-tests.log` |
 | C4–C6 | 检查 `card-host.log`，区分编译与窗口执行 | 带 `--window` 时无库夹具检查原生 520×440 按钮边界、选区后的按键、合成组合输入、过期消息、20 次同页翻面、焦点、遮罩、双语与离线 KaTeX。需另做应用内和实体键盘检查 |
 | C2 | 发布版 `--bench-rwkv`、benchmark 与 rwkv 筛选测试，另跑 `--bench-all` | 报 single_step 和 pool48 各自 SimdF32x4 / BlasLive 的 P50、P95、checksum_diff、样本数。检查数值有限、P95 ≥ P50、两个筛选套件非空通过。参考仓库合成测试的差异界限，单步 < 1e-4、池 < 1e-3，硬件若异常或超出则保留原始输出、复测并说明。附 `auto/rwkv.log`、`auto/item2-bench.log`、`bench-all.log`。记录检索、渲染与 48 卡重排时间。不要用合成基准代替真实模型延迟 |
 | C3 | 真实 APFS 上五次写入 SIGKILL，再在 16 MiB 复制途中各中断一次备份与恢复 | 每次回执都有序。已提交可以比已确认多一条，不能少。SQLite 完整性、外键、分片、清单、CRC 和重放一致。无半成品发布、无覆盖，重试哈希和记录一致。额外核对 116 个媒体文件，拒绝 7 类非法源和 15 类损坏备份。见 `auto/item3-apfs-sigkill.log`。这是进程中断，未模拟断电 |
 | L | 开发和发布二进制各执行 `check-study-clock.py`，按进程设置 TZ 并真实评分、撤销 | UTC、America/Los_Angeles、Asia/Kathmandu、Asia/Shanghai 均与 zoneinfo 一致。见 `clock-dev.log` 和 `clock-release.log`。后续另测真实换日与唤醒 |
-| D | 以 `0.5.3` 为测试文件名版本，`--release --opt z --lto full` 打包并运行包内冒烟。子进程排除 Apple 签名、公证变量、KaTeX 和优化参数覆盖 | `_blood_mac_nswindow` 必须为强符号。仅 ad-hoc 签名，包内有图标、KaTeX、许可、字体和 Sparkle.framework。`codesign --verify`、`shasum -a 256 -c` 和 `hdiutil verify` 成功。见 `package.log`、`checksum.log`、`image.log`。仍需挂载测试 |
+| D | 以 `0.5.4` 为测试文件名版本，`--release --opt z --lto full` 打包并运行包内冒烟。子进程排除 Apple 签名、公证变量、KaTeX 和优化参数覆盖 | `_blood_mac_nswindow` 必须为强符号。仅 ad-hoc 签名，包内有图标、KaTeX、许可、字体和 Sparkle.framework。`codesign --verify`、`shasum -a 256 -c` 和 `hdiutil verify` 成功。见 `package.log`、`checksum.log`、`image.log`。仍需挂载测试 |
 
 ## 4. 用真实窗口验收
 
@@ -153,11 +155,20 @@ sqlite3 -readonly "$VAULT/recolo.sqlite3" \
 
 | ID | 操作 | 预期和取证 |
 | --- | --- | --- |
-| U | 在 520×440、640×480、800×600、1080×720、1440×900、1920×1080 的浅色和深色下检查主流程。至少在最窄与常用尺寸走完空库建组、加卡、学习、浏览、编辑、设置。检查键盘 Tab、⌘1–5、⌘S、⌘K、Esc，选中行 Study、窄窗预览、长文字和固定评分栏 | 记录 12 个组合及实际可达的逻辑尺寸。显示器够不到的尺寸单列 NOT RUN。关键操作无遮挡、无截断误导或死路。翻页、筛选、批量操作目标准确，删除需确认。在未保存笔记和模板时切页、切卡、关闭再取消，草稿仍在。报告每个失败任务的点击路径和截图 |
+| U | 在 520×440、640×480、800×600、1080×720、1440×900、1920×1080 的浅色和深色下检查主流程。至少在最窄与常用尺寸走完空库建组、加卡、学习、浏览、编辑、设置、统计。检查键盘 Tab、⌘1–6、⌘S、⌘K、Esc，选中行 Study、窄窗预览、长文字和固定评分栏 | 记录 12 个组合及实际可达的逻辑尺寸。显示器够不到的尺寸单列 NOT RUN。关键操作无遮挡、无截断误导或死路。翻页、筛选、批量操作目标准确，删除需确认。在未保存笔记和模板时切页、切卡、关闭再取消，草稿仍在。报告每个失败任务的点击路径和截图 |
 | C4 | 点卡片空区、选中文字并 ⌘C，反复用 Space、1–4、R、⌘Z、⌘K。翻面前按数字，长按快捷键，打开命令面板后在其上点击和滚动。试反向卡和多挖空 | 分别统计输入命中数。有效按键全部响应，题面无答案或答案音频泄漏，未翻面不评分，下一张不受连按影响。弹层无点击或滚动穿透、焦点丢失和合成抖动。穿透则 FAIL，提交录屏和快照回退建议 |
 | C5 | 参照清单 Item 5 加入本地公式、Cloze 和转义测试文本。用保留域 `example.invalid` 作为外部引用，在授权的进程级工具里观察加载，复核本地资源。从仓库外启动两种二进制，各快速翻面 20 次，切换深浅色和减少动态效果 | 网络观测覆盖卡片与相关 WebKit 进程。外部请求、脚本执行和闪白次数均为 0，离线 KaTeX 和本地图片可用。仅关闭网络或抓一个瞬间不足以证明无请求。不要采集其他应用流量 |
 | C6 | 使用原生拼音或双拼输入“测试 RWKV {{c1::记忆稳定性}} $R(t)$”，检查预编辑、候选框和实时预览。笔记与模板分别试 CRLF、Tab、+ Line、Join ↑、普通 ⌘V、Paste lines 和 Paste at end，保存再开 | 候选框跟随光标，无漏字或重复粘贴，撤销仅影响当前字段。普通单行粘贴保持单行，多行粘贴保留未修改的内容与原始换行。记录保存前后差异 |
 | C7 | 分别试本地 MP3、AAC/M4A、WAV、FLAC、Opus 的 1.0× 和 1.5×。播放中翻面、评分、撤销、切卡，另试截断文件和指向不存在合成文件的越界引用。工作完成后静置 60 秒 | 无串音、残留或崩溃，错误有反馈。翻面后用重播旁的 1× / 1.5×，从低音量开始。记录每种格式的实际时长与设备，虚拟输出和静音接收端不能证明听感。记录进程 CPU 均值和峰值，目标均值 < 0.5%。用可用的系统跟踪工具验证 CADisplayLink 无持续唤醒，16 ms 排序和 150 ms 传输定时器停止。保留每分钟学习时钟检查。不能由 CPU 推断显示链路 |
+
+### U / V06 · 统计与单卡历史
+
+在合成库按[统计说明](STATISTICS.md)复验，计入物理机 U 或诊断 V06。保留原来的 12 行，未执行的子任务单列原因。
+
+1. 空库用 ⌘6、侧栏和命令面板打开统计。检查无记录、无计时和首答无样本时的提示。建立同一父卡组下的 A、B 两个子组，每组各建一张普通卡。只在 A 作答一次，评“良好”。
+2. 在统计里分别选 A、B、父组和全部卡组。记录作答次数与学习卡数，预期各为 1、0、1、1。新卡首次学习不贡献首答记住率样本。返回复习，确认原学习范围和队列未被统计筛选改变。
+3. 切换四个页签、时间范围、趋势指标和到期跨度。点柱、日期和小时，核对日历与概览的今天数据，核对卡片状态总数。查看浏览页中 A 的单卡历史。返回复习撤销刚才的评分，再打开统计与详情，预期作答和有效历史都回到 0。重启复核。若有超过 8 条有效记录的测试卡，翻页核对顺序和重复项。
+4. 在六个尺寸和深浅外观检查标题、数字、时间筛选、日历格子、图例和滚动。最窄和常用尺寸均试简体中文及 English。报告实际尺寸、输入方式、前后计数和脱敏截图文件名，注明哪些步骤仅在虚拟机完成。
 
 ### H · Hybrid 后台重排
 
@@ -193,12 +204,12 @@ python3 -B scripts/qa-sample.py check "$BACKUP" "$VAULT" "$RESTORED"
 
 ### D · 测试 DMG
 
-先运行 `scripts/verify-macos-release.sh 0.5.3 "$OUT/package"`。它会校验并只读挂载测试镜像，运行冒烟与时区检查，在临时目录用独立标识符启动不联网的更新测试宿主，验证双语菜单、每日检查开关和延迟重启，清理后再进行以下人工检查。不要把模拟的回调计为真实的跨版本安装。
+先运行 `scripts/verify-macos-release.sh 0.5.4 "$OUT/package"`。它会校验并只读挂载测试镜像，运行冒烟与时区检查，在临时目录用独立标识符启动不联网的更新测试宿主，验证双语菜单、每日检查开关和延迟重启，清理后再进行以下人工检查。不要把模拟的回调计为真实的跨版本安装。
 
 仅在自动打包、签名校验和镜像验证都成功后操作。关闭之前启动的应用。使用测试包本身，避免仓库目录下的同名资源掩盖打包遗漏。禁止安装到 Applications、关闭 Gatekeeper 或修改隔离属性。
 
 ```bash
-DMG="$OUT/package/Recolo-0.5.3-arm64.dmg"
+DMG="$OUT/package/Recolo-0.5.4-arm64.dmg"
 mkdir "$OUT/mount"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$OUT/mount" "$DMG"
 codesign --verify --deep --strict "$OUT/mount/Recolo.app"
@@ -238,7 +249,7 @@ python3 -B scripts/mac-acceptance.py pack --expect "$PIN" --out "$OUT" --reviewe
 | --- | --- |
 | NO-GO | 已证实候选存在阻断问题，例如无法构建、数据损坏、错扣额度、误评分、真实外连或关键路径崩溃。列出最小复现、影响和最先修复项 |
 | HOLD | 证据不足、环境受阻、版本不符、需要复测，或仍有未通过项而尚未明确是否阻断。列出缺口和最低补测条件 |
-| GO | 指定提交可核实，12 项全部通过、证据充分、无 P0 / P1，建议进入人工合并评审。没有发布授权 |
+| GO | 指定提交可核实，12 项全部通过、证据充分、无 P0 / P1，建议进入人工发布评审。没有发布授权 |
 
 严重性按影响区分。P0 为数据丢失、隐私泄漏或不可恢复损坏。P1 为构建、主要学习与恢复流程被阻断，或产生错误数据。P2 为有可行绕行方式的功能或体验缺陷。P3 为轻微视觉或文案问题。先保留首次失败，再用独立新目录复测，报告失败次数 / 总次数，不以重跑覆盖历史。
 

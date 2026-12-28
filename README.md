@@ -4,13 +4,14 @@ Recolo 是一款本地优先的间隔复习桌面应用。打开卡组就能看�
 
 **简体中文 / English**　新学习库默认中文。切换语言可前往 **设置 → 外观与语言**，或在命令面板中搜索 `English` 或 `简体中文`。
 
-![Recolo 中文卡组页，左侧为导航，中央列出今天要学的卡组，右侧展开日语短句的进度](docs/images/recolo-zh.png)
+![Recolo 中文统计页，今天学习了 39 张卡，近 30 天共作答 534 次](docs/images/statistics-overview.png)
 
-*Linux 桌面候选版，截图使用专为演示创建的 8 个卡组、21 张卡片。*
+*图为 0.5.4 候选版在 Linux 桌面上运行的合成学习库。当前公开版为 [v0.5.3](https://github.com/veritaswiki/recolo/releases/tag/v0.5.3)，统计页暂仅在候选源码中提供。*
 
 ## 开始学习
 
 - [使用指南与快捷键](docs/STUDY-WORKSPACE.md)　建卡、输入答案、撤销、分栏浏览和专注复习。
+- [学习统计与 Anki 对照](docs/STATISTICS.md)　用 `⌘6` 或 `Ctrl 6` 查看进度、日历、首答记住率和预计到期，在浏览页核对单卡历史。
 - [Linux 桌面构建与测试](docs/LINUX.md)　安装依赖，验证原生窗口和离线公式。
 - [桌面 QA3 的改动和回归](docs/MAC-WORKSPACE-RESULT.md)　窄窗、输入、撤销、双语与多窗口行为，Linux 实测和 Mac 待测项。
 - [Grok Mac 验收任务书](docs/GROK-MAC-ACCEPTANCE.md)　使用任务发起人指定的完整提交号，区分[虚拟机诊断](docs/MAC-DIAGNOSTIC-RESULT.md)与[真机签收](docs/MAC-ACCEPTANCE-RESULT.md)。
