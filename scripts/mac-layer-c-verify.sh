@@ -164,8 +164,8 @@ echo "[Item 1] Running native macOS build & linkage gates..."
   BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
   blood build recolo.app.main -o "$OUT_DIR/recolo-macos"
   otool -L "$OUT_DIR/recolo-macos"
-  "$OUT_DIR/recolo-macos"
-  "$OUT_DIR/recolo-macos"
+  "$OUT_DIR/recolo-macos" --smoke
+  "$OUT_DIR/recolo-macos" --smoke
 ) >"$OUT_DIR/item1-build.log" 2>&1 && {
   ITEM1_STATUS="PASS"
   ITEM1_NOTE="check/lint/test/build/otool/double-smoke all exited 0; log: $OUT_DIR/item1-build.log"
@@ -219,7 +219,7 @@ else
     # Run storage & state_store tests on this APFS checkout and exercise SIGKILL on recolo-macos
     cd "$REPO_ROOT"
     for iter in 1 2 3 4 5; do
-      "$OUT_DIR/recolo-macos" >/dev/null 2>&1 &
+      "$OUT_DIR/recolo-macos" --smoke >/dev/null 2>&1 &
       pid=$!
       sleep 0.02
       kill -9 "$pid" 2>/dev/null || true

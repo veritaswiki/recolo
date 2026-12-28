@@ -199,6 +199,7 @@ else
   codesign --force --deep --sign - "$APP_DIR"
 fi
 codesign --verify --deep --strict "$APP_DIR"
+"$APP_BINARY" --smoke
 
 echo "[4/5] Creating $DMG_NAME (ULMO LZMA)..."
 STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/recolo-dmg-staging.XXXXXX")"

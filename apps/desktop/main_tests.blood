@@ -139,37 +139,38 @@ priv layer FileDialog.TestRoundtrip: recolo.ui.FileDialog {
     }
 }
 
-test "parse_cli_args detects macOS .app bundle and -psn_* LaunchServices args while honoring explicit flags" {
-    // Plain CLI invocation preserves headless smoke default.
-    let (m0, v0) = parse_cli_args(["recolo"])
-    assert m0 == .Smoke
+test "parse_cli_args defaults to CliMode.Gui on empty args and -psn_* while honoring explicit mode flags" {
+    // Double-clicked Recolo.app passes empty std.os.args() -> must launch GUI.
+    let (m0, v0) = parse_cli_args([])
+    assert m0 == .Gui
     assert v0 == .None
 
-    // Double-clicked Recolo.app bundle defaults to .Gui.
-    let (m1, v1) = parse_cli_args(["/Applications/Recolo.app/Contents/MacOS/recolo"])
+    // macOS LaunchServices -psn_* argument is safely ignored -> launches GUI.
+    let (m1, v1) = parse_cli_args(["-psn_0_123456"])
     assert m1 == .Gui
     assert v1 == .None
 
-    // macOS LaunchServices -psn_* argument defaults to .Gui even without bundle path.
-    let (m2, v2) = parse_cli_args(["recolo", "-psn_0_123456"])
-    assert m2 == .Gui
-    assert v2 == .None
-
-    // Bundle path + -psn_* + --vault selects .Gui with custom vault.
-    let (m3, v3) = parse_cli_args([
-        "/Users/alice/Recolo.app/Contents/MacOS/recolo",
+    // -psn_* + --vault selects .Gui with custom vault.
+    let (m2, v2) = parse_cli_args([
         "-psn_0_987654",
         "--vault",
         "/tmp/custom-vault",
     ])
-    assert m3 == .Gui
-    assert v3 == .Some("/tmp/custom-vault")
+    assert m2 == .Gui
+    assert v2 == .Some("/tmp/custom-vault")
 
-    // Explicit --smoke or --bench-rwkv always overrides bundle / -psn_* detection.
-    let (m4, _) = parse_cli_args(["/Applications/Recolo.app/Contents/MacOS/recolo", "--smoke"])
+    // Explicit --smoke, --bench-rwkv, --bench-all, and --gui flags work as expected.
+    let (m3, _) = parse_cli_args(["--smoke"])
+    assert m3 == .Smoke
+    let (m4, _) = parse_cli_args(["-psn_0_1", "--smoke"])
     assert m4 == .Smoke
-    let (m5, _) = parse_cli_args(["/Applications/Recolo.app/Contents/MacOS/recolo", "-psn_0_1", "--bench-rwkv"])
+    let (m5, _) = parse_cli_args(["--bench-rwkv"])
     assert m5 == .BenchRwkv
+    let (m6, _) = parse_cli_args(["--bench-all"])
+    assert m6 == .BenchAll
+    let (m7, _) = parse_cli_args(["--gui", "--vault", "/tmp/gui-vault"])
+    assert m7 == .Gui
+    assert parse_cli_args(["--gui", "--vault", "/tmp/gui-vault"]).1 == .Some("/tmp/gui-vault")
 }
 
 test "DesktopSession v0.5 handles subdecks, multi-cloze, templates, Card Browser bulk ops, and Suspend/Bury" {

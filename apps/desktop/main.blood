@@ -323,32 +323,26 @@ priv enum CliMode {
 }
 
 priv fn parse_cli_args(args: [str]) -> (CliMode, Option<str>) {
-    let launched_from_bundle = !args.is_empty() && args[0u64].contains(".app/Contents/MacOS/")
-    let explicit_mode: Option<CliMode> = .None
-    let has_psn = false
+    let mode: CliMode = .Gui
     let vault: Option<str> = .None
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
         if a == "--gui" {
-            explicit_mode = .Some(.Gui)
+            mode = .Gui
         } else if a == "--bench-rwkv" {
-            explicit_mode = .Some(.BenchRwkv)
+            mode = .BenchRwkv
         } else if a == "--bench-all" {
-            explicit_mode = .Some(.BenchAll)
+            mode = .BenchAll
         } else if a == "--smoke" {
-            explicit_mode = .Some(.Smoke)
+            mode = .Smoke
         } else if a.starts_with("-psn_") {
-            has_psn = true
+            ()
         } else if a == "--vault" && (i + 1u64) < args.len() {
             vault = .Some(args[i + 1u64].clone())
             i = i + 1u64
         }
         i = i + 1u64
-    }
-    let mode: CliMode = match explicit_mode {
-        .Some(m) => m,
-        .None => if launched_from_bundle || has_psn { CliMode.Gui } else { CliMode.Smoke },
     }
     (mode, vault)
 }
