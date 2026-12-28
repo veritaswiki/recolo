@@ -225,6 +225,15 @@ class Trial:
             require(copied() == "ab 3x", "palette lost focus or replaced the typed draft")
             require(events(vault) == (1, 0), "closing the palette rated a card")
             self.passed("typed answer, explicit reveal, one rating, next field", events=events(vault))
+            key("ctrl+z")
+            require(events(vault) == (1, 0), "text shortcut undid a review")
+            self.command("撤销评分")
+            wait_for(lambda: events(vault) == (1, 1), "explicit palette undo")
+            self.capture("typed-undo")
+            xdo("type", "--delay", 65, "new 3")
+            key("ctrl+a", "ctrl+c")
+            require(copied() == "new 3" and events(vault) == (1, 1), "undo did not restore question focus")
+            self.passed("text editing isolated from explicit rating undo, input restored", events=events(vault))
 
     def command(self, value):
         key("ctrl+k")

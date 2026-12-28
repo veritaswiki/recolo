@@ -61,6 +61,11 @@ fn palette_rows(s: AppState) -> Vec<PaletteEntry> {
         hint: shortcut(s, "I"), action: .ToggleInspector { separate: s.compact_host },
     })
     if s.route is .ReviewSession {
+        if s.undo_available {
+            add_entry(mut rows, q, "undo rating 撤销评分", PaletteEntry {
+                label: tr(s, "撤销上次评分", "Undo last rating"), hint: "", action: .Undo,
+            })
+        }
         add_entry(mut rows, q, "focus 专注", PaletteEntry {
             label: if s.focus_mode { tr(s, "退出专注", "Leave focus mode") } else { tr(s, "专注复习", "Focus mode") },
             hint: if s.linux_desktop { "Ctrl+Shift+F" } else { "⇧⌘F" }, action: .ToggleFocusMode,

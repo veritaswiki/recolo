@@ -23,6 +23,7 @@ pub fn review_focus_key(state: AppState) -> ui.Id {
 }
 
 priv fn undo_hint(s: AppState) -> str {
+    if !review_hotkeys_enabled(s) { return tr(s, "撤销上次评分", "Undo last rating") }
     let key = shortcut(s, "Z")
     tr(s, "撤销   ${key}", "Undo   ${key}")
 }
@@ -47,7 +48,7 @@ priv fn draw_answer_input(mut v: ui.View<Msg>, state: AppState, card: ReviewCard
     let t = pal(th)
     if !state.card_revealed {
         let spec = field_spec(mut v, "type-answer-input", th, 36.0)
-        v.field("type-answer-input", tr(state, "输入答案，按回车核对", "Type your answer"), state.typed_answer, spec, |move val| Msg.TypedAnswerChanged { value: move val })
+        v.field("type-answer-input", tr(state, "输入答案，按回车核对", "Type your answer, then press Enter"), state.typed_answer, spec, |move val| Msg.TypedAnswerChanged { value: move val })
         return
     }
     let expected = match card.type_answer_expected { .Some(e) => e.clone(), .None => "" }
@@ -170,6 +171,7 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
         document_view(mut v, "card-surface", state, th)
         if card.has_type_answer { draw_answer_input(mut v, state, card, th) }
         ui.kit.divider_h(mut v, "card-rule", th)
+        let hints = !small && review_hotkeys_enabled(state)
         v.row("tools", ui.Box { gap: if small { 2.0 } else { 6.0 }, align: .Center }) { mut v =>
             if state.card_revealed {
                 act_btn(mut v, "hide", tr(state, "隐藏答案", "Hide"), .Ghost, th, .ToggleCard)
@@ -178,7 +180,7 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
                 if state.playing {
                     act_btn(mut v, "stop", tr(state, "停止", "Stop"), .Secondary, th, .StopAudio)
                 } else {
-                    let replay = if small || answering_in_field(state) { tr(state, "重播", "Replay") } else { tr(state, "重播   R", "Replay   R") }
+                    let replay = if hints { tr(state, "重播   R", "Replay   R") } else { tr(state, "重播", "Replay") }
                     act_btn(mut v, "replay", replay, .Secondary, th, .ReplayAudio)
                 }
                 let fast = state.audio_rate > 1.0f32
@@ -186,17 +188,20 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
                 v.describe_click_label(if fast { tr(state, "恢复原速", "Use normal speed") } else { tr(state, "切换到 1.5 倍速", "Use 1.5× speed") })
             }
             v.spacer("push", .Fill, .Fixed { pt: 1.0 })
-            if state.undo_available { act_btn(mut v, "undo", if small { tr(state, "撤销", "Undo") } else { undo_hint(state) }, .Ghost, th, .Undo) }
+            if state.undo_available {
+                act_btn(mut v, "undo", if small { tr(state, "撤销", "Undo") } else { undo_hint(state) }, .Ghost, th, .Undo)
+                v.describe_click_label(tr(state, "撤销上次评分", "Undo last rating"))
+            }
             act_btn(mut v, "edit", tr(state, "编辑", "Edit"), .Ghost, th, .EditCurrentCard)
-            act_btn(mut v, "bury", if small { tr(state, "搁置", "Bury") } else { tr(state, "搁置   −", "Bury   −") }, .Ghost, th, .BuryCurrentCard)
-            act_btn(mut v, "suspend", if small { tr(state, "暂停", "Suspend") } else { tr(state, "暂停   @", "Suspend   @") }, .Ghost, th, .SuspendCurrentCard)
+            act_btn(mut v, "bury", if hints { tr(state, "搁置   −", "Bury   −") } else { tr(state, "搁置", "Bury") }, .Ghost, th, .BuryCurrentCard)
+            act_btn(mut v, "suspend", if hints { tr(state, "暂停   @", "Suspend   @") } else { tr(state, "暂停", "Suspend") }, .Ghost, th, .SuspendCurrentCard)
         }
         v.row("card-actions", ui.Box { h: .Fixed { pt: 46.0 }, gap: if small { 6.0 } else { 10.0 }, align: .Center, justify: .Center }) { mut v =>
             if state.card_revealed {
                 rating_choices(mut v, state, th)
             } else {
                 let st = action_style(mut v, "flip-btn", .Primary, th, true)
-                let label = if card.has_type_answer { tr(state, "显示答案", "Show answer") } else { tr(state, "显示答案     空格", "Show answer     Space") }
+                let label = if card.has_type_answer { tr(state, "核对答案     回车", "Check answer     Enter") } else { tr(state, "显示答案     空格", "Show answer     Space") }
                 v.row("flip-btn", ui.Box { w: .Fixed { pt: if small { 232.0 } else { 288.0 } }, h: .Fill,
                     style: st, justify: .Center, align: .Center }) { mut v =>
                     label_text(mut v, "label", label, 14.0, ui.FACE_SEMIBOLD, t.surface)
@@ -216,7 +221,9 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
             let estimated = for item in state.previews {
                 if item.is_estimated { break true }
             } else { false }
-            let hint = if !state.card_revealed {
+            let hint = if answering_in_field(state) {
+                tr(state, "空格和数字会输入到答案中。", "Spaces and numbers go into your answer.")
+            } else if !state.card_revealed {
                 tr(state, "先试着回忆，再查看答案。", "Recall the answer before revealing it.")
             } else if estimated {
                 tr(state, "按 1–4 评分   ·   ~ 表示预计间隔", "1–4 to rate   ·   ~ estimated interval")

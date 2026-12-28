@@ -602,6 +602,45 @@ test "Typing ab 3 always belongs to a question even before focus or after a moda
     assert has_commit_rating(emitted.view_of(), .Good)
 }
 
+test "Typed answer keeps text shortcuts local and exposes an explicit rating undo in both languages" {
+    let app = sample_review_state()?
+    let .Some(card) = app.current_card.clone() else { assert false; return }
+    card.has_type_answer = true
+    card.audio_rel_path = .Some("media/check.wav")
+    app.current_card = .Some(move card)
+    let cmds = ui.Cmds.new<Msg>()
+    for zh in [false, true] {
+        app.chinese = zh
+        app.undo_available = true
+        app.typed_answer = "ab 3"
+        assert msg_from_surface_key(app, .CmdZ) is .None
+        let label = tr(app, "撤销上次评分", "Undo last rating")
+        assert undo_hint(app) == label
+        for width in [520.0f32, 812.0, 1080.0, 1440.0] {
+            check_layout(app, width, if width == 520.0 { 440.0 } else { 680.0 })?
+        }
+        on(mut app, .SetModalOpen { open: true }, mut cmds)
+        let query = tr(app, "撤销评分", "undo rating")
+        on(mut app, .PaletteChanged { query }, mut cmds)
+        let rows = palette_rows(app)
+        assert rows.len() == 1u64 && rows[0].action == .Undo
+        assert rows[0].hint.is_empty() && rows[0].label == label
+        app.undo_available = false
+        assert palette_rows(app).is_empty()
+        app.undo_available = true
+        let _ = drain_commands(mut app)
+        on(mut app, .PaletteRun { index: 0u64 }, mut cmds)
+        assert !app.modal_open
+        let commands = drain_commands(mut app)
+        let count = 0u64
+        for cmd in commands { if cmd is .UndoLastReview { count = count + 1u64 } }
+        assert count == 1u64
+        app.card_revealed = true
+        assert undo_hint(app).contains("Z")
+        app.card_revealed = false
+    }
+}
+
 test "Hosted-card shortcuts honor route, available width, focus, and the modal barrier" {
     let app = sample_review_state()?
     assert msg_from_surface_key(app,.CmdN) == .Some(.StartNewNote)
