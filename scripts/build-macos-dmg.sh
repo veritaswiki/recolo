@@ -109,7 +109,8 @@ if [ ! -f "$PLIST_TEMPLATE" ]; then
   exit 1
 fi
 
-for asset in katex.min.js katex.min.css LICENSE; do
+python3 "$REPO_ROOT/scripts/mac-icon.py"
+for asset in katex.min.js katex.min.css fonts/KaTeX_Main-Regular.woff2 LICENSE; do
   if [ ! -s "$KATEX_SRC/$asset" ]; then
     echo "error: missing offline KaTeX asset: $KATEX_SRC/$asset" >&2
     exit 1
@@ -131,7 +132,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "Info.plist.in : $PLIST_TEMPLATE [OK]"
   echo "KaTeX assets  : $KATEX_SRC [OK]"
   if [ -n "${APPLE_DEVELOPER_ID:-}" ]; then
-    echo "Code signing  : Developer ID ($APPLE_DEVELOPER_ID) + hardened runtime"
+    echo "Code signing  : Developer ID configured + hardened runtime"
   else
     echo "Code signing  : ad-hoc (codesign --force --deep --sign -)"
   fi
@@ -144,14 +145,14 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-# Fail closed outside real Apple Silicon macOS.
+# Building a diagnostic image on macOS arm64 is independent of hardware sign-off.
 if [ "$HOST_OS" != "Darwin" ] || [ "$HOST_ARCH" != "arm64" ]; then
   echo "error: build-macos-dmg.sh requires macOS Apple Silicon (Darwin/arm64); detected $HOST_OS/$HOST_ARCH." >&2
   echo "       Run with --dry-run on non-macOS hosts." >&2
   exit 1
 fi
 
-for cmd in codesign hdiutil nm shasum; do
+for cmd in codesign hdiutil nm shasum plutil; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "error: required macOS tool not found: $cmd" >&2
     exit 1
@@ -171,7 +172,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   echo "[1/5] Building release binary (recolo.app.main, flags: ${OPT_FLAGS[*]})..."
   (
     cd "$REPO_ROOT"
-    blood build --release "${OPT_FLAGS[@]}" recolo.app.main -o "$APP_BINARY"
+    blood --frozen build --release "${OPT_FLAGS[@]}" recolo.app.main -o "$APP_BINARY"
   )
 else
   echo "[1/5] Reusing existing binary at $APP_BINARY..."
@@ -198,9 +199,10 @@ sed \
 rm -rf "$APP_DIR/Contents/Resources/katex"
 cp -R "$KATEX_SRC" "$APP_DIR/Contents/Resources/katex"
 
-if [ -f "$ICON_SRC" ]; then
-  cp "$ICON_SRC" "$APP_DIR/Contents/Resources/Recolo.icns"
-fi
+cp "$ICON_SRC" "$APP_DIR/Contents/Resources/Recolo.icns"
+plutil -lint "$APP_DIR/Contents/Info.plist"
+cmp "$ICON_SRC" "$APP_DIR/Contents/Resources/Recolo.icns"
+diff -qr "$KATEX_SRC" "$APP_DIR/Contents/Resources/katex"
 
 echo "[3/5] Signing Recolo.app..."
 if [ -n "${APPLE_DEVELOPER_ID:-}" ]; then
