@@ -1,16 +1,19 @@
-# Recolo v0.5.2 第二轮 · Grok 真机验收任务书
+# Recolo 0.5.2 QA3 · Grok Mac 验收任务书
 
-**本轮要回答的问题**　这份指定提交在真实 Apple Silicon Mac 上能否稳定复习、正确扣减限额、在中断后保护学习记录和媒体，并在常用窗口下完成主要任务？结论用于决定是否进入合并评审。请用中文答复，提交[验收回执](MAC-ACCEPTANCE-RESULT.md)和脱敏证据。
+**先复测旧版三个问题。** 检查窄窗点击会不会最小化，长按会不会多次翻面或撤回，输入 `ab 3` 会不会误评分。再检查中文工作区、分离窗口、离线公式、调度与备份。请用中文提交脱敏报告和可访问的证据。全套脚本、合成素材和表格都在仓库中，不需要任何旧附件。
+
+**明确执行环境。** 物理 Mac 用 `run` 和[实机表](MAC-ACCEPTANCE-RESULT.md)。再次分到 Apple 虚拟机时继续用 `diagnose` 和[诊断表](MAC-DIAGNOSTIC-RESULT.md)，分别填 V01–V12 和固定的 Layer C 0 / 0 / 12。只有 Linux 或工具不足时用 `probe --out` 交付 HOLD 回执。环境分配不由仓库脚本控制。
 
 ## 1. 交付范围与权限
 
 | 项目 | 指定内容 |
 | --- | --- |
-| 仓库与分支 | [veritaswiki/recolo](https://github.com/veritaswiki/recolo) 的 [qa/recolo-v0.5.2-round2](https://github.com/veritaswiki/recolo/tree/qa/recolo-v0.5.2-round2) |
+| 仓库与分支 | [veritaswiki/recolo](https://github.com/veritaswiki/recolo) 的 [qa/recolo-macos-parity](https://github.com/veritaswiki/recolo/tree/qa/recolo-macos-parity) |
 | 验收提交 | 任务发起人消息中的 40 位 `PIN`。包含本文件和验收脚本。禁止用当前 HEAD 推算 PIN |
 | 比较基线 | `v0.5.2` 解引用为 `08e83d29122c80a76e01a5358b9051a96dab7510` |
-| 已推产品 | `7432bf3` 首轮修复，`eb208baa2e55ae97c52c0f88aa2a07d114d04405` 第二轮功能与 UI，`23eb6b3308a3d90e83b0b285d93e2b9fd8cedafc` 补齐 Linux CI 步骤。后续验收文件不改变应用、平台桥接、资源、构建清单和锁文件 |
-| 验收依据 | [仓库约定](../AGENTS.md)、[首轮审核](V0.5.2-AUDIT.md)、[第二轮行为与回归](ROUND-2.md)、[Layer C 详细清单第 3 节](MAC-LAYER-C-VERIFICATION.md) |
+| 历史记录 | 旧 VM 回执 `f7b1c270e020c65fe89b428702426c7bcab27f29`。Linux 中间版 `153c674c9fcd793aa4e06c2f297ea3e6fbdc6623`。历史数据只作复现线索 |
+| 产品核对 | `13dacbd0345cd1ae4dab83ac6071c75b7d97ee4e` 包含本轮产品改动。后续任务书和验收工具与产品路径单独核对。始终测试发起人指定的完整 PIN |
+| 验收依据 | [仓库约定](../AGENTS.md)、[交互研究](DUET-INTERACTION-STUDY.md)、[工作区与快捷键](STUDY-WORKSPACE.md)、[第二轮行为与回归](ROUND-2.md)、[Layer C 详细清单第 3 节](MAC-LAYER-C-VERIFICATION.md) |
 
 **只验收和报告**。只需当前仓库代码读取权限和本地测试目录写权限。在自己的空白测试会话使用新克隆和合成数据。不要推送、改源码或锁文件、建 PR、合并、建标签、发 Release、触发发布流程、锁定后端、切换实现或使用任何签名账号。不要把测试结果发布到公开服务。已有清单中的修复和后端决策只作为建议返回。
 
@@ -31,7 +34,7 @@
 set -eu
 umask 077
 : "${PIN:?Set PIN from the assignment first}"
-BRANCH='qa/recolo-v0.5.2-round2'
+BRANCH='qa/recolo-macos-parity'
 QA_ROOT="$(mktemp -d "$PWD/recolo-qa.XXXXXX")"
 git clone --no-tags --single-branch --branch "$BRANCH" \
   https://github.com/veritaswiki/recolo.git "$QA_ROOT/recolo"
@@ -40,141 +43,160 @@ git rev-parse HEAD
 test "$(git rev-parse HEAD)" = "$PIN"
 git checkout --detach "$PIN"
 test -z "$(git status --porcelain --untracked-files=all)"
-git diff --exit-code 23eb6b3308a3d90e83b0b285d93e2b9fd8cedafc "$PIN" -- \
-  apps pkg assets packaging workspace.blood package.lock .github/workflows
-python3 -B scripts/mac-acceptance.py probe --expect "$PIN"
+git diff --exit-code 13dacbd0345cd1ae4dab83ac6071c75b7d97ee4e "$PIN" -- \
+  apps pkg assets packaging workspace.blood package.lock scripts/build-macos-dmg.sh
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+PROBE="$PWD/build/probe-$STAMP"
+gate=0
+python3 -B scripts/mac-acceptance.py probe --expect "$PIN" --out "$PROBE" || gate=$?
+echo "probe exit=$gate"
 ```
 
-若以上任一关失败，保留命令、退出码、实际 HEAD 和脱敏报错。分支漂移时先索取新的验收指令。`probe` 只读检查，返回 0 仍需操作者确认实机来源、APFS 底层介质、工具版本和 GUI 能力。若只分配到 Linux，直接回复 **Layer C: NOT RUN (Linux Orb)**、HOLD、实际环境和需要的 Mac 条件。虚拟机、Rosetta、来源不明和非 APFS 的环境要写真实原因。不得用演练、模拟器或已有报告填充实测值。
+Git 核对失败时停止版本验收，保留命令、退出码、实际 HEAD 和脱敏报错。不要切到其他分支。`probe` 默认只读，加 `--out` 会创建独立回执。它检查系统、芯片、虚拟化、容器的底层设备和工具。APFS 卷可以由虚拟盘提供，不能单凭文件系统类型判定。脚本不保存磁盘序列号、卷名和设备标识符。探测通过仍须人工核实机器来源、实盘、存储权限和图形会话。
 
-## 3. 跑自动检查
+## 3. 按环境选择一个入口
 
-仅在完成物理硬件与存储确认后使用 `--physical-mac`。`OUT` 必须是新目录，位于克隆的 `build/` 下。脚本将终止它自己创建的合成测试子进程。**不要手动结束其他进程**。
+使用同一 Bash 会话。`OUT` 必须是克隆的 `build/` 下的新目录。在已授权的 GUI 会话保留 `--window`。没有 GUI 则去掉该参数，脚本只会编译窗口夹具。自动检查仅中断它自己创建的合成测试子进程，不要手动结束其他进程。
+
+### 有明确物理依据且 gate 为 0
 
 ```bash
-OUT="$PWD/build/mac-qa-$(date -u +%Y%m%dT%H%M%SZ)"
-echo "$OUT"
+test "$gate" = 0
+OUT="$PWD/build/mac-$STAMP"
 rc=0
-python3 -B scripts/mac-acceptance.py run --expect "$PIN" --physical-mac --out "$OUT" || rc=$?
+python3 -B scripts/mac-acceptance.py run --expect "$PIN" --physical-mac --out "$OUT" --window || rc=$?
 echo "automatic exit=$rc"
 if test -f "$OUT/run.json"; then cat "$OUT/run.json"; fi
 ```
 
-- 0 表示八步自动命令和两次全量测试数量检查通过，仍待手工取证。1 表示失败或结果不全。2 表示环境或调用条件不足。缺文件、脚本中断、无法启动与本应出现却缺失的指标都须报告。失败后保留首次输出，换新 `OUT` 复测。独立且安全的项目可以继续。
-- `run.json` 记录 SHA、环境摘要、UTC、各命令退出码与已生成二进制及 DMG 的 SHA-256。`auto/layer-c-report.md` 是自动执行时的快照，其中 4–7 固定为未执行。请保留原件，另填 `share/REPORT.md`。`--skip-sigkill`、`--skip-build` 和 `--dry-run` 不能用于签收。
+### macOS 15+ 原生 arm64 虚拟机或无法确认实盘
+
+即使物理门禁拒绝，也继续进行以下独立诊断。不得传 `--physical-mac`。没有第二块盘、实体键盘、中文输入法或合规模型，仍可做其余检查。
+
+```bash
+OUT="$PWD/build/diagnose-$STAMP"
+rc=0
+python3 -B scripts/mac-acceptance.py diagnose --expect "$PIN" --out "$OUT" --window || rc=$?
+echo "diagnostic exit=$rc"
+if test -f "$OUT/run.json"; then cat "$OUT/run.json"; fi
+```
+
+### Linux、其他系统或工具不足
+
+探测退出 2 时先确认是否符合上一段的诊断条件。若不能，执行 `OUT="$PROBE"`，直接到第 5 节，补充条件与阻碍后打包。Linux 明确写 **Layer C: NOT RUN (Linux Orb)**。版本不符、工作树污染或脚本自身异常不属于环境不足，保留原始退出码及错误。没有生成回执时按模板在对话里直接报告。
+
+### 如何读结果
+
+- `run` 正常路径有 10 个外层步骤，物理检查封装在 `layer-c` 中。`diagnose` 正常路径有 24 个独立步骤，分别保存 `tests.log`、`build-dev.log`、`link-release.log`、`recovery.log`、`rwkv.log` 等日志，不进入硬件签收脚本。两条路径都使用 `--frozen`。裸 `blood build` 会优化，开发与发布必须显式使用 `--dev` 和 `--release`。
+- 0 表示所选模式自动检查通过，仍待手工取证。1 表示失败或结果不全。2 表示环境或调用条件不足。保留首次失败，换新 `OUT` 复测。独立且安全的项目可以继续。诊断命令的失败单独报告，不改变真实机器的计数。
+- `run.json` 中 `steps` 是进程退出码，`checks` 含内容检查，`totals` 是实际测试计数。核对模式、窗口夹具参数、UTC、SHA、二进制和镜像哈希。`auto/layer-c-report.md` 仅在实机流程生成，4–7 是待执行项。保留原件，另填 `share/REPORT.md`。跳过中断、跳过构建、空跑以及历史结果均不能用于签收。
 
 | ID | 自动项与检查方法 | 通过依据与本地证据 |
 | --- | --- | --- |
-| C1 | `mac-layer-c-verify.sh` 验证工具、清单、锁定依赖、检查、lint、开发版全量测试、原生编译、`otool -L`、双次 `--smoke`。入口另跑发布版全量测试 | 用例缓存关闭，开发和发布均应 picked = executed = passed = 173，failed / skipped / refused 均为 0。零 lint、零原生编译警告。逐一确认 AppKit、CoreFoundation、CoreGraphics、CoreVideo、Foundation、QuartzCore、WebKit、AVFoundation、Accelerate。见 `auto/item1-build.log`、`auto/tests.log`、`auto/linkage.log`、`release-tests.log` |
+| C1 | 工具、清单、依赖、检查、lint、默认与发布全量测试、两种原生编译、各自 `otool -L` 和双次 `--smoke` | 用例结果缓存关闭，两套均应 picked = executed = passed = 193，failed / skipped / refused 均为 0。零 lint、零原生编译警告。逐一确认 AppKit、CoreFoundation、CoreGraphics、CoreVideo、Foundation、QuartzCore、WebKit、AVFoundation、Accelerate。实机见 `auto/item1-build.log`、`auto/tests.log`、`auto/linkage*.log`、`release-tests.log` |
+| C4–C6 | 检查 `card-host.log`，区分编译与窗口执行 | 带 `--window` 时无库夹具检查原生 520×440 按钮边界、选区后的按键、合成组合输入、过期消息、20 次同页翻面、焦点、遮罩、双语与离线 KaTeX。需另做应用内和实体键盘检查 |
 | C2 | 发布版 `--bench-rwkv`、benchmark 与 rwkv 筛选测试，另跑 `--bench-all` | 报 single_step 和 pool48 各自 SimdF32x4 / BlasLive 的 P50、P95、checksum_diff、样本数。检查数值有限、P95 ≥ P50、两个筛选套件非空通过。参考仓库合成测试的差异界限，单步 < 1e-4、池 < 1e-3，硬件若异常或超出则保留原始输出、复测并说明。附 `auto/rwkv.log`、`auto/item2-bench.log`、`bench-all.log`。记录检索、渲染与 48 卡重排时间。不要用合成基准代替真实模型延迟 |
 | C3 | 真实 APFS 上五次写入 SIGKILL，再在 16 MiB 复制途中各中断一次备份与恢复 | 每次回执都有序。已提交可以比已确认多一条，不能少。SQLite 完整性、外键、分片、清单、CRC 和重放一致。无半成品发布、无覆盖，重试哈希和记录一致。额外核对 116 个媒体文件，拒绝 7 类非法源和 15 类损坏备份。见 `auto/item3-apfs-sigkill.log`。这是进程中断，未模拟断电 |
 | L | 开发和发布二进制各执行 `check-study-clock.py`，按进程设置 TZ 并真实评分、撤销 | UTC、America/Los_Angeles、Asia/Kathmandu、Asia/Shanghai 均与 zoneinfo 一致。见 `clock-dev.log` 和 `clock-release.log`。后续另测真实换日与唤醒 |
-| D | 以 `0.5.2-qa2` 为测试文件名版本，`--release --opt z --lto full` 打包并运行包内冒烟。子进程排除 Apple 签名、公证变量和优化参数覆盖 | `_blood_mac_nswindow` 必须为强符号。仅 ad-hoc 签名，包内 KaTeX 资源齐全。`codesign --verify`、`shasum -a 256 -c` 和 `hdiutil verify` 成功。见 `package.log`、`checksum.log`、`image.log`。仍需挂载测试 |
+| D | 以 `0.5.2-qa3` 为测试文件名版本，`--release --opt z --lto full` 打包并运行包内冒烟。子进程排除 Apple 签名、公证变量、KaTeX 和优化参数覆盖 | `_blood_mac_nswindow` 必须为强符号。仅 ad-hoc 签名，包内有图标、KaTeX、许可和字体。`codesign --verify`、`shasum -a 256 -c` 和 `hdiutil verify` 成功。见 `package.log`、`checksum.log`、`image.log`。仍需挂载测试 |
 
 ## 4. 用真实窗口验收
 
-从仓库根启动。只使用显式的 `--gui --vault`，直接双击或省略参数会打开默认个人库。不要修改数据库来制造通过结果。若自动构建未产出可运行文件，相应 GUI 项标记 NOT RUN，并保留上游失败证据。
+**应用只允许显式指定合成库。** 不双击应用，不省略 `--vault`，不操作原来就在运行的 Recolo。不要手改数据库。若无法生成某个二进制文件，可以继续用成功的那个诊断，标注具体构建。先用新库试首次启动，结束后正常退出并确认该进程已结束。
 
 ```bash
-"$OUT/auto/recolo-macos" --gui --vault "$OUT/gui" >"$OUT/gui.log" 2>&1 &
+BIN="$OUT/auto/recolo-macos"
+(cd "$QA_ROOT" && unset RECOLO_KATEX_DIR && exec "$BIN" --gui --vault "$OUT/gui") >"$OUT/gui.log" 2>&1 &
 APP_PID=$!
 echo "test pid=$APP_PID"
 ```
 
-**建议数据**　先在空库完成首次使用，再建父牌组 QA 和两个子组 QA::A、QA::B，各至少两张新卡。加入中英混排超长标题、正反向、多个 Cloze、带答案音频、公式和需要输入的卡片。另备合成测试集，包含至少十张到期复习卡、一张即将到期卡和多页列表。可用获准的纯测试 Anki 包准备历史。缺数据时列明受影响子项。切换不同测试库前正常退出。保留已通过和失败各自的真实证据。
+检查 `sample.log`。`sample` 步骤从已标记的合成中断测试库中只读获取表结构、内置模板和 FSRS 默认参数，另建 7 组、132 张卡、24 条历史评分、11 个媒体文件。应用实际备份、恢复后，核对数据库和每个文件的 SHA-256。保留 `sample/backup` 完好。只操作 `sample/restored` 或从原件恢复出的新副本。初始总数是夹具预期，必须用本次日志核实。
+
+```bash
+wait "$APP_PID"
+VAULT="$OUT/sample/restored"
+test -f "$VAULT/recolo.sqlite3"
+BIN="$OUT/auto/recolo-macos-release"
+(cd "$QA_ROOT" && unset RECOLO_KATEX_DIR && exec "$BIN" --gui --vault "$VAULT") >"$OUT/sample-gui.log" 2>&1 &
+APP_PID=$!
+echo "test pid=$APP_PID"
+```
+
+`⌘K` 搜索卡组名，回车选择后按 `⌘2`。`输入练习` 有六张输入题，`音频检查` 有五种答案音频及故意损坏的 `broken.wav`，`长列表` 有 108 张卡及公式、挖空与长标题。QA::A、QA::B 各有 2 张到期和 4 张新卡。另在空库中手建反向、多空、纯中文和超长卡面。缺失的夹具不阻断独立的手工建卡。初始库 SQL 核对仅限该会话所建测试库，建议在正常退出后执行。
+
+```bash
+sqlite3 -readonly "$VAULT/recolo.sqlite3" \
+  'SELECT (SELECT count(*) FROM cards), (SELECT count(*) FROM review_events), (SELECT count(*) FROM event_retractions);'
+```
+
+### 先复现旧 VM 的 3 个缺陷
+
+| ID | 步骤 | 成功标准 |
+| --- | --- | --- |
+| U / V01 | 在 520×440 逻辑点的复习页，浅色和深色各点击左上角 **卡组** 标签中心 4 次。每次重新进入复习。再试 English 的 Decks。检查独立清单的 320 点最小宽度，缩放或换屏后重复 | 记录每次实际窗口尺寸、比例、系统按钮最右边界、首个可点击元素的最左边界。相同坐标系下至少有 8 点间隔，点击均导航正确，零最小化。若控件仍重叠，先记录截图，停止危险点击 |
+| C4 / V02 | 普通卡上先准备 4 笔新评分。长按一次空格、一次 ⌘Z、一次 3，再各试两次刻意短按。在原生卡面和 WebKit 选区后分别测。用合成事件时另列 2–10 次重复、各两轮，记录事件的 repeat 标识 | 一次长按只改变一面、撤一条或评一张，连续短按分别生效。翻面前数字不提交。新的问题不会被前一张的连按误评。列出起止面、事件总数和撤回数 |
+| C4 / V03 | 在 `输入练习` 不先点击，直接输入 `ab 3`，分别在初次、下一题、退出命令面板后做。回车核对，再按 3。下一题打字时按 ⌘Z，随后用 ⌘K 搜 `撤销评分` 运行。再试弹出清单并返回 | 输入时空格、数字、R、@、- 留在字段。按回车前误评分 0，按 3 后只新增 1 条。文本撤销不修改评分，显式撤销增加 1 条撤回，输入焦点可继续用。核对旧版 3/3 的复现率 |
+
+### 工作区与交互
+
+- 在 `设置 → 外观与语言` 切换简体中文 / English，或用 ⌘K 搜 `English`、`简体中文`，重复选择当前语言。保持输入草稿、学习范围和用户内容。检查文件面板标题、空状态、错误信息、双窗和重启后的偏好。系统自带控件可能沿用系统语言。
+- 主窗宽 1280 点时打开 `学习清单`，点一行，只看详情再返回。记录选中行是否从原位展开并回到原行，中央任务和滚动位置是否稳定。检查快速反向点击和减少动态效果。切换**查看**和**打开卡组**应有不同结果。参考录屏 01:43.53–01:46.93 的关系见[交互研究](DUET-INTERACTION-STUDY.md)，无需原视频。
+- 浏览卡片，定位一张有公式的卡。核对标题、序号和上一张 / 下一张。拖动左右分隔线，分离清单再放回，分别在独立窗使用 Esc、⌘W 和系统关闭。检查焦点、返回位置、没有第二个评分入口。主窗从 812 缩到 811 点再打开清单，应能以小窗查看。切回宽窗再停靠。
+- 验证 ⌘B、⌘I、⌘[、⌘]、⌘N、⇧⌘F。专注时隐藏侧栏，退出恢复。复习页的进度不泄露浏览卡片背面。快速切卡、翻面、改主题、打开遮罩和关闭的组合不应串卡。按键和鼠标路径均需测试。
 
 | ID | 操作 | 预期和取证 |
 | --- | --- | --- |
-| U | 分别在 520×440、800×600、1080×720 的浅色和深色下走完空库建组、加卡、学习、浏览、编辑、设置。宽屏可加 1440×900。检查键盘 Tab、⌘1–5、⌘S、⌘K、Esc，选中行 Study、窄窗预览、长文字和固定评分栏 | 记录六个组合及实际可达尺寸。关键操作无遮挡、无截断误导或死路。翻页、筛选、批量操作目标准确，删除需确认。在未保存笔记和模板时切页、切卡、关闭再取消，草稿仍在。报告每个失败任务的点击路径和截图 |
+| U | 在 520×440、640×480、800×600、1080×720、1440×900、1920×1080 的浅色和深色下检查主流程。至少在最窄与常用尺寸走完空库建组、加卡、学习、浏览、编辑、设置。检查键盘 Tab、⌘1–5、⌘S、⌘K、Esc，选中行 Study、窄窗预览、长文字和固定评分栏 | 记录 12 个组合及实际可达的逻辑尺寸。显示器够不到的尺寸单列 NOT RUN。关键操作无遮挡、无截断误导或死路。翻页、筛选、批量操作目标准确，删除需确认。在未保存笔记和模板时切页、切卡、关闭再取消，草稿仍在。报告每个失败任务的点击路径和截图 |
 | C4 | 点卡片空区、选中文字并 ⌘C，反复用 Space、1–4、R、⌘Z、⌘K。翻面前按数字，长按快捷键，打开命令面板后在其上点击和滚动。试反向卡和多挖空 | 分别统计输入命中数。有效按键全部响应，题面无答案或答案音频泄漏，未翻面不评分，下一张不受连按影响。弹层无点击或滚动穿透、焦点丢失和合成抖动。穿透则 FAIL，提交录屏和快照回退建议 |
-| C5 | 参照清单 Item 5 加入本地公式、Cloze 和转义测试文本。用保留域 `example.invalid` 作为外部引用，在授权的进程级工具里观察加载，复核本地资源。深色快速翻卡至少 10 次并切换主题 | 网络观测覆盖卡片与相关 WebKit 进程。外部请求、脚本执行和闪白次数均为 0，离线 KaTeX 和本地图片可用。仅关闭网络或抓一个瞬间不足以证明无请求。不要采集其他应用流量 |
+| C5 | 参照清单 Item 5 加入本地公式、Cloze 和转义测试文本。用保留域 `example.invalid` 作为外部引用，在授权的进程级工具里观察加载，复核本地资源。从仓库外启动两种二进制，各快速翻面 20 次，切换深浅色和减少动态效果 | 网络观测覆盖卡片与相关 WebKit 进程。外部请求、脚本执行和闪白次数均为 0，离线 KaTeX 和本地图片可用。仅关闭网络或抓一个瞬间不足以证明无请求。不要采集其他应用流量 |
 | C6 | 使用原生拼音或双拼输入“测试 RWKV {{c1::记忆稳定性}} $R(t)$”，检查预编辑、候选框和实时预览。笔记与模板分别试 CRLF、Tab、+ Line、Join ↑、普通 ⌘V、Paste lines 和 Paste at end，保存再开 | 候选框跟随光标，无漏字或重复粘贴，撤销仅影响当前字段。普通单行粘贴保持单行，多行粘贴保留未修改的内容与原始换行。记录保存前后差异 |
-| C7 | 分别试本地 MP3、AAC/M4A、WAV、FLAC、Opus 的 1.0× 和 1.5×。播放中翻面、评分、撤销、切卡，另试截断文件和指向不存在合成文件的越界引用。工作完成后静置 60 秒 | 无串音、残留或崩溃，错误有反馈。若界面无倍速入口，记录可达路径、实际倍速和缺口，1.5× 记 NOT RUN。记录进程 CPU 均值和峰值，目标均值 < 0.5%。用可用的系统跟踪工具验证 CADisplayLink 无持续唤醒，16 ms 排序和 150 ms 传输定时器停止。保留每分钟学习时钟检查。不能由 CPU 推断显示链路 |
+| C7 | 分别试本地 MP3、AAC/M4A、WAV、FLAC、Opus 的 1.0× 和 1.5×。播放中翻面、评分、撤销、切卡，另试截断文件和指向不存在合成文件的越界引用。工作完成后静置 60 秒 | 无串音、残留或崩溃，错误有反馈。翻面后用重播旁的 1× / 1.5×，从低音量开始。记录每种格式的实际时长与设备，虚拟输出和静音接收端不能证明听感。记录进程 CPU 均值和峰值，目标均值 < 0.5%。用可用的系统跟踪工具验证 CADisplayLink 无持续唤醒，16 ms 排序和 150 ms 传输定时器停止。保留每分钟学习时钟检查。不能由 CPU 推断显示链路 |
 
 ### H · Hybrid 后台重排
 
-1. 用 FSRS-7 先做对照。进入 Settings → Scheduling，按[本地模型约束](BYO-WEIGHTS-GGUF-SPEC.md)导入获准的 GGUF，必要时等重建结束，再选 RWKV Hybrid。禁止从互联网找模型或绕过导入门禁。保留实际成功或拒绝信息，隐藏模型路径。
+1. 用 FSRS-7 先做对照。进入 设置 → 调度（Settings → Scheduling），按[本地模型约束](BYO-WEIGHTS-GGUF-SPEC.md)导入获准的 GGUF，必要时等重建结束，再选 RWKV Hybrid。禁止从互联网找模型或绕过导入门禁。保留实际成功或拒绝信息，隐藏模型路径。
 2. 录制从 Study 到首卡、重排中到完成的过程。候选上限 48。排序返回时保持输入焦点、选区、题面、已显示答案、音频与计时，当前卡不能被替换。评分后检查后续卡是否仍满足牌组、到期、限额和公平性。记录端到端耗时及测量方法，不能可靠读到的后台耗时单列。
 3. 反复执行翻面、评分、撤销、切组、导入合成资料、切回 FSRS。检查旧分数不回写、迟到结果不改变当前队列、重排失败可继续学。复习卡和新卡均充足时观察默认 5∶1 插卡。Again 后不足 60 秒且未展示另外两张时，有其他合格卡就不应提前重现。单卡和全体冷却的防死锁行为分开记录。
 
 ### L · 每日限额和本地学习日
 
-1. 在 Decks → Daily limits… 将父组设为每日新卡 1、复习 1，子组有更高余额。先后从 A、B 和 All decks 进入。答 A 的新卡后，B 不能再消耗父组新卡额度。撤销后应返还。再次作答后移动卡片，原事件仍在原牌组和原学习日计费。新卡首答扣新卡，以后的有效复习、重学、提前复习扣复习额度。
-2. 分别把新卡、复习设 0、恢复非零，检查暂停、已用额度和列表 / 队列一致。试负值、空白、999999 和 1000000，合法整数范围为 0–999999。空队列等待一张卡到期，检查倒计时或当地时间和自动补充。
+1. 在 卡组 → 每日限额 将父组设为每日新卡 1、复习 1，子组有更高余额。先后从 A、B 和 All decks 进入。答 A 的新卡后，B 不能再消耗父组新卡额度。撤销后应返还。再次作答后移动卡片，原事件仍在原牌组和原学习日计费。新卡首答扣新卡，以后的有效复习、重学、提前复习扣复习额度。
+2. 分别把新卡、复习设 0、恢复非零，检查暂停、已用额度和列表 / 队列一致。试负值、空白、abc、999999 和 1000000，合法整数范围为 0–999999。空队列等待一张卡到期，检查倒计时或当地时间和自动补充。
 3. 按当地时间分别观察 23:59 → 00:00 和 03:59 → 04:00。默认只在 04:00 换学习日，合格当前卡保留题面、已输入及已翻面状态。记录换区、休眠唤醒前后的 UTC 偏移、当地时间、限额、历史和下一张卡。以已知跨春季跳时和秋季重复小时的合成历史检查每条导入记录。
 4. 不修改主机日期或时钟。只在获明确授权的隔离机上临时切系统时区，结束后恢复。观察不到真实边界、未获授权换区、没有历史或没有唤醒条件时，对应子项填写 NOT RUN。按进程设置 TZ 的四时区结果和模拟时间用例分栏回报。
 
 ### M · 媒体备份与恢复
 
-正常退出测试窗口，在已使用的 `gui` 测试库里添加下列未引用文件。使用 `xb` 防止覆盖。重新用上面的命令启动该库，另在卡片中引用获准的本地测试媒体。
+以已确认的合成库 `$VAULT` 为源。`sample/restored/media` 已含嵌套 16 MiB 文件、未引用文件、同名异目录、零字节文件、测试音和一份故意不可播放的 WAV。损坏音频内容不会使完整备份失效，媒体一致性按字节验证。测试前先对完好的样本核对一次。
 
 ```bash
-python3 -B - "$OUT/gui/media" <<'PY'
-from pathlib import Path
-import sys
-root = Path(sys.argv[1]) / "qa-fixture"
-root.mkdir(parents=True, exist_ok=False)
-for name, data in [("甲/clip.bin", b"A"), ("乙/clip.bin", b"B"), ("空.bin", b""),
-                   (".hidden", b"hidden"), ("嵌套/多层/probe.bin", bytes(range(256)) * 65536)]:
-    path = root / name
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("xb") as stream:
-        stream.write(data)
-PY
+python3 -B scripts/qa-sample.py check "$OUT/sample/backup" "$OUT/sample/vault" "$VAULT"
 ```
 
-1. 在 Settings → Vault 分别取消文件夹选择器。再执行 Back up vault…，在库外新目录保存。记录开始时已保存的卡片和复习数，复制期间继续评分。后续评分只进原库。检查进度、完成提示、取消关闭和等待传输结束再退出。若传输太快，可增加合成文件后重试。
-2. 保留整个未加密目录（`backup.json`、`records/`、`media/`）。用 Restore backup… 选外层目录并指定全新位置，在允许的另一块物理盘重复。未点 Open restored vault 前原库保持打开。打开新库后检查 FSRS-7、卡片、模板、事件、撤销、可播放媒体，无本机模型、个人目录或运行中的 SQLite 库被打入备份。
-3. 停止测试库写入，正常退出。将 `BACKUP` 和 `RESTORED` 分别设为实际备份外层与恢复库根目录。下面的只读比较不依赖应用自己的校验结果。两次恢复分别执行，记录路径差异数、大小和摘要差异。
+1. 在 **设置 → 学习库** 分别取消选择器。再执行完整备份，在库外的新目录保存。先评分再撤销，记录所有历史事件、撤回和有效复习三个数。完成提示应区分历史与当前有效记录。复制期间追加一次评分，核对备份快照和之后的原库。检查关闭时的继续使用和传输结束后退出。时间太短则只在已关闭的合成库中增加测试数据，重新开始备份。
+2. 保留完整的未加密目录，包含 `backup.json`、`records/` 和 `media/`。选择外层文件夹，恢复到新位置。另在授权的第二块可写实体盘重复。两个 APFS 卷可能属于同一物理盘。未点 **打开恢复的学习库** 前原库保持打开。新库应使用 FSRS-7，保留模板、评分、撤回和媒体，且不含本机模型或旧库的运行中数据库。
+3. 关闭测试进程后，把 `BACKUP` 和 `RESTORED` 设为本次 GUI 生成的实际目录。两次恢复分别运行下列只读核对。记录文件数量、总字节和逐文件差异。脚本独立读取文件并比较相对路径、字节数和 SHA-256。它不替代对历史事件、有效复习和可听输出的核对。
 
 ```bash
-python3 -B - "$OUT/gui" "$BACKUP" "$RESTORED" <<'PY'
-from pathlib import Path
-from hashlib import sha256
-import json, sys
-source, backup, restored = map(Path, sys.argv[1:])
-def read_media(root):
-    result = {}
-    media = root / "media"
-    if media.is_symlink() or not media.is_dir():
-        raise SystemExit("invalid media root")
-    for path in media.rglob("*"):
-        if path.is_symlink():
-            raise SystemExit("unexpected link")
-        if path.is_file():
-            digest = sha256()
-            with path.open("rb") as data:
-                for block in iter(lambda: data.read(131072), b""):
-                    digest.update(block)
-            result[path.relative_to(root).as_posix()] = (path.stat().st_size, digest.hexdigest())
-    return result
-items = json.loads((backup / "backup.json").read_bytes())["media"]
-index = {x["path"]: (x["bytes"], x["sha256"]) for x in items}
-if len(index) != len(items) or len(index) < 5:
-    raise SystemExit("empty, incomplete or duplicate inventory")
-errors = 0
-for name, root in [("source", source), ("backup", backup), ("restored", restored)]:
-    actual = read_media(root)
-    diff = sum(actual.get(k) != index.get(k) for k in actual.keys() | index.keys())
-    print(name, "files", len(actual), "bytes", sum(v[0] for v in actual.values()), "differences", diff)
-    errors += diff
-sys.exit(1 if errors else 0)
-PY
+python3 -B scripts/qa-sample.py check "$BACKUP" "$VAULT" "$RESTORED"
 ```
 
-4. 只对新复制的合成备份做损坏测试，分别改一个字节、移走文件、破坏或移走索引。均应拒绝恢复，不覆盖原库、不发布残缺新库、不静默降级到旧格式。对完整原件重试应成功。另验证原有 Export data… / Restore data only… 路径并说明其只含媒体引用。不要在复制过程中修改媒体，不要用暂存目录恢复。
+4. 在五份不同的合成备份副本上分别改媒体一个字节、移走嵌套文件、截断索引、移走索引和改事件文件。恢复应拒绝，不覆盖原库，不发布残缺目录，不静默当作旧格式处理。记录缺文件时是否显示相对路径。完整原件重试应成功。不要在复制中修改媒体或用隐藏暂存目录恢复。
+5. 独立执行 **仅导出数据 → 仅恢复数据**。打开新库后核实历史可用，媒体仅有引用，原库未变。完整和仅数据恢复、同盘和跨盘、确认关闭和取消关闭分行汇报。
 
 ### D · 测试 DMG
 
 仅在自动打包、签名校验和镜像验证都成功后操作。关闭之前启动的应用。使用测试包本身，避免仓库目录下的同名资源掩盖打包遗漏。禁止安装到 Applications、关闭 Gatekeeper 或修改隔离属性。
 
 ```bash
-DMG="$OUT/package/Recolo-0.5.2-qa2-arm64.dmg"
+DMG="$OUT/package/Recolo-0.5.2-qa3-arm64.dmg"
 mkdir "$OUT/mount"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$OUT/mount" "$DMG"
 codesign --verify --deep --strict "$OUT/mount/Recolo.app"
 test -s "$OUT/mount/Recolo.app/Contents/Resources/katex/katex.min.js"
-(cd "$OUT" && open -n "$OUT/mount/Recolo.app" --args --gui --vault "$OUT/gui-dmg")
+test -s "$OUT/mount/Recolo.app/Contents/Resources/Recolo.icns"
+(cd "$QA_ROOT" && unset RECOLO_KATEX_DIR && open -n "$OUT/mount/Recolo.app" --args --gui --vault "$OUT/gui-dmg")
 ```
 
 核实进程实际来自该挂载包，使用新库完成建卡、离线公式、复习和正常退出。失败也要在关闭该测试进程后卸载本次挂载。若系统安全策略阻拦，记录原始提示，禁止绕过。请在原会话单独执行以下收尾命令。
@@ -189,7 +211,7 @@ test -z "$(git status --porcelain --untracked-files=all)"
 
 ## 5. 怎样回传
 
-1. 写入 `"$OUT/share/REPORT.md"`，将 `@DECISION@` 替换为 GO、HOLD 或 NO-GO 并保留加粗格式，逐行填写 [12 项模板](MAC-ACCEPTANCE-RESULT.md)。缺条件就写 NOT RUN 和具体原因。无法运行脚本时，直接在聊天里按模板回复已有信息。不要交空表或只给一句“全部通过”。
+1. 填写 `"$OUT/share/REPORT.md"`，保留表头与编号。实机将 `@DECISION@` 换成 GO、HOLD 或 NO-GO 并保留加粗格式，填写 [12 项实机表](MAC-ACCEPTANCE-RESULT.md)。诊断填写 [V01–V12](MAC-DIAGNOSTIC-RESULT.md)，保留报告开头的 HOLD 和物理项 0 / 0 / 12。仅探测时在自动回执末尾补充缺口。未测写 NOT RUN 与原因。若脚本受阻，直接在聊天里交表和日志。
 2. 归档前逐文件审阅 `run.json` 和 `share/`。把必要的日志摘录、测试应用截图、短录屏和缺陷证据**脱敏后**放进 `share/` 同一层。示例文件名为 `C1-build.log`、`C2-bench.txt`、`C3-recovery.txt`、`H-switch.mov`、`L-clock.png`、`M-compare.txt`、`D-verify.txt`。原始 `diskutil info` 含卷名、UUID 等信息，只保留 APFS 和介质判断所需的脱敏行。原始路径、用户名、个人通知、账号、证书、凭据、模型、数据库、备份、测试库、DMG 及未审阅的文件均不要附上。
 3. 文件名只用英文字母、数字、连字符或下划线加一个小写扩展名。允许 md、txt、log、json、png、jpg、mov、mp4。拒收目录、软链接和硬链接。脚本只打包 `run.json` 和 `share/`，不会筛除截图中的敏感信息或上传任何文件。若收据本身包含敏感内容，跳过归档，改交手工脱敏的文字和附件。
 4. 打包前再次核对 SHA 和工作区。执行后验证 ZIP，读取真实字节数和 SHA-256。在本次私有会话通过可访问附件交给发起人。若工具无法传附件，直接粘贴报告与脱敏关键日志，写明证据缺口，不能只给远端临时路径。
@@ -212,4 +234,4 @@ python3 -B scripts/mac-acceptance.py pack --expect "$PIN" --out "$OUT" --reviewe
 
 严重性按影响区分。P0 为数据丢失、隐私泄漏或不可恢复损坏。P1 为构建、主要学习与恢复流程被阻断，或产生错误数据。P2 为有可行绕行方式的功能或体验缺陷。P3 为轻微视觉或文案问题。先保留首次失败，再用独立新目录复测，报告失败次数 / 总次数，不以重跑覆盖历史。
 
-**聊天回复顺序**　首行写 `GO / HOLD / NO-GO｜完整 SHA｜PASS n / FAIL n / NOT RUN n`。随后给真机依据、最重要风险、12 项表格、后端性能表、缺陷、未测条件和下一步，最后附 `evidence.zip` 与哈希。无真机时首行写 HOLD，明确 Layer C 未执行，说明仓库是否可读、实际 OS / 架构、设备缺口和已完成的只读核对。不能把 Linux 回归或已有的验收报告当成本次实测。
+**聊天回复顺序**　首行写 `GO / HOLD / NO-GO｜完整 SHA｜PASS n / FAIL n / NOT RUN n`。随后给真机依据、最重要风险、12 项表格、后端性能表、缺陷、未测条件和下一步，最后附 `evidence.zip` 与哈希。无真机时首行写 `HOLD｜完整 SHA｜Layer C PASS 0 / FAIL 0 / NOT RUN 12`，第二行写 `诊断命令 PASS n / FAIL n / NOT RUN n｜V01–V12 PASS n / FAIL n / NOT RUN n`。说明仓库是否可读、实际环境和缺失条件。即使诊断发现阻断问题也须如实列为缺陷，实机计数保持原样。

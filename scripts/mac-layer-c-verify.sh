@@ -11,6 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 DRY_RUN=0
+PHYSICAL=0
 SKIP_SIGKILL=0
 OUT_DIR=""
 
@@ -19,6 +20,7 @@ usage() {
 Usage: scripts/mac-layer-c-verify.sh [options]
 
 Options:
+  --physical-mac   Confirmed physical Mac and storage. Required for actual runs.
   --dry-run        Print the verification plan and run non-destructive host/repo
                    sanity checks without executing macOS Layer C hardware tests.
                    Safe on Linux (reports Layer C as NOT RUN).
@@ -31,6 +33,10 @@ EOF
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --physical-mac)
+      PHYSICAL=1
+      shift
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -103,7 +109,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   [ -f "$REPO_ROOT/scripts/check-crash-recovery.py" ] || { echo "FAIL: recovery harness missing"; exit 1; }
   echo ""
   echo "Planned macOS 15+ Apple Silicon Layer C steps:"
-  echo "  [Item 1] Latest Blood + Xcode CLT 16.3+ check/lint/test/build recolo.app.main + otool -L + double smoke run"
+  echo "  [Item 1] Blood + Xcode CLT 16.3+ check/lint/test, --dev and --release, otool -L + double smoke per binary"
   echo "  [Item 2] 128x128 RWKV backend microbenchmark (--bench-rwkv: std.simd.f32x4 vs blas.cblas.Live Accelerate)"
   echo "  [Item 3] Real APFS SIGKILL drills for reviews, backup and restore + integrity_check + manifest, CRC and media verification"
   echo "  [Item 4] Manual GUI (--gui --vault <dir>): WKWebView + UiOverlayMetalView focus, hotkeys, Hybrid, daily limits, time zones, backup and modal checks"
@@ -120,6 +126,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 # Fail closed when executed without --dry-run outside real Apple Silicon macOS.
+if [ "$PHYSICAL" -ne 1 ]; then
+  echo "Layer C: NOT RUN (confirm the physical Mac and storage first, then use --physical-mac)" >&2
+  exit 2
+fi
+python3 -B "$SCRIPT_DIR/mac-acceptance.py" probe --expect "$(git -C "$REPO_ROOT" rev-parse HEAD)"
 if [ "$HOST_OS" != "Darwin" ] || [ "$HOST_ARCH" != "arm64" ]; then
   echo "error: Layer C verification requires real macOS 15+ Apple Silicon (Darwin/arm64); detected $HOST_OS/$HOST_ARCH." >&2
   echo "       Run with --dry-run on non-macOS hosts, and report Layer C as: NOT RUN ($HOST_OS/$HOST_ARCH)." >&2
@@ -148,6 +159,10 @@ TS="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/build/layer-c-verify-$TS}"
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
+if [ "$(stat -f '%d' "$REPO_ROOT")" != "$(stat -f '%d' "$OUT_DIR")" ]; then
+  echo "Layer C: NOT RUN (output must be on the verified checkout volume)" >&2
+  exit 2
+fi
 CONTENTS="$(ls -A "$OUT_DIR")"
 if [ -n "$CONTENTS" ]; then
   echo "error: use a new or empty --out-dir to avoid reusing old evidence." >&2
@@ -188,7 +203,7 @@ check_developer_tools() {
 run_tests() {
   local log="$OUT_DIR/$1.log"
   shift
-  BLOOD_NO_VERDICT_CACHE=1 blood test --no-color --show-output "$@" 2>&1 | tee "$log" || return 1
+  BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --no-color --show-output "$@" 2>&1 | tee "$log" || return 1
   # A filter matching no tests may still have a successful process exit.
   awk '
     END {
@@ -207,35 +222,41 @@ run_tests() {
   }
 }
 
-build_and_smoke() {
-  local framework
-  check_manifests || return 1
-  check_developer_tools || return 1
-  blood --version || return 1
-  blood pkg fetch || return 1
-  blood check || return 1
-  blood lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac || return 1
-  run_tests tests || return 1
-  "$SCRIPT_DIR/stage-mac-resources.sh" "$OUT_DIR" || return 1
-  blood --frozen build recolo.app.main --dev -o "$OUT_DIR/recolo-macos" 2>&1 | tee "$OUT_DIR/native-build.log" || return 1
-  if grep -iE '(^|[[:space:]])warning(:|[[:space:]])' "$OUT_DIR/native-build.log"; then
+build_one() {
+  local mode="$1" suffix="$2" framework
+  local binary="$OUT_DIR/recolo-macos$suffix"
+  local log="$OUT_DIR/native-build$suffix.log" linkage="$OUT_DIR/linkage$suffix.log"
+  blood --frozen build recolo.app.main "$mode" -o "$binary" 2>&1 | tee "$log" || return 1
+  if grep -iE '(^|[[:space:]])warning(:|[[:space:]])' "$log"; then
     echo "FAIL: native build emitted warnings"
     return 1
   fi
-  otool -L "$OUT_DIR/recolo-macos" | tee "$OUT_DIR/linkage.log" || return 1
+  otool -L "$binary" | tee "$linkage" || return 1
   for framework in AppKit CoreFoundation CoreGraphics CoreVideo Foundation QuartzCore WebKit AVFoundation Accelerate; do
-    grep -Fq "/$framework.framework/" "$OUT_DIR/linkage.log" || {
+    grep -Fq "/$framework.framework/" "$linkage" || {
       echo "FAIL: missing framework $framework"
       return 1
     }
   done
-  "$OUT_DIR/recolo-macos" --smoke || return 1
-  "$OUT_DIR/recolo-macos" --smoke || return 1
+  "$binary" --smoke || return 1
+  "$binary" --smoke || return 1
+}
+
+build_and_smoke() {
+  check_manifests || return 1
+  check_developer_tools || return 1
+  blood --version || return 1
+  blood --frozen pkg fetch || return 1
+  blood --frozen check || return 1
+  blood --frozen lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac || return 1
+  run_tests tests || return 1
+  "$SCRIPT_DIR/stage-mac-resources.sh" "$OUT_DIR" || return 1
+  build_one --dev "" || return 1
+  build_one --release "-release" || return 1
 }
 
 run_benchmarks() {
   local workload backend
-  blood --frozen build recolo.app.main --release -o "$OUT_DIR/recolo-macos-release" || return 1
   "$OUT_DIR/recolo-macos-release" --bench-rwkv | tee "$OUT_DIR/rwkv.log" || return 1
   for workload in single_step pool48; do
     for backend in SimdF32x4 BlasLive; do

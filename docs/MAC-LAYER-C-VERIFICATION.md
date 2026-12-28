@@ -1,6 +1,6 @@
 # Recolo macOS 15+ Apple Silicon Layer C Verification Kit
 
-> For the v0.5.2 second-round candidate, follow the [pinned Mac acceptance instructions](GROK-MAC-ACCEPTANCE.md) and return the [12-item report](MAC-ACCEPTANCE-RESULT.md). Keep the checkout unchanged and report proposed fixes separately.
+> For QA3 follow the [pinned Mac acceptance instructions](GROK-MAC-ACCEPTANCE.md). Physical Macs use the [12-item report](MAC-ACCEPTANCE-RESULT.md). VMs use [separate diagnostics](MAC-DIAGNOSTIC-RESULT.md). Keep the checkout unchanged and report proposed fixes separately.
 
 > **Target environment**: Real **macOS 15+ Apple Silicon (`arm64`)** hardware with Xcode Command Line Tools 16.3+ and the latest official Blood toolchain.
 > **Purpose**: Execute and sign off all 7 mandatory **Layer C** hardware verification items from Recolo Architecture RFC v2 §6.3.
@@ -38,7 +38,7 @@ blood --version
 Run the turnkey verification script from the repository root:
 
 ```bash
-./scripts/mac-layer-c-verify.sh
+./scripts/mac-layer-c-verify.sh --physical-mac
 ```
 
 Useful flags:
@@ -92,7 +92,7 @@ The portable command `python3 scripts/check-crash-recovery.py ./build/recolo-lin
 - **Pass criteria**: Zero SQLite corruption (`integrity_check == ok`), zero unrecoverable `StateStore` corruption, and deterministic recovery after every `SIGKILL`. Both archive retries must pass. Killed processes may leave a private `.recolo-stage-*` sibling for inspection. Only a completed folder is a restore source.
 
 ### Item 4 — `WKWebView` + `UiOverlayMetalView` Focus, Hotkeys & Modal Click-Through
-- **Manual interactive check** (launch `<out>/recolo-macos --gui --vault <dir>`, or `--gui` for default `$HOME/.recolo/vault`):
+- **Manual interactive check** (launch `<out>/recolo-macos --gui --vault <disposable-dir>` with an isolated test vault):
   1. Enter `ReviewSession` with a rendered card in `WKWebView`.
   2. Click blank areas of the card surface, then press `Space` (reveal), `1`/`2`/`3`/`4` (rate), `R` (replay audio), `Cmd+Z` (undo), and `Cmd+K` (command palette). Verify **100% hotkey hit rate** with zero swallowed keys.
   3. Drag-select text inside the card, copy with `Cmd+C`, then press `Space` or `1-4`. Verify focus returns cleanly to `metal_view` and review hotkeys still fire.
@@ -114,7 +114,7 @@ The portable command `python3 scripts/check-crash-recovery.py ./build/recolo-lin
      - Raw HTML `<script>window.__xss=1</script>`;
      - Complex MIT KaTeX inline (`$E=mc^2$`) and display (`$$\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}$$`) formulas;
      - Cloze deletions (`{{c1::answer::hint}}`).
-  2. Confirm **zero outbound network requests** (verified via Web Inspector / `lsof -i` / firewall or offline Wi-Fi toggle): `WKContentRuleList` + `WKNavigationDelegate` block all `http://`, `https://`, and `file://` loads, while `recolo-asset://` serves local KaTeX and `<vault>/media/` assets.
+  2. Confirm **zero outbound network requests** by observing this application and its WebKit processes throughout the operation. A single socket snapshot or a disabled interface gives incomplete evidence. `WKContentRuleList` and `WKNavigationDelegate` restrict navigation while `recolo-asset://` serves local KaTeX and `<vault>/media/` assets.
   3. Confirm raw HTML is escaped (no script execution), KaTeX formulas and Cloze render cleanly.
   4. Rapidly flip 10+ cards in Dark Mode and toggle macOS Dark ↔ Light appearance: confirm **zero white flash** on card transitions and theme switches (record short screen capture if visual verification is needed).
 
