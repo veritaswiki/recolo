@@ -117,7 +117,7 @@ test "Responsive UI keeps review, editing, daily limits and vault actions usable
         check_layout(app, w, h)?
         app.route = .SettingsAndStats
         app.archive = .Restored
-        app.archive_note = "New vault ready. 1 card, 12 reviews, 3 verified media files."
+        app.archive_note = notice("New vault ready. 1 card, 12 reviews, 3 verified media files.", "New vault ready. 1 card, 12 reviews, 3 verified media files.")
         app.restored_path = "/Users/learner/Restored vault"
         for tab in [SettingsPage.Appearance, SettingsPage.Vault, SettingsPage.Scheduling, SettingsPage.Exchange] {
             app.settings_page = tab
@@ -257,14 +257,14 @@ test "Vault UI disables concurrent transfers and requires a separate open action
     let jobs = drain_commands(mut app)
     assert jobs.len() == 1u64 && jobs[0] == .Vault { action: .BackUp }
     app.archive = .Saving
-    app.archive_note = "Verifying"
+    app.archive_note = notice("Verifying", "Verifying")
     scene.invalidate()
     let _ = scene.step_with(app, mut shell, text, draw)
     assert scene.rect_of(save) is .None && scene.rect_of(restore) is .None
     app.archive = .Restored
     app.restored_path = "/vault-copy"
     app.archive_path = app.restored_path.clone()
-    app.archive_note = "Ready"
+    app.archive_note = notice("Ready", "Ready")
     scene.invalidate()
     let _ = scene.step_with(app, mut shell, text, draw)
     assert app.pending_commands.is_empty()
@@ -272,7 +272,7 @@ test "Vault UI disables concurrent transfers and requires a separate open action
     let _ = in_view(scene, open, 1080.0, 720.0)
     app.editor.template_dirty = true
     scene.input_with(mut app, .Activate { id: open }, draw, on_for_scene)
-    assert app.pending_commands.is_empty() && app.status_notice.contains("Save or discard")
+    assert app.pending_commands.is_empty() && app.status_notice.en.contains("Save or discard")
     app.editor.template_dirty = false
     let _ = scene.step_with(app, mut shell, text, draw)
     scene.input_with(mut app, .Activate { id: open }, draw, on_for_scene)
@@ -354,7 +354,7 @@ test "Responsive UI protects a draft across search, picker, preview, navigation 
     on(mut app, .OpenSearchHit { note_uid: "missing" }, mut cmds)
     assert app.route is .DeckOverview
     on(mut app, .OpenSearchHit { note_uid: "found" }, mut cmds)
-    assert app.route is .CardEditor && !app.editor_preview_only && app.status_notice.contains("draft")
+    assert app.route is .CardEditor && !app.editor_preview_only && app.status_notice.en.contains("draft")
     for cmd in drain_commands(mut app) { assert !(cmd is .LoadNoteForEditor { .. }) }
     on(mut app, .StartNewNote, mut cmds)
     assert app.editor.front_md == "Unsaved"
@@ -399,7 +399,7 @@ test "Responsive UI clears every filter and stale selection together" {
     assert app.pending_commands.len() == 1u64
     app.route = .ReviewSession
     app.card_revealed = true
-    app.status_notice = "Could not open the selected file /Users/test/Documents/長いファイル名/非常长的目录名称/课程/备份核对/notes/attachment.pdf. Check the folder and try again."
+    app.status_notice = notice("Could not open the selected file /Users/test/Documents/長いファイル名/非常长的目录名称/课程/备份核对/notes/attachment.pdf. Check the folder and try again.", "Could not open the selected file /Users/test/Documents/長いファイル名/非常长的目录名称/课程/备份核对/notes/attachment.pdf. Check the folder and try again.")
     check_layout(app, 520.0, 440.0)?
 }
 
@@ -444,7 +444,7 @@ test "Browser requires an explicit, live move target for the current selection" 
     assert scene.rect_of(apply) is .None
     on(mut app, .BrowserMoveTargetChanged { deck_uid: "removed" }, mut cmds)
     on(mut app, .BrowserBulkMoveDeck, mut cmds)
-    assert app.pending_commands.len() == 1u64 && app.status_notice.contains("Choose a destination")
+    assert app.pending_commands.len() == 1u64 && app.status_notice.en.contains("Choose a destination")
     on(mut app, .BrowserMoveTargetChanged { deck_uid: "deck-02" }, mut cmds)
     on(mut app, .BrowserClearSelection, mut cmds)
     assert app.browser.move_target_deck_uid.is_empty()
@@ -801,4 +801,25 @@ test "Display settings stay bounded through drag cancellation and never include 
         push_route(mut app.previous_routes, if i < 32u64 { .DeckOverview } else { .CardBrowser })
     }
     assert app.previous_routes.len() == 32u64 && app.previous_routes[0] is .CardBrowser
+}
+
+test "Notices and command search follow language changes without changing data or moving the field" {
+    let app = sample_review_state()?
+    let cmds = ui.Cmds.new<Msg>()
+    app.status_notice = notice("未找到文件「media/汉字.mp3」", "File missing: media/汉字.mp3")
+    assert notice_text(app, app.status_notice) == "File missing: media/汉字.mp3"
+    on(mut app, .SetLanguage { chinese: true }, mut cmds)
+    assert notice_text(app, app.status_notice) == "未找到文件「media/汉字.mp3」"
+    on(mut app, .SetModalOpen { open: true }, mut cmds)
+    let scene = ui.Scene.open<Msg>(512u64, 520.0, 440.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let before = in_view(scene, palette_field_id(), 520.0, 440.0)
+    on(mut app, .PaletteChanged { query: "impossible query" }, mut cmds)
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert palette_rows(app).is_empty()
+    assert in_view(scene, palette_field_id(), 520.0, 440.0) == before
 }

@@ -81,7 +81,15 @@ priv fn inspector_items(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
 
 fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separate: bool) {
     let t = pal(th)
-    let detail = s.detail_deck is .Some(_) || s.detail_card is .Some(_)
+    let deck: Option<u64> = if s.detail_deck is .Some(uid) {
+        for i in 0u64..s.decks.len() { if s.decks[i].uid == uid { break .Some(i) } } else { .None }
+    } else { .None }
+    // A raw browser snippet can include cloze answers. Keep the selection
+    // while away, but exclude it (and its title/actions) from other routes.
+    let card: Option<u64> = if s.route is .CardBrowser && s.detail_card is .Some(cid) {
+        for i in 0u64..s.browser.rows.len() { if s.browser.rows[i].card_uid == cid { break .Some(i) } } else { .None }
+    } else { .None }
+    let detail = deck is .Some(_) || card is .Some(_)
     v.row("detail-nav", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: 2.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
         if separate && !s.linux_desktop {
             v.spacer("safe", .Fixed { pt: s.mac_leading }, .Fixed { pt: 1.0 })
@@ -101,22 +109,13 @@ fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separ
         v.key(.Char { ch: 119u32 }, ui.Mods { cmd: true }, .CloseInspector)
     }
     let box = ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { top: 5.0, left: 14.0, right: 14.0, bottom: 18.0 } }
-    if s.detail_deck is .Some(uid) {
-        for d in s.decks {
-            if d.uid == uid {
-                v.scroll("details", box) { mut v => inspector_deck(mut v, s, d, th) }
-                return
-            }
-        }
+    if deck is .Some(i) {
+        v.scroll("details", box) { mut v => inspector_deck(mut v, s, s.decks[i], th) }
+        return
     }
-    // Raw browser snippets can include cloze answers. Never show these while studying.
-    if s.route is .CardBrowser && s.detail_card is .Some(cid) {
-        for row in s.browser.rows {
-            if row.card_uid == cid {
-                v.scroll("details", box) { mut v => inspector_card(mut v, s, row, th) }
-                return
-            }
-        }
+    if card is .Some(i) {
+        v.scroll("details", box) { mut v => inspector_card(mut v, s, s.browser.rows[i], th) }
+        return
     }
     v.scroll("items", box) { mut v => inspector_items(mut v, s, th) }
 }

@@ -9,7 +9,7 @@ priv fn active_surface_html(state: AppState) -> str {
             .Some(card) => if state.card_revealed { card.back_html.clone() } else { card.front_html.clone() },
             .None => "<p>No cards due in the current queue.</p>",
         },
-        AppRoute.CardEditor => state.editor.preview_html.clone(),
+        AppRoute.CardEditor => if editor_has_any_content(state.editor) { state.editor.preview_html.clone() } else { "" },
         _ => "",
     }
 }
@@ -323,7 +323,7 @@ fn navigate(mut state: AppState, route: AppRoute, edit_note: Option<str>, rememb
                 return
             }
             if state.editor.editing_note_uid != edit_note {
-                state.status_notice = "Save or reset this draft before opening another note."
+                state.status_notice = notice("打开其他笔记前，请先保存或重置当前草稿。", "Save or reset this draft before opening another note.")
             }
         }
         if state.editor.preview_html.is_empty() {
@@ -388,11 +388,11 @@ pub fn finish_paste_lines(mut state: AppState, move value: Option<str>) {
     let .Some(source) = std.mem.replace(mut state.pending_paste, .None) else { return }
     if !(state.route is .CardEditor) || state.modal_open { return }
     let .Some(text) = move value else {
-        state.status_notice = "No text available to paste. Copy the lines and try again."
+        state.status_notice = notice("剪贴板里没有文本，请复制后重试。", "No text available to paste. Copy the lines and try again.")
         return
     }
     if text.is_empty() || std.text.find_byte_in(text, 0u64, text.len(), 0u8) < text.len() {
-        state.status_notice = "Paste plain text without NUL characters."
+        state.status_notice = notice("请粘贴不含空字符的纯文本。", "Paste plain text without NUL characters.")
         return
     }
     if edit_source(mut state.editor, source, .PasteLines { value: move text }) {
@@ -410,6 +410,33 @@ priv fn parse_daily_limit(text: str) -> Option<i64> {
     }
     let n = try { std.num.parse_i64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
     if n > 999_999 { .None } else { .Some(n) }
+}
+
+/// Called for an explicit selection and after storage resolves a newly
+/// created path. The latter may refer to a leaf not yet in the UI snapshot.
+pub fn select_scope(mut state: AppState, deck_uid: Option<str>) -> bool {
+    if state.selected_deck_uid != deck_uid {
+        if limits_changed(state) {
+            state.status_notice = notice("请先保存或取消限额更改，再切换卡组。", "Save or cancel the daily limits before choosing another deck.")
+            return false
+        }
+        state.limits = .None
+        state.search_offset = 0u64
+        state.search_hits.clear()
+        state.more_notes = false
+    }
+    state.awaiting_search = false
+    state.selected_deck_uid = deck_uid.clone()
+    // A new, untouched draft follows the deck selection. Never silently move an edit.
+    if state.editor.editing_note_uid is .None && !state.editor.dirty && !state.editor.template_dirty {
+        state.editor.deck_uid = match deck_uid {
+            .Some(uid) => uid.clone(),
+            .None => if !state.decks.is_empty() { state.decks[0u64].uid.clone() } else { "" },
+        }
+        state.editor.preview_html = ""
+    }
+    state.deck_cache_revision = state.deck_cache_revision + 1u64
+    true
 }
 
 /// Pure Elm state reducer (RFC v2 §5.1). Updates pure state and queues typed `Command`
@@ -566,7 +593,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         Msg.StartNewNote => {
             if state.editor.dirty || state.editor.template_dirty {
                 navigate(mut state, .CardEditor, .None)
-                state.status_notice = "Finish this draft or discard it before starting another note."
+                state.status_notice = notice("请先保存或放弃这份草稿，再创建新笔记。", "Finish this draft or discard it before starting another note.")
             } else if state.decks.is_empty() {
                 navigate(mut state, .DeckOverview, .None)
                 cmds.focus(new_deck_field(true))
@@ -583,6 +610,8 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 state.editor_picker = .Closed
                 state.editor_preview_only = false
                 reset_editor(mut state)
+                let pane = ui.key("recolo-root").child("shell").child("body").child("content").child("editor-columns").child("editor-pane")
+                cmds.focus(pane.child("editor-front"))
             }
         }
         Msg.OpenSearchHit { note_uid } => {
@@ -716,28 +745,9 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         Msg.SelectDeck { deck_uid } => {
-            if state.selected_deck_uid != deck_uid {
-                if limits_changed(state) {
-                    state.status_notice = "Save or cancel the daily limits before choosing another deck."
-                    return
-                }
-                state.limits = .None
-                state.search_offset = 0u64
-                state.search_hits.clear()
-                state.more_notes = false
+            if select_scope(mut state, deck_uid) {
+                state.pending_commands.push(.SelectDeck { deck_uid })
             }
-            state.awaiting_search = false
-            state.selected_deck_uid = deck_uid.clone()
-            // A new, untouched draft follows the deck selection. Never silently move an edit.
-            if state.editor.editing_note_uid is .None && !state.editor.dirty {
-                state.editor.deck_uid = match deck_uid {
-                    .Some(uid) => uid.clone(),
-                    .None => if !state.decks.is_empty() { state.decks[0u64].uid.clone() } else { "" },
-                }
-                state.editor.preview_html = ""
-            }
-            state.deck_cache_revision = state.deck_cache_revision + 1u64
-            state.pending_commands.push(.SelectDeck { deck_uid })
         }
         Msg.ToggleDeckCollapse { deck_uid } => {
             let toggled: Option<bool> = for i in 0u64..state.decks.len() {
@@ -761,8 +771,10 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             state.new_deck_name = value
         }
         Msg.CreateDeck => {
-            if state.new_deck_name.trim().is_empty() {
-                state.status_notice = "Enter a deck name."
+            if limits_changed(state) {
+                state.status_notice = notice("请先保存或取消限额更改，再创建卡组。", "Save or cancel the daily limits before creating a deck.")
+            } else if state.new_deck_name.trim().is_empty() {
+                state.status_notice = notice("请输入卡组名称。", "Enter a deck name.")
             } else {
                 state.pending_commands.push(.CreateDeck { name: state.new_deck_name.clone() })
             }
@@ -803,7 +815,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     state.pending_commands.push(.SuspendCard {
                         card_uid: card.card_uid.clone(),
                     })
-                    state.status_notice = "Suspended card."
+                    state.status_notice = notice("已暂停这张卡片。", "Suspended card.")
                 }
                 .None => (),
             }
@@ -817,7 +829,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     state.pending_commands.push(.BuryCard {
                         card_uid: card.card_uid.clone(),
                     })
-                    state.status_notice = "Buried card until tomorrow."
+                    state.status_notice = notice("已搁置这张卡片，下个学习日再出现。", "Buried card until tomorrow.")
                 }
                 .None => (),
             }
@@ -844,7 +856,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                         })
                     }
                     .None => {
-                        state.status_notice = "Current card has no audio attachment."
+                        state.status_notice = notice("这张卡片没有音频附件。", "Current card has no audio attachment.")
                     }
                 },
                 .None => (),
@@ -902,13 +914,13 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 .Some(nt) => {
                     let prev_vals = state.editor.fields_for_save()
                     if state.editor.template_dirty {
-                        state.status_notice = "Save or reset the template before changing note types."
+                        state.status_notice = notice("切换笔记类型前，请先保存或还原模板。", "Save or reset the template before changing note types.")
                         return
                     }
                     // A type with fewer fields cannot represent non-empty trailing values.
                     for i in 0u64..prev_vals.len() {
                         if i >= nt.field_names.len() && !prev_vals[i].is_empty() {
-                            state.status_notice = "Clear the extra fields before switching to a smaller note type."
+                            state.status_notice = notice("目标笔记类型的字段较少，请先清空多出的字段。", "Clear the extra fields before switching to a smaller note type.")
                             return
                         }
                     }
@@ -935,7 +947,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     queue_surface_render(mut state)
                 }
                 .None => {
-                    state.status_notice = "Unknown note type selected."
+                    state.status_notice = notice("无法识别所选的笔记类型。", "Unknown note type selected.")
                 }
             }
         }
@@ -963,7 +975,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     next_ord = next_ord + 1u32
                 }
                 if next_ord > recolo.domain.MAX_CLOZE_ORDINAL {
-                    state.status_notice = "No free cloze number. Create a new note."
+                    state.status_notice = notice("填空编号已用完，请新建笔记。", "No free cloze number. Create a new note.")
                     return
                 }
             }
@@ -982,7 +994,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         Msg.EditorToggleTemplateEditor => {
             if state.editor.note_type_uid.is_empty() {
-                state.status_notice = "Select a note type before editing its shared template."
+                state.status_notice = notice("请先选择笔记类型，再编辑共享模板。", "Select a note type before editing its shared template.")
             } else {
                 state.editor.show_template_editor = !state.editor.show_template_editor
             }
@@ -1012,9 +1024,9 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         Msg.SaveNoteTypeTemplate => {
             if state.editor.note_type_uid.is_empty() {
-                state.status_notice = "Select a note type before saving its template."
+                state.status_notice = notice("请先选择笔记类型，再保存模板。", "Select a note type before saving its template.")
             } else if state.editor.qfmt.trim().is_empty() {
-                state.status_notice = "The front template cannot be empty."
+                state.status_notice = notice("正面模板不能为空。", "The front template cannot be empty.")
             } else {
                 let (_, _, tmpl_ord) = editor_note_type_name(state)
                 state.pending_commands.push(.SaveNoteTypeTemplate {
@@ -1050,7 +1062,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     tags_csv: state.editor.tags_csv.clone(),
                 })
             } else {
-                state.status_notice = "Select a deck and enter front text before saving."
+                state.status_notice = notice("请选择卡组并输入正面内容后再保存。", "Select a deck and enter front text before saving.")
             }
         }
         Msg.NewEditorCard => {
@@ -1141,7 +1153,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         Msg.BrowserBulkSuspend { suspended } => {
             if state.browser.selected_card_uids.is_empty() {
-                state.status_notice = "Select at least one card first."
+                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
             } else {
                 state.pending_commands.push(.BulkSetSuspended {
                     card_uids: state.browser.selected_card_uids.clone(),
@@ -1151,7 +1163,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         Msg.BrowserBulkBury { buried } => {
             if state.browser.selected_card_uids.is_empty() {
-                state.status_notice = "Select at least one card first."
+                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
             } else {
                 state.pending_commands.push(.BulkSetBuried {
                     card_uids: state.browser.selected_card_uids.clone(),
@@ -1161,9 +1173,9 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         Msg.BrowserBulkMoveDeck => {
             if state.browser.selected_card_uids.is_empty() {
-                state.status_notice = "Select at least one card first."
+                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
             } else if browser_move_target(state).is_empty() {
-                state.status_notice = "Choose a destination deck first."
+                state.status_notice = notice("请先选择目标卡组。", "Choose a destination deck first.")
             } else {
                 state.pending_commands.push(.BulkMoveCards {
                     card_uids: state.browser.selected_card_uids.clone(),
@@ -1174,9 +1186,9 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         Msg.BrowserBulkModifyTags { remove } => {
             if state.browser.selected_card_uids.is_empty() {
-                state.status_notice = "Select at least one card first."
+                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
             } else if state.browser.bulk_tag_input.trim().is_empty() {
-                state.status_notice = "Enter one or more comma-separated tags first."
+                state.status_notice = notice("请先输入标签，多个标签用英文逗号分隔。", "Enter one or more comma-separated tags first.")
             } else {
                 state.pending_commands.push(.BulkModifyTags {
                     card_uids: state.browser.selected_card_uids.clone(),
@@ -1187,7 +1199,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         Msg.BrowserBulkSoftDelete => {
             if state.browser.selected_card_uids.is_empty() {
-                state.status_notice = "Select at least one card first."
+                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
             } else {
                 state.browser.confirming_delete = true
             }
@@ -1256,10 +1268,10 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         Msg.Vault { action } => {
             if state.archive is .Saving || state.archive is .Restoring {
-                state.status_notice = "A backup or restore is already running."
+                state.status_notice = notice("正在备份或恢复，请等待当前操作完成。", "A backup or restore is already running.")
             } else if (action == .OpenRestored || action == .OpenExisting)
                 && has_unsaved_work(state) {
-                state.status_notice = "Save or discard your changes before switching vaults."
+                state.status_notice = notice("切换学习库前，请先保存或放弃更改。", "Save or discard your changes before switching vaults.")
             } else {
                 state.pending_commands.push(.Vault { action })
             }
@@ -1269,7 +1281,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         Msg.ImportAnkiPackage => {
             if state.archive is .Saving {
-                state.status_notice = "Wait for the backup to finish before importing media."
+                state.status_notice = notice("请等备份完成后再导入媒体。", "Wait for the backup to finish before importing media.")
             } else {
                 state.pending_commands.push(.ImportAnkiPackage)
             }
@@ -1278,7 +1290,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             state.pending_commands.push(.ExportAnkiPackage { include_scheduling })
         }
         Msg.DismissNotice => {
-            state.status_notice = ""
+            state.status_notice = Notice {}
         }
     }
     // Big vaults can take longer to filter than a single keystroke. Leave

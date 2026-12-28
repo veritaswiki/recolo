@@ -217,12 +217,16 @@ test "DesktopSession v0.5 handles subdecks, multi-cloze, templates, Card Browser
         session.dispatch(.CreateDeck)?
         assert session.ui.new_deck_name == "Science::::Cell"
         assert session.ui.decks.is_empty()
-        assert session.ui.status_notice.contains("empty segment")
+        assert session.ui.status_notice.en.contains("empty segment")
 
         // Create nested deck hierarchy `Science::Biology::Cell` and sibling `History`.
         session.dispatch(.NewDeckNameChanged { value: "Science::Biology::Cell" })?
         session.dispatch(.CreateDeck)?
         assert session.ui.new_deck_name.is_empty()
+        let leaf = session.ui.decks[2u64]
+        assert leaf.full_path == "Science::Biology::Cell"
+        assert session.ui.selected_deck_uid == .Some(leaf.uid.clone())
+        assert session.ui.editor.deck_uid == leaf.uid
         session.dispatch(.NewDeckNameChanged { value: "History" })?
         session.dispatch(.CreateDeck)?
 
@@ -360,7 +364,7 @@ test "DesktopSession v0.5 handles subdecks, multi-cloze, templates, Card Browser
         session.dispatch(.BrowserSelectAll)?
         assert session.ui.browser.move_target_deck_uid.is_empty()
         session.dispatch(.BrowserBulkMoveDeck)?
-        assert session.ui.status_notice.contains("Choose a destination")
+        assert session.ui.status_notice.en.contains("Choose a destination")
         session.dispatch(.BrowserMoveTargetChanged { deck_uid: hist_uid.clone() })?
         session.dispatch(.BrowserBulkMoveDeck)?
         assert session.ui.browser.move_target_deck_uid.is_empty()
@@ -400,7 +404,7 @@ test "DesktopSession v0.5 handles .apkg export/import commands and RWKV GGUF dia
 
         // Invalid GGUF surfaces detailed rejection reason instead of generic message.
         src.dispatch(.ImportModel)?
-        assert src.ui.status_notice.contains("GGUF import rejected:")
+        assert src.ui.status_notice.en.contains("GGUF import rejected:")
         assert src.rwkv_model is .None
 
         // Seed a deck + note + card, then export via `Msg.ExportAnkiPackage`.
@@ -422,7 +426,7 @@ test "DesktopSession v0.5 handles .apkg export/import commands and RWKV GGUF dia
         src.dispatch(.SaveEditorCard)?
 
         src.dispatch(.ExportAnkiPackage { include_scheduling: true })?
-        assert src.ui.last_anki_status.contains("Exported Anki package:")
+        assert src.ui.last_anki_status.en.contains("Exported Anki package:")
         assert std.sys.Fs.exists(pkg_path)?
 
         // Import into a clean second vault via `Msg.ImportAnkiPackage`, then persist a missing RWKV path.
@@ -430,7 +434,7 @@ test "DesktopSession v0.5 handles .apkg export/import commands and RWKV GGUF dia
             let dst = DesktopSession.open(dst_vault, 0)?
             defer dst.close()
             dst.dispatch(.ImportAnkiPackage)?
-            assert dst.ui.last_anki_status.contains("Imported Anki package:")
+            assert dst.ui.last_anki_status.en.contains("Imported Anki package:")
             assert dst.ui.stats.total_cards == 1u64
             assert dst.ui.stats.total_notes == 1u64
 
@@ -441,7 +445,7 @@ test "DesktopSession v0.5 handles .apkg export/import commands and RWKV GGUF dia
         let reopened = DesktopSession.open(dst_vault, 0)?
         defer reopened.close()
         assert reopened.ui.scheduler == .Fsrs7
-        assert reopened.ui.status_notice.contains("fell back to FSRS-7")
+        assert reopened.ui.status_notice.en.contains("fell back to FSRS-7")
     }
 }
 
@@ -619,8 +623,8 @@ test "DesktopSession ImportAnkiPackage catches corrupt collection.anki21b bsqlit
 
         // Must NOT fail `dispatch`; must surface SQLite error cleanly in `last_anki_status` and `status_notice`.
         session.dispatch(.ImportAnkiPackage)?
-        assert session.ui.last_anki_status.contains("Anki import failed:")
-        assert session.ui.status_notice.contains("Anki import failed:")
+        assert session.ui.last_anki_status.en.contains("Anki import failed:")
+        assert session.ui.status_notice.en.contains("Anki import failed:")
         assert session.ui.stats.total_cards == 0u64
     }
 }
@@ -666,7 +670,7 @@ test "DesktopSession ImportAnkiPackage while RWKV is active reconciles StateStor
             src.dispatch(.Rate { rating: .Good })?
             assert recolo.storage.count_effective_events(mut src.db)? == 1
             src.dispatch(.ExportAnkiPackage { include_scheduling: true })?
-            assert src.ui.last_anki_status.contains("Exported Anki package:")
+            assert src.ui.last_anki_status.en.contains("Exported Anki package:")
         }
 
         // 2. Open target vault, enable active RWKV-Curve, and commit 1 local RWKV review.
@@ -727,7 +731,7 @@ test "DesktopSession ImportAnkiPackage while RWKV is active reconciles StateStor
         let .Some(before_import) = dst.hybrid.epoch else { assert false; return }
         assert dst.ui.hybrid is .Pending
         dst.dispatch(.ImportAnkiPackage)?
-        assert dst.ui.last_anki_status.contains("Imported Anki package:")
+        assert dst.ui.last_anki_status.en.contains("Imported Anki package:")
         assert recolo.storage.count_effective_events(mut dst.db)? == 2
         assert dst.ui.scheduler == .RwkvHybrid
         assert !accept_hybrid_result(mut dst, recolo.sched.InstantRerankResult {
@@ -873,7 +877,7 @@ test "Editor rejects zero-card saves and keeps the previous card, media and unsa
         s.dispatch(.SaveEditorCard)?
         assert s.ui.editor.dirty
         assert s.ui.editor.front_md == "no more cloze"
-        assert s.ui.status_notice.contains("No cards")
+        assert s.ui.status_notice.en.contains("No cards")
         assert recolo.storage.get_note(mut s.db, seed.note.uid)? == .Some(seed.note.clone())
         assert recolo.storage.list_cards(mut s.db, true)? == seed.cards
         s.dispatch(.EditorFieldChanged { index: 0u64, value: "{{c1::updated}}" })?

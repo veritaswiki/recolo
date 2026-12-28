@@ -533,7 +533,7 @@ priv fn run_gui_loop(
         } catch {
             _ => {
                 std.sys.Stdio.eprintln("recolo.app: command execution failed")
-                session.ui.status_notice = "Action could not finish. Check the result before retrying."
+                session.ui.status_notice = recolo.ui.notice("操作未完成，请检查结果后再试。", "Action could not finish. Check the result before retrying.")
                 false
             }
         }
@@ -543,7 +543,7 @@ priv fn run_gui_loop(
             if audio is .Failed || audio is .Idle {
                 session.ui.playing = false
                 audio_changed = true
-                if audio is .Failed { session.ui.status_notice = "Could not decode or play the audio." }
+                if audio is .Failed { session.ui.status_notice = recolo.ui.notice("无法解码或播放音频。", "Could not decode or play the audio.") }
             }
         }
         let archive_changed = pump_archives(mut session, transfers, results)
@@ -579,7 +579,7 @@ priv fn run_gui_loop(
                             session.sync_surface(handle, lw.session.scene.surfaces())?
                         } catch {
                             e => {
-                                session.ui.status_notice = "Surface sync error: $e"
+                                session.ui.status_notice = recolo.ui.notice("卡片显示同步失败（$e）", "Surface sync error: $e")
                             }
                         }
                     }

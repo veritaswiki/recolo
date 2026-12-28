@@ -314,48 +314,48 @@ priv fn browser_filter_to_storage(f: recolo.ui.BrowserStateFilter) -> recolo.sto
     }
 }
 
-priv fn rwkv_load_error_reason(err: recolo.sched.RwkvLoadError) -> str {
+priv fn rwkv_load_error_reason(err: recolo.sched.RwkvLoadError) -> recolo.ui.Notice {
     match err {
-        recolo.sched.RwkvLoadError.FileTooLarge { size, limit } => "file too large (${size} > ${limit} bytes)",
-        recolo.sched.RwkvLoadError.SizeMismatch { buf_len, file_size } => "file size mismatch (buffer ${buf_len} vs header ${file_size})",
-        recolo.sched.RwkvLoadError.ContainerInvalid { status } => "invalid GGUF container (${status})",
-        recolo.sched.RwkvLoadError.UnsupportedVersion { version } => "unsupported GGUF version ${version} (v3 required)",
-        recolo.sched.RwkvLoadError.MissingKv => "missing required recolo.* manifest KV entry (Gate 1)",
-        recolo.sched.RwkvLoadError.InvalidKvType => "invalid KV value type in GGUF manifest (Gate 1)",
-        recolo.sched.RwkvLoadError.InvalidArch => "unsupported general.architecture (Gate 1)",
-        recolo.sched.RwkvLoadError.InvalidSpecVersion => "incompatible recolo.spec_version (Gate 1)",
-        recolo.sched.RwkvLoadError.EmptyConverterVersion => "empty recolo.converter_version (Gate 1)",
-        recolo.sched.RwkvLoadError.FeatureSchemaMismatch => "92-dim feature_schema_sha256 mismatch (Gate 1)",
-        recolo.sched.RwkvLoadError.InvalidHyperparams => "invalid RWKV hyperparameters (Gate 1)",
-        recolo.sched.RwkvLoadError.InvalidEntityOrder => "invalid entity module order (Gate 1)",
-        recolo.sched.RwkvLoadError.InvalidModuleLayout => "invalid module tensor layout (Gate 1)",
-        recolo.sched.RwkvLoadError.BypassFlagDisabled => "required bypass flag disabled (Gate 1)",
-        recolo.sched.RwkvLoadError.ManifestDigestMismatch => "recolo.manifest_sha256 digest mismatch (Gate 1)",
-        recolo.sched.RwkvLoadError.WrongTensorCount { expected, actual } => "wrong tensor count (expected ${expected}, got ${actual}; Gate 2)",
-        recolo.sched.RwkvLoadError.UnknownTensor => "unexpected tensor name in GGUF (Gate 2)",
-        recolo.sched.RwkvLoadError.DuplicateTensor => "duplicate tensor name in GGUF (Gate 2)",
-        recolo.sched.RwkvLoadError.MissingTensor => "missing required tensor in GGUF (Gate 2)",
-        recolo.sched.RwkvLoadError.WrongTensorDtype { expected, actual } => "wrong tensor dtype (expected ${expected}, got ${actual}; Gate 2)",
-        recolo.sched.RwkvLoadError.WrongTensorShape => "tensor shape mismatch (Gate 2)",
-        recolo.sched.RwkvLoadError.TruncatedTensorPayload => "truncated tensor payload (Gate 2)",
-        recolo.sched.RwkvLoadError.NonFiniteWeight => "NaN/Inf weight detected (Gate 2)",
-        recolo.sched.RwkvLoadError.SentinelS1Failed => "Gate 3 Sentinel S1 finite/probability check failed",
-        recolo.sched.RwkvLoadError.SentinelS2StateMutated => "Gate 3 Sentinel S2 counterfactual state mutation detected",
-        recolo.sched.RwkvLoadError.SentinelS3Failed => "Gate 3 Sentinel S3 monotonicity/sensitivity check failed",
-        recolo.sched.RwkvLoadError.SentinelS4DigestInvalid => "Gate 3 Sentinel S4 reference digest malformed",
-        recolo.sched.RwkvLoadError.SentinelS4Mismatch => "Gate 3 Sentinel S4 output digest mismatch",
+        recolo.sched.RwkvLoadError.FileTooLarge { size, limit } => recolo.ui.notice("文件过大（${size} > ${limit} 字节）", "file too large (${size} > ${limit} bytes)"),
+        recolo.sched.RwkvLoadError.SizeMismatch { buf_len, file_size } => recolo.ui.notice("声明的文件大小 ${file_size} 与实际长度 ${buf_len} 不符", "file size mismatch (buffer ${buf_len} vs header ${file_size})"),
+        recolo.sched.RwkvLoadError.ContainerInvalid { status } => recolo.ui.notice("GGUF 容器无效（${status}）", "invalid GGUF container (${status})"),
+        recolo.sched.RwkvLoadError.UnsupportedVersion { version } => recolo.ui.notice("不支持 GGUF 版本 ${version}，需要 v3", "unsupported GGUF version ${version} (v3 required)"),
+        recolo.sched.RwkvLoadError.MissingKv => recolo.ui.notice("缺少必要的 recolo.* 清单项", "missing required recolo.* manifest KV entry (Gate 1)"),
+        recolo.sched.RwkvLoadError.InvalidKvType => recolo.ui.notice("清单中的键值类型不正确", "invalid KV value type in GGUF manifest (Gate 1)"),
+        recolo.sched.RwkvLoadError.InvalidArch => recolo.ui.notice("不支持该 general.architecture", "unsupported general.architecture (Gate 1)"),
+        recolo.sched.RwkvLoadError.InvalidSpecVersion => recolo.ui.notice("recolo.spec_version 不兼容", "incompatible recolo.spec_version (Gate 1)"),
+        recolo.sched.RwkvLoadError.EmptyConverterVersion => recolo.ui.notice("recolo.converter_version 为空", "empty recolo.converter_version (Gate 1)"),
+        recolo.sched.RwkvLoadError.FeatureSchemaMismatch => recolo.ui.notice("92 维特征定义的 SHA-256 不匹配", "92-dim feature_schema_sha256 mismatch (Gate 1)"),
+        recolo.sched.RwkvLoadError.InvalidHyperparams => recolo.ui.notice("RWKV 超参数无效", "invalid RWKV hyperparameters (Gate 1)"),
+        recolo.sched.RwkvLoadError.InvalidEntityOrder => recolo.ui.notice("实体模块的顺序错误", "invalid entity module order (Gate 1)"),
+        recolo.sched.RwkvLoadError.InvalidModuleLayout => recolo.ui.notice("模块张量布局错误", "invalid module tensor layout (Gate 1)"),
+        recolo.sched.RwkvLoadError.BypassFlagDisabled => recolo.ui.notice("缺少必要的旁路标记", "required bypass flag disabled (Gate 1)"),
+        recolo.sched.RwkvLoadError.ManifestDigestMismatch => recolo.ui.notice("recolo.manifest_sha256 校验失败", "recolo.manifest_sha256 digest mismatch (Gate 1)"),
+        recolo.sched.RwkvLoadError.WrongTensorCount { expected, actual } => recolo.ui.notice("张量数量不匹配，预期 ${expected}，实际 ${actual}", "wrong tensor count (expected ${expected}, got ${actual}; Gate 2)"),
+        recolo.sched.RwkvLoadError.UnknownTensor => recolo.ui.notice("发现未知的张量名", "unexpected tensor name in GGUF (Gate 2)"),
+        recolo.sched.RwkvLoadError.DuplicateTensor => recolo.ui.notice("张量名重复", "duplicate tensor name in GGUF (Gate 2)"),
+        recolo.sched.RwkvLoadError.MissingTensor => recolo.ui.notice("缺少必要的张量", "missing required tensor in GGUF (Gate 2)"),
+        recolo.sched.RwkvLoadError.WrongTensorDtype { expected, actual } => recolo.ui.notice("张量类型不匹配，预期 ${expected}，实际 ${actual}", "wrong tensor dtype (expected ${expected}, got ${actual}; Gate 2)"),
+        recolo.sched.RwkvLoadError.WrongTensorShape => recolo.ui.notice("张量形状不匹配", "tensor shape mismatch (Gate 2)"),
+        recolo.sched.RwkvLoadError.TruncatedTensorPayload => recolo.ui.notice("张量数据不完整", "truncated tensor payload (Gate 2)"),
+        recolo.sched.RwkvLoadError.NonFiniteWeight => recolo.ui.notice("存在非有限权重", "NaN/Inf weight detected (Gate 2)"),
+        recolo.sched.RwkvLoadError.SentinelS1Failed => recolo.ui.notice("哨兵 S1 数值或概率检查失败", "Gate 3 Sentinel S1 finite/probability check failed"),
+        recolo.sched.RwkvLoadError.SentinelS2StateMutated => recolo.ui.notice("哨兵 S2 检测到预览时状态被修改", "Gate 3 Sentinel S2 counterfactual state mutation detected"),
+        recolo.sched.RwkvLoadError.SentinelS3Failed => recolo.ui.notice("哨兵 S3 单调性或敏感度检查失败", "Gate 3 Sentinel S3 monotonicity/sensitivity check failed"),
+        recolo.sched.RwkvLoadError.SentinelS4DigestInvalid => recolo.ui.notice("哨兵 S4 参考摘要无效", "Gate 3 Sentinel S4 reference digest malformed"),
+        recolo.sched.RwkvLoadError.SentinelS4Mismatch => recolo.ui.notice("哨兵 S4 输出摘要不匹配", "Gate 3 Sentinel S4 output digest mismatch"),
     }
 }
 
-priv fn anki_codec_error_reason(err: recolo.domain.AnkiCodecError) -> str {
+priv fn anki_codec_error_reason(err: recolo.domain.AnkiCodecError) -> recolo.ui.Notice {
     match err {
-        recolo.domain.AnkiCodecError.UnsupportedLegacyFormat => "legacy Anki .anki2/.anki21 format is unsupported; re-export from Anki 23.10+ (.anki21b)",
-        recolo.domain.AnkiCodecError.MissingCollectionDb => "package is missing collection.anki21b",
-        recolo.domain.AnkiCodecError.ZipError => "corrupt or invalid ZIP archive",
-        recolo.domain.AnkiCodecError.ZstdError => "Zstd decompression/compression failed",
-        recolo.domain.AnkiCodecError.ProtoError => "malformed Anki protobuf metadata",
-        recolo.domain.AnkiCodecError.SizeLimitExceeded => "package or entry exceeded safety size limit",
-        recolo.domain.AnkiCodecError.InvalidMediaEntry => "invalid or unsafe media entry name",
+        recolo.domain.AnkiCodecError.UnsupportedLegacyFormat => recolo.ui.notice("旧版 Anki 格式不受支持，请使用 Anki 23.10 或更新版重新导出 .anki21b", "legacy Anki .anki2/.anki21 format is unsupported; re-export from Anki 23.10+ (.anki21b)"),
+        recolo.domain.AnkiCodecError.MissingCollectionDb => recolo.ui.notice("卡包中缺少 collection.anki21b", "package is missing collection.anki21b"),
+        recolo.domain.AnkiCodecError.ZipError => recolo.ui.notice("ZIP 压缩包损坏或无效", "corrupt or invalid ZIP archive"),
+        recolo.domain.AnkiCodecError.ZstdError => recolo.ui.notice("Zstd 压缩或解压失败", "Zstd decompression/compression failed"),
+        recolo.domain.AnkiCodecError.ProtoError => recolo.ui.notice("Anki 元数据格式不正确", "malformed Anki protobuf metadata"),
+        recolo.domain.AnkiCodecError.SizeLimitExceeded => recolo.ui.notice("卡包或条目超过安全大小限制", "package or entry exceeded safety size limit"),
+        recolo.domain.AnkiCodecError.InvalidMediaEntry => recolo.ui.notice("媒体文件名无效或不安全", "invalid or unsafe media entry name"),
     }
 }
 
@@ -389,7 +389,7 @@ priv fn sentinel_status_text(st: recolo.sched.SentinelCheckStatus) -> str {
     }
 }
 
-priv fn fallback_to_fsrs7_if_rwkv(mut s: DesktopSession, notice: str)
+priv fn fallback_to_fsrs7_if_rwkv(mut s: DesktopSession, notice: recolo.ui.Notice)
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
@@ -419,7 +419,7 @@ priv fn try_reload_saved_rwkv(mut s: DesktopSession)
     if !exists {
         fallback_to_fsrs7_if_rwkv(
             mut s,
-            "Saved RWKV GGUF missing at '${saved_path}'; fell back to FSRS-7.",
+            recolo.ui.notice("未找到模型「${saved_path}」，已切换到 FSRS-7。", "Saved RWKV GGUF missing at '${saved_path}'; fell back to FSRS-7."),
         )?
         return
     }
@@ -429,7 +429,7 @@ priv fn try_reload_saved_rwkv(mut s: DesktopSession)
     let .Some(raw) = raw_opt else {
         fallback_to_fsrs7_if_rwkv(
             mut s,
-            "Failed to read saved RWKV GGUF '${saved_path}'; fell back to FSRS-7.",
+            recolo.ui.notice("无法读取模型「${saved_path}」，已切换到 FSRS-7。", "Failed to read saved RWKV GGUF '${saved_path}'; fell back to FSRS-7."),
         )?
         return
     }
@@ -437,15 +437,16 @@ priv fn try_reload_saved_rwkv(mut s: DesktopSession)
         .Some(recolo.sched.load_rwkv_gguf_strict(raw.view_of(), raw.len())?)
     } catch {
         err => {
+            let reason = rwkv_load_error_reason(err)
             fallback_to_fsrs7_if_rwkv(
                 mut s,
-                "Saved RWKV GGUF invalid (${rwkv_load_error_reason(err)}); fell back to FSRS-7.",
+                recolo.ui.notice("模型校验失败（${reason.zh}），已切换到 FSRS-7。", "Saved RWKV GGUF invalid (${reason.en}); fell back to FSRS-7."),
             )?
             .None
         }
     }
     let .Some(loaded) = move loaded_opt else { return }
-    let reconcile_err: Option<str> = try {
+    let reconcile_err: Option<recolo.ui.Notice> = try {
         let (store, _action) = recolo.storage.open_and_reconcile_state_store(
             mut s.db,
             s.vault_dir,
@@ -473,7 +474,7 @@ priv fn try_reload_saved_rwkv(mut s: DesktopSession)
         | recolo.storage.StateStoreError.InvalidArgument { .. }
         | recolo.storage.StateStoreError.RwkvEngine { .. }
         | recolo.storage.StateStoreError.Scheduler { .. } => {
-            .Some("Saved RWKV state store reconciliation failed; fell back to FSRS-7.")
+            .Some(recolo.ui.notice("RWKV 状态与历史记录不一致，已切换到 FSRS-7。", "Saved RWKV state store reconciliation failed; fell back to FSRS-7."))
         }
         _ => ?
     }
@@ -713,7 +714,7 @@ fn DesktopSession.observe_clock(mut s: DesktopSession, force: bool) -> bool
     let day = recolo.domain.day_offset_since_epoch(now, s.epoch_day, s.tz_offset_s, s.ui.rollover_hour)
     if s.study_day != .Some(day) {
         refresh_ui_state(mut s)?
-        s.ui.status_notice = "Study day changed. Your daily limits have been refreshed."
+        s.ui.status_notice = recolo.ui.notice("新学习日已开始，今日额度已更新。", "Study day changed. Your daily limits have been refreshed.")
         return true
     }
     // An idle empty queue may refill during the day. Never replace a live
@@ -763,7 +764,7 @@ pub fn refresh_ui_state(mut s: DesktopSession, after_rating: bool = false)
         if !ready {
             recolo.storage.switch_scheduler_to_fsrs7(mut s.db, s.tz_offset_s)?
             active = .Fsrs7
-            s.ui.status_notice = "Saved scheduler and local model differ. Using FSRS-7 until you select a verified model."
+            s.ui.status_notice = recolo.ui.notice("保存的调度器与本地模型不匹配，已切换到 FSRS-7。请选择通过校验的模型。", "Saved scheduler and local model differ. Using FSRS-7 until you select a verified model.")
         }
     }
     let (badge, want_instant, done, total) = recolo.ui.badge_from_active_scheduler(active)
@@ -1294,7 +1295,7 @@ pub fn DesktopSession.import_gguf_from_path(mut s: DesktopSession, path: str)
     s.rwkv_model = .Some(loaded.model)
     s.rwkv_store = .Some(store)
     s.rwkv_diagnostics = .Some(loaded.diagnostics)
-    s.ui.status_notice = "Imported BYO SrsRWKV GGUF model (504 tensors, Gates 1–3 PASS)."
+    s.ui.status_notice = recolo.ui.notice("已导入本地 SrsRWKV GGUF 模型，504 个张量通过三项校验。", "Imported BYO SrsRWKV GGUF model (504 tensors, Gates 1–3 PASS).")
     refresh_ui_state(mut s)?
 }
 
@@ -1359,7 +1360,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 if s.ui.limits is .Some(draft) && draft.deck_uid == deck_uid {
                     s.ui.limits = .None
                 }
-                s.ui.status_notice = "Daily limits saved. Today's answers still count."
+                s.ui.status_notice = recolo.ui.notice("每日限额已保存，今天已答的卡片仍计入额度。", "Daily limits saved. Today's answers still count.")
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.RefreshVault => {
@@ -1391,7 +1392,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     recolo.storage.ensure_deck_path(mut s.db, name, s.default_preset_uid.clone(), now_unix_ms())?
                 } catch {
                     recolo.storage.Error.InvalidArgument { msg } => {
-                        s.ui.status_notice = "Deck not saved. ${msg}"
+                        s.ui.status_notice = recolo.ui.notice("卡组未保存。${input_reason(msg)}", "Deck not saved. ${msg}")
                         continue
                     }
                     _ => ?
@@ -1400,7 +1401,10 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     s.ui.new_deck_name = ""
                     s.ui.creating_deck = false
                 }
-                s.ui.status_notice = "Deck ready: ${deck.full_path}"
+                if recolo.ui.select_scope(mut s.ui, .Some(deck.uid.clone())) {
+                    s.queue_progress = recolo.sched.QueueProgress.empty()
+                    s.ui.status_notice = recolo.ui.notice("卡组已就绪「${deck.full_path}」", "Deck ready: ${deck.full_path}")
+                }
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.CommitRating { card_uid, rating } => {
@@ -1450,7 +1454,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 let ts = now_unix_ms()
                 let uids: Vec<str> = [card_uid.clone()]
                 let _ = recolo.storage.bulk_set_suspended(mut s.db, uids.view_of(), true, ts)?
-                s.ui.status_notice = "Suspended card."
+                s.ui.status_notice = recolo.ui.notice("已暂停这张卡片。", "Suspended card.")
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.BuryCard { card_uid } => {
@@ -1469,7 +1473,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     bury_until_day_for_today(today_day),
                     ts,
                 )?
-                s.ui.status_notice = "Buried card until tomorrow."
+                s.ui.status_notice = recolo.ui.notice("已搁置这张卡片，下个学习日再出现。", "Buried card until tomorrow.")
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.UndoLastReview => {
@@ -1522,7 +1526,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                         refresh_ui_state(mut s)?
                     }
                     .None => {
-                        s.ui.status_notice = "No effective review event to undo."
+                        s.ui.status_notice = recolo.ui.notice("暂无可撤销的复习记录。", "No effective review event to undo.")
                     }
                 }
             }
@@ -1571,7 +1575,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     }
                 } catch {
                     recolo.storage.Error.InvalidArgument { msg } => {
-                        s.ui.status_notice = "Note not saved. ${msg}"
+                        s.ui.status_notice = recolo.ui.notice("笔记未保存。${input_reason(msg)}", "Note not saved. ${msg}")
                         continue
                     }
                     _ => ?
@@ -1586,9 +1590,9 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                         || s.ui.editor.fields_for_save() != field_values
                 }
                 s.ui.status_notice = if s.ui.editor.dirty {
-                    "Saved note. Newer changes are still unsaved."
+                    recolo.ui.notice("笔记已保存，之后的更改尚未保存。", "Saved note. Newer changes are still unsaved.")
                 } else {
-                    "Saved note (${outcome.cards.len()} card(s))."
+                    recolo.ui.notice("笔记已保存，共 ${outcome.cards.len()} 张卡片。", "Saved note (${outcome.cards.len()} card(s)).")
                 }
                 refresh_ui_state(mut s)?
             }
@@ -1612,12 +1616,12 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 if s.ui.editor.note_type_uid == note_type_uid {
                     s.ui.editor.template_dirty = s.ui.editor.qfmt != qfmt || s.ui.editor.afmt != afmt || s.ui.editor.css != css
                 }
-                s.ui.status_notice = "Saved template for '${updated.note_type.name}'."
+                s.ui.status_notice = recolo.ui.notice("已保存「${updated.note_type.name}」的模板。", "Saved template for '${updated.note_type.name}'.")
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.LoadNoteForEditor { note_uid } => {
                 if s.ui.editor.dirty || s.ui.editor.template_dirty {
-                    s.ui.status_notice = "Save or reset this draft before opening another note."
+                    s.ui.status_notice = recolo.ui.notice("打开其他笔记前，请先保存或重置当前草稿。", "Save or reset this draft before opening another note.")
                     continue
                 }
                 match recolo.storage.get_note(mut s.db, note_uid)? {
@@ -1755,7 +1759,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                         }
                     }
                     .None => {
-                        s.ui.status_notice = "Note not found."
+                        s.ui.status_notice = recolo.ui.notice("未找到笔记。", "Note not found.")
                     }
                 }
             }
@@ -1789,9 +1793,9 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 let ts = now_unix_ms()
                 let n = recolo.storage.bulk_set_suspended(mut s.db, card_uids.view_of(), suspended, ts)?
                 s.ui.status_notice = if suspended {
-                    "Suspended ${n} card(s)."
+                    recolo.ui.notice("已暂停 ${n} 张卡片。", "Suspended ${n} card(s).")
                 } else {
-                    "Unsuspended ${n} card(s)."
+                    recolo.ui.notice("已恢复学习 ${n} 张卡片。", "Unsuspended ${n} card(s).")
                 }
                 refresh_ui_state(mut s)?
             }
@@ -1807,9 +1811,9 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 let target_day = if buried { bury_until_day_for_today(today_day) } else { -1 }
                 let n = recolo.storage.bulk_set_buried(mut s.db, card_uids.view_of(), target_day, ts)?
                 s.ui.status_notice = if buried {
-                    "Buried ${n} card(s) until tomorrow."
+                    recolo.ui.notice("已搁置 ${n} 张卡片，下个学习日再出现。", "Buried ${n} card(s) until tomorrow.")
                 } else {
-                    "Unburied ${n} card(s)."
+                    recolo.ui.notice("已取消搁置 ${n} 张卡片。", "Unburied ${n} card(s).")
                 }
                 refresh_ui_state(mut s)?
             }
@@ -1821,7 +1825,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     target_deck_uid,
                     ts,
                 )?
-                s.ui.status_notice = "Moved ${n} card(s)."
+                s.ui.status_notice = recolo.ui.notice("已移动 ${n} 张卡片。", "Moved ${n} card(s).")
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.BulkModifyTags { card_uids, tags_csv, remove } => {
@@ -1859,16 +1863,16 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     )?
                 }
                 s.ui.status_notice = if remove {
-                    "Removed tags from ${n} note(s)."
+                    recolo.ui.notice("已从 ${n} 条笔记中移除标签。", "Removed tags from ${n} note(s).")
                 } else {
-                    "Added tags to ${n} note(s)."
+                    recolo.ui.notice("已为 ${n} 条笔记添加标签。", "Added tags to ${n} note(s).")
                 }
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.BulkSoftDeleteCards { card_uids } => {
                 let ts = now_unix_ms()
                 let n = recolo.storage.bulk_soft_delete_cards(mut s.db, card_uids.view_of(), ts)?
-                s.ui.status_notice = "Deleted ${n} card(s)."
+                s.ui.status_notice = recolo.ui.notice("已删除 ${n} 张卡片。", "Deleted ${n} card(s).")
                 refresh_ui_state(mut s)?
             }
             recolo.ui.Command.SwitchToFsrs7 => {
@@ -1899,7 +1903,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                         refresh_ui_state(mut s)?
                     }
                 } else {
-                    s.ui.status_notice = "Import a BYO SrsRWKV GGUF v3 model before enabling RWKV."
+                    s.ui.status_notice = recolo.ui.notice("启用 RWKV 前，请先导入你有权使用的 SrsRWKV GGUF v3 模型。", "Import a BYO SrsRWKV GGUF v3 model before enabling RWKV.")
                     refresh_ui_state(mut s)?
                 }
             }
@@ -1927,7 +1931,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                         refresh_ui_state(mut s)?
                     }
                 } else {
-                    s.ui.status_notice = "No RWKV rebuild active."
+                    s.ui.status_notice = recolo.ui.notice("当前没有正在进行的 RWKV 重建任务。", "No RWKV rebuild active.")
                 }
             }
             recolo.ui.Command.ImportGgufModel => {
@@ -1936,7 +1940,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     .Some(path) => {
                         let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch {
                             e => {
-                                s.ui.status_notice = "GGUF import IO error: $e"
+                                s.ui.status_notice = recolo.ui.notice("读取 GGUF 失败（$e）", "GGUF import IO error: $e")
                                 .None
                             }
                         }
@@ -1945,7 +1949,8 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                                 .Some(recolo.sched.load_rwkv_gguf_strict(raw.view_of(), raw.len())?)
                             } catch {
                                 err => {
-                                    s.ui.status_notice = "GGUF import rejected: ${rwkv_load_error_reason(err)}"
+                                    let reason = rwkv_load_error_reason(err)
+                                    s.ui.status_notice = recolo.ui.notice("GGUF 校验失败，${reason.zh}", "GGUF import rejected: ${reason.en}")
                                     .None
                                 }
                             }
@@ -1962,7 +1967,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                                 s.rwkv_model = .Some(loaded.model)
                                 s.rwkv_store = .Some(store)
                                 s.rwkv_diagnostics = .Some(loaded.diagnostics)
-                                s.ui.status_notice = "Imported BYO SrsRWKV GGUF model (504 tensors, Gates 1–3 PASS)."
+                                s.ui.status_notice = recolo.ui.notice("已导入本地 SrsRWKV GGUF 模型，504 个张量通过三项校验。", "Imported BYO SrsRWKV GGUF model (504 tensors, Gates 1–3 PASS).")
                                 refresh_ui_state(mut s)?
                             }
                         }
@@ -1978,7 +1983,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
             }
             recolo.ui.Command.ImportAnkiPackage => {
                 if s.ui.archive is .Saving {
-                    s.ui.status_notice = "Wait for the media backup to finish before importing an Anki package."
+                    s.ui.status_notice = recolo.ui.notice("请等媒体备份完成后再导入 Anki 卡包。", "Wait for the media backup to finish before importing an Anki package.")
                     continue
                 }
                 let picked = recolo.ui.FileDialog.pick_anki_package(.Some(s.vault_dir.clone()))?
@@ -1994,55 +1999,55 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                             )?)
                         } catch {
                             recolo.domain.AnkiCodecError.UnsupportedLegacyFormat => {
-                                let msg = "Anki import rejected: ${anki_codec_error_reason(.UnsupportedLegacyFormat)}"
+                                let msg = anki_rejected(.UnsupportedLegacyFormat)
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
                             }
                             recolo.domain.AnkiCodecError.MissingCollectionDb => {
-                                let msg = "Anki import rejected: ${anki_codec_error_reason(.MissingCollectionDb)}"
+                                let msg = anki_rejected(.MissingCollectionDb)
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
                             }
                             recolo.domain.AnkiCodecError.ZipError => {
-                                let msg = "Anki import rejected: ${anki_codec_error_reason(.ZipError)}"
+                                let msg = anki_rejected(.ZipError)
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
                             }
                             recolo.domain.AnkiCodecError.ZstdError => {
-                                let msg = "Anki import rejected: ${anki_codec_error_reason(.ZstdError)}"
+                                let msg = anki_rejected(.ZstdError)
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
                             }
                             recolo.domain.AnkiCodecError.ProtoError => {
-                                let msg = "Anki import rejected: ${anki_codec_error_reason(.ProtoError)}"
+                                let msg = anki_rejected(.ProtoError)
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
                             }
                             recolo.domain.AnkiCodecError.SizeLimitExceeded => {
-                                let msg = "Anki import rejected: ${anki_codec_error_reason(.SizeLimitExceeded)}"
+                                let msg = anki_rejected(.SizeLimitExceeded)
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
                             }
                             recolo.domain.AnkiCodecError.InvalidMediaEntry => {
-                                let msg = "Anki import rejected: ${anki_codec_error_reason(.InvalidMediaEntry)}"
+                                let msg = anki_rejected(.InvalidMediaEntry)
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
                             }
                             recolo.storage.Error.InvalidPath { path } => {
-                                let msg = "Anki import rejected: invalid media path '${path}'"
+                                let msg = recolo.ui.notice("Anki 导入失败，媒体路径无效「${path}」", "Anki import rejected: invalid media path '${path}'")
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
                             }
                             bsqlite.Error.Unsupported => {
-                                let msg = "Anki import failed: unsupported SQLite schema or collation in collection.anki21b"
+                                let msg = recolo.ui.notice("Anki 导入失败，暂不支持 collection.anki21b 的 SQLite 结构或排序规则。", "Anki import failed: unsupported SQLite schema or collation in collection.anki21b")
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
@@ -2050,7 +2055,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                             bsqlite.Error.Corrupt
                             | bsqlite.Error.InvalidHeader
                             | bsqlite.Error.Truncated => {
-                                let msg = "Anki import failed: corrupt or invalid SQLite database in package"
+                                let msg = recolo.ui.notice("Anki 导入失败，卡包里的 SQLite 数据库损坏或无效。", "Anki import failed: corrupt or invalid SQLite database in package")
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
@@ -2068,13 +2073,13 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                             | bsqlite.Error.Constraint
                             | bsqlite.Error.Mismatch
                             | bsqlite.Error.Transaction => {
-                                let msg = "Anki import failed: SQLite error while reading package"
+                                let msg = recolo.ui.notice("Anki 导入失败，读取卡包时 SQLite 出错。", "Anki import failed: SQLite error while reading package")
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
                             }
                             std.sys.IoError { .. } => {
-                                let msg = "Anki import IO error: could not read package"
+                                let msg = recolo.ui.notice("无法读取 Anki 卡包。", "Anki import IO error: could not read package")
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
@@ -2082,7 +2087,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                             _ => ?
                         }
                         if import_res is .Some(rep) {
-                            let summary = "Imported Anki package: ${rep.deck_count} deck(s), ${rep.note_count} note(s), ${rep.card_count} card(s), ${rep.revlog_count} review(s), ${rep.media_files_imported} media."
+                            let summary = recolo.ui.notice("已从 Anki 导入 ${rep.deck_count} 个卡组、${rep.note_count} 条笔记、${rep.card_count} 张卡片、${rep.revlog_count} 条复习记录和 ${rep.media_files_imported} 个媒体文件。", "Imported Anki package: ${rep.deck_count} deck(s), ${rep.note_count} note(s), ${rep.card_count} card(s), ${rep.revlog_count} review(s), ${rep.media_files_imported} media.")
                             if s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
                                 let taken_store = std.mem.replace(mut s.rwkv_store, .None)
                                 let reconcile_failed = false
@@ -2125,7 +2130,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                                     }
                                 }
                                 if reconcile_failed {
-                                    let msg = "${summary} (RWKV state reconciliation failed; fell back to FSRS-7.)"
+                                    let msg = recolo.ui.notice("${summary.zh} RWKV 状态同步失败，已切换至 FSRS-7。", "${summary.en} (RWKV state reconciliation failed; fell back to FSRS-7.)")
                                     fallback_to_fsrs7_if_rwkv(mut s, msg.clone())?
                                     s.ui.last_anki_status = msg
                                 } else {
@@ -2177,7 +2182,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                             | recolo.domain.AnkiCodecError.ProtoError
                             | recolo.domain.AnkiCodecError.SizeLimitExceeded
                             | recolo.domain.AnkiCodecError.InvalidMediaEntry => {
-                                let msg = "Anki export failed: codec error"
+                                let msg = recolo.ui.notice("Anki 导出失败，卡包编码出错。", "Anki export failed: codec error")
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
@@ -2199,13 +2204,13 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                             | bsqlite.Error.Constraint
                             | bsqlite.Error.Mismatch
                             | bsqlite.Error.Transaction => {
-                                let msg = "Anki export failed: SQLite error while building package"
+                                let msg = recolo.ui.notice("Anki 导出失败，生成卡包时 SQLite 出错。", "Anki export failed: SQLite error while building package")
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
                             }
                             std.sys.IoError { .. } => {
-                                let msg = "Anki export IO error: could not write package"
+                                let msg = recolo.ui.notice("无法写入 Anki 卡包。", "Anki export IO error: could not write package")
                                 s.ui.last_anki_status = msg.clone()
                                 s.ui.status_notice = msg
                                 .None
@@ -2213,7 +2218,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                             _ => ?
                         }
                         if export_res is .Some(rep) {
-                            let summary = "Exported Anki package: ${rep.deck_count} deck(s), ${rep.note_count} note(s), ${rep.card_count} card(s), ${rep.media_files_exported} media (${rep.package_bytes} bytes)."
+                            let summary = recolo.ui.notice("已导出 Anki 卡包，共 ${rep.deck_count} 个卡组、${rep.note_count} 条笔记、${rep.card_count} 张卡片和 ${rep.media_files_exported} 个媒体文件（${rep.package_bytes} 字节）。", "Exported Anki package: ${rep.deck_count} deck(s), ${rep.note_count} note(s), ${rep.card_count} card(s), ${rep.media_files_exported} media (${rep.package_bytes} bytes).")
                             s.ui.last_anki_status = summary.clone()
                             s.ui.status_notice = summary
                         }
@@ -2272,16 +2277,16 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                     s.ui.playing = true
                 } catch {
                     recolo.ui.PlatformError.InvalidArgument => {
-                        s.ui.status_notice = "Audio playback rejected: invalid media path or rate."
+                        s.ui.status_notice = recolo.ui.notice("媒体路径或播放速度无效，无法播放。", "Audio playback rejected: invalid media path or rate.")
                     }
                     recolo.ui.PlatformError.IoFailed => {
-                        s.ui.status_notice = "Audio playback failed: media file could not be opened."
+                        s.ui.status_notice = recolo.ui.notice("无法打开音频文件。", "Audio playback failed: media file could not be opened.")
                     }
                     recolo.ui.PlatformError.Unsupported => {
-                        s.ui.status_notice = "Audio playback is unsupported on this host."
+                        s.ui.status_notice = recolo.ui.notice("此设备不支持播放音频。", "Audio playback is unsupported on this host.")
                     }
                     recolo.ui.PlatformError.Internal { code } => {
-                        s.ui.status_notice = "Audio playback internal error ($code)."
+                        s.ui.status_notice = recolo.ui.notice("播放音频时发生内部错误（$code）。", "Audio playback internal error ($code).")
                     }
                 }
             }

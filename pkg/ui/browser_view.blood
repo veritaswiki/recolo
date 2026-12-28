@@ -249,7 +249,10 @@ priv fn draw_browser_rows(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Th
                         .None => fill_text(mut v, "state", card_status(state, row.state_label), 12.5, ui.FACE_MEDIUM, t.muted, .Left),
                     }
                 }
-                if !narrow { cell_text(mut v, "due", card_status(state, row.due_label), 84.0, 12.5, ui.FACE_REGULAR, t.muted, .Left) }
+                if !narrow {
+                    let due = if row.due_label.starts_with("in ") { card_status(state, row.due_label) } else { "" }
+                    cell_text(mut v, "due", due, 84.0, 12.5, ui.FACE_REGULAR, t.muted, .Left)
+                }
                 act_btn(mut v, "edit", tr(state, "编辑", "Edit"), .Ghost, th, .BrowserOpenInEditor { note_uid: row.note_uid.clone() })
                 v.describe_click_label(tr(state, "编辑 ${title}", "Edit ${title}"))
             }

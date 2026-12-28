@@ -64,6 +64,8 @@ fn draw_palette(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
     let rows = palette_rows(s)
     let w = bounded(v.width() - 48.0, 284.0, 560.0)
     let count = if v.height() >= 610.0 { 10u64 } else { 6u64 }
+    // The search field stays anchored as the list narrows to a single result.
+    let top = bounded((v.height() - 118.0 - count.to_f32()*40.0) / 2.0, 10.0, 184.0)
     let first = if s.palette_cursor < count { 0u64 } else { s.palette_cursor + 1u64 - count }
     let last = if first + count > rows.len() { rows.len() } else { first + count }
     let scrim = v.style(ui.Style {
@@ -73,7 +75,7 @@ fn draw_palette(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
         v.rect("backdrop", ui.Box.fill())
         v.on_click(.SetModalOpen { open: false })
         v.decorative()
-        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("center", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top, left: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             let style = v.style(ui.Style {
                 overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border),
                 radius: 19.0, pad: ui.Insets.all(14.0), shadow_alpha: 0.18, shadow_dy: 9.0, shadow_blur: 26.0,

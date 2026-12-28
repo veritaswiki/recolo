@@ -1,0 +1,49 @@
+namespace recolo.app
+
+fn anki_rejected(err: recolo.domain.AnkiCodecError) -> recolo.ui.Notice {
+    let why = anki_codec_error_reason(err)
+    recolo.ui.notice("无法导入 Anki 卡包，${why.zh}。", "Anki import rejected: ${why.en}")
+}
+
+fn input_reason(value: str) -> str {
+    match value {
+        "deck path contains an empty segment" => "卡组路径中有空白层级，请检查双冒号两侧的名称。",
+        "deck path must be non-empty" => "请填写卡组名称。",
+        "No cards generated. Check the question fields and cloze markers." => "未生成卡片，请检查问题字段和填空标记。",
+        _ => value.clone(),
+    }
+}
+
+// Storage diagnostics describe the failing operation and, for individual
+// files, its already validated relative name. Leave the path byte-for-byte
+// intact, including embedded spaces or text resembling a diagnostic.
+fn backup_reason(value: str) -> recolo.ui.Notice {
+    let prefixes: [(str, str); 9] = [
+        ("Missing or unreadable backup file ", "备份文件缺失或无法读取"),
+        ("Size or checksum mismatch for ", "文件大小或校验和不匹配"),
+        ("Missing media file ", "缺少媒体文件"),
+        ("Unexpected end of ", "文件提前结束"),
+        ("Copy failed verification for ", "复制后校验失败"),
+        ("Two media names may collide on another volume: ", "媒体文件名在其他磁盘上可能冲突"),
+        ("Missing record ", "缺少记录文件"),
+        ("Duplicate entry ", "发现重复条目"),
+        ("Unlisted media file ", "发现清单外的媒体文件"),
+    ]
+    for pair in prefixes {
+        let (en, zh) = pair
+        if value.starts_with(en) {
+            let rel: view str = value[en.len()..value.len()]
+            return recolo.ui.notice("${zh}「${rel}」", value.clone())
+        }
+    }
+    let local = match value {
+        "Backup index did not verify." => "备份索引校验失败。",
+        "Media changed during backup. Try again." => "备份过程中媒体文件发生变化，请重试。",
+        "Missing full backup index. Choose the outer backup folder." => "未找到完整备份索引，请选择最外层备份文件夹。",
+        "Restored database failed integrity checks." => "恢复的数据库未通过完整性校验。",
+        "Choose a new destination. Existing files are never replaced." | "Destination already exists." => "目标位置已存在，请选择新位置。",
+        "Unsupported backup format or version." => "不支持此备份格式或版本。",
+        _ => "备份或恢复未完成（${value}）",
+    }
+    recolo.ui.notice(local, value.clone())
+}

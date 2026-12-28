@@ -59,16 +59,18 @@ test "Archive worker backs up the chosen revision, reports failure and opens onl
         s.dispatch(.Vault { action: .BackUp })?
         assert s.ui.archive == .Saving && s.pending_archive is .Some(_)
         s.dispatch(.Vault { action: .Restore })?
-        assert s.ui.archive == .Saving && s.ui.status_notice.contains("already running")
+        assert s.ui.archive == .Saving && s.ui.status_notice.en.contains("already running")
         s.dispatch(.ImportAnkiPackage)?
-        assert s.ui.status_notice.contains("backup")
+        assert s.ui.status_notice.en.contains("backup")
         // A later review belongs to the live vault only.
         s.dispatch(.StartReview)?
         s.dispatch(.ToggleCard)?
         s.dispatch(.Rate { rating: .Good })?
         assert s.ui.stats.total_effective_events == 1u64
         finish_transfer(mut s)
-        assert s.ui.archive == .Saved && s.ui.archive_note.contains("1 media")
+        assert s.ui.archive == .Saved && s.ui.archive_note.en.contains("1 media")
+        assert s.ui.archive_note.en.contains("rating events (including undone)")
+        assert s.ui.archive_note.zh.contains("评分记录（含已撤销）")
         assert std.sys.Fs.exists(std.path.join(s.ui.archive_path, "backup.json"))?
         std.sys.Fs.rename(s.ui.archive_path, "/copies/test")?
         s.dispatch(.Vault { action: .Restore })?
@@ -91,11 +93,18 @@ test "Archive worker backs up the chosen revision, reports failure and opens onl
         s.dispatch(.Vault { action: .OpenExisting })?
         assert s.vault_dir == "/library" && s.ui.stats.total_effective_events == 1u64
         s.dispatch(.Vault { action: .OpenExisting })?
-        assert s.ui.status_notice.contains("already open")
+        assert s.ui.status_notice.en.contains("already open")
         std.sys.write_text("/copies/test/media/not-linked.jpg", "bad data")?
         s.dispatch(.Vault { action: .Restore })?
         finish_transfer(mut s)
         assert s.ui.archive == .Failed && !s.ui.archive_note.is_empty()
+        assert s.ui.archive_note.zh.contains("文件大小或校验和不匹配「media/not-linked.jpg」")
+        std.sys.Fs.remove("/copies/test/media/not-linked.jpg")?
+        s.dispatch(.Vault { action: .Restore })?
+        finish_transfer(mut s)
+        assert s.ui.archive == .Failed
+        assert s.ui.archive_note.zh == "备份文件缺失或无法读取「media/not-linked.jpg」"
+        assert s.ui.archive_note.en == "Missing or unreadable backup file media/not-linked.jpg"
         assert std.sys.Fs.list("/restored")?.len() == 1u64
         assert s.vault_dir == "/library" && s.ui.stats.total_effective_events == 1u64
         assert std.sys.Fs.read_text("/library/media/not-linked.jpg")? == "keep these bytes"
@@ -107,9 +116,47 @@ test "Archive worker backs up the chosen revision, reports failure and opens onl
         s.dispatch(.ExportVault)?
         assert s.ui.archive == .Saving && s.ui.settings_page == .Vault
         finish_transfer(mut s)
-        assert s.ui.archive == .Saved && s.ui.archive_note.contains("references only")
+        assert s.ui.archive == .Saved && s.ui.archive_note.en.contains("references only")
         assert std.sys.Fs.read_text("/copies/snapshot.json")? == "original"
         assert std.sys.Fs.exists(std.path.join(s.ui.archive_path, "snapshot.json"))?
         assert !std.sys.Fs.exists(std.path.join(s.ui.archive_path, "media/not-linked.jpg"))?
+    }
+}
+
+test "Display choices survive reopening, are isolated per vault and ignore malformed preferences" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, ui.desktop.Host.Memory, recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive, recolo.app.AudioPlayer.Memory, ArchiveFolders,
+    } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_772_999_999_000_000_000u64))
+        let original = {
+            let s = DesktopSession.open("/first")?
+            defer s.close()
+            assert s.ui.chinese && s.ui.theme is .Light && s.ui.deck_grid
+            s.dispatch(.SetLanguage { chinese: false })?
+            s.dispatch(.ToggleTheme)?
+            s.dispatch(.ToggleReducedMotion)?
+            s.dispatch(.GridMode { grid: false })?
+            s.dispatch(.ResizePane { left: true, kind: .Start, distance: 0.0 })?
+            assert s.ui.resizing
+            s.dispatch(.ResizePane { left: true, kind: .End, distance: 63.0 })?
+            assert s.ui.sidebar_width == 275.0 && s.saved_display.left == 275u64
+            recolo.ui.preferences(s.ui)
+        }
+        assert !original.chinese && original.dark && original.reduced && !original.grid
+        let other = DesktopSession.open("/second")?
+        assert recolo.ui.preferences(other.ui) == recolo.ui.DisplayPreferences {}
+        other.close()
+        let _ = {
+            let back = DesktopSession.open("/first")?
+            defer back.close()
+            assert recolo.ui.preferences(back.ui) == original
+            recolo.storage.set_meta(mut back.db, "display_preferences_v1", "{incomplete")?
+        }
+        let fallback = DesktopSession.open("/first")?
+        defer fallback.close()
+        assert fallback.ui.chinese && fallback.ui.theme is .Light && fallback.ui.sidebar_width == 212.0
+        assert fallback.ui.stats.total_cards == 0u64
     }
 }

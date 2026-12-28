@@ -65,3 +65,17 @@ fn note_type_copy(s: AppState, name: str, local: bool) -> str {
         _ => name.clone(),
     }
 }
+
+/// Keep translations alongside one another, so a status delivered by a
+/// background worker follows the current display language even after arrival.
+@derive(Eq, Show)
+pub struct Notice {
+    pub zh: str = "",
+    pub en: str = "",
+}
+
+pub fn notice(move zh: str, move en: str) -> Notice { Notice { zh, en } }
+
+pub fn Notice.is_empty(n: Notice) -> bool { n.zh.is_empty() && n.en.is_empty() }
+
+fn notice_text(s: AppState, n: Notice) -> str { tr(s, n.zh, n.en) }

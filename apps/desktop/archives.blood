@@ -16,10 +16,10 @@ enum ArchiveJob {
 struct ArchiveReply {
     status: recolo.ui.ArchiveStatus,
     path: str = "",
-    note: str,
+    note: recolo.ui.Notice,
 }
 
-fn archive_failure(message: str) -> ArchiveReply {
+fn archive_failure(message: recolo.ui.Notice) -> ArchiveReply {
     ArchiveReply { status: .Failed, note: message.clone() }
 }
 
@@ -33,45 +33,45 @@ fn execute_archive(move job: ArchiveJob) -> ArchiveReply
                     let out = recolo.storage.write_data_export(move data, source, destination, reference)?
                     return ArchiveReply {
                         status: .Saved, path: destination,
-                        note: "Data export saved. ${out.card_count} cards, ${out.review_event_count} reviews. Media references only.",
+                        note: recolo.ui.notice("数据导出成功。共 ${out.card_count} 张卡片、${out.review_event_count} 条评分记录（含已撤销），仅保存媒体引用。", "Data export saved. ${out.card_count} cards, ${out.review_event_count} rating events (including undone). Media references only."),
                     }
                 }
                 let report = recolo.storage.write_full_backup(move data, source, destination, reference)?
                 ArchiveReply {
                     status: .Saved, path: destination,
-                    note: "Backup verified. ${report.cards} cards, ${report.events} reviews, ${report.files} media files.",
+                    note: recolo.ui.notice("备份已校验。共 ${report.cards} 张卡片、${report.events} 条评分记录（含已撤销）和 ${report.files} 个媒体文件。", "Backup verified. ${report.cards} cards, ${report.events} rating events (including undone), ${report.files} media files."),
                 }
             }
             .Restore { source, destination, offset, references_only } => {
                 let report = recolo.storage.restore_backup(source, destination, offset, references_only)?
                 let description = if report.includes_media {
-                    "${report.files} verified media files"
-                } else { "media references only" }
+                    recolo.ui.notice("已校验 ${report.files} 个媒体文件", "${report.files} verified media files")
+                } else { recolo.ui.notice("仅包含媒体引用", "media references only") }
                 ArchiveReply {
                     status: .Restored, path: destination,
-                    note: "New vault ready. ${report.cards} cards, ${report.events} reviews, ${description}.",
+                    note: recolo.ui.notice("新学习库已就绪。共 ${report.cards} 张卡片、${report.events} 条评分记录（含已撤销），${description.zh}。", "New vault ready. ${report.cards} cards, ${report.events} rating events (including undone), ${description.en}."),
                 }
             }
         }
     } catch {
         recolo.storage.Error.Conflict { msg } | recolo.storage.Error.CorruptExport { msg }
-        | recolo.storage.Error.InvalidArgument { msg } => archive_failure(msg),
-        recolo.storage.Error.InvalidPath { path } => archive_failure("Unsafe or nested location: ${path}"),
-        std.sys.IoError { .. } => archive_failure("Could not read or write a file. Check the folder, permissions and free space."),
-        std.json.Bad { .. } | std.Malformed { .. } => archive_failure("The backup contains unreadable data. Check the selected folder."),
-        std.os.Errno { .. } => archive_failure("Could not create a private working folder. Check access to the destination."),
-        recolo.storage.Error.NotFound { entity, .. } => archive_failure("Missing ${entity} in the exported data."),
+        | recolo.storage.Error.InvalidArgument { msg } => archive_failure(backup_reason(msg)),
+        recolo.storage.Error.InvalidPath { path } => archive_failure(recolo.ui.notice("位置不安全或目录互相嵌套，请重新选择「${path}」", "Unsafe or nested location: ${path}")),
+        std.sys.IoError { .. } => archive_failure(recolo.ui.notice("文件读写失败，请检查文件夹、访问权限和剩余空间。", "Could not read or write a file. Check the folder, permissions and free space.")),
+        std.json.Bad { .. } | std.Malformed { .. } => archive_failure(recolo.ui.notice("备份数据无法读取，请确认所选文件夹。", "The backup contains unreadable data. Check the selected folder.")),
+        std.os.Errno { .. } => archive_failure(recolo.ui.notice("无法创建临时工作目录，请检查目标位置的访问权限。", "Could not create a private working folder. Check access to the destination.")),
+        recolo.storage.Error.NotFound { entity, .. } => archive_failure(recolo.ui.notice("导出数据中缺少 ${entity}。", "Missing ${entity} in the exported data.")),
         recolo.sched.Error.InvalidElapsed | recolo.sched.Error.InvalidParameters | recolo.sched.Error.InvalidRetention
         | recolo.sched.Error.InvalidState | recolo.sched.Error.InvalidInput =>
-            archive_failure("Could not replay the review history. Check the exported events and presets."),
+            archive_failure(recolo.ui.notice("无法回放复习历史，请检查导出的事件与预设。", "Could not replay the review history. Check the exported events and presets.")),
         bsqlite.Error.Full | bsqlite.Error.Io =>
-            archive_failure("Could not write the restored database. Check permissions and free space."),
+            archive_failure(recolo.ui.notice("无法写入恢复的数据库，请检查权限和剩余空间。", "Could not write the restored database. Check permissions and free space.")),
         bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Truncated | bsqlite.Error.Unsupported
         | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous
         | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy
         | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction
         | recolo.storage.Error.StatementWrongOwner | recolo.storage.Error.PoisonedDatabase =>
-            archive_failure("Could not validate or rebuild the database. The current vault is unchanged."),
+            archive_failure(recolo.ui.notice("校验或重建数据库失败，当前学习库未改变。", "Could not validate or rebuild the database. The current vault is unchanged.")),
     }
 }
 
@@ -98,7 +98,7 @@ fn pump_archives(
 ) -> bool {
     if std.mem.replace(mut s.pending_archive, .None) is .Some(job) {
         if jobs.try_send(move job) is .Err(_) {
-            show_archive_reply(mut s, archive_failure("Backup is unavailable. Try again."))
+            show_archive_reply(mut s, archive_failure(recolo.ui.notice("暂时无法备份，请重试。", "Backup is unavailable. Try again.")))
         }
         return true
     }
@@ -130,31 +130,37 @@ fn switch_open_vault(mut s: DesktopSession, dir: str) -> bool
     fails { std.sys.IoError, recolo.ui.PlatformError }
 {
     if recolo.ui.has_unsaved_work(s.ui) {
-        s.ui.status_notice = "Save or discard changes before switching vaults."
+        s.ui.status_notice = recolo.ui.notice("切换学习库前，请先保存或放弃更改。", "Save or discard changes before switching vaults.")
         return false
     }
     let path = std.path.join(dir, "recolo.sqlite3")
     if !std.sys.Fs.exists(path)? || !(std.sys.Fs.stat(path)?.kind is .File) {
-        s.ui.status_notice = "Choose a vault folder containing recolo.sqlite3."
+        s.ui.status_notice = recolo.ui.notice("请选择包含 recolo.sqlite3 的学习库文件夹。", "Choose a vault folder containing recolo.sqlite3.")
         return false
     }
     if std.sys.Fs.resolve(dir)? == std.sys.Fs.resolve(s.vault_dir)? {
-        s.ui.status_notice = "This vault is already open."
+        s.ui.status_notice = recolo.ui.notice("该学习库已打开。", "This vault is already open.")
         return false
     }
     let next = try { DesktopSession.open(dir, s.tz_offset_s, s.follow_system_zone)? } catch {
         _ => {
             recolo.ui.SurfaceHost.set_vault_root(s.vault_dir)?
             recolo.ui.AudioPlayer.set_vault_root(s.vault_dir)?
-            s.ui.status_notice = "Could not open that vault. Your previous vault is still open."
+            s.ui.status_notice = recolo.ui.notice("打开失败，原学习库仍然可用。", "Could not open that vault. Your previous vault is still open.")
             return false
         }
+    }
+    // A freshly restored vault has no UI history. Start with the user's
+    // current display choices, then let this vault evolve independently.
+    // Other existing vaults keep the preferences read at open time.
+    if s.ui.archive is .Restored && s.ui.restored_path == dir {
+        recolo.ui.apply_preferences(mut next.ui, recolo.ui.preferences(s.ui))
     }
     next.hybrid.generation = s.hybrid.generation + 1u64
     next.ui.search_revision = s.ui.search_revision + 1u64
     next.ui.linux_desktop = s.ui.linux_desktop
     next.ui.mac_leading = s.ui.mac_leading
-    next.ui.status_notice = "Opened ${dir}"
+    next.ui.status_notice = recolo.ui.notice("已打开「${dir}」", "Opened ${dir}")
     let previous = std.mem.replace(mut s, move next)
     previous.close()
     true
@@ -185,15 +191,15 @@ fn handle_vault_action(mut s: DesktopSession, action: recolo.ui.VaultAction) -> 
             })
             s.ui.archive = .Saving
             s.ui.archive_note = if data_only {
-                "Exporting saved notes and history. Media references only."
+                recolo.ui.notice("正在导出已保存的笔记和复习历史，仅包含媒体引用。", "Exporting saved notes and history. Media references only.")
             } else {
-                "Copying and verifying media. You can keep studying."
+                recolo.ui.notice("正在复制并校验媒体文件，你可以继续学习。", "Copying and verifying media. You can keep studying.")
             }
         }
         .Restore | .RestoreReferences => {
             let .Some(source) = recolo.ui.FileDialog.pick_folder(.RestoreSource, .Some(initial.clone()))? else { return false }
             if action == .Restore && !std.sys.Fs.exists(std.path.join(source, "backup.json"))? {
-                show_archive_reply(mut s, archive_failure("Choose a full backup folder, or use Restore data only for an older export."))
+                show_archive_reply(mut s, archive_failure(recolo.ui.notice("请选择完整备份文件夹。若要打开旧版导出，请使用“仅恢复数据”。", "Choose a full backup folder, or use Restore data only for an older export.")))
                 return false
             }
             let .Some(parent) = recolo.ui.FileDialog.pick_folder(.RestoreLocation, .Some(initial))? else { return false }
@@ -202,7 +208,7 @@ fn handle_vault_action(mut s: DesktopSession, action: recolo.ui.VaultAction) -> 
                 source, destination, offset: s.tz_offset_s, references_only: action == .RestoreReferences,
             })
             s.ui.archive = .Restoring
-            s.ui.archive_note = "Verifying a separate vault. Your current vault stays open."
+            s.ui.archive_note = recolo.ui.notice("正在校验独立的新学习库，当前学习库仍然可用。", "Verifying a separate vault. Your current vault stays open.")
         }
         .OpenRestored => {
             if !(s.ui.archive is .Restored) || s.ui.restored_path.is_empty() { return false }
@@ -216,7 +222,7 @@ fn handle_vault_action(mut s: DesktopSession, action: recolo.ui.VaultAction) -> 
     }
     s.ui.archive_path = ""
     s.ui.restored_path = ""
-    s.ui.status_notice = ""
+    s.ui.status_notice = recolo.ui.Notice {}
     if s.ui.route is .SettingsAndStats { s.ui.settings_page = .Vault }
     false
 }

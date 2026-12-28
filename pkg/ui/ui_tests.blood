@@ -562,7 +562,7 @@ test "visible_decks hierarchy hides collapsed descendants without affecting sibl
     let scene = ui.Scene.open<Msg>(256u64, 1080.0, 720.0)
     let shell = ui.FakeShell {}
     let text = ui.TestText.default_fractional()
-    app.last_anki_status = "Imported 42 cards from deck.apkg"
+    app.last_anki_status = notice("Imported 42 cards from deck.apkg", "Imported 42 cards from deck.apkg")
     let _ = scene.step_with(app, mut shell, text, draw)
     assert shell.presented >= 1u64
     assert scene.surfaces().len() == 0u64
@@ -764,7 +764,7 @@ test "CardEditor NoteType selector, Multi-Cloze insertion, live Mustache preview
     // An auto-detected draft has no template target yet.
     on(mut app, .EditorToggleTemplateEditor, mut cmds)
     assert !app.editor.show_template_editor
-    assert app.status_notice.contains("Select a note type")
+    assert app.status_notice.en.contains("Select a note type")
 
     // Select Cloze note type.
     on(mut app, .EditorSelectNoteType { note_type_uid: "nt-cloze" }, mut cmds)
@@ -1063,7 +1063,7 @@ test "empty and caught-up states render in Light and Dark for every route withou
 
         // Caught-up review queue (no current card) with notice bar visible.
         app.route = .ReviewSession
-        app.status_notice = "Queue complete."
+        app.status_notice = notice("Queue complete.", "Queue complete.")
         let _ = scene.step_with(app, mut shell, text, draw)
         assert app.current_card is .None
 

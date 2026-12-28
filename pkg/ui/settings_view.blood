@@ -25,7 +25,7 @@ priv fn archive_feedback(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
         bg: .Some(ink.with_alpha(0.08)), pad: ui.Insets.all(12.0), radius: 10.0,
     })
     v.col("result", ui.Box { style: st, gap: 6.0 }) { mut v =>
-        fill_text(mut v, "summary", state.archive_note, 13.5, ui.FACE_MEDIUM, ink, .Left)
+        fill_text(mut v, "summary", notice_text(state, state.archive_note), 13.5, ui.FACE_MEDIUM, ink, .Left)
         v.describe_live_polite()
         if !state.archive_path.is_empty() {
             fill_text(mut v, "folder", state.archive_path, 12.5, ui.FACE_MONO, t.text, .Left)
@@ -150,7 +150,7 @@ priv fn draw_exchange(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme)
             act_btn(mut v, "clean", tr(state, "仅卡片…", "Cards only…"), .Secondary, th, .ExportAnkiPackage { include_scheduling: false })
         }
         if !state.last_anki_status.is_empty() {
-            detail(mut v, "outcome", state.last_anki_status, th)
+            detail(mut v, "outcome", notice_text(state, state.last_anki_status), th)
             v.describe_live_polite()
         }
     }
