@@ -1,0 +1,53 @@
+# Recolo
+
+Recolo 是一款本地优先的间隔复习桌面应用。打开卡组就能看到今天的学习量。可以直接开始复习，也可以在右侧查看某个卡组的进度、限额和重置时间。
+
+**简体中文 / English**　新学习库默认中文。切换语言可前往 **设置 → 外观与语言**，或在命令面板中搜索 `English` 或 `简体中文`。
+
+![Recolo 中文卡组页，左侧为导航，中央列出今天要学的卡组，右侧展开日语短句的进度](docs/images/recolo-zh.png)
+
+*Linux 桌面候选版，截图使用专为演示创建的 8 个卡组、21 张卡片。*
+
+## 开始学习
+
+- [使用指南与快捷键](docs/STUDY-WORKSPACE.md)　建卡、输入答案、撤销、分栏浏览和专注复习。
+- [Linux 桌面构建与测试](docs/LINUX.md)　安装依赖，验证原生窗口和离线公式。
+- [Linux 桌面验收记录](docs/LINUX-WORKSPACE-RESULT.md)　测试结果、输入与撤销回归、离线观察和未覆盖项。
+- [审核与迭代记录](docs/ROUND-2.md)　后台重排、按当地时间计算的学习日、完整备份与恢复。
+- [交互研究](docs/DUET-INTERACTION-STUDY.md)　从录屏、公开资料和本地结构提炼的操作规则及其验收依据。
+
+默认调度器为 FSRS-7。使用 Hybrid 需要自行提供有权使用的[兼容 GGUF](docs/BYO-WEIGHTS-GGUF-SPEC.md)。仓库不分发模型权重。
+
+## 运行候选版
+
+使用最新版官方 [Blood](https://github.com/anomalyco/blood) 和仓库的 `package.lock`。请先用临时学习库试用，保留重要数据的独立备份。完整备份含媒体和历史，未加密。
+
+在安装好[桌面依赖](docs/LINUX.md)的 Linux 上运行以下命令。
+
+```sh
+blood --frozen pkg fetch
+scripts/build-linux.sh --release
+./build/recolo-linux-desktop --gui --vault "$(mktemp -d)"
+```
+
+在配有 Xcode 命令行工具的 Apple Silicon Mac 上，从仓库根目录运行以下命令。
+
+```sh
+blood --frozen pkg fetch
+mkdir -p build
+blood --frozen build recolo.app.main --dev -o build/recolo-macos-dev
+./build/recolo-macos-dev --gui --vault "$(mktemp -d)"
+```
+
+macOS 的目标系统为 15 及以上。**本分支为 QA 候选，仍需物理 Apple Silicon Mac 验收。** Linux 和 Apple 虚拟机的结果不能代替此项签收。
+
+## 开发
+
+```sh
+blood --frozen check
+blood --frozen lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac
+blood --frozen test
+blood --frozen test --release
+```
+
+世界时区、临时库中断恢复、窗口操作和 macOS 实机验收分别记录结果。分包边界与验证要求见 [AGENTS.md](AGENTS.md)。代码许可见 [LICENSE](LICENSE)。
