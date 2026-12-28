@@ -2096,12 +2096,17 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                             let next_audio = pick_card_audio_rel_path(rendered, s.ui.card_revealed, n.media_refs_json)
                             let next_view = cur.clone()
                             next_view.audio_rel_path = next_audio
-                            if s.ui.card_revealed && cur.has_type_answer {
-                                html_to_render = rendered.back_html.clone()
-                                next_view.back_html = html_to_render.clone()
+                            next_view.front_html = rendered.front_html.clone()
+                            next_view.back_html = rendered.back_html.clone()
+                            html_to_render = if s.ui.card_revealed {
+                                rendered.back_html.clone()
+                            } else {
+                                rendered.front_html.clone()
                             }
                             s.ui.current_card = .Some(next_view)
                         }
+                    } else {
+                        html_to_render = "<p>No cards due in the current queue.</p>"
                     }
                 }
                 recolo.ui.SurfaceHost.render_document(doc_rev, html_to_render, theme)?

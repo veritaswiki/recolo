@@ -128,6 +128,40 @@ test "all four routes render cleanly in FakeShell and expose real SurfacePlaceme
     assert scene.surfaces().len() == 0u64
 }
 
+test "Navigate to Review with no current card queues StartReview without a stale empty-queue surface render" {
+    let app = AppState { route: .DeckOverview, theme: .Dark }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut app, .Navigate { route: .ReviewSession }, mut cmds)
+    let queued = drain_commands(mut app)
+    let saw_start = false
+    let saw_stale_placeholder = false
+    for c in queued {
+        if c is .StartReview {
+            saw_start = true
+        }
+        if c is .RenderSurface { html, .. } && html.contains("No cards due") {
+            saw_stale_placeholder = true
+        }
+    }
+    assert saw_start
+    assert !saw_stale_placeholder
+
+    on(mut app, .StartReview, mut cmds)
+    let start_cmds = drain_commands(mut app)
+    let saw_start_again = false
+    let saw_stale_again = false
+    for c in start_cmds {
+        if c is .StartReview {
+            saw_start_again = true
+        }
+        if c is .RenderSurface { html, .. } && html.contains("No cards due") {
+            saw_stale_again = true
+        }
+    }
+    assert saw_start_again
+    assert !saw_stale_again
+}
+
 test "DeckOverview search and CardEditor front/back are real interactive TextFields with XSS escaping" {
     let scene = ui.Scene.open<Msg>(256u64, 1080.0, 720.0)
     let shell = ui.FakeShell {}

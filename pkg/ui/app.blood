@@ -270,9 +270,13 @@ pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                     update_editor_preview(mut state)
                 }
                 if route is .ReviewSession && state.current_card is .None {
+                    // StartReview refreshes the queue and paints the selected card.
+                    // A pre-refresh RenderSurface would carry the empty-queue placeholder
+                    // and overwrite that card HTML after the refresh.
                     state.pending_commands.push(.StartReview)
+                } else {
+                    queue_surface_render(mut state)
                 }
-                queue_surface_render(mut state)
             }
             if route is .DeckOverview || route is .SettingsAndStats {
                 state.pending_commands.push(.RefreshVault)
@@ -357,7 +361,6 @@ pub fn on(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false })
             }
             state.pending_commands.push(.StartReview)
-            queue_surface_render(mut state)
         }
         Msg.ToggleCard => {
             if state.current_card is .Some(_) {
