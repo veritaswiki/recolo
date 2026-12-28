@@ -493,6 +493,7 @@ pub struct AppState {
     pub sidebar_width: f32 = 212.0,
     pub inspector_width: f32 = 320.0,
     pub mac_leading: f32 = 88.0,
+    pub inspector_leading: f32 = 88.0,
     pub resizing: bool = false,
     pub drag_start: f32 = 0.0,
     pub focus_mode: bool = false,

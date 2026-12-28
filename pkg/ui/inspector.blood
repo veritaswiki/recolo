@@ -141,9 +141,12 @@ fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separ
             exit: motion.Spring { duration: 0.28, bounce: 0.0 },
         })
     }
+    let safe = if separate && !s.linux_desktop { s.inspector_leading } else { 0.0 }
+    let below = safe > 0.0 && v.width() - safe < 184.0
+    if below { v.spacer("above-nav", .Fill, .Fixed { pt: 36.0 }) }
     v.row("detail-nav", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: 2.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-        if separate && !s.linux_desktop {
-            v.spacer("safe", .Fixed { pt: s.mac_leading }, .Fixed { pt: 1.0 })
+        if safe > 0.0 && !below {
+            v.spacer("safe", .Fixed { pt: safe }, .Fixed { pt: 1.0 })
         }
         if detail {
             icon_button(mut v, "back", "prev", tr(s, "返回学习清单", "Back to study list"), false, th, .InspectorBack)

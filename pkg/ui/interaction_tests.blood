@@ -680,14 +680,15 @@ test "Responsive UI leaves space for the native window controls when the rail co
     let nav = body_id().child("nav")
     for chinese in [false, true] {
         app.chinese = chinese
-        for leading in [88.0f32, 141.0f32] {
+        for leading in [88.0f32, 141.0f32, 181.0f32, 220.0f32] {
             app.mac_leading = leading
             let scene = ui.Scene.open<Msg>(512u64, 520.0, 440.0)
             scene.prefer(.Instant)
             let _ = scene.step_with(app, mut shell, text, draw)
-            let prev = leading
+            let prev = 0.0f32
             for key in ["expand", "nav-decks", "nav-review", "nav-browser", "nav-editor", "nav-settings", "focus", "inspector", "cmd-palette-btn"] {
                 let rect = in_view(scene, nav.child(key), 520.0, 440.0)
+                assert rect.x >= leading || rect.y >= 36.0
                 assert rect.x >= prev && rect.w >= 24.0 && rect.h >= 24.0
                 prev = rect.x + rect.w
             }
@@ -699,6 +700,53 @@ test "Responsive UI leaves space for the native window controls when the rail co
             app.route = .ReviewSession
         }
     }
+}
+
+test "Window measurements are independent, transient, and stay clear of the rail and the study controls" {
+    let app = sample_review_state()?
+    let text = ui.TestText.default_fractional()
+    let shell = ui.FakeShell {}
+    app.inspector_open = true
+    app.detached = true
+    app.detail_deck = .Some("deck-01")
+    app.sidebar_open = true
+    app.sidebar_width = 184.0
+    let saved = preferences(app)
+    assert !apply_titlebars(mut app, 0u32, 73u32)
+    for chinese in [true, false] {
+        app.chinese = chinese
+        for inset in [88u32, 149u32, 192u32, 240u32] {
+            let main = inset + 7u32
+            assert apply_titlebars(mut app, main, inset)
+            assert !apply_titlebars(mut app, main, inset)
+            assert app.mac_leading == main.to_f32() && app.inspector_leading == inset.to_f32()
+            let tools = ui.Scene.open<Msg>(384u64, 320.0, 360.0)
+            tools.prefer(.Instant)
+            let _ = tools.step_with(app, mut shell, text, draw_inspector_window)
+            let header = ui.key("study-window").child("detail-nav")
+            let last = 0.0f32
+            for key in ["back","title","detach","close"] {
+                let r = in_view(tools, header.child(key), 320.0, 360.0)
+                assert r.x >= last && (r.x >= inset.to_f32() || r.y >= 36.0)
+                last = r.x + r.w
+            }
+            let scene = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
+            scene.prefer(.Instant)
+            let _ = scene.step_with(app, mut shell, text, draw)
+            let bar = ui.key("recolo-root").child("shell").child("sidebar").child("rail").child("bar")
+            let id = if scene.rect_of(bar.child("collapse")) is .Some(_) {
+                bar.child("collapse")
+            } else { body_id().child("nav").child("collapse") }
+            let r = in_view(scene, id, 800.0, 600.0)
+            assert r.x >= main.to_f32() || r.y >= 36.0
+        }
+    }
+    app.chinese = saved.chinese
+    assert preferences(app) == saved
+    assert apply_titlebars(mut app, 0u32, 0u32)
+    app.linux_desktop = true
+    assert !apply_titlebars(mut app, 184u32, 185u32)
+    assert app.mac_leading == 88.0 && app.inspector_leading == 88.0
 }
 
 test "Study list switches presentation without changing study scope, losing selection or exposing a hidden card" {

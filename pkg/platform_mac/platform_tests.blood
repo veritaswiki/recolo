@@ -4,7 +4,8 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
     provide { std.sys.Host, SurfaceSys, SurfaceHostLive, AudioSys, AudioPlayerLive } {
         let test_root = "/tmp/recolo-platform-test-vault"
         let media_dir = std.path.join(test_root, "media")
-        std.sys.Fs.make_dir_all(media_dir)?
+        // Refuse to clean up any directory that did not originate in this test.
+        std.sys.Fs.create_dir_mode(test_root, 448u32)?
         defer {
             let _ = try {
                 std.sys.Fs.remove_tree(test_root)?
@@ -13,6 +14,8 @@ test "surface and audio C ABI layers enforce vault_root, modal visibility, key r
                 std.sys.IoError { .. } => false,
             }
         }
+        std.sys.Fs.make_dir_all(media_dir)?
+        assert SurfaceSys.controls_leading(0u64) == 0u32
         let wav_path = std.path.join(media_dir, "sample.wav")
         let wav_bytes = minimal_silent_wav_bytes()
         std.sys.Fs.write(wav_path, wav_bytes)?

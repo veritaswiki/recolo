@@ -48,6 +48,8 @@ enum {
 /* GUI initialization is never called by --smoke, data tools, or platform tests.
  * Returns 0 for headless, 1 for Linux, 2 for AppKit. */
 int32_t recolo_mac_surface_desktop_init(uint32_t tick);
+/* AppKit content coordinates, in points. 0 means no usable measurement. */
+uint32_t recolo_mac_surface_controls_leading(uint64_t win_handle);
 void recolo_mac_surface_language(uint8_t chinese);
 void recolo_mac_surface_prepare(uint64_t revision, const uint8_t *body, size_t length);
 /* The first five words hold the revision plus width, height, texture, warnings.

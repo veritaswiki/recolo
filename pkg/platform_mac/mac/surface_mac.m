@@ -833,6 +833,35 @@ static NSWindow *recolo_resolve_nswindow(uint64_t win_handle) {
     return [obj isKindOfClass:[NSWindow class]] ? (NSWindow *)obj : nil;
 }
 
+/* The shell uses a transparent, full-size titlebar. Its three window buttons
+ * live outside the content view. Convert through the common window rather
+ * than treating screen positions or backing pixels as points. The independent
+ * study list has its own titlebar and may sit on another display. */
+uint32_t recolo_mac_surface_controls_leading(uint64_t win_handle) {
+    if (win_handle == 0 || NSApp == nil) return 0;
+    __block uint32_t inset = 0;
+    recolo_on_main_sync(^{
+        @autoreleasepool {
+            NSWindow *window = recolo_resolve_nswindow(win_handle);
+            NSView *content = window.contentView;
+            if (!content) return;
+            const NSWindowButton controls[] = {
+                NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton
+            };
+            for (size_t i = 0; i < sizeof controls / sizeof controls[0]; ++i) {
+                NSButton *button = [window standardWindowButton:controls[i]];
+                if (button.window != window || button.isHiddenOrHasHiddenAncestor) continue;
+                NSRect rect = [button convertRect:button.bounds toView:content];
+                CGFloat x = NSMaxX(rect) - NSMinX(content.bounds);
+                if (!NSIsEmptyRect(rect) && isfinite(x) && x > 0 && x <= NSWidth(content.bounds)) {
+                    inset = MAX(inset, (uint32_t)ceil(x + 8.0));
+                }
+            }
+        }
+    });
+    return inset;
+}
+
 int32_t recolo_mac_surface_set_vault_root(const char *path_utf8) {
     if (path_utf8 == NULL || path_utf8[0] == '\0') {
         return RECOLO_PLAT_ERR_INVALID_ARG;

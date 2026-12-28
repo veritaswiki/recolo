@@ -11,6 +11,11 @@
 #define RECOLO_STUB_KEY_RING_CAP 64u
 #define RECOLO_STUB_PATH_CAP 4096u
 
+uint32_t recolo_mac_surface_controls_leading(uint64_t win_handle) {
+    (void)win_handle;
+    return 0;
+}
+
 static char g_stub_surface_vault_root[RECOLO_STUB_PATH_CAP];
 static char g_stub_surface_katex_root[RECOLO_STUB_PATH_CAP];
 static char g_stub_audio_vault_root[RECOLO_STUB_PATH_CAP];

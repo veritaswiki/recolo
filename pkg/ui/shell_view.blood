@@ -16,12 +16,17 @@ priv fn draw_nav(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, layout: 
     let small = w < 708.0
     let separate = v.width() < 812.0
     let focus = s.focus_mode && s.route is .ReviewSession
-    let safe = if s.linux_desktop { 0.0 } else { bounded(s.mac_leading - actual_left, 0.0, s.mac_leading) }
+    let inset = if s.linux_desktop { 0.0 } else { bounded(s.mac_leading - actual_left, 0.0, s.mac_leading) }
+    let below = w - inset < 338.0
+    if below { v.spacer("above-nav", .Fill, .Fixed { pt: 36.0 }) }
+    let safe = if below { 0.0 } else { inset }
     let usable = w - safe
     let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets { left: 9.0 + safe, right: 12.0, top: 0.0, bottom: 0.0 } })
     v.row("nav", ui.Box { h: .Fixed { pt: if short_window(mut v) { 43.0 } else { 51.0 } }, gap: 3.0, align: .Center, style: bar }) { mut v =>
         if layout.left < 1.0 && !focus {
             icon_button(mut v, "expand", "left", tr(s, "显示侧栏", "Show sidebar"), false, th, .ToggleSidebar { sheet: w < 744.0 })
+        } else if !focus && !s.linux_desktop && layout.left < s.mac_leading + 42.0 {
+            icon_button(mut v, "collapse", "left", tr(s, "收起侧栏", "Hide sidebar"), false, th, .ToggleSidebar { sheet: false })
         }
         if !focus && layout.left == 0.0 {
             // All targets are below or beyond the native traffic lights.

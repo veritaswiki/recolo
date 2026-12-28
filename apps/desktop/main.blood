@@ -518,6 +518,12 @@ priv fn run_gui_loop(
     ) {
         let ranked = receive_hybrid(mut session, replies)
         let handle = runner.window_handle(DesktopWindow.Main)
+        let titlebar_changed = if !session.ui.linux_desktop && handle != 0u64 {
+            let tools = runner.window_handle(DesktopWindow.Inspector)
+            recolo.ui.apply_titlebars(mut session.ui,
+                recolo.platform.mac.SurfaceSys.controls_leading(handle),
+                recolo.platform.mac.SurfaceSys.controls_leading(tools))
+        } else { false }
         let paste_requested = session.ui.pending_paste is .Some(_)
         if paste_requested {
             recolo.ui.finish_paste_lines(mut session.ui, ui.engine.host_clipboard_read(handle))
@@ -604,7 +610,7 @@ priv fn run_gui_loop(
                 .None => (),
             }
         }
-        if old_height != session.ui.viewport_height || old_compact != session.ui.compact_host || audio_changed || focus_changed || fresh_frame || archive_changed || clock_changed || ranked || had_cmds || !cmd_ok || handled_key {
+        if titlebar_changed || old_height != session.ui.viewport_height || old_compact != session.ui.compact_host || audio_changed || focus_changed || fresh_frame || archive_changed || clock_changed || ranked || had_cmds || !cmd_ok || handled_key {
             // `invalidate` marks the next frame dirty, but macOS `WindowHost.poll`
             // stays asleep until an OS event. Wake it so Review can place WKWebView
             // without waiting for mouse movement.

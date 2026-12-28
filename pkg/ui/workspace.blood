@@ -35,6 +35,18 @@ fn bounded(x: f32, low: f32, high: f32) -> f32 {
     if x < low { low } else if x > high { high } else { x }
 }
 
+/// NSWindow can be unavailable before the first layout and while leaving
+/// full screen. Keep a conservative first-frame minimum in both windows.
+pub fn apply_titlebars(mut s: AppState, main: u32, inspector: u32) -> bool {
+    if s.linux_desktop { return false }
+    let a = if main > 88u32 { main.to_f32() } else { 88.0 }
+    let b = if inspector > 88u32 { inspector.to_f32() } else { 88.0 }
+    if a == s.mac_leading && b == s.inspector_leading { return false }
+    s.mac_leading = a
+    s.inspector_leading = b
+    true
+}
+
 @derive(Copy, Eq, Show)
 pub struct Columns {
     pub left: f32,

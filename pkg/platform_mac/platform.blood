@@ -3,6 +3,7 @@ namespace recolo.platform.mac
 /// Raw POD C ABI bindings for the macOS SurfaceHost (Linux links `stub/platform_stub.c`).
 pub extern service SurfaceSys {
     fn desktop_init(tick: u32) -> i32 = "recolo_mac_surface_desktop_init"
+    fn controls_leading(win_handle: u64) -> u32 = "recolo_mac_surface_controls_leading"
     fn language(chinese: u8) = "recolo_mac_surface_language"
     fn prepare(revision: u64, html: [u8]) = "recolo_mac_surface_prepare"
     fn take_frame(mut meta: [u64]) -> i32 = "recolo_mac_surface_take_frame"
