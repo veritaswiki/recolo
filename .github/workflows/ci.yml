@@ -58,12 +58,25 @@ jobs:
         run: |
           bash -n scripts/mac-layer-c-verify.sh
           bash -n scripts/build-macos-dmg.sh
+          bash -n scripts/verify-macos-release.sh
+          bash -n scripts/fetch-sparkle.sh
+          bash -n scripts/configure-release-signing.sh
+          bash -n scripts/import-macos-signing.sh
+          bash -n scripts/publish-macos.sh
           bash -n scripts/test-mac-host.sh
           bash -n scripts/stage-mac-resources.sh
           python3 -B scripts/test-mac-acceptance.py
           node scripts/test-card-keys.mjs
           scripts/mac-layer-c-verify.sh --dry-run
           scripts/build-macos-dmg.sh --dry-run
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Reject modified updates and invalid feeds
+        run: |
+          python3 -m pip install --no-deps --only-binary=:all: --require-hashes -r scripts/update-requirements.txt
+          python3 -B scripts/test-update-feed.py
 
   macos-arm64:
     name: macOS 15 ARM64 (check, test, native build)

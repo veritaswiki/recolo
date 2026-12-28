@@ -1,4 +1,4 @@
-# Recolo 0.5.2 QA3 · Blood 0.0.26 · Grok Mac 验收任务书
+# Recolo 0.5.3 · Blood 0.0.26 · Grok Mac 验收任务书
 
 **先复测旧版三个问题。** 检查窄窗点击会不会最小化，长按会不会多次翻面或撤回，输入 `ab 3` 会不会误评分。再检查中文工作区、分离窗口、离线公式、调度与备份。请用中文提交脱敏报告和可访问的证据。全套脚本、合成素材和表格都在仓库中，不需要任何旧附件。
 
@@ -8,11 +8,11 @@
 
 | 项目 | 指定内容 |
 | --- | --- |
-| 仓库与分支 | [veritaswiki/recolo](https://github.com/veritaswiki/recolo) 的 [qa/recolo-blood-0.0.26](https://github.com/veritaswiki/recolo/tree/qa/recolo-blood-0.0.26) |
+| 仓库与分支 | [veritaswiki/recolo](https://github.com/veritaswiki/recolo) 的 [release/v0.5.3](https://github.com/veritaswiki/recolo/tree/release/v0.5.3) |
 | 验收提交 | 任务发起人消息中的 40 位 `PIN`。包含本文件和验收脚本。禁止用当前 HEAD 推算 PIN |
 | 比较基线 | `v0.5.2` 解引用为 `08e83d29122c80a76e01a5358b9051a96dab7510` |
 | 历史记录 | 旧 VM 回执 `f7b1c270e020c65fe89b428702426c7bcab27f29`。Linux 中间版 `153c674c9fcd793aa4e06c2f297ea3e6fbdc6623`。迁移前的 QA3 为 `49e6a0f6a150ad1497872832d8ceed4e50b02aaa`。历史数据只作复现线索 |
-| 产品核对 | `989b098443d0a2fa2cb6cdf36128e58bb0c24007` 已完成 [Blood 0.0.26 迁移](BLOOD-UPGRADE.md)。后续任务书和验收工具与产品路径单独核对。始终测试发起人指定的完整 PIN |
+| 产品核对 | `989b098443d0a2fa2cb6cdf36128e58bb0c24007` 已完成 [Blood 0.0.26 迁移](BLOOD-UPGRADE.md)。v0.5.3 新增应用内更新。核对发布标签与发起人指定的完整 PIN，勿以迁移提交代替 |
 | 验收依据 | [仓库约定](../AGENTS.md)、[交互研究](DUET-INTERACTION-STUDY.md)、[工作区与快捷键](STUDY-WORKSPACE.md)、[第二轮行为与回归](ROUND-2.md)、[Layer C 详细清单第 3 节](MAC-LAYER-C-VERIFICATION.md) |
 
 **只验收和报告**。只需当前仓库代码读取权限和本地测试目录写权限。在自己的空白测试会话使用新克隆和合成数据。不要推送、改源码或锁文件、建 PR、合并、建标签、发 Release、触发发布流程、锁定后端、切换实现或使用任何签名账号。不要把测试结果发布到公开服务。已有清单中的修复和后端决策只作为建议返回。
@@ -34,7 +34,7 @@
 set -eu
 umask 077
 : "${PIN:?Set PIN from the assignment first}"
-BRANCH='qa/recolo-blood-0.0.26'
+BRANCH='release/v0.5.3'
 QA_ROOT="$(mktemp -d "$PWD/recolo-qa.XXXXXX")"
 git clone --no-tags --single-branch --branch "$BRANCH" \
   https://github.com/veritaswiki/recolo.git "$QA_ROOT/recolo"
@@ -43,8 +43,7 @@ git rev-parse HEAD
 test "$(git rev-parse HEAD)" = "$PIN"
 git checkout --detach "$PIN"
 test -z "$(git status --porcelain --untracked-files=all)"
-git diff --exit-code 989b098443d0a2fa2cb6cdf36128e58bb0c24007 "$PIN" -- \
-  apps pkg assets packaging workspace.blood package.lock scripts/build-macos-dmg.sh
+test "$(git ls-remote origin 'refs/tags/v0.5.3^{}' | cut -f1)" = "$PIN"
 python3 -B -c 'import hashlib, pathlib, sys
 digest = hashlib.sha256(pathlib.Path("package.lock").read_bytes()).hexdigest()
 print("package.lock SHA-256", digest)
@@ -100,12 +99,12 @@ if test -f "$OUT/run.json"; then cat "$OUT/run.json"; fi
 
 | ID | 自动项与检查方法 | 通过依据与本地证据 |
 | --- | --- | --- |
-| C1 | 工具、清单、依赖、检查、lint、默认与发布全量测试、两种原生编译、各自 `otool -L` 和双次 `--smoke` | 用例结果缓存关闭，两套均应 picked = executed = passed = 193，failed / skipped / refused 均为 0。零 lint、零原生编译警告。逐一确认 AppKit、CoreFoundation、CoreGraphics、CoreVideo、Foundation、QuartzCore、WebKit、AVFoundation、Accelerate。实机见 `auto/item1-build.log`、`auto/tests.log`、`auto/linkage*.log`、`release-tests.log` |
+| C1 | 工具、清单、依赖、检查、lint、默认与发布全量测试、两种原生编译、各自 `otool -L` 和双次 `--smoke` | 用例结果缓存关闭，两套均应 picked = executed = passed = 196，failed / skipped / refused 均为 0。零 lint、零原生编译警告。逐一确认 AppKit、CoreFoundation、CoreGraphics、CoreVideo、Foundation、QuartzCore、WebKit、AVFoundation、Accelerate。实机见 `auto/item1-build.log`、`auto/tests.log`、`auto/linkage*.log`、`release-tests.log` |
 | C4–C6 | 检查 `card-host.log`，区分编译与窗口执行 | 带 `--window` 时无库夹具检查原生 520×440 按钮边界、选区后的按键、合成组合输入、过期消息、20 次同页翻面、焦点、遮罩、双语与离线 KaTeX。需另做应用内和实体键盘检查 |
 | C2 | 发布版 `--bench-rwkv`、benchmark 与 rwkv 筛选测试，另跑 `--bench-all` | 报 single_step 和 pool48 各自 SimdF32x4 / BlasLive 的 P50、P95、checksum_diff、样本数。检查数值有限、P95 ≥ P50、两个筛选套件非空通过。参考仓库合成测试的差异界限，单步 < 1e-4、池 < 1e-3，硬件若异常或超出则保留原始输出、复测并说明。附 `auto/rwkv.log`、`auto/item2-bench.log`、`bench-all.log`。记录检索、渲染与 48 卡重排时间。不要用合成基准代替真实模型延迟 |
 | C3 | 真实 APFS 上五次写入 SIGKILL，再在 16 MiB 复制途中各中断一次备份与恢复 | 每次回执都有序。已提交可以比已确认多一条，不能少。SQLite 完整性、外键、分片、清单、CRC 和重放一致。无半成品发布、无覆盖，重试哈希和记录一致。额外核对 116 个媒体文件，拒绝 7 类非法源和 15 类损坏备份。见 `auto/item3-apfs-sigkill.log`。这是进程中断，未模拟断电 |
 | L | 开发和发布二进制各执行 `check-study-clock.py`，按进程设置 TZ 并真实评分、撤销 | UTC、America/Los_Angeles、Asia/Kathmandu、Asia/Shanghai 均与 zoneinfo 一致。见 `clock-dev.log` 和 `clock-release.log`。后续另测真实换日与唤醒 |
-| D | 以 `0.5.2-qa3` 为测试文件名版本，`--release --opt z --lto full` 打包并运行包内冒烟。子进程排除 Apple 签名、公证变量、KaTeX 和优化参数覆盖 | `_blood_mac_nswindow` 必须为强符号。仅 ad-hoc 签名，包内有图标、KaTeX、许可和字体。`codesign --verify`、`shasum -a 256 -c` 和 `hdiutil verify` 成功。见 `package.log`、`checksum.log`、`image.log`。仍需挂载测试 |
+| D | 以 `0.5.3` 为测试文件名版本，`--release --opt z --lto full` 打包并运行包内冒烟。子进程排除 Apple 签名、公证变量、KaTeX 和优化参数覆盖 | `_blood_mac_nswindow` 必须为强符号。仅 ad-hoc 签名，包内有图标、KaTeX、许可、字体和 Sparkle.framework。`codesign --verify`、`shasum -a 256 -c` 和 `hdiutil verify` 成功。见 `package.log`、`checksum.log`、`image.log`。仍需挂载测试 |
 
 ## 4. 用真实窗口验收
 
@@ -194,10 +193,12 @@ python3 -B scripts/qa-sample.py check "$BACKUP" "$VAULT" "$RESTORED"
 
 ### D · 测试 DMG
 
+先运行 `scripts/verify-macos-release.sh 0.5.3 "$OUT/package"`。它会校验并只读挂载测试镜像，运行冒烟与时区检查，在临时目录用独立标识符启动不联网的更新测试宿主，验证双语菜单、每日检查开关和延迟重启，清理后再进行以下人工检查。不要把模拟的回调计为真实的跨版本安装。
+
 仅在自动打包、签名校验和镜像验证都成功后操作。关闭之前启动的应用。使用测试包本身，避免仓库目录下的同名资源掩盖打包遗漏。禁止安装到 Applications、关闭 Gatekeeper 或修改隔离属性。
 
 ```bash
-DMG="$OUT/package/Recolo-0.5.2-qa3-arm64.dmg"
+DMG="$OUT/package/Recolo-0.5.3-arm64.dmg"
 mkdir "$OUT/mount"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$OUT/mount" "$DMG"
 codesign --verify --deep --strict "$OUT/mount/Recolo.app"
@@ -206,7 +207,7 @@ test -s "$OUT/mount/Recolo.app/Contents/Resources/Recolo.icns"
 (cd "$QA_ROOT" && unset RECOLO_KATEX_DIR && open -n "$OUT/mount/Recolo.app" --args --gui --vault "$OUT/gui-dmg")
 ```
 
-核实进程实际来自该挂载包，使用新库完成建卡、离线公式、复习和正常退出。失败也要在关闭该测试进程后卸载本次挂载。若系统安全策略阻拦，记录原始提示，禁止绕过。请在原会话单独执行以下收尾命令。
+在“设置 → 外观与语言 → 软件更新”确认只读镜像提示移入“应用程序”，不得尝试原地安装更新。确认没有自动检查请求。裸二进制、冒烟程序和只读镜像的 C5 卡片渲染必须继续离线。核实进程实际来自该挂载包，使用新库完成建卡、离线公式、复习和正常退出。失败也要在关闭该测试进程后卸载本次挂载。若系统安全策略阻拦，记录原始提示，禁止绕过。请在原会话单独执行以下收尾命令。
 
 ```bash
 hdiutil detach "$OUT/mount"

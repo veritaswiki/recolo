@@ -19,7 +19,13 @@ Recolo 是一款本地优先的间隔复习桌面应用。打开卡组就能看�
 
 默认调度器为 FSRS-7。使用 Hybrid 需要自行提供有权使用的[兼容 GGUF](docs/BYO-WEIGHTS-GGUF-SPEC.md)。仓库不分发模型权重。
 
-## 运行候选版
+## 安装 macOS 版
+
+[下载 Recolo v0.5.3](https://github.com/veritaswiki/recolo/releases/tag/v0.5.3)（macOS 15 或更新版本，Apple Silicon）。先校验镜像，退出旧版，将 Recolo 拖入“应用程序”后从那里打开。**本版尚未获 Apple 公证，首次打开可能需要在“系统设置 → 隐私与安全性”中选择“仍要打开”。** 仅在确认下载来源可信且校验通过后操作。
+
+从 v0.5.2 及更早版本升级需要手动安装这一次。v0.5.3 的 Mac 应用默认每天检查 GitHub 最新稳定版。可在 **设置 → 外观与语言 → 软件更新** 关闭每日检查，或用 **Recolo → 检查更新…** 手动检查。安装和重启由用户确认。详见[更新与发布签名](docs/MAC-UPDATES.md)。
+
+## 从源码运行
 
 本分支已对齐 [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) 和全部 22 个锁定依赖。旧版开发环境可先运行 `blood update`，再核对 `blood --version`。详见[迁移与兼容性验证](docs/BLOOD-UPGRADE.md)。请先用临时学习库试用，保留重要数据的独立备份。完整备份含媒体和历史，未加密。
 
@@ -42,7 +48,7 @@ blood --frozen build recolo.app.main --dev -o "$OUT/recolo-macos-dev"
 "$OUT/recolo-macos-dev" --gui --vault "$(mktemp -d)"
 ```
 
-首次在新目录构建时运行 `stage-mac-resources.sh`，将本地公式资源放在可执行文件旁。已存在的同名资源目录不会被覆盖。macOS 的目标系统为 15 及以上。**本分支为 QA 候选，仍需物理 Apple Silicon Mac 验收。** Linux 和 Apple 虚拟机的结果不能代替此项签收。
+首次在新目录构建时运行 `stage-mac-resources.sh`，将本地公式资源放在可执行文件旁。已存在的同名资源目录不会被覆盖。macOS 的目标系统为 15 及以上。**物理 Apple Silicon Mac 的 Layer C 验收仍待完成。** Linux 和 Apple 虚拟机的结果不能代替此项签收。
 
 ## 开发
 
