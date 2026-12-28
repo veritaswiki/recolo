@@ -51,6 +51,19 @@ jobs:
           ./build/recolo-linux --smoke
           ./build/recolo-linux --smoke
 
+      - name: Verify committed study days against system time zones
+        run: python3 scripts/check-study-clock.py ./build/recolo-linux
+
+      - name: Interrupt live commits, backup and restore, then verify recovery (Layer B)
+        run: python3 scripts/check-crash-recovery.py ./build/recolo-linux ./build/linux-recovery
+
+      - name: Validate macOS verification and packaging plans
+        run: |
+          bash -n scripts/mac-layer-c-verify.sh
+          bash -n scripts/build-macos-dmg.sh
+          scripts/mac-layer-c-verify.sh --dry-run
+          scripts/build-macos-dmg.sh --dry-run
+
   macos-arm64:
     name: macOS 15 ARM64 (check, test, native build)
     runs-on: macos-15
