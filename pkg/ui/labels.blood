@@ -1,0 +1,67 @@
+namespace recolo.ui
+
+/// These labels describe scheduler states and units. User-entered tags,
+/// deck names, note fields and template names are displayed verbatim.
+fn card_status(s: AppState, value: str) -> str {
+    if !s.chinese { return value.clone() }
+    match value {
+        "All" => "全部",
+        "New" => "新卡",
+        "Learning" => "学习中",
+        "Review" => "复习",
+        "Relearning" => "重学",
+        "Suspended" => "已暂停",
+        "Buried" => "已搁置",
+        "Due" | "Due now" => "已到期",
+        _ => {
+            if value.starts_with("in ") {
+                let interval = interval_copy(s, std.text.replace(value, "in ", ""))
+                return "${interval}后"
+            }
+            value.clone()
+        },
+    }
+}
+
+fn interval_copy(s: AppState, value: str) -> str {
+    if !s.chinese { return value.clone() }
+    if value.ends_with("m") { return std.text.replace(value, "m", "分") }
+    if value.ends_with("h") { return std.text.replace(value, "h", "时") }
+    if value.ends_with("d") { return std.text.replace(value, "d", "天") }
+    if value.ends_with("y") { return std.text.replace(value, "y", "年") }
+    value.clone()
+}
+
+fn rating_copy(s: AppState, rating: recolo.domain.Rating) -> str {
+    if !s.chinese { return rating_label(rating) }
+    match rating {
+        .Again => "重来",
+        .Hard => "困难",
+        .Good => "良好",
+        .Easy => "简单",
+    }
+}
+
+fn engine_name(s: AppState) -> str {
+    if s.chinese && s.scheduler is .RebuildingFallback { "RWKV 重建中，暂用 FSRS-7" }
+    else { scheduler_label(s.scheduler) }
+}
+
+fn field_name(s: AppState, name: str) -> str {
+    if !s.chinese || !s.editor.local_basic || s.editor.imported { return name.clone() }
+    match name {
+        "Front" => "正面",
+        "Back" => "背面",
+        "Extra" => "补充",
+        _ => name.clone(),
+    }
+}
+
+fn note_type_copy(s: AppState, name: str, local: bool) -> str {
+    if !s.chinese || !local { return name.clone() }
+    match name {
+        "Basic" => "基础",
+        "Basic (and reversed card)" => "基础（含反向卡片）",
+        _ => name.clone(),
+    }
+}

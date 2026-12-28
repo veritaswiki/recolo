@@ -1,0 +1,164 @@
+namespace recolo.ui
+
+fn rail_color(th: ui.tokens.Theme) -> ui.Color {
+    if th is .Dark { rgb(0x20201fu32) } else { rgb(0xf1efeeu32) }
+}
+
+fn page_icon(page: AppRoute) -> str {
+    match page {
+        .DeckOverview => "deck",
+        .ReviewSession => "review",
+        .CardBrowser => "browse",
+        .CardEditor => "edit",
+        .SettingsAndStats => "settings",
+    }
+}
+
+fn deck_ink(i: u64, th: ui.tokens.Theme) -> ui.Color {
+    if th is .Dark {
+        return match i % 5u64 {
+            0 => rgb(0xffad82u32), 1 => rgb(0x8bd2b7u32), 2 => rgb(0xc1b1ffu32),
+            3 => rgb(0x9dc7ffu32), _ => rgb(0xfaa5c1u32),
+        }
+    }
+    match i % 5u64 {
+        0 => rgb(0xb64e20u32), 1 => rgb(0x14725du32), 2 => rgb(0x7254b2u32),
+        3 => rgb(0x3e60b2u32), _ => rgb(0xac426bu32),
+    }
+}
+
+priv fn rail_route(mut v: ui.View<Msg>, key: str, route: AppRoute, s: AppState, th: ui.tokens.Theme) {
+    let t = pal(th)
+    let active = s.route == route
+    let label = route_name(s, route)
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(if active { peach(th) } else { ui.Color.clear() }),
+        hover_bg: .Some(if active { peach(th) } else { t.text.with_alpha(0.07) }),
+        pressed_bg: .Some(t.text.with_alpha(0.12)), focus_for: id,
+        radius: 8.0, pad: ui.Insets.xy(9.0, 0.0),
+    })
+    v.row(key, ui.Box { h: .Fixed { pt: 34.0 }, style: st, align: .Center, gap: 10.0 }) { mut v =>
+        symbol(mut v, "icon", page_icon(route), 18.0, if active { t.accent } else { t.text })
+        v.decorative()
+        fill_text(mut v, "name", label, 14.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, t.text, .Left)
+        if route is .ReviewSession {
+            let ready = s.stats.ready_new + s.stats.ready_due + s.stats.ready_ahead
+            if ready > 0u64 { label_text(mut v, "due", "${ready}", 12.0, ui.FACE_MEDIUM, if active { t.text } else { t.muted }) }
+        }
+        if route is .CardEditor && (s.editor.dirty || s.editor.template_dirty) {
+            let dot = v.style(ui.Style { radius: 4.0, bg: .Some(t.accent) })
+            v.rect("unsaved", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot })
+        }
+    }
+    v.on_click(.Navigate { route })
+    v.describe_click_label(label)
+    v.describe_radio(active)
+}
+
+priv fn rail_decks(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
+    let t = pal(th)
+    let visible = visible_decks(s.decks.view_of())
+    for i in 0u64..visible.len() {
+        let d = visible[i]
+        let selected = s.selected_deck_uid == .Some(d.uid.clone())
+        let indent: f32 = if d.depth == 0 { 0.0 } else if d.depth == 1 { 12.0 } else { 22.0 }
+        let st = v.style(ui.Style {
+            bg: .Some(if selected { t.text.with_alpha(0.07) } else { ui.Color.clear() }),
+            hover_bg: .Some(t.text.with_alpha(0.09)), radius: 3.0, pad: ui.Insets.xy(9.0, 0.0),
+        })
+        v.row_at("deck", i, ui.Box { h: .Fixed { pt: 31.0 }, align: .Center, style: st, gap: 8.0 }) { mut v =>
+            if indent > 0.0 { v.spacer("depth", .Fixed { pt: indent-8.0 }, .Fixed { pt: 1.0 }) }
+            symbol(mut v, "glyph", "card", 16.0, deck_ink(i, th))
+            v.decorative()
+            fill_text(mut v, "name", short_line(d.name, w - indent - 70.0, 8.4), 13.0,
+                if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, t.text, .Left)
+        }
+        v.on_click(.JumpDeck { uid: d.uid.clone() })
+        v.describe_click_label(d.full_path)
+    }
+    if visible.is_empty() {
+        detail(mut v, "empty", tr(s, "创建卡组后，可在这里快速切换。", "Your decks will appear here."), th)
+    }
+}
+
+fn rail_body(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32, sheet: bool) {
+    let t = pal(th)
+    v.row("bar", ui.Box { h: .Fixed { pt: 46.0 }, align: .Center, gap: 1.0 }) { mut v =>
+        if s.linux_desktop && !sheet {
+            v.spacer("start", .Fixed { pt: 7.0 }, .Fixed { pt: 1.0 })
+            label_text(mut v, "brand", "Recolo", 15.0, ui.FACE_SEMIBOLD, t.text)
+        }
+        v.spacer("lead", .Fill, .Fixed { pt: 1.0 })
+        if sheet {
+            icon_button(mut v, "dismiss", "close", tr(s, "关闭侧栏", "Close sidebar"), false, th, .SetModalOpen { open: false })
+        } else {
+            icon_button(mut v, "collapse", "left", tr(s, "收起侧栏", "Hide sidebar"), false, th, .ToggleSidebar { sheet: false })
+            if s.linux_desktop || w >= s.mac_leading + 111.0 {
+                if s.previous_routes.is_empty() {
+                    v.row("prev-space", ui.Box { w: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
+                        symbol(mut v, "icon", "prev", 16.0, t.muted.with_alpha(0.48))
+                        v.decorative()
+                    }
+                } else { icon_button(mut v, "previous", "prev", tr(s, "后退", "Back"), false, th, .History { forward: false }) }
+                if s.next_routes.is_empty() {
+                    v.row("next-space", ui.Box { w: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
+                        symbol(mut v, "icon", "next", 16.0, t.muted.with_alpha(0.48))
+                        v.decorative()
+                    }
+                } else { icon_button(mut v, "next", "next", tr(s, "前进", "Forward"), false, th, .History { forward: true }) }
+            }
+        }
+    }
+    rail_route(mut v, "nav-decks", .DeckOverview, s, th)
+    rail_route(mut v, "nav-review", .ReviewSession, s, th)
+    rail_route(mut v, "nav-browser", .CardBrowser, s, th)
+    rail_route(mut v, "nav-editor", .CardEditor, s, th)
+    v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 14.0 })
+    v.row("title", ui.Box { pad: ui.Insets.xy(8.0, 1.0), gap: 6.0, align: .Center }) { mut v =>
+        fill_text(mut v, "decks", tr(s, "我的卡组", "My decks"), 12.0, ui.FACE_MEDIUM, t.muted, .Left)
+        label_text(mut v, "number", "${s.decks.len()}", 11.5, ui.FACE_REGULAR, t.muted)
+    }
+    v.scroll("shortcuts", ui.Box { h: .Fill, gap: 1.0 }) { mut v => rail_decks(mut v, s, th, w) }
+    if s.archive is .Saving || s.archive is .Restoring {
+        let progress = if s.archive is .Saving { tr(s, "正在备份…", "Backing up…") } else { tr(s, "正在恢复…", "Restoring…") }
+        act_btn(mut v, "transfer", progress, .Secondary, th, .SettingsTab { page: .Vault })
+    }
+    ui.kit.divider_h(mut v, "rule", th)
+    rail_route(mut v, "nav-settings", .SettingsAndStats, s, th)
+    if !sheet && v.height() >= 560.0 {
+        v.row("bottom", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 3.0) }) { mut v =>
+            let mark = v.style(ui.Style { bg: .Some(peach(th)), radius: 12.0 })
+            v.col("stamp", ui.Box { style: mark, w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+                label_text(mut v, "r", "R", 13.0, ui.FACE_SEMIBOLD, t.text)
+            }
+            fill_text(mut v, "local", tr(s, "本地学习库", "Local vault"), 12.5, ui.FACE_MEDIUM, t.text, .Left)
+            label_text(mut v, "lang", if s.chinese { "中" } else { "EN" }, 12.0, ui.FACE_MEDIUM, t.muted)
+        }
+        v.on_click(.SettingsTab { page: .Appearance })
+        v.describe_click_label(tr(s, "外观与语言", "Appearance and language"))
+    }
+}
+
+fn pane_grip(mut v: ui.View<Msg>, left: bool, th: ui.tokens.Theme) {
+    let t = pal(th)
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.accent.with_alpha(0.22)), pressed_bg: .Some(t.accent.with_alpha(0.42)) })
+    v.row("handle", ui.Box { style, w: .Fixed { pt: 6.0 }, h: .Fill, justify: if left { .End } else { .Start } }) { mut v =>
+        let line = v.style(ui.Style { bg: .Some(t.border) })
+        v.rect("line", ui.Box { style: line, w: .Fixed { pt: 1.0 }, h: .Fill })
+    }
+    v.on_drag(|e: ui.DragEvent| -> Option<Msg> { .Some(.ResizePane { left, kind: e.kind, distance: e.dx }) })
+}
+
+fn draw_rail(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
+    let bg = v.style(ui.Style { bg: .Some(rail_color(th)), clip_children: true })
+    v.row("sidebar", ui.Box { style: bg, w: .Fixed { pt: w }, h: .Fill, align: .End }) { mut v =>
+        let inner = v.style(ui.Style { opacity: bounded((w-96.0)/86.0, 0.0, 1.0) })
+        if w >= 100.0 {
+            v.col("rail", ui.Box { h: .Fill, gap: 2.0, min_w: 178.0, style: inner, pad: ui.Insets { left: 8.0, top: 2.0, right: 3.0, bottom: 10.0 } }) { mut v =>
+                rail_body(mut v, s, th, bounded(w, 184.0, 316.0), false)
+            }
+        }
+        pane_grip(mut v, true, th)
+    }
+}

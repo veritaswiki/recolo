@@ -1,0 +1,120 @@
+namespace recolo.ui
+
+/// UI choices are local to a vault. Window coordinates, typed answers, drafts,
+/// commands, filters, and selections are intentionally absent from this record.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DisplayPreferences {
+    pub chinese: bool = true,
+    pub dark: bool = false,
+    pub reduced: bool = false,
+    pub sidebar: bool = true,
+    pub grid: bool = true,
+    pub left: u64 = 212,
+    pub right: u64 = 320,
+}
+
+pub fn preferences(s: AppState) -> DisplayPreferences {
+    DisplayPreferences {
+        chinese: s.chinese, dark: s.theme is .Dark, reduced: s.reduce_motion,
+        sidebar: s.sidebar_open, grid: s.deck_grid,
+        left: s.sidebar_width.to_u64(), right: s.inspector_width.to_u64(),
+    }
+}
+
+pub fn apply_preferences(mut s: AppState, p: DisplayPreferences) {
+    s.chinese = p.chinese
+    s.theme = if p.dark { .Dark } else { .Light }
+    s.reduce_motion = p.reduced
+    s.sidebar_open = p.sidebar
+    s.deck_grid = p.grid
+    s.sidebar_width = bounded(p.left.to_f32(), 184.0, 316.0)
+    s.inspector_width = bounded(p.right.to_f32(), 292.0, 480.0)
+}
+
+fn bounded(x: f32, low: f32, high: f32) -> f32 {
+    if x < low { low } else if x > high { high } else { x }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Columns {
+    pub left: f32,
+    pub center: f32,
+    pub right: f32,
+}
+
+/// The primary reading area wins. The left pane yields first to an open
+/// inspector. Width preferences survive a tight fit and full-screen toggles.
+pub fn columns(s: AppState, width: f32) -> Columns {
+    let focus = s.route is .ReviewSession && s.focus_mode
+    let right = if !focus && s.inspector_open && !s.detached && width >= 812.0 {
+        bounded(s.inspector_width, 292.0, width - 520.0)
+    } else { 0.0 }
+    let room = width - right
+    let left = if !focus && s.sidebar_open && room >= 744.0 {
+        bounded(s.sidebar_width, 184.0, room - 540.0)
+    } else { 0.0 }
+    Columns { left, center: room - left, right }
+}
+
+fn center_width(mut v: ui.View<Msg>, s: AppState) -> f32 { columns(s, v.width()).center }
+fn small_page(mut v: ui.View<Msg>, s: AppState) -> bool { center_width(mut v, s) < 780.0 }
+
+/// Navigation history stores locations, never snapshots of mutable study data.
+fn push_route(mut history: Vec<AppRoute>, route: AppRoute) {
+    if history.len() == 32u64 {
+        for i in 1u64..32u64 { history[i-1u64] = history[i] }
+        history.truncate(31u64)
+    }
+    history.push(route)
+}
+
+fn remember_route(mut state: AppState, route: AppRoute) {
+    if state.route == route { return }
+    push_route(mut state.previous_routes, state.route)
+    state.next_routes.clear()
+}
+
+fn change_history(mut s: AppState, forward: bool) {
+    let route = if forward {
+        let n = s.next_routes.len()
+        if n == 0u64 { return }
+        let r = s.next_routes[n-1u64]
+        s.next_routes.truncate(n-1u64)
+        push_route(mut s.previous_routes, s.route)
+        r
+    } else {
+        let n = s.previous_routes.len()
+        if n == 0u64 { return }
+        let r = s.previous_routes[n-1u64]
+        s.previous_routes.truncate(n-1u64)
+        push_route(mut s.next_routes, s.route)
+        r
+    }
+    navigate(mut s, route, .None, false)
+}
+
+/// Localized UI copy never passes through user deck names or field values.
+fn tr(s: AppState, zh: str, en: str) -> str { if s.chinese { zh.clone() } else { en.clone() } }
+fn shortcut(s: AppState, key: str) -> str { if s.linux_desktop { "Ctrl+${key}" } else { "⌘${key}" } }
+
+fn route_name(s: AppState, page: AppRoute) -> str {
+    match page {
+        .DeckOverview => tr(s, "卡组", "Decks"),
+        .ReviewSession => tr(s, "复习", "Review"),
+        .CardBrowser => tr(s, "浏览", "Browse"),
+        .CardEditor => tr(s, "编辑", "Editor"),
+        .SettingsAndStats => tr(s, "设置", "Settings"),
+    }
+}
+
+fn resize_pane(mut s: AppState, left: bool, kind: ui.DragKind, distance: f32) {
+    if kind is .Start {
+        s.drag_start = if left { s.sidebar_width } else { s.inspector_width }
+        s.resizing = true
+    }
+    if !s.resizing { return }
+    let delta = if kind is .Cancel { 0.0 } else { distance }
+    if left { s.sidebar_width = bounded(s.drag_start + delta, 184.0, 316.0) }
+    else { s.inspector_width = bounded(s.drag_start - delta, 292.0, 480.0) }
+    if kind is .Cancel || kind is .End { s.resizing = false }
+}

@@ -26,6 +26,7 @@ pub struct DesktopSession {
     pub review_started_ns: Option<u64> = .None,
     pub ui: recolo.ui.AppState = recolo.ui.AppState {},
     pub surface_attached: bool = false,
+    saved_display: recolo.ui.DisplayPreferences = recolo.ui.DisplayPreferences {},
 }
 
 priv fn now_unix_ms() -> i64 needs { std.sys.Clock } {
@@ -524,6 +525,13 @@ pub fn DesktopSession.open(vault_dir: str, tz_offset_s: i64 = 0, follow_system_z
     session.ui.zone_available = local is .Some(_)
     session.ui.vault_path = vault_dir.clone()
     errdefer session.close()
+    if recolo.storage.get_meta(mut session.db, "display_preferences_v1")? is .Some(raw) {
+        session.saved_display = try { std.json.decode<recolo.ui.DisplayPreferences>(raw)? } catch {
+            std.json.Bad { .. } => recolo.ui.DisplayPreferences {},
+        }
+    }
+    recolo.ui.apply_preferences(mut session.ui, session.saved_display)
+    session.saved_display = recolo.ui.preferences(session.ui)
 
     let presets = recolo.storage.list_presets(mut session.db, false)?
     session.default_preset_uid = if presets.is_empty() {
@@ -2283,6 +2291,12 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
             }
         }
     }
+    // Coalesce a resize gesture. Background wakes and typing never write preferences.
+    let current = recolo.ui.preferences(s.ui)
+    if !s.ui.resizing && current != s.saved_display {
+        recolo.storage.set_meta(mut s.db, "display_preferences_v1", std.json.encode<recolo.ui.DisplayPreferences>(current))?
+        s.saved_display = current
+    }
 }
 
 /// Dispatches one UI message through pure `recolo.ui.on` and executes all resulting commands.
@@ -2409,6 +2423,7 @@ pub fn DesktopSession.sync_surface(
     let found = for p in placements {
         if p.slot_id == recolo.ui.CARD_SURFACE_SLOT_ID {
             let vis = p.visible && !s.ui.modal_open
+            if vis && s.ui.linux_desktop { s.ui.viewport_height = p.rect.h }
             let inter = vis && !s.ui.text_input_focused && !recolo.ui.answering_in_field(s.ui)
             recolo.ui.SurfaceHost.sync_placement(
                 p.slot_id,

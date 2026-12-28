@@ -153,7 +153,7 @@ fn switch_open_vault(mut s: DesktopSession, dir: str) -> bool
     next.hybrid.generation = s.hybrid.generation + 1u64
     next.ui.search_revision = s.ui.search_revision + 1u64
     next.ui.linux_desktop = s.ui.linux_desktop
-    next.ui.theme = s.ui.theme
+    next.ui.mac_leading = s.ui.mac_leading
     next.ui.status_notice = "Opened ${dir}"
     let previous = std.mem.replace(mut s, move next)
     previous.close()

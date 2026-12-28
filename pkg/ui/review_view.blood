@@ -16,18 +16,23 @@ pub fn review_focus_key(state: AppState) -> ui.Id {
     page
 }
 
+priv fn undo_hint(s: AppState) -> str {
+    let key = shortcut(s, "Z")
+    tr(s, "撤销   ${key}", "Undo   ${key}")
+}
+
 priv fn ranking_status(state: AppState, card: ReviewCardView) -> str {
     let status = match state.hybrid {
-        .Pending => "Hybrid   ·   Ranking next cards…",
-        .Fallback => "Hybrid unavailable   ·   Using baseline order",
-        .Ranked { count } => "Hybrid   ·   ${count} ranked",
-        .Idle => scheduler_label(state.scheduler),
+        .Pending => tr(state, "Hybrid   ·   正在为后续卡片排序…", "Hybrid   ·   Ranking next cards…"),
+        .Fallback => tr(state, "Hybrid 暂不可用，已采用基础顺序", "Hybrid unavailable   ·   Using baseline order"),
+        .Ranked { count } => tr(state, "Hybrid   ·   已为 ${count} 张卡片排序", "Hybrid   ·   ${count} ranked"),
+        .Idle => engine_name(state),
     }
     if state.hybrid is .Ranked { .. } && card.instant_p_imm is .Some(p) {
-        return "${status}   ·   Immediate recall ${(p * 100.0f32 + 0.5f32).to_u64()}%"
+        return tr(state, "${status}   ·   即时回忆率 ${(p * 100.0f32 + 0.5f32).to_u64()}%", "${status}   ·   Immediate recall ${(p * 100.0f32 + 0.5f32).to_u64()}%")
     }
     if card.curve_retention_now is .Some(r) {
-        return "${status}   ·   Recall ${(r * 100.0f32 + 0.5f32).to_u64()}%"
+        return tr(state, "${status}   ·   回忆率 ${(r * 100.0f32 + 0.5f32).to_u64()}%", "${status}   ·   Recall ${(r * 100.0f32 + 0.5f32).to_u64()}%")
     }
     status
 }
@@ -36,16 +41,16 @@ priv fn draw_answer_input(mut v: ui.View<Msg>, state: AppState, card: ReviewCard
     let t = pal(th)
     if !state.card_revealed {
         let spec = field_spec(mut v, "type-answer-input", th, 36.0)
-        v.field("type-answer-input", "Type your answer", state.typed_answer, spec, |move val| Msg.TypedAnswerChanged { value: move val })
+        v.field("type-answer-input", tr(state, "输入答案，按回车核对", "Type your answer"), state.typed_answer, spec, |move val| Msg.TypedAnswerChanged { value: move val })
         return
     }
     let expected = match card.type_answer_expected { .Some(e) => e.clone(), .None => "" }
     let exact = state.typed_answer.trim() == expected.trim()
     // Keep long comparisons scrollable so the dock never moves off screen.
     v.row("type-answer-bar", ui.Box { gap: 10.0, align: .Center, h: .Fixed { pt: 36.0 } }) { mut v =>
-        badge(mut v, "type-answer-verdict", if exact { "Exact match" } else { "Differs" }, if exact { .Ok } else { .Warn }, th)
+        badge(mut v, "type-answer-verdict", if exact { tr(state, "完全一致", "Exact match") } else { tr(state, "有差异", "Differs") }, if exact { .Ok } else { .Warn }, th)
         v.scroll("comparison", ui.Box { h: .Fill }) { mut v =>
-            fill_text(mut v, "type-answer-result", "You wrote “${state.typed_answer}”    ·    Expected “${expected}”", 13.0, ui.FACE_REGULAR, t.text, .Left)
+            fill_text(mut v, "type-answer-result", tr(state, "你的回答「${state.typed_answer}」    ·    参考答案「${expected}」", "You wrote “${state.typed_answer}”    ·    Expected “${expected}”"), 13.0, ui.FACE_REGULAR, t.text, .Left)
         }
     }
 }
@@ -54,19 +59,19 @@ priv fn draw_empty_review(mut v: ui.View<Msg>, state: AppState, scope: StudyScop
     let t = pal(th)
     let empty = scope.total == 0u64
     let limited = !empty && scope.backlog > 0u64 && scope.due + scope.fresh == 0u64
-    let small = compact(mut v)
+    let small = small_page(mut v, state)
     let first_run = state.decks.is_empty()
-    let headline = if first_run { "No decks yet" } else if empty { "No cards in this selection" } else if limited { "Daily limit reached" } else { "You’re all caught up" }
+    let headline = if first_run { tr(state, "还没有卡组", "No decks yet") } else if empty { tr(state, "这个卡组还没有卡片", "No cards in this selection") } else if limited { tr(state, "已达到今日限额", "Daily limit reached") } else { tr(state, "今天的复习完成了", "You’re all caught up") }
     let detail = if first_run {
-        "Create a deck or import cards to begin."
+        tr(state, "创建卡组，或从 Anki 导入卡片，开始学习。", "Create a deck or import cards to begin.")
     } else if empty {
-        "Choose a different deck or add your first note."
+        tr(state, "切换卡组，或在这里添加第一条笔记。", "Choose a different deck or add your first note.")
     } else if limited {
-        "${scope.backlog} waiting. Daily limits reset at ${day_label(state)}."
+        tr(state, "还有 ${scope.backlog} 张等待学习。每日限额将在 ${day_label(state)} 重置。", "${scope.backlog} waiting. Daily limits reset at ${day_label(state)}.")
     } else if state.next_review_minute is .Some(m) {
-        "${scope.done} answered today. Next review at ${two_digits(m / 60)}:${two_digits(m % 60)} local time. This page updates automatically."
+        tr(state, "今天已答 ${scope.done} 张。下次复习在当地时间 ${two_digits(m / 60)}:${two_digits(m % 60)}，届时此页会自动更新。", "${scope.done} answered today. Next review at ${two_digits(m / 60)}:${two_digits(m % 60)} local time. This page updates automatically.")
     } else {
-        "${scope.done} answered today. Check back when your next card is due."
+        tr(state, "今天已答 ${scope.done} 张。下张卡片到期后再来吧。", "${scope.done} answered today. Check back when your next card is due.")
     }
     let box = panel(mut v, th, 12.0, if small { 12.0 } else { 24.0 })
     box.h = .Fill
@@ -79,29 +84,29 @@ priv fn draw_empty_review(mut v: ui.View<Msg>, state: AppState, scope: StudyScop
         v.describe_heading()
         fill_text(mut v, "queue-empty-detail", detail, 13.5, ui.FACE_REGULAR, t.muted, .Center)
         v.row("queue-empty-actions", ui.Box { gap: 8.0, align: .Center, justify: .Center }) { mut v =>
-            act_btn(mut v, "back-decks-btn", if first_run { "Create deck" } else if limited { "View limits" } else { "Choose deck" }, .Primary, th, .Navigate { route: .DeckOverview })
+            act_btn(mut v, "back-decks-btn", if first_run { tr(state, "创建卡组", "Create deck") } else if limited { tr(state, "查看限额", "View limits") } else { tr(state, "选择卡组", "Choose deck") }, .Primary, th, .Navigate { route: .DeckOverview })
             if first_run {
-                act_btn(mut v, "import", "Import Anki…", .Secondary, th, .ImportAnkiPackage)
+                act_btn(mut v, "import", tr(state, "导入 Anki…", "Import Anki…"), .Secondary, th, .ImportAnkiPackage)
             } else if empty {
-                act_btn(mut v, "new-card", "Add note", .Secondary, th, .StartNewNote)
+                act_btn(mut v, "new-card", tr(state, "添加笔记", "Add note"), .Secondary, th, .StartNewNote)
             } else if !empty {
-                act_btn(mut v, "open-browser-btn", "Browse cards", .Secondary, th, .Navigate { route: .CardBrowser })
+                act_btn(mut v, "open-browser-btn", tr(state, "浏览卡片", "Browse cards"), .Secondary, th, .Navigate { route: .CardBrowser })
             }
             if state.undo_available {
-                act_btn(mut v, "undo-btn", "Undo", .Ghost, th, .Undo)
+                act_btn(mut v, "undo-btn", tr(state, "撤销", "Undo"), .Ghost, th, .Undo)
             }
         }
     }
 }
 
 priv fn rating_choices(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
-    let narrow = v.width() < 572.0
-    let small = compact(mut v)
+    let narrow = center_width(mut v, state) < 572.0
+    let small = small_page(mut v, state)
     if state.previews.len() != 4u64 {
-        dock_button(mut v, "rate-again", "1  Again", Tone.Red, th, .Rate { rating: .Again })
-        dock_button(mut v, "rate-hard", "2  Hard", Tone.Orange, th, .Rate { rating: .Hard })
-        dock_button(mut v, "rate-good", "3  Good", Tone.Green, th, .Rate { rating: .Good })
-        dock_button(mut v, "rate-easy", "4  Easy", Tone.Blue, th, .Rate { rating: .Easy })
+        dock_button(mut v, "rate-again", tr(state, "1  重来", "1  Again"), Tone.Red, th, .Rate { rating: .Again })
+        dock_button(mut v, "rate-hard", tr(state, "2  困难", "2  Hard"), Tone.Orange, th, .Rate { rating: .Hard })
+        dock_button(mut v, "rate-good", tr(state, "3  良好", "3  Good"), Tone.Green, th, .Rate { rating: .Good })
+        dock_button(mut v, "rate-easy", tr(state, "4  简单", "4  Easy"), Tone.Blue, th, .Rate { rating: .Easy })
         return
     }
     for i in 0u64..state.previews.len() {
@@ -109,11 +114,11 @@ priv fn rating_choices(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme
         let n = pv.rating.to_i64()
         let est = if pv.is_estimated { "~" } else { "" }
         let label = if narrow {
-            "${rating_label(pv.rating)} ${est}${pv.interval_label}"
+            "${rating_copy(state, pv.rating)} ${est}${interval_copy(state, pv.interval_label)}"
         } else if small {
-            "${n} ${rating_label(pv.rating)} · ${est}${pv.interval_label}"
+            "${n} ${rating_copy(state, pv.rating)} · ${est}${interval_copy(state, pv.interval_label)}"
         } else {
-            "${n}  ${rating_label(pv.rating)}  ·  ${est}${pv.interval_label}"
+            "${n}  ${rating_copy(state, pv.rating)}  ·  ${est}${interval_copy(state, pv.interval_label)}"
         }
         dock_button(mut v, "rate-${n}", label, rating_tone(pv.rating), th, .Rate { rating: pv.rating })
     }
@@ -121,10 +126,10 @@ priv fn rating_choices(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme
 
 priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
     let t = pal(th)
-    let small = compact(mut v)
+    let small = small_page(mut v, state)
     let tight = short_window(mut v)
     let scope = study_scope(state)
-    let width = page_width(mut v, .ReviewSession)
+    let width = page_width(mut v, state)
     let .Some(card) = state.current_card else {
         fill_text(mut v, "heading", scope.title, 20.0, ui.FACE_SEMIBOLD, t.text, .Left)
         draw_empty_review(mut v, state, scope, th)
@@ -136,20 +141,20 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
         fill_text(mut v, "deck", short_line(card.deck_full_path, width - (if small { 126.0 } else { 423.0 }), if small { 10.0 } else { 11.5 }), if small { 16.0 } else { 19.0 }, ui.FACE_SEMIBOLD, t.text, .Left)
         v.describe_heading()
         if !small {
-            label_text(mut v, "counts", "${scope.done} answered   ·   ${scope.due + scope.ahead} reviews   ·   ${scope.fresh} new", 13.0, ui.FACE_MEDIUM, t.muted)
+            label_text(mut v, "counts", tr(state, "已答 ${scope.done}   ·   待复习 ${scope.due + scope.ahead}   ·   新卡 ${scope.fresh}", "${scope.done} answered   ·   ${scope.due + scope.ahead} reviews   ·   ${scope.fresh} new"), 13.0, ui.FACE_MEDIUM, t.muted)
         }
-        act_btn(mut v, "change", "Decks", .Secondary, th, .Navigate { route: .DeckOverview })
+        act_btn(mut v, "change", tr(state, "卡组", "Decks"), .Secondary, th, .Navigate { route: .DeckOverview })
     }
     let box = panel(mut v, th, if tight { 8.0 } else { 12.0 }, if tight { 12.0 } else { 18.0 })
     box.h = .Fill
     v.col("surface-card", box) { mut v =>
         v.row("side", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            label_text(mut v, "side-label", if state.card_revealed { "ANSWER" } else { "QUESTION" }, 11.5, ui.FACE_SEMIBOLD, t.accent)
-            badge(mut v, "state-badge", card.state_label.clone(), card_state_tone(card.state_label), th)
-            if card.suspended { badge(mut v, "suspended", "Suspended", .Danger, th) }
-            if card.buried { badge(mut v, "buried", "Buried", .Neutral, th) }
+            label_text(mut v, "side-label", if state.card_revealed { tr(state, "答案", "ANSWER") } else { tr(state, "问题", "QUESTION") }, 11.5, ui.FACE_SEMIBOLD, t.accent)
+            badge(mut v, "state-badge", card_status(state, card.state_label), card_state_tone(card.state_label), th)
+            if card.suspended { badge(mut v, "suspended", tr(state, "已暂停", "Suspended"), .Danger, th) }
+            if card.buried { badge(mut v, "buried", tr(state, "已搁置", "Buried"), .Neutral, th) }
             if small {
-                fill_text(mut v, "counts", "${scope.done} answered  ·  ${scope.due + scope.ahead + scope.fresh} ready", 12.0, ui.FACE_MEDIUM, t.muted, .Right)
+                fill_text(mut v, "counts", tr(state, "已答 ${scope.done}  ·  待学 ${scope.due + scope.ahead + scope.fresh}", "${scope.done} answered  ·  ${scope.due + scope.ahead + scope.fresh} ready"), 12.0, ui.FACE_MEDIUM, t.muted, .Right)
             } else {
                 fill_text(mut v, "type", short_line("${card.note_type_name}   /   ${card.template_name}", width - 284.0, 7.5), 12.0, ui.FACE_MEDIUM, t.muted, .Right)
             }
@@ -160,23 +165,23 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
         ui.kit.divider_h(mut v, "card-rule", th)
         v.row("tools", ui.Box { gap: if small { 2.0 } else { 6.0 }, align: .Center }) { mut v =>
             if state.card_revealed {
-                act_btn(mut v, "hide", "Hide", .Ghost, th, .ToggleCard)
+                act_btn(mut v, "hide", tr(state, "隐藏答案", "Hide"), .Ghost, th, .ToggleCard)
             }
             if card.audio_rel_path is .Some(_) {
-                act_btn(mut v, "replay", if small { "Replay" } else { "Replay   R" }, .Secondary, th, .ReplayAudio)
+                act_btn(mut v, "replay", if small { tr(state, "重播", "Replay") } else { tr(state, "重播   R", "Replay   R") }, .Secondary, th, .ReplayAudio)
             }
             v.spacer("push", .Fill, .Fixed { pt: 1.0 })
-            if state.undo_available { act_btn(mut v, "undo", if small { "Undo" } else { "Undo   ⌘Z" }, .Ghost, th, .Undo) }
-            act_btn(mut v, "edit", "Edit", .Ghost, th, .EditCurrentCard)
-            act_btn(mut v, "bury", if small { "Bury" } else { "Bury   −" }, .Ghost, th, .BuryCurrentCard)
-            act_btn(mut v, "suspend", if small { "Suspend" } else { "Suspend   @" }, .Ghost, th, .SuspendCurrentCard)
+            if state.undo_available { act_btn(mut v, "undo", if small { tr(state, "撤销", "Undo") } else { undo_hint(state) }, .Ghost, th, .Undo) }
+            act_btn(mut v, "edit", tr(state, "编辑", "Edit"), .Ghost, th, .EditCurrentCard)
+            act_btn(mut v, "bury", if small { tr(state, "搁置", "Bury") } else { tr(state, "搁置   −", "Bury   −") }, .Ghost, th, .BuryCurrentCard)
+            act_btn(mut v, "suspend", if small { tr(state, "暂停", "Suspend") } else { tr(state, "暂停   @", "Suspend   @") }, .Ghost, th, .SuspendCurrentCard)
         }
         v.row("card-actions", ui.Box { h: .Fixed { pt: 46.0 }, gap: if small { 6.0 } else { 10.0 }, align: .Center, justify: .Center }) { mut v =>
             if state.card_revealed {
                 rating_choices(mut v, state, th)
             } else {
                 let st = action_style(mut v, "flip-btn", .Primary, th, true)
-                let label = if card.has_type_answer { "Show answer" } else { "Show answer     Space" }
+                let label = if card.has_type_answer { tr(state, "显示答案", "Show answer") } else { tr(state, "显示答案     空格", "Show answer     Space") }
                 v.button_box("flip-btn", label, .Fixed { pt: if small { 232.0 } else { 288.0 } }, .Fill, st, .ToggleCard)
             }
         }
@@ -184,15 +189,18 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
     v.row("review-footer", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         let ink = if state.hybrid is .Fallback { tone_color(th, .Orange) } else { t.muted }
         fill_text(mut v, "review-telemetry", ranking_status(state, card), 12.0, ui.FACE_MEDIUM, ink, .Left)
-        if !small {
+        let message = document_hint(state)
+        if !message.is_empty() {
+            label_text(mut v, "preview-status", message, 12.0, ui.FACE_MEDIUM, t.muted)
+        } else if !small {
             let estimated = for item in state.previews {
                 if item.is_estimated { break true }
             } else { false }
             let hint = if !state.card_revealed {
-                "Recall the answer before revealing it."
+                tr(state, "先试着回忆，再查看答案。", "Recall the answer before revealing it.")
             } else if estimated {
-                "1–4 to rate   ·   ~ estimated interval"
-            } else { "Press 1–4 to rate your recall." }
+                tr(state, "按 1–4 评分   ·   ~ 表示预计间隔", "1–4 to rate   ·   ~ estimated interval")
+            } else { tr(state, "按 1–4 为这次回忆评分。", "Press 1–4 to rate your recall.") }
             label_text(mut v, "hint", hint, 12.0, ui.FACE_REGULAR, t.muted)
         }
     }

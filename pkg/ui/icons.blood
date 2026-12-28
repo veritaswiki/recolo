@@ -1,0 +1,181 @@
+namespace recolo.ui
+
+/// One 24-point grid for both desktop hosts. No fallback font glyphs.
+fn pen(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+}
+
+fn segment(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, x: f32, y: f32, u: f32, v: f32) {
+    c.line(ui.canvas.Pt.new(x,y), ui.canvas.Pt.new(u,v), st)
+}
+
+priv fn glyph(mut c: ui.canvas.Ctx, name: str, color: ui.Color, k: f32) {
+    let st = pen(color, if k < 0.82 { 1.42f32 } else { 1.72*k })
+    let dot = pen(color, 3.25*k)
+    let mid = ui.canvas.Pt.new(12.0*k,12.0*k)
+    let pi = 3.14159265f32
+    match name {
+        "deck" | "square.stack" | "square.stack.3d.up.fill" => {
+            segment(mut c, st, 2.0*k,8.0*k,12.0*k,2.8*k)
+            segment(mut c, st, 12.0*k,2.8*k,22.0*k,8.0*k)
+            segment(mut c, st, 22.0*k,8.0*k,12.0*k,13.0*k)
+            segment(mut c, st, 12.0*k,13.0*k,2.0*k,8.0*k)
+            for i in 0u64..2u64 {
+                let y = (12.3+i.to_f32()*4.2)*k
+                segment(mut c, st, 2.0*k,y,12.0*k,y+5.0*k)
+                segment(mut c, st, 12.0*k,y+5.0*k,22.0*k,y)
+            }
+        }
+        "review" | "clock" => {
+            c.arc(mid,8.7*k,-2.4,3.72,st)
+            segment(mut c,st,12.0*k,6.8*k,12.0*k,12.0*k)
+            segment(mut c,st,12.0*k,12.0*k,16.0*k,14.4*k)
+            if name == "review" {
+                segment(mut c,st,3.1*k,3.3*k,3.1*k,8.3*k)
+                segment(mut c,st,3.1*k,8.3*k,8.0*k,8.3*k)
+            }
+        }
+        "browse" | "list" => {
+            for i in 0u64..3u64 {
+                let y = (5.5+i.to_f32()*6.5)*k
+                segment(mut c,dot,4.0*k,y,4.1*k,y)
+                segment(mut c,st,9.0*k,y,21.0*k,y)
+            }
+        }
+        "edit" => {
+            segment(mut c,st,4.0*k,15.0*k,16.0*k,3.0*k)
+            segment(mut c,st,16.0*k,3.0*k,21.0*k,8.0*k)
+            segment(mut c,st,21.0*k,8.0*k,9.0*k,20.0*k)
+            segment(mut c,st,9.0*k,20.0*k,3.0*k,21.0*k)
+            segment(mut c,st,3.0*k,21.0*k,4.0*k,15.0*k)
+            segment(mut c,st,13.0*k,6.0*k,18.0*k,11.0*k)
+            segment(mut c,st,15.0*k,20.0*k,21.0*k,20.0*k)
+        }
+        "settings" => {
+            c.arc(mid,3.2*k,0.0,2.0*pi,st)
+            c.arc(mid,7.6*k,0.0,2.0*pi,st)
+            for i in 0u64..8u64 {
+                let theta = i.to_f32()*pi/4.0
+                c.line(ui.canvas.Pt.new(12.0*k,4.0*k).rotate(mid,theta),ui.canvas.Pt.new(12.0*k,2.0*k).rotate(mid,theta),dot)
+            }
+        }
+        "plus" => {
+            segment(mut c,st,4.0*k,12.0*k,20.0*k,12.0*k)
+            segment(mut c,st,12.0*k,4.0*k,12.0*k,20.0*k)
+        }
+        "search" => {
+            c.arc(ui.canvas.Pt.new(10.3*k,10.3*k),7.2*k,0.0,2.0*pi,st)
+            segment(mut c,st,15.7*k,15.7*k,21.0*k,21.0*k)
+        }
+        "prev" | "next" | "down" | "arrow" => {
+            if name == "down" {
+                segment(mut c,st,5.0*k,9.0*k,12.0*k,16.0*k)
+                segment(mut c,st,12.0*k,16.0*k,19.0*k,9.0*k)
+            } else {
+                let a = if name == "prev" { 15.0*k } else { 9.0*k }
+                let b = if name == "prev" { 8.0*k } else { 16.0*k }
+                segment(mut c,st,a,5.0*k,b,12.0*k)
+                segment(mut c,st,a,19.0*k,b,12.0*k)
+                if name == "arrow" { segment(mut c,st,1.0*k,12.0*k,b,12.0*k) }
+            }
+        }
+        "close" => {
+            segment(mut c,st,5.0*k,5.0*k,19.0*k,19.0*k)
+            segment(mut c,st,5.0*k,19.0*k,19.0*k,5.0*k)
+        }
+        "pop" => {
+            segment(mut c,st,20.0*k,4.0*k,12.0*k,4.0*k)
+            segment(mut c,st,20.0*k,4.0*k,20.0*k,12.0*k)
+            segment(mut c,st,20.0*k,4.0*k,10.0*k,14.0*k)
+            segment(mut c,st,4.0*k,8.0*k,9.0*k,8.0*k)
+            segment(mut c,st,4.0*k,8.0*k,4.0*k,20.0*k)
+            segment(mut c,st,4.0*k,20.0*k,16.0*k,20.0*k)
+            segment(mut c,st,16.0*k,20.0*k,16.0*k,15.0*k)
+        }
+        "grid" => {
+            for i in 0u64..4u64 {
+                let x = (4.0+(i%2u64).to_f32()*10.0)*k
+                let y = (4.0+(i/2u64).to_f32()*10.0)*k
+                segment(mut c,st,x,y,x+6.0*k,y)
+                segment(mut c,st,x+6.0*k,y,x+6.0*k,y+6.0*k)
+                segment(mut c,st,x,y+6.0*k,x+6.0*k,y+6.0*k)
+                segment(mut c,st,x,y,x,y+6.0*k)
+            }
+        }
+        "externaldrive.badge.checkmark" => {
+            segment(mut c,st,3.0*k,10.0*k,6.0*k,4.0*k)
+            segment(mut c,st,6.0*k,4.0*k,18.0*k,4.0*k)
+            segment(mut c,st,18.0*k,4.0*k,21.0*k,10.0*k)
+            segment(mut c,st,3.0*k,10.0*k,21.0*k,10.0*k)
+            segment(mut c,st,3.0*k,10.0*k,3.0*k,18.0*k)
+            segment(mut c,st,3.0*k,18.0*k,10.0*k,18.0*k)
+            segment(mut c,dot,7.0*k,14.0*k,7.3*k,14.0*k)
+            segment(mut c,st,13.0*k,17.0*k,16.0*k,20.0*k)
+            segment(mut c,st,16.0*k,20.0*k,22.0*k,14.0*k)
+        }
+        "checkmark.circle.fill" | "check" => {
+            if name != "check" { c.arc(mid,9.5*k,0.0,2.0*pi,st) }
+            segment(mut c,st,7.0*k,12.0*k,10.5*k,15.5*k)
+            segment(mut c,st,10.5*k,15.5*k,17.0*k,8.5*k)
+        }
+        "light" | "dark" => {
+            if name == "dark" {
+                c.arc(mid,9.0*k,0.26,4.47,st)
+                c.arc(ui.canvas.Pt.new(17.0*k,7.0*k),8.0*k,1.06,3.64,st)
+            } else {
+                c.arc(mid,4.7*k,0.0,2.0*pi,st)
+                for i in 0u64..8u64 {
+                    let theta = i.to_f32()*pi/4.0
+                    c.line(ui.canvas.Pt.new(12.0*k,4.0*k).rotate(mid,theta),ui.canvas.Pt.new(12.0*k,1.7*k).rotate(mid,theta),st)
+                }
+            }
+        }
+        "focus" => {
+            for i in 0u64..4u64 {
+                let theta = i.to_f32()*pi/2.0
+                let a = ui.canvas.Pt.new(4.0*k,4.0*k).rotate(mid,theta)
+                c.line(a,ui.canvas.Pt.new(4.0*k,9.0*k).rotate(mid,theta),st)
+                c.line(a,ui.canvas.Pt.new(9.0*k,4.0*k).rotate(mid,theta),st)
+            }
+        }
+        "left" | "right" | "card" | "rectangle.stack" | "box" => {
+            let a = if name == "box" { 4.0*k } else { 2.0*k }
+            let b = 24.0*k-a
+            segment(mut c,st,a,4.0*k,b,4.0*k)
+            segment(mut c,st,b,4.0*k,b,20.0*k)
+            segment(mut c,st,b,20.0*k,a,20.0*k)
+            segment(mut c,st,a,20.0*k,a,4.0*k)
+            if name == "left" || name == "right" {
+                let x = if name == "left" { 9.0*k } else { 15.0*k }
+                segment(mut c,st,x,4.0*k,x,20.0*k)
+            } else if name != "box" {
+                segment(mut c,st,6.0*k,9.0*k,15.0*k,9.0*k)
+                segment(mut c,st,6.0*k,13.0*k,12.0*k,13.0*k)
+            }
+        }
+        _ => {
+            c.arc(mid,8.5*k,0.0,2.0*pi,st)
+            segment(mut c,st,7.0*k,12.0*k,17.0*k,12.0*k)
+        }
+    }
+}
+
+fn symbol(mut v: ui.View<Msg>, key: str, name: str, pt: f32, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: pt, h: pt }, |mut c| glyph(mut c, name, color, pt/24.0))
+}
+
+fn icon_button(mut v: ui.View<Msg>, key: str, icon: str, title: str, active: bool, th: ui.tokens.Theme, move msg: Msg) {
+    let t = pal(th)
+    let id = v.scope_id().child(key)
+    let style = v.style(ui.Style {
+        radius: 7.0, focus_for: id,
+        bg: .Some(if active { t.border.with_alpha(0.58) } else { ui.Color.clear() }),
+        hover_bg: .Some(t.text.with_alpha(0.09)), pressed_bg: .Some(t.text.with_alpha(0.15)),
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style }) { mut v =>
+        symbol(mut v, "icon", icon, 17.5, if active { t.accent } else { t.text })
+        v.decorative()
+    }
+    v.on_click(move msg)
+    v.describe_click_label(title)
+}

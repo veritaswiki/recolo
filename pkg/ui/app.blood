@@ -294,7 +294,10 @@ pub fn EditorDraft.fields_for_save(editor: EditorDraft) -> Vec<str> {
     [editor.front_md.clone(), editor.back_md.clone(), editor.extra_md.clone()]
 }
 
-priv fn navigate(mut state: AppState, route: AppRoute, edit_note: Option<str>) {
+fn navigate(mut state: AppState, route: AppRoute, edit_note: Option<str>, remember: bool = true) {
+    if remember { remember_route(mut state, route) }
+    state.sidebar_sheet = false
+    if route != .ReviewSession { state.focus_mode = false }
     let was_modal = state.modal_open
     state.awaiting_search = false
     if state.route is .CardBrowser && !(route is .CardBrowser) { state.browser.move_target_deck_uid = "" }
@@ -311,7 +314,7 @@ priv fn navigate(mut state: AppState, route: AppRoute, edit_note: Option<str>) {
         // Re-enter on the question. StartReview refreshes eligibility and renders
         // the current card, so do not also enqueue an old document here.
         state.card_revealed = false
-        state.typed_answer = ""
+        // The session clears a typed draft only when the card identity changes.
         state.pending_commands.push(.StartReview)
     } else if route is .CardEditor {
         if edit_note is .Some(uid) {
@@ -414,6 +417,21 @@ priv fn parse_daily_limit(text: str) -> Option<i64> {
 pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     // A wake for compute or the local clock must not dismiss a confirmation.
     if msg is .BackgroundTick { return }
+    if msg is .FocusReview {
+        let target = review_focus_key(state)
+        if !target.is_none() { cmds.focus(target) }
+        return
+    }
+    // Closing a tool window must not cancel a confirmation in the main one.
+    if msg is .CloseInspector {
+        state.inspector_open = false
+        state.detached = false
+        return
+    }
+    if msg is .ResizePane { left, kind, distance } {
+        resize_pane(mut state, left, kind, distance)
+        return
+    }
     // Delayed keystroke results cannot reopen a picker, dismiss a modal, or
     // apply an earlier filter. Explicit page, scope and clear actions win.
     if msg is .SearchReady { revision } {
@@ -453,9 +471,74 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
     match move msg {
         Msg.BackgroundTick | Msg.SearchReady { .. } => (),
-        Msg.FocusReview => {
-            let target = review_focus_key(state)
-            if !target.is_none() { cmds.focus(target) }
+        Msg.SetLanguage { chinese } => {
+            state.chinese = chinese
+            state.deck_cache_revision = state.deck_cache_revision + 1u64
+            state.browser_cache_revision = state.browser_cache_revision + 1u64
+        }
+        Msg.ToggleReducedMotion => state.reduce_motion = !state.reduce_motion,
+        Msg.GridMode { grid } => state.deck_grid = grid,
+        Msg.History { forward } => change_history(mut state, forward),
+        Msg.ToggleFocusMode => {
+            if state.route is .ReviewSession && !state.modal_open { state.focus_mode = !state.focus_mode }
+        }
+        Msg.ToggleSidebar { sheet } => {
+            if sheet {
+                state.sidebar_sheet = true
+                state.modal_open = true
+                state.pending_commands.push(.SetSurfaceModalBlocked { blocked: true })
+            } else { state.sidebar_open = !state.sidebar_open }
+        }
+        Msg.ResizePane { .. } => (),
+        Msg.ToggleInspector { separate } => {
+            if state.detached || (state.inspector_open && !separate) {
+                state.detached = false
+                state.inspector_open = false
+            } else {
+                state.detached = separate
+                state.inspector_open = true
+            }
+        }
+        Msg.DetachInspector { separate } => {
+            state.inspector_open = true
+            state.detached = separate
+        }
+        Msg.CloseInspector | Msg.FocusReview => (),
+        Msg.InspectDeck { uid, separate } => {
+            state.detail_deck = .Some(uid)
+            state.detail_card = .None
+            state.inspector_open = true
+            state.detached = state.detached || separate
+        }
+        Msg.InspectCard { uid, separate } => {
+            state.detail_card = .Some(uid)
+            state.detail_deck = .None
+            state.inspector_open = true
+            state.detached = state.detached || separate
+        }
+        Msg.InspectorBack => {
+            state.detail_deck = .None
+            state.detail_card = .None
+        }
+        Msg.JumpDeck { uid } => {
+            let found = for d in state.decks { if d.uid == uid { break true } } else { false }
+            if !found { return }
+            if !(state.route is .DeckOverview) || state.modal_open { navigate(mut state, .DeckOverview, .None) }
+            on(mut state, .SelectDeck { deck_uid: .Some(uid) }, mut cmds)
+        }
+        Msg.PaletteChanged { query } => {
+            state.palette_query = query
+            state.palette_cursor = 0u64
+        }
+        Msg.PaletteMove { down } => move_palette(mut state, down),
+        Msg.PaletteRun { index } => {
+            if !state.modal_open || state.confirming_quit || state.sidebar_sheet { return }
+            let rows = palette_rows(state)
+            if index < rows.len() {
+                let action = rows[index].action.clone()
+                on(mut state, .SetModalOpen { open: false }, mut cmds)
+                on(mut state, move action, mut cmds)
+            }
         }
         Msg.RequestQuit => {
             if has_unsaved_work(state) || state.archive is .Saving || state.archive is .Restoring {
@@ -476,17 +559,26 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             state.settings_page = page
             if !(state.route is .SettingsAndStats) { navigate(mut state, .SettingsAndStats, .None) }
         }
-        Msg.ToggleCreateDeck => state.creating_deck = !state.creating_deck,
+        Msg.ToggleCreateDeck => {
+            state.creating_deck = !state.creating_deck
+            if state.creating_deck { cmds.focus(new_deck_field(false)) }
+        }
         Msg.StartNewNote => {
             if state.editor.dirty || state.editor.template_dirty {
                 navigate(mut state, .CardEditor, .None)
                 state.status_notice = "Finish this draft or discard it before starting another note."
+            } else if state.decks.is_empty() {
+                navigate(mut state, .DeckOverview, .None)
+                cmds.focus(new_deck_field(true))
             } else {
                 if state.modal_open { state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false }) }
                 state.modal_open = false
                 state.text_input_focused = false
                 state.pending_commands.push(.AudioStop)
+                remember_route(mut state, .CardEditor)
                 state.route = .CardEditor
+                state.focus_mode = false
+                state.sidebar_sheet = false
                 state.awaiting_search = false
                 state.editor_picker = .Closed
                 state.editor_preview_only = false
@@ -596,7 +688,12 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         Msg.SetModalOpen { open } => {
             if !open { state.confirming_quit = false }
+            state.sidebar_sheet = false
+            state.palette_query = ""
+            state.palette_cursor = 0u64
             state.modal_open = open
+            if open { cmds.focus(palette_field_id()) }
+            else if state.route is .ReviewSession { cmds.focus(review_focus_key(state)) }
             if open {
                 state.text_input_focused = false
                 state.pending_commands.push(.AudioStop)

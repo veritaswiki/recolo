@@ -42,7 +42,9 @@ priv fn check_layout(app: AppState, width: f32, height: f32) fails { LayoutError
         let panel = content.child("surface-card")
         let surf = in_view(scene, panel.child("card-surface"), width, height)
         assert scene.surfaces().len() == 1u64 && scene.surfaces()[0].visible
-        assert surf.h >= 90.0 && surf.w >= width * 0.64
+        let center = columns(app, width).center
+        let reading = center - 2.0 * page_gutter(center, .ReviewSession)
+        assert surf.h >= 90.0 && surf.w >= reading - 40.0 && surf.w <= 1100.0
         let dock = in_view(scene, panel.child("card-actions"), width, height)
         assert surf.y + surf.h <= dock.y && dock.h >= 44.0
         if app.card_revealed {
@@ -54,7 +56,7 @@ priv fn check_layout(app: AppState, width: f32, height: f32) fails { LayoutError
         }
     } else if app.route is .CardEditor {
         let _ = in_view(scene, content.child("editor-header").child("save-card-btn"), width, height)
-        if width >= 828.0 || app.editor_preview_only {
+        if columns(app,width).center >= 828.0 || app.editor_preview_only {
             let preview = content.child("editor-columns").child("preview-pane")
             let surf = in_view(scene, preview.child("editor-surface"), width, height)
             assert surf.h >= 130.0 && scene.surfaces().len() == 1u64 && scene.surfaces()[0].visible
@@ -117,7 +119,7 @@ test "Responsive UI keeps review, editing, daily limits and vault actions usable
         app.archive = .Restored
         app.archive_note = "New vault ready. 1 card, 12 reviews, 3 verified media files."
         app.restored_path = "/Users/learner/Restored vault"
-        for tab in [SettingsPage.Vault, SettingsPage.Scheduling, SettingsPage.Exchange] {
+        for tab in [SettingsPage.Appearance, SettingsPage.Vault, SettingsPage.Scheduling, SettingsPage.Exchange] {
             app.settings_page = tab
             check_layout(app, w, h)?
         }
@@ -140,9 +142,9 @@ test "Responsive UI offers deck creation and import from an empty library" {
     scene.input_with(mut app, .Activate { id: review.child("back-decks-btn") }, draw, on_for_scene)
     assert app.route is .DeckOverview
     let _ = scene.step_with(app, mut shell, text, draw)
-    assert scene.rect_of(content.child("search-input")) is .None
+    assert scene.rect_of(content.child("today").child("hero").child("quick").child("search-input")) is .None
     let welcome = content.child("decks-empty")
-    let row = welcome.child("new-deck-row")
+    let row = welcome.child("welcome").child("create").child("new-deck-row")
     let _ = in_view(scene, welcome.child("actions").child("restore"), 520.0, 440.0)
     let _ = in_view(scene, row.child("create-deck-btn"), 520.0, 440.0)
     let input = row.child("new-deck-input")
@@ -211,7 +213,7 @@ test "Deck limits use local time, preserve corrected input and focus real fields
     let text = ui.TestText.default_fractional()
     let _ = scene.step_with(app, mut shell, text, draw)
     let content = body_id().child("content")
-    let edit = content.child("today").child("scope").child("limits")
+    let edit = content.child("today").child("hero").child("scope").child("limits")
     scene.input_with(mut app, .Activate { id: edit }, draw, on_for_scene)
     let _ = scene.step_with(app, mut shell, text, draw)
     assert app.limits is .Some(l) && l.deck_uid == "deck-01"
@@ -616,4 +618,187 @@ test "Review consumes repeated flip and undo without debouncing deliberate taps 
     assert review_input(e.clone()) is .Pass
     e.kind = .Text { text: "ab 3" }
     assert review_input(e.clone()) is .Pass
+}
+
+test "Responsive UI keeps all five routes usable in Chinese and English with both themes and both side panes" {
+    let app = sample_review_state()?
+    app.decks[0].name = "日本語の言葉与例句"
+    app.decks[0].full_path = "外语::日本語の言葉与例句"
+    app.decks[0].ready_due = 1
+    app.stats.ready_due = 1
+    app.deck_grid = true
+    app.selected_deck_uid = .Some("deck-01")
+    app.editor.deck_uid = "deck-01"
+    app.browser.total_matching = 1
+    app.browser.rows.push(BrowserCardItem {
+        card_uid: "c-0", note_uid: "n-0", deck_uid: "deck-01", deck_full_path: "外语::日本語の言葉与例句",
+        note_type_name: "Basic", template_name: "Card 1", ordinal: 0u32, front_preview: "たとえば",
+        tags_csv: "例句", state_label: "Review", due_label: "in 4d",
+    })
+    let sizes: [(f32, f32); 6] = [(520.0, 440.0), (640.0, 480.0), (800.0, 600.0),
+        (1080.0, 720.0), (1440.0, 900.0), (1920.0, 1080.0)]
+    for size in sizes {
+        let (w, h) = size
+        for lang in [true, false] {
+            app.chinese = lang
+            for mode in [ThemeMode.Dark, ThemeMode.Light] {
+                app.theme = mode
+                for show in [false, true] {
+                    app.inspector_open = show
+                    app.detail_deck = if show && w >= 1440.0 { .Some("deck-01") } else { .None }
+                    app.route = .DeckOverview
+                    check_layout(app, w, h)?
+                    app.route = .ReviewSession
+                    app.card_revealed = false
+                    check_layout(app, w, h)?
+                    app.card_revealed = true
+                    check_layout(app, w, h)?
+                    app.route = .CardBrowser
+                    check_layout(app, w, h)?
+                    app.route = .CardEditor
+                    check_layout(app, w, h)?
+                    app.route = .SettingsAndStats
+                    for page in [SettingsPage.Appearance, SettingsPage.Vault, SettingsPage.Scheduling, SettingsPage.Exchange] {
+                        app.settings_page = page
+                        check_layout(app, w, h)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Responsive UI leaves space for the native window controls when the rail collapses" {
+    let app = sample_review_state()?
+    let text = ui.TestText.default_fractional()
+    let shell = ui.FakeShell {}
+    let nav = body_id().child("nav")
+    for chinese in [false, true] {
+        app.chinese = chinese
+        for leading in [88.0f32, 141.0f32] {
+            app.mac_leading = leading
+            let scene = ui.Scene.open<Msg>(512u64, 520.0, 440.0)
+            scene.prefer(.Instant)
+            let _ = scene.step_with(app, mut shell, text, draw)
+            let prev = leading
+            for key in ["expand", "nav-decks", "nav-review", "nav-browser", "nav-editor", "nav-settings", "focus", "inspector", "cmd-palette-btn"] {
+                let rect = in_view(scene, nav.child(key), 520.0, 440.0)
+                assert rect.x >= prev && rect.w >= 24.0 && rect.h >= 24.0
+                prev = rect.x + rect.w
+            }
+            let r = scene.rect_of(nav.child("nav-decks")) ?? ui.Rect.zero()
+            let (x, y) = (r.x + r.w/2.0, r.y + r.h/2.0)
+            scene.input_with(mut app, .Down { x, y }, draw, on_for_scene)
+            scene.input_with(mut app, .Up { x, y }, draw, on_for_scene)
+            assert app.route is .DeckOverview
+            app.route = .ReviewSession
+        }
+    }
+}
+
+test "Study list switches presentation without changing study scope, losing selection or exposing a hidden card" {
+    let app = sample_review_state()?
+    let cmds = ui.Cmds.new<Msg>()
+    let card = app.current_card.clone()
+    on(mut app, .InspectDeck { uid: "deck-01", separate: false }, mut cmds)
+    assert app.inspector_open && !app.detached
+    assert app.pending_commands.is_empty() && app.selected_deck_uid is .None
+    let split = columns(app, 1280.0)
+    assert split.left == 212.0 && split.center == 748.0 && split.right == 320.0
+    assert columns(app, 850.0).left == 0.0 && columns(app, 850.0).center >= 520.0
+    assert columns(app, 520.0).center == 520.0
+    on(mut app, .DetachInspector { separate: true }, mut cmds)
+    assert app.detached && columns(app, 1280.0).right == 0.0
+    assert app.detail_deck == .Some("deck-01")
+    on(mut app, .DetachInspector { separate: false }, mut cmds)
+    assert !app.detached && app.detail_deck == .Some("deck-01")
+    on(mut app, .InspectorBack, mut cmds)
+    assert app.inspector_open && app.detail_deck is .None
+    on(mut app, .ToggleFocusMode, mut cmds)
+    assert app.focus_mode && columns(app, 1280.0).center == 1280.0
+    on(mut app, .ToggleFocusMode, mut cmds)
+    assert columns(app, 1280.0) == split
+    on(mut app, .CloseInspector, mut cmds)
+    assert !app.inspector_open && !app.detached && app.current_card == card
+    assert app.pending_commands.is_empty() && app.selected_deck_uid is .None
+    app.detail_card = .Some("card-01")
+    app.browser.rows.push(BrowserCardItem {
+        card_uid: "card-01", note_uid: "note-01", deck_uid: "deck-01", deck_full_path: "Languages",
+        note_type_name: "Cloze", template_name: "Cloze", ordinal: 0u32, front_preview: "{{c1::secret}}",
+        tags_csv: "", state_label: "Review", due_label: "Due",
+    })
+    let scene = ui.Scene.open<Msg>(512u64, 360.0, 560.0)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let details = ui.key("study-window").child("details").child("chosen-card")
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw_inspector_window)
+    assert scene.rect_of(details) is .None
+    app.route = .CardBrowser
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw_inspector_window)
+    assert scene.rect_of(details) is .Some(_)
+    app.modal_open = true
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw_inspector_window)
+    assert scene.rect_of(details) is .None
+}
+
+test "A bilingual command palette resolves real deck IDs, wraps its cursor and preserves drafts through history" {
+    let app = sample_review_state()?
+    let cmds = ui.Cmds.new<Msg>()
+    app.editor.front_md = "Keep 私の下書き"
+    app.editor.dirty = true
+    app.decks[0].full_path = "外语::日本語"
+    on(mut app, .SetModalOpen { open: true }, mut cmds)
+    on(mut app, .PaletteMove { down: false }, mut cmds)
+    assert app.palette_cursor == palette_rows(app).len() - 1u64
+    on(mut app, .PaletteMove { down: true }, mut cmds)
+    assert app.palette_cursor == 0u64
+    on(mut app, .PaletteChanged { query: "简体中文" }, mut cmds)
+    assert palette_rows(app).len() == 1u64
+    on(mut app, .PaletteRun { index: 0u64 }, mut cmds)
+    assert app.chinese && !app.modal_open && app.route is .ReviewSession
+    assert card_status(app, "in 2.5y") == "2.5年后"
+    assert rating_copy(app, .Good) == "良好"
+    on(mut app, .SetModalOpen { open: true }, mut cmds)
+    on(mut app, .PaletteChanged { query: "日本語" }, mut cmds)
+    assert palette_rows(app).len() == 1u64
+    on(mut app, .PaletteRun { index: 0u64 }, mut cmds)
+    assert !app.modal_open && app.route is .DeckOverview && app.selected_deck_uid == .Some("deck-01")
+    on(mut app, .History { forward: false }, mut cmds)
+    assert app.route is .ReviewSession
+    on(mut app, .History { forward: true }, mut cmds)
+    assert app.route is .DeckOverview
+    assert app.editor.front_md == "Keep 私の下書き" && app.editor.dirty
+    let empty = AppState { route: .CardBrowser }
+    on(mut empty, .StartNewNote, mut cmds)
+    assert empty.route is .DeckOverview && empty.decks.is_empty()
+}
+
+test "Display settings stay bounded through drag cancellation and never include content or card state" {
+    let app = sample_review_state()?
+    let cmds = ui.Cmds.new<Msg>()
+    apply_preferences(mut app, DisplayPreferences { left: 1u64, right: 9999u64 })
+    assert app.sidebar_width == 184.0 && app.inspector_width == 480.0 && app.chinese && app.deck_grid
+    on(mut app, .ResizePane { left: true, kind: .Start, distance: 0.0 }, mut cmds)
+    on(mut app, .ResizePane { left: true, kind: .End, distance: 72.0 }, mut cmds)
+    assert app.sidebar_width == 256.0 && !app.resizing
+    on(mut app, .ResizePane { left: false, kind: .Start, distance: 0.0 }, mut cmds)
+    on(mut app, .ResizePane { left: false, kind: .Cancel, distance: 99.0 }, mut cmds)
+    assert app.inspector_width == 480.0 && !app.resizing
+    let original = preferences(app)
+    app.typed_answer = "sensitive"
+    app.editor.front_md = "sensitive"
+    app.card_revealed = true
+    app.detail_card = .Some("sensitive")
+    app.modal_open = true
+    assert preferences(app) == original
+    assert !std.json.encode<DisplayPreferences>(preferences(app)).contains("sensitive")
+    on(mut app, .ToggleReducedMotion, mut cmds)
+    assert preferences(app).reduced
+    for i in 0u64..64u64 {
+        push_route(mut app.previous_routes, if i < 32u64 { .DeckOverview } else { .CardBrowser })
+    }
+    assert app.previous_routes.len() == 32u64 && app.previous_routes[0] is .CardBrowser
 }

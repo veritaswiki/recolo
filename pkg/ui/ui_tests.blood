@@ -106,7 +106,7 @@ test "all four routes render cleanly in FakeShell and expose real SurfacePlaceme
     assert scene.surfaces().len() == 0u64
 
     // 2. Navigate to ReviewSession via real nav button Activate: exposes hosted CardSurface slot 0.
-    let nav_root = ui.key("recolo-root").child("shell").child("body").child("nav")
+    let nav_root = ui.key("recolo-root").child("shell").child("sidebar").child("rail")
     scene.input_with(mut app, .Activate { id: nav_root.child("nav-review") }, draw, on_for_scene)
     let _ = scene.step_with(app, mut shell, text, draw)
     assert app.route == .ReviewSession
@@ -174,7 +174,7 @@ test "DeckOverview search and CardEditor front/back are real interactive TextFie
         .child("shell")
         .child("body")
         .child("content")
-        .child("search-input")
+        .child("today").child("hero").child("quick").child("search-input")
     let .Some(search_node) = scene.a11y.node(search_id) else {
         assert false
         return
@@ -201,7 +201,7 @@ test "DeckOverview search and CardEditor front/back are real interactive TextFie
     assert saw_search_cmd
 
     // Switch to CardEditor via nav button and edit real front field with an XSS payload.
-    let nav_editor = ui.key("recolo-root").child("shell").child("body").child("nav").child("nav-editor")
+    let nav_editor = ui.key("recolo-root").child("shell").child("sidebar").child("rail").child("nav-editor")
     scene.input_with(mut app, .Activate { id: nav_editor }, draw, on_for_scene)
     let _ = scene.step_with(app, mut shell, text, draw)
     let front_id = ui.key("recolo-root")
@@ -593,7 +593,7 @@ test "CardBrowser renders in FakeShell, filters, selects, emits bulk commands, a
     let _ = drain_commands(mut app)
 
     // Navigate to CardBrowser via nav button.
-    let nav_browser = ui.key("recolo-root").child("shell").child("body").child("nav").child("nav-browser")
+    let nav_browser = ui.key("recolo-root").child("shell").child("sidebar").child("rail").child("nav-browser")
     scene.input_with(mut app, .Activate { id: nav_browser }, draw, on_for_scene)
     let _ = scene.step_with(app, mut shell, text, draw)
     assert app.route == .CardBrowser
@@ -1034,7 +1034,7 @@ test "polished toolbar keeps stable nav ids: theme toggle and palette button wor
     let _ = scene.step_with(app, mut shell, text, draw)
     assert app.theme == .Light
 
-    scene.input_with(mut app, .Activate { id: nav.child("nav-decks") }, draw, on_for_scene)
+    scene.input_with(mut app, .Activate { id: ui.key("recolo-root").child("shell").child("sidebar").child("rail").child("nav-decks") }, draw, on_for_scene)
     let _ = scene.step_with(app, mut shell, text, draw)
     assert app.route == .DeckOverview
 

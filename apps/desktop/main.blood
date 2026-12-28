@@ -391,6 +391,9 @@ priv fn default_gui_vault_dir() -> str needs { std.sys.Env } {
     }
 }
 
+@derive(Copy, Eq, Show)
+priv enum DesktopWindow { Main, Inspector }
+
 priv fn run_gui(vault_dir: str) -> u8
     needs {
         std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
@@ -461,7 +464,8 @@ priv fn run_gui_loop(
     defer session.close()
 
     session.ui.linux_desktop = backend == 1
-    let runner = ui.app.Runner.open<ui.app.Main, recolo.ui.Msg>()
+    recolo.platform.mac.SurfaceSys.language(if session.ui.chinese { 1u8 } else { 0u8 })
+    let runner = ui.app.Runner.open<DesktopWindow, recolo.ui.Msg>()
     defer runner.close()
 
     let focus_target = ui.Id.none()
@@ -475,9 +479,25 @@ priv fn run_gui_loop(
                     close: .Ask,
                 },
                 theme: if s.theme is .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },
+                motion: if s.reduce_motion { .Instant } else { .Full },
+                capacity: 768u64,
             }
-            sh.window_with(ui.app.MAIN, "Recolo", spec)
+            sh.window_with(DesktopWindow.Main, "Recolo", spec)
             sh.on_close(.RequestQuit)
+            if s.inspector_open && s.detached {
+                let tools = ui.app.WindowSpec {
+                    kind: .Standard {
+                        initial_size: ui.app.Size.new(376.0, 576.0),
+                        min: .Some(ui.app.Size.new(320.0, 360.0)),
+                        close: .Ask,
+                    },
+                    theme: if s.theme is .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },
+                    motion: if s.reduce_motion { .Instant } else { .Full },
+                    capacity: 384u64,
+                }
+                sh.window_with(DesktopWindow.Inspector, if s.chinese { "Recolo · 学习清单" } else { "Recolo · Study list" }, tools)
+                sh.on_close(.CloseInspector)
+            }
             sh.every("local-day", std.time.millis(60_000), .BackgroundTick)
             if s.archive is .Saving || s.archive is .Restoring {
                 sh.every("archive-ready", std.time.millis(150), .BackgroundTick)
@@ -489,11 +509,14 @@ priv fn run_gui_loop(
                 sh.every("rank-ready", std.time.millis(16), .BackgroundTick)
             }
         },
-        { _w, s, mut v => recolo.ui.draw(s, mut v) },
+        { window, s, mut v =>
+            if window is .Inspector { recolo.ui.draw_inspector_window(s, mut v) }
+            else { recolo.ui.draw(s, mut v) }
+        },
         { mut s, move msg, mut cmds => recolo.ui.on(mut s, move msg, mut cmds) },
     ) {
         let ranked = receive_hybrid(mut session, replies)
-        let handle = runner.window_handle(ui.app.MAIN)
+        let handle = runner.window_handle(DesktopWindow.Main)
         let paste_requested = session.ui.pending_paste is .Some(_)
         if paste_requested {
             recolo.ui.finish_paste_lines(mut session.ui, ui.engine.host_clipboard_read(handle))
@@ -503,6 +526,7 @@ priv fn run_gui_loop(
         let clock_changed = false
         let cmd_ok = try {
             clock_changed = session.observe_clock(had_cmds)?
+            recolo.platform.mac.SurfaceSys.language(if session.ui.chinese { 1u8 } else { 0u8 })
             session.process_commands()?
             handled_key = session.poll_surface_keys()?
             true
@@ -529,7 +553,7 @@ priv fn run_gui_loop(
         let target = recolo.ui.review_focus_key(session.ui)
         let focus_changed = target != focus_target && !target.is_none()
         if focus_changed {
-            let _ = runner.send(mut session.ui, ui.app.MAIN, .FocusReview, recolo.ui.on)
+            let _ = runner.send(mut session.ui, DesktopWindow.Main, .FocusReview, recolo.ui.on)
         }
         focus_target = target
         let fresh_frame = false
@@ -544,18 +568,9 @@ priv fn run_gui_loop(
                 fresh_frame = true
             }
         }
-        if audio_changed || focus_changed || fresh_frame || archive_changed || clock_changed || ranked || had_cmds || !cmd_ok || handled_key {
-            // `invalidate` marks the next frame dirty, but macOS `WindowHost.poll`
-            // stays asleep until an OS event. Wake it so Review can place WKWebView
-            // without waiting for mouse movement.
-            runner.invalidate(ui.app.MAIN)
-            runner.wake_now()
-            if handle != 0u64 {
-                let _ = ui.WindowHost.post_event(handle, ui.engine.EV_TICK.to_u64(), 0u64, 0i64, 0i64)
-            }
-        }
+        let old_height = session.ui.viewport_height
         if handle != 0u64 {
-            match runner.find_slot(ui.app.MAIN) {
+            match runner.find_slot(DesktopWindow.Main) {
                 .Some(ix) => {
                     let leased = runner.take_slot(ix)
                     if move leased is .Some(lw) {
@@ -570,6 +585,17 @@ priv fn run_gui_loop(
                     }
                 }
                 .None => (),
+            }
+        }
+        if old_height != session.ui.viewport_height || audio_changed || focus_changed || fresh_frame || archive_changed || clock_changed || ranked || had_cmds || !cmd_ok || handled_key {
+            // `invalidate` marks the next frame dirty, but macOS `WindowHost.poll`
+            // stays asleep until an OS event. Wake it so Review can place WKWebView
+            // without waiting for mouse movement.
+            runner.invalidate(DesktopWindow.Main)
+            if session.ui.detached { runner.invalidate(DesktopWindow.Inspector) }
+            runner.wake_now()
+            if handle != 0u64 {
+                let _ = ui.WindowHost.post_event(handle, ui.engine.EV_TICK.to_u64(), 0u64, 0i64, 0i64)
             }
         }
     }

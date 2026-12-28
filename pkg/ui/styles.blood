@@ -18,14 +18,14 @@ priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 priv fn pal(th: ui.tokens.Theme) -> ui.Theme {
     match th {
         ui.tokens.Theme.Dark => ui.Theme {
-            bg: rgb(0x10171du32), surface: rgb(0x19232cu32), border: rgb(0x33434eu32),
-            text: rgb(0xf2f7f8u32), muted: rgb(0xb2c1cbu32), subtle: rgb(0x92a6b6u32),
-            accent: rgb(0x64dfc3u32),
+            bg: rgb(0x20201fu32), surface: rgb(0x272725u32), border: rgb(0x43423fu32),
+            text: rgb(0xf7f6f3u32), muted: rgb(0xc4c3bfu32), subtle: rgb(0xa3a29eu32),
+            accent: rgb(0xffae8bu32),
         },
         ui.tokens.Theme.Light => ui.Theme {
-            bg: rgb(0xf3f6f8u32), surface: rgb(0xffffffu32), border: rgb(0xdce4eau32),
-            text: rgb(0x192d3cu32), muted: rgb(0x506476u32), subtle: rgb(0x506577u32),
-            accent: rgb(0x005c54u32),
+            bg: rgb(0xf5f4f2u32), surface: rgb(0xffffffu32), border: rgb(0xe6e5e2u32),
+            text: rgb(0x232220u32), muted: rgb(0x666460u32), subtle: rgb(0x716d69u32),
+            accent: rgb(0x9f4120u32),
         },
     }
 }
@@ -74,10 +74,10 @@ priv fn badge(mut v: ui.View<Msg>, key: str, label: str, tone: ui.kit.BadgeTone,
     }
     // Opaque chip backgrounds keep the same contrast over a highlighted row.
     let bg = match tone {
-        .Danger => if th is .Dark { rgb(0x3b2530u32) } else { rgb(0xfeebeeu32) },
+        .Danger => if th is .Dark { rgb(0x432833u32) } else { rgb(0xfeebeeu32) },
         .Warn => if th is .Dark { rgb(0x3b2f21u32) } else { rgb(0xfff1dfu32) },
-        .Link => if th is .Dark { rgb(0x1c314bu32) } else { rgb(0xe9f1ffu32) },
-        .Accent | .Ok => if th is .Dark { rgb(0x163934u32) } else { rgb(0xe3f5f0u32) },
+        .Link => if th is .Dark { rgb(0x203858u32) } else { rgb(0xe3effbu32) },
+        .Accent | .Ok => if th is .Dark { rgb(0x563b30u32) } else { rgb(0xfae9dfu32) },
         .Neutral => t.bg,
     }
     let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(7.0, 3.0), radius: 6.0 })
@@ -91,32 +91,26 @@ priv fn field_spec(mut v: ui.View<Msg>, key: str, th: ui.tokens.Theme, h: f32) -
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         bg: .Some(t.surface), color: .Some(t.text),
-        border_w: 1.0, border: .Some(t.subtle.with_alpha(0.46)),
+        border_w: 1.0, border: .Some(t.subtle.with_alpha(0.29)),
         hover_border: .Some(t.accent), pressed_border: .Some(t.accent),
-        radius: 8.0, corners: .Rounded, focus_for: id,
+        radius: 10.0, corners: .Rounded, focus_for: id,
         pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(13.5, ui.FACE_REGULAR),
     })
     ui.FieldSpec { w: .Fill, h: .Fixed { pt: h }, style: st }
 }
 
-priv fn symbol(mut v: ui.View<Msg>, key: str, name: str, pt: f32, color: ui.Color) {
-    v.icon(key, name, ui.Size { w: pt, h: pt }, ui.IconSpec {
-        pt_size: pt, tint: .Color { color },
-    })
-}
-
 priv fn tone_color(th: ui.tokens.Theme, tone: Tone) -> ui.Color {
     let rgb: u32 = match th {
         ui.tokens.Theme.Dark => match tone {
-            Tone.Red => 0xff8a80u32,
+            Tone.Red => 0xffa5a0u32,
             Tone.Orange => 0xffb454u32,
-            Tone.Green => 0x64dfc3u32,
+            Tone.Green => 0x87dbbcu32,
             Tone.Blue => 0x8ec5ffu32,
         },
         ui.tokens.Theme.Light => match tone {
-            Tone.Red => 0x932138u32,
-            Tone.Orange => 0x863809u32,
-            Tone.Green => 0x005c54u32,
+            Tone.Red => 0x922837u32,
+            Tone.Orange => 0x90420cu32,
+            Tone.Green => 0x17604du32,
             Tone.Blue => 0x124d98u32,
         },
     }
@@ -186,9 +180,9 @@ priv fn action_style(mut v: ui.View<Msg>, key: str, kind: ui.kit.ButtonKind, th:
     let primary = kind is .Primary
     let ghost = kind is .Ghost
     let danger = kind is .Danger
-    let accent = if danger { tone_color(th, .Red) } else { t.accent }
+    let accent = if primary { t.text } else if danger { tone_color(th, .Red) } else { t.accent }
     let ink = if primary {
-        if th is .Dark { rgb(0x092f2bu32) } else { rgb(0xffffffu32) }
+        if th is .Dark { rgb(0x252320u32) } else { rgb(0xffffffu32) }
     } else if danger { accent } else if ghost { t.muted } else { t.text }
     let bg = if primary { accent } else if ghost { ui.Color.clear() } else if danger { accent.with_alpha(0.08) } else { t.surface }
     let border = if primary || ghost { ui.Color.clear() } else if danger { accent.with_alpha(0.34) } else { t.subtle.with_alpha(0.34) }
@@ -196,11 +190,12 @@ priv fn action_style(mut v: ui.View<Msg>, key: str, kind: ui.kit.ButtonKind, th:
     let pad = if large { ui.Insets.xy(18.0, 10.0) } else if compact(mut v) { ui.Insets.xy(8.0, 6.0) } else { ui.Insets.xy(11.0, 6.0) }
     v.style(ui.Style {
         font: ui.Font.aligned(if large { 14.0 } else { 13.0 }, if primary || large { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center),
+        text_align: .Some(.Center),
         bg: .Some(bg), color: .Some(ink), border_w: 1.0, border: .Some(border),
         hover_bg: .Some(if primary { accent.with_alpha(0.92) } else { accent.with_alpha(0.09) }),
         pressed_bg: .Some(if primary { accent.with_alpha(0.84) } else { accent.with_alpha(0.15) }),
         hover_border: .Some(if primary { ui.Color.clear() } else { accent.with_alpha(0.36) }),
-        corners: .Rounded, radius: if large { 10.0 } else { 8.0 }, pad, focus_for: id,
+        corners: .Rounded, radius: if large { 13.0 } else { 9.0 }, pad, focus_for: id,
     })
 }
 
@@ -308,6 +303,7 @@ priv fn dock_button(
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         font: ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+        text_align: .Some(.Center)
         bg: .Some(c.with_alpha(0.09))
         hover_bg: .Some(c.with_alpha(0.14))
         pressed_bg: .Some(c.with_alpha(0.17))
@@ -380,4 +376,8 @@ priv fn stat_tile(mut v: ui.View<Msg>, key: str, value: str, caption: str, c: ui
 
 priv fn deck_count_color(th: ui.tokens.Theme, n: u64, tone: Tone) -> ui.Color {
     if n == 0u64 { pal(th).subtle } else { tone_color(th, tone) }
+}
+
+fn peach(th: ui.tokens.Theme) -> ui.Color {
+    if th is .Dark { rgb(0x603c31u32) } else { rgb(0xf7d4c4u32) }
 }

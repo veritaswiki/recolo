@@ -1,5 +1,8 @@
 namespace recolo.ui
 
+/// A card is never rebuilt in the view from unfiltered note data. Short pages
+/// sit in the visual center. For long pages, start at the top and keep the
+/// active scroll position through changes in the height of the window.
 priv fn document_view(mut v: ui.View<Msg>, key: str, state: AppState, th: ui.tokens.Theme) {
     if !state.linux_desktop {
         v.surface(key, CARD_SURFACE_SLOT_ID, .Fill, .Fill)
@@ -10,14 +13,29 @@ priv fn document_view(mut v: ui.View<Msg>, key: str, state: AppState, th: ui.tok
     v.stack(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.surface("placement", CARD_SURFACE_SLOT_ID, .Fill, .Fill)
         if f.revision == state.surface_doc_rev && f.texture != 0u32 {
-            v.scroll("body-${f.revision}", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let gap = (state.viewport_height - f.height) / 2.0
+            v.scroll("body-${f.revision}", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                if gap > 0.5 { v.spacer("above", .Fixed { pt: 1.0 }, .Fixed { pt: gap }) }
                 v.image("document", ui.Size { w: f.width, h: f.height }, ui.ImageId { raw: f.texture })
             }
-        } else {
+        } else if !(state.route is .CardEditor) || editor_has_any_content(state.editor) {
             v.col("pending", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
-                fill_text(mut v, "hint", if f.revision == state.surface_doc_rev { "Unable to display card" } else { "…" },
+                let failure = tr(state, "无法显示卡片", "Unable to display card")
+                fill_text(mut v, "hint", if f.revision == state.surface_doc_rev { failure } else { "…" },
                     14.0, ui.FACE_REGULAR, t.muted, .Center)
             }
         }
     }
+}
+
+fn document_hint(s: AppState) -> str {
+    let frame = s.frame
+    if !s.linux_desktop || frame.revision != s.surface_doc_rev || frame.texture == 0u32 { return "" }
+    if (frame.warnings & 4u32) != 0u32 { return tr(s, "内容过长，已截断", "Long card truncated") }
+    if (frame.warnings & 1u32) != 0u32 { return tr(s, "部分图片无法显示", "Some images unavailable") }
+    if (frame.warnings & 2u32) != 0u32 { return tr(s, "部分公式显示为原文", "Some formulas shown as text") }
+    if s.viewport_height > 0.0 && frame.height > s.viewport_height + 1.0 {
+        return tr(s, "滚动查看全文", "Scroll to read")
+    }
+    ""
 }
