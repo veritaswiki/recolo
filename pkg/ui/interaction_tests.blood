@@ -968,3 +968,85 @@ test "The selected row moves before daily progress appears, with no overlap and 
         else { assert start > end + 200.0f32 }
     }
 }
+
+test "A prepared review pair only flips within a matching card and document generation" {
+    let app = sample_review_state()?
+    let cmds = ui.Cmds.new<Msg>()
+    app.linux_desktop = true
+    app.frame = CardFrame { revision: app.surface_doc_rev, width: 640.0, height: 120.0, texture: 12u32 }
+    app.opposite = CardFrame { revision: app.surface_doc_rev, width: 640.0, height: 223.0, texture: 13u32 }
+    app.paired_card_uid = "card-01"
+    let .Some(card) = app.current_card.clone() else { assert false; return }
+    assert other_side(app) == card.back_html && !app.card_revealed
+    let original = app.surface_doc_rev
+    for i in 0u64..20u64 {
+        on(mut app, .ToggleCard, mut cmds)
+        let showing = i % 2u64 == 0u64
+        assert app.card_revealed == showing
+        assert app.surface_doc_rev == original + i + 1u64
+        assert app.frame.revision == app.surface_doc_rev && app.opposite.revision == app.surface_doc_rev
+        assert app.frame.texture == (if showing { 13u32 } else { 12u32 })
+        assert app.frame.texture != app.opposite.texture
+        let work = drain_commands(mut app)
+        assert work.len() == 2u64 && work[0] == .AudioStop
+    }
+    let old = app.frame
+    app.paired_card_uid = "unrelated"
+    on(mut app, .ToggleCard, mut cmds)
+    assert app.frame == old && app.frame.revision != app.surface_doc_rev
+    app.paired_card_uid = "card-01"
+    on(mut app, .ToggleCard, mut cmds)
+    assert app.frame == old && app.frame.revision != app.surface_doc_rev
+    app.frame.revision = app.surface_doc_rev
+    app.opposite.revision = app.surface_doc_rev
+    app.opposite.width = 550.0
+    on(mut app, .ToggleCard, mut cmds)
+    assert app.frame.texture == old.texture
+    app.route = .CardEditor
+    assert other_side(app).is_empty()
+    app.route = .ReviewSession
+    card.has_type_answer = true
+    app.current_card = .Some(card.clone())
+    assert other_side(app).is_empty()
+    card.has_type_answer = false
+    card.front_html = "<img src='media/pic.png'>"
+    app.current_card = .Some(move card)
+    assert other_side(app).is_empty()
+}
+
+test "Command searches by exact language name preserve the active language and open the right tool" {
+    let app = sample_review_state()?
+    let cmds = ui.Cmds.new<Msg>()
+    for name in ["简体中文", "中文", "English", "english", "Chinese", "简体中文"] {
+        on(mut app, .SetModalOpen { open: true }, mut cmds)
+        on(mut app, .PaletteChanged { query: name.clone() }, mut cmds)
+        on(mut app, .PaletteRun { index: 0u64 }, mut cmds)
+        assert app.chinese == !(name == "English" || name == "english")
+        assert !app.modal_open && !app.card_revealed
+    }
+    app.compact_host = true
+    on(mut app, .SetModalOpen { open: true }, mut cmds)
+    on(mut app, .PaletteChanged { query: "学习清单" }, mut cmds)
+    on(mut app, .PaletteRun { index: 0u64 }, mut cmds)
+    assert shows_inspector_window(app)
+    on(mut app, .SetModalOpen { open: true }, mut cmds)
+    on(mut app, .PaletteChanged { query: "专注" }, mut cmds)
+    on(mut app, .PaletteRun { index: 0u64 }, mut cmds)
+    assert app.focus_mode && !shows_inspector_window(app)
+}
+
+test "Re-entering review and committing a rating invalidate the visible answer before the controller runs" {
+    for action in [Msg.StartReview, Msg.Rate { rating: .Good }, Msg.BuryCurrentCard, Msg.SuspendCurrentCard, Msg.EditCurrentCard] {
+        let app = sample_review_state()?
+        app.linux_desktop = true
+        app.card_revealed = true
+        let rev = app.surface_doc_rev
+        app.frame = CardFrame { revision: rev, texture: 12u32 }
+        app.opposite = CardFrame { revision: rev, texture: 13u32 }
+        app.paired_card_uid = "card-01"
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut app, action.clone(), mut cmds)
+        assert app.surface_doc_rev > rev && app.frame.texture == 0u32
+        assert app.opposite.texture == 0u32 && app.paired_card_uid.is_empty()
+    }
+}

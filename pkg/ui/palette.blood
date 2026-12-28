@@ -11,30 +11,78 @@ fn palette_field_id() -> ui.Id {
     ui.key("recolo-root").child("command-palette").child("center").child("panel").child("query")
 }
 
-priv fn add_entry(mut out: Vec<PaletteEntry>, query: str, label: str, hint: str, keywords: str, move action: Msg) {
-    if query.is_empty() || recolo.domain.normalize_search("${label} ${keywords}").contains(query) {
-        out.push(PaletteEntry { label: label.clone(), hint: hint.clone(), action: move action })
+priv fn add_entry(mut out: Vec<PaletteEntry>, query: str, keywords: str, move item: PaletteEntry) {
+    if query.is_empty() || recolo.domain.normalize_search("${item.label} ${keywords}").contains(query) {
+        out.push(move item)
     }
 }
 
 fn palette_rows(s: AppState) -> Vec<PaletteEntry> {
     let q = recolo.domain.normalize_search(s.palette_query.trim())
     let rows: Vec<PaletteEntry> = Vec.new()
-    add_entry(mut rows, q, tr(s, "查看卡组", "My decks"), shortcut(s, "1"), "deck 卡组 首页", .Navigate { route: .DeckOverview })
-    add_entry(mut rows, q, tr(s, "开始复习", "Start review"), shortcut(s, "2"), "study review 学习 复习", .StartReview)
-    add_entry(mut rows, q, tr(s, "浏览卡片", "Browse cards"), shortcut(s, "3"), "browse search cards 搜索 浏览 卡片", .Navigate { route: .CardBrowser })
-    add_entry(mut rows, q, tr(s, "打开编辑器", "Open editor"), shortcut(s, "4"), "edit 编辑", .Navigate { route: .CardEditor })
-    add_entry(mut rows, q, tr(s, "新建笔记", "New note"), shortcut(s, "N"), "new add create 新建 添加 笔记", .StartNewNote)
-    add_entry(mut rows, q, tr(s, "打开设置", "Settings"), shortcut(s, "5"), "settings preferences 设置", .Navigate { route: .SettingsAndStats })
-    add_entry(mut rows, q, tr(s, "切换到 English", "切换到简体中文"), tr(s, "语言", "Language"), "中英文 简体中文 English language 语言", .SetLanguage { chinese: !s.chinese })
-    add_entry(mut rows, q, if s.theme is .Dark { tr(s, "切换到浅色", "Use light mode") } else { tr(s, "切换到深色", "Use dark mode") }, "", "theme dark light 深色 浅色 主题", .ToggleTheme)
-    add_entry(mut rows, q, tr(s, "外观与语言", "Appearance and language"), "", "motion 减少动态效果 动画 显示", .SettingsTab { page: .Appearance })
-    add_entry(mut rows, q, tr(s, "完整备份学习库与媒体…", "Back up vault and media…"), "", "backup vault 备份 媒体", .Vault { action: .BackUp })
-    add_entry(mut rows, q, tr(s, "导入 Anki 牌组…", "Import Anki package…"), "", "import 导入 anki apkg", .ImportAnkiPackage)
+    add_entry(mut rows, q, "deck 卡组 首页", PaletteEntry {
+        label: tr(s, "查看卡组", "My decks"), hint: shortcut(s, "1"), action: .Navigate { route: .DeckOverview },
+    })
+    add_entry(mut rows, q, "study review 学习 复习", PaletteEntry {
+        label: tr(s, "开始复习", "Start review"), hint: shortcut(s, "2"), action: .StartReview,
+    })
+    add_entry(mut rows, q, "browse search cards 搜索 浏览 卡片", PaletteEntry {
+        label: tr(s, "浏览卡片", "Browse cards"), hint: shortcut(s, "3"), action: .Navigate { route: .CardBrowser },
+    })
+    add_entry(mut rows, q, "edit 编辑", PaletteEntry {
+        label: tr(s, "打开编辑器", "Open editor"), hint: shortcut(s, "4"), action: .Navigate { route: .CardEditor },
+    })
+    add_entry(mut rows, q, "new add create 新建 添加 笔记", PaletteEntry {
+        label: tr(s, "新建笔记", "New note"), hint: shortcut(s, "N"), action: .StartNewNote,
+    })
+    add_entry(mut rows, q, "settings preferences 设置", PaletteEntry {
+        label: tr(s, "打开设置", "Settings"), hint: shortcut(s, "5"), action: .Navigate { route: .SettingsAndStats },
+    })
+    // A request by name is idempotent. Searching for the active language
+    // must never silently change to the other one.
+    let zh = if q == "简体中文" || q == "中文" || q == "chinese" { true }
+        else if q == "english" || q == "英文" { false }
+        else { !s.chinese }
+    let current = zh == s.chinese
+    let language = if zh { "简体中文" } else { "English" }
+    let tags = if zh { "chinese 简体中文 language 语言" } else { "english 英文 language 语言" }
+    add_entry(mut rows, q, tags, PaletteEntry {
+        label: if current { language } else { "切换到 ${language}" },
+        hint: if current { tr(s, "当前语言", "Current language") } else { tr(s, "语言", "Language") },
+        action: .SetLanguage { chinese: zh },
+    })
+    add_entry(mut rows, q, "theme dark light 深色 浅色 主题", PaletteEntry {
+        label: if s.theme is .Dark { tr(s, "切换到浅色", "Use light mode") } else { tr(s, "切换到深色", "Use dark mode") },
+        hint: "", action: .ToggleTheme,
+    })
+    let shown = s.inspector_open && (!s.compact_host || s.detached) && !s.focus_mode
+    add_entry(mut rows, q, "inspector study list 右栏 学习清单 详情", PaletteEntry {
+        label: if shown { tr(s, "关闭学习清单", "Hide study list") } else { tr(s, "打开学习清单", "Show study list") },
+        hint: shortcut(s, "I"), action: .ToggleInspector { separate: s.compact_host },
+    })
+    if s.route is .ReviewSession {
+        add_entry(mut rows, q, "focus 专注", PaletteEntry {
+            label: if s.focus_mode { tr(s, "退出专注", "Leave focus mode") } else { tr(s, "专注复习", "Focus mode") },
+            hint: if s.linux_desktop { "Ctrl+Shift+F" } else { "⇧⌘F" }, action: .ToggleFocusMode,
+        })
+    }
+    add_entry(mut rows, q, "motion 减少动态效果 动画 显示", PaletteEntry {
+        label: tr(s, "外观与语言", "Appearance and language"), hint: "", action: .SettingsTab { page: .Appearance },
+    })
+    add_entry(mut rows, q, "backup vault 备份 媒体", PaletteEntry {
+        label: tr(s, "完整备份学习库与媒体…", "Back up vault and media…"), hint: "", action: .Vault { action: .BackUp },
+    })
+    add_entry(mut rows, q, "import 导入 anki apkg", PaletteEntry {
+        label: tr(s, "导入 Anki 牌组…", "Import Anki package…"), hint: "", action: .ImportAnkiPackage,
+    })
     if !q.is_empty() {
         for d in s.decks {
             if rows.len() == 36u64 { break }
-            add_entry(mut rows, q, d.full_path, tr(s, "卡组", "Deck"), "", .JumpDeck { uid: d.uid.clone() })
+            if recolo.domain.normalize_search(d.full_path).contains(q) {
+                rows.push(PaletteEntry {
+                    label: d.full_path.clone(), hint: tr(s, "卡组", "Deck"), action: .JumpDeck { uid: d.uid.clone() },
+                })
+            }
         }
     }
     rows

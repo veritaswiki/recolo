@@ -4,6 +4,9 @@
 #if !RECOLO_LINUX_GUI
 int32_t recolo_mac_surface_desktop_init(uint32_t tick) { (void)tick; return 0; }
 void recolo_mac_surface_language(uint8_t chinese) { (void)chinese; }
+void recolo_mac_surface_prepare(uint64_t revision, const uint8_t *body, size_t n) {
+    (void)revision; (void)body; (void)n;
+}
 int32_t recolo_mac_surface_take_frame(uint64_t *m, size_t n) { (void)m; (void)n; return 0; }
 int32_t recolo_mac_surface_choose(uint32_t p, const char *s, const char *d, uint8_t *v, size_t n) {
     (void)p; (void)s; (void)d; (void)v; (void)n;
@@ -90,19 +93,27 @@ int rl_open_media(const char *vault, const char *relative, size_t n) {
 }
 
 typedef struct {
-    char *html, *vault;
+    char *html, *alternate, *vault;
     unsigned width;
     bool dark;
     uint64_t revision, window, generation;
 } CardSource;
 
+typedef struct {
+    uint64_t texture;
+    unsigned width, height, warnings;
+    bool valid;
+} Face;
+
 static CardSource source;
 static GMutex gate;
 static GCond changed;
 static GThread *composer;
-static bool pending, stopping;
-static RlPixels *finished;
-static uint64_t texture;
+static bool pending[2], stopping, swapped;
+static RlPixels *finished[2];
+/* UI-thread-only GPU handles. Slot 0 always describes the requested side.
+ * Slot 1 is never displayed speculatively. */
+static Face faces[2];
 
 static void pixels_free(RlPixels *p) {
     if (p) { g_free(p->rgba); g_free(p); }
@@ -112,26 +123,30 @@ static gpointer compose(gpointer data) {
     (void)data;
     g_mutex_lock(&gate);
     for (;;) {
-        while (!pending && !stopping) g_cond_wait(&changed, &gate);
+        while (!pending[0] && !pending[1] && !stopping) g_cond_wait(&changed, &gate);
         if (stopping) break;
+        /* Always finish the requested document first. An optional preview
+         * must never delay dispatch of the current side to the UI thread. */
+        unsigned side = pending[0] ? 0 : 1;
         CardSource job = source;
-        job.html = g_strdup(source.html);
+        job.html = g_strdup(side ? source.alternate : source.html);
         job.vault = g_strdup(source.vault);
-        pending = false;
+        pending[side] = false;
         g_mutex_unlock(&gate);
 
         RlPixels *p = rl_render(job.vault, job.html, job.width, job.dark);
-        g_free(job.html);
         g_free(job.vault);
         g_mutex_lock(&gate);
-        if (stopping || job.generation != source.generation) {
+        bool current = !stopping && job.generation == source.generation &&
+                       !g_strcmp0(job.html, side ? source.alternate : source.html);
+        g_free(job.html);
+        if (!current) {
             pixels_free(p);
             continue;
         }
-        finished = p;
+        pixels_free(finished[side]);
+        finished[side] = p;
         g_mutex_unlock(&gate);
-        /* The only host call from this worker is the thread-safe wakeup.
-         * No timer runs while the reviewer is idle. */
         blood_linux_post_event(job.window, tick_event, 0, 0, 0);
         g_mutex_lock(&gate);
     }
@@ -140,13 +155,22 @@ static gpointer compose(gpointer data) {
     return NULL;
 }
 
-/* At most one queued job. A resize, edit or flip supersedes all older work. */
-static void submit_locked(void) {
+static void invalidate_locked(void) {
     source.generation++;
-    pixels_free(finished);
-    finished = NULL;
-    pending = source.window && source.width && source.html && source.vault;
-    if (!pending) return;
+    swapped = false;
+    for (unsigned i = 0; i < 2; i++) {
+        pending[i] = false;
+        g_clear_pointer(&finished[i], pixels_free);
+    }
+}
+
+/* A resize, edit or new card supersedes all queued work. */
+static void submit_locked(void) {
+    invalidate_locked();
+    faces[0].valid = faces[1].valid = false;
+    pending[0] = source.window && source.width && source.html && source.vault;
+    if (!pending[0]) return;
+    pending[1] = source.alternate != NULL;
     if (!composer) composer = g_thread_new("recolo-card", compose, NULL);
     g_cond_signal(&changed);
 }
@@ -155,9 +179,10 @@ void rl_place(uint64_t handle, float width, const char *vault) {
     unsigned w = (unsigned)CLAMP(floorf(width), 1, 4096);
     g_mutex_lock(&gate);
     if (source.window != handle || source.width != w || g_strcmp0(source.vault, vault)) {
-        if (source.window != handle) texture = 0;
+        if (source.window != handle) memset(faces, 0, sizeof faces);
         if (source.vault && g_strcmp0(source.vault, vault)) {
             g_clear_pointer(&source.html, g_free);
+            g_clear_pointer(&source.alternate, g_free);
             source.revision = 0;
         }
         source.window = handle;
@@ -175,7 +200,18 @@ int32_t rl_document(uint64_t revision, const uint8_t *body, size_t n, bool night
     g_mutex_lock(&gate);
     if (source.revision == revision && source.dark == night && !g_strcmp0(markup, source.html)) {
         g_free(markup);
+    } else if (source.dark == night && faces[0].valid && faces[1].valid && !g_strcmp0(markup, source.alternate)) {
+        invalidate_locked();
+        Face old = faces[0];
+        faces[0] = faces[1];
+        faces[1] = old;
+        g_free(source.alternate);
+        source.alternate = source.html;
+        source.html = markup;
+        source.revision = revision;
+        swapped = true;
     } else {
+        g_clear_pointer(&source.alternate, g_free);
         g_free(source.html);
         source.html = markup;
         source.revision = revision;
@@ -186,23 +222,56 @@ int32_t rl_document(uint64_t revision, const uint8_t *body, size_t n, bool night
     return RECOLO_PLAT_OK;
 }
 
+/* Only accept an alternate for the exact active revision. The desktop
+ * excludes typed comparisons, editor previews and external media. */
+void recolo_mac_surface_prepare(uint64_t revision, const uint8_t *body, size_t n) {
+    if (!interactive) return;
+    g_mutex_lock(&gate);
+    if (source.revision == revision && source.html) {
+        char *next = n && n <= 131072 && body && !memchr(body, 0, n) ?
+                     g_strndup((const char *)body, n) : NULL;
+        if (!g_strcmp0(source.alternate, next)) {
+            g_free(next);
+        } else {
+            g_free(source.alternate);
+            source.alternate = next;
+            g_clear_pointer(&finished[1], pixels_free);
+            faces[1].valid = false;
+            pending[1] = next && source.window && source.width && source.vault;
+            if (pending[1]) g_cond_signal(&changed);
+        }
+    }
+    g_mutex_unlock(&gate);
+}
+
+static void upload(unsigned side, RlPixels *p) {
+    uint64_t id = p->rgba ? blood_linux_image(source.window, faces[side].texture, p->rgba,
+                                    (uint64_t)p->width * p->height * 4, p->width, p->height) : 0;
+    faces[side].valid = false;
+    if (id) faces[side] = (Face){id, p->width, p->height, p->warnings, true};
+    pixels_free(p);
+}
+
 int32_t recolo_mac_surface_take_frame(uint64_t *meta, size_t n) {
     if (!interactive || !meta || n < 5) return 0;
     g_mutex_lock(&gate);
-    RlPixels *p = finished;
-    finished = NULL;
+    RlPixels *p = finished[0], *other = finished[1];
+    finished[0] = finished[1] = NULL;
+    bool changed = p || other || swapped;
+    swapped = false;
     g_mutex_unlock(&gate);
-    if (!p) return 0;
+    if (!changed) return 0;
+    if (p) upload(0, p);
+    if (other) upload(1, other);
     meta[0] = source.revision;
-    meta[1] = p->width;
-    meta[2] = p->height;
-    meta[3] = p->rgba ? blood_linux_image(source.window, texture, p->rgba,
-                               (uint64_t)p->width * p->height * 4, p->width, p->height) : 0;
-    meta[4] = p->warnings;
-    pixels_free(p);
-    if (!meta[3]) return RECOLO_PLAT_ERR_INTERNAL;
-    texture = meta[3];
-    return 1;
+    for (unsigned i = 0; i < (n >= 9 ? 2u : 1u); i++) {
+        const Face *f = &faces[i];
+        meta[i*4+1] = f->valid ? f->width : 0;
+        meta[i*4+2] = f->valid ? f->height : 0;
+        meta[i*4+3] = f->valid ? f->texture : 0;
+        meta[i*4+4] = f->valid ? f->warnings : 0;
+    }
+    return faces[0].valid ? 1 : RECOLO_PLAT_ERR_INTERNAL;
 }
 
 void rl_dispose(void) {
@@ -212,14 +281,17 @@ void rl_dispose(void) {
     g_mutex_unlock(&gate);
     if (composer) g_thread_join(composer);
     composer = NULL;
-    if (texture && blood_linux_image_release) blood_linux_image_release(source.window, texture);
-    texture = 0;
-    pixels_free(finished);
-    finished = NULL;
+    for (unsigned i = 0; i < 2; i++) {
+        if (faces[i].texture && blood_linux_image_release) blood_linux_image_release(source.window, faces[i].texture);
+        g_clear_pointer(&finished[i], pixels_free);
+        pending[i] = false;
+    }
+    memset(faces, 0, sizeof faces);
     g_free(source.html);
+    g_free(source.alternate);
     g_free(source.vault);
     source = (CardSource){0};
-    pending = stopping = false;
+    swapped = stopping = false;
     rl_stop();
 }
 

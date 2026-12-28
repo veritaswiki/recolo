@@ -24,16 +24,16 @@ uint64_t blood_linux_post_event(uint64_t win, uint64_t event, uint64_t mods, int
     return 1;
 }
 uint64_t blood_linux_image(uint64_t win, uint64_t old, const uint8_t *data, uint64_t n, uint64_t w, uint64_t h) {
-    assert(main_thread == g_thread_self() && win == 45 && (!old || old == 7));
+    assert(main_thread == g_thread_self() && win == 45 && (!old || old == 7 || old == 8));
     assert(n == w * h * 4 && w && h);
     size_t opaque = 0;
     for (size_t i = 3; i < n; i += 4) if (data[i]) opaque++;
     assert(opaque > 25);
     uploads++;
-    return 7;
+    return old ? old : (uploads == 1 ? 7 : 8);
 }
 uint64_t blood_linux_image_release(uint64_t win, uint64_t texture) {
-    assert(main_thread == g_thread_self() && win == 45 && texture == 7);
+    assert(main_thread == g_thread_self() && win == 45 && (texture == 7 || texture == 8));
     releases++;
     return 1;
 }
@@ -115,9 +115,33 @@ static void worker_tests(const char *dir) {
     }
     assert(meta[0] == 100 && meta[1] == 600 && meta[2] && meta[3] == 7 && !meta[4]);
     assert(uploads == 1 && !recolo_mac_surface_take_frame(meta, 5));
+    puts("PASS  latest of 100 updates, one upload on the UI thread");
+    uint64_t pair[9] = {0};
+    const char *answer = "<p>answer</p>";
+    recolo_mac_surface_prepare(17, (const uint8_t *)answer, strlen(answer));
+    assert(!recolo_mac_surface_take_frame(pair, 9));
+    recolo_mac_surface_prepare(100, (const uint8_t *)answer, strlen(answer));
+    deadline = g_get_monotonic_time() + 4*G_TIME_SPAN_SECOND;
+    while (!recolo_mac_surface_take_frame(pair, 9)) {
+        assert(g_get_monotonic_time() < deadline);
+        g_usleep(1000);
+    }
+    assert(pair[0] == 100 && pair[3] == 7 && pair[7] == 8 && uploads == 2);
+    assert(!rl_document(101, (const uint8_t *)answer, strlen(answer), true));
+    assert(recolo_mac_surface_take_frame(pair, 9) == 1);
+    assert(pair[0] == 101 && pair[3] == 8 && pair[7] == 7 && uploads == 2);
+    // A different theme and a resized surface both cancel the old pair.
+    assert(!rl_document(102, (const uint8_t *)answer, strlen(answer), false));
+    rl_place(45, 700.0f, dir);
+    deadline = g_get_monotonic_time() + 4*G_TIME_SPAN_SECOND;
+    while (!recolo_mac_surface_take_frame(pair, 9)) {
+        assert(g_get_monotonic_time() < deadline);
+        g_usleep(1000);
+    }
+    assert(pair[0] == 102 && pair[1] == 700 && pair[7] == 0 && uploads == 3);
     recolo_mac_surface_dispose();
-    assert(releases == 1 && !recolo_mac_surface_take_frame(meta, 5));
-    puts("PASS  latest of 100 updates, one upload on the UI thread and one release");
+    assert(releases == 2 && !recolo_mac_surface_take_frame(meta, 5));
+    puts("PASS  revision-fenced secondary face, no upload on flip, resize/theme invalidation, both handles released");
 }
 
 static double duration(const char *dir, const char *file, float rate, int expected) {

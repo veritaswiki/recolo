@@ -311,6 +311,7 @@ fn navigate(mut state: AppState, route: AppRoute, edit_note: Option<str>, rememb
         state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false })
     }
     if route is .ReviewSession {
+        discard_faces(mut state)
         // Re-enter on the question. StartReview refreshes eligibility and renders
         // the current card, so do not also enqueue an old document here.
         state.card_revealed = false
@@ -319,6 +320,7 @@ fn navigate(mut state: AppState, route: AppRoute, edit_note: Option<str>, rememb
     } else if route is .CardEditor {
         if edit_note is .Some(uid) {
             if !state.editor.dirty && !state.editor.template_dirty {
+                discard_faces(mut state)
                 state.pending_commands.push(.LoadNoteForEditor { note_uid: uid.clone() })
                 return
             }
@@ -818,13 +820,16 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 state.text_input_focused = false
                 cmds.focus(review_focus_key(state))
                 state.pending_commands.push(.AudioStop)
+                let prior = state.surface_doc_rev
                 queue_surface_render(mut state)
+                swap_review_faces(mut state, prior)
             }
         }
         Msg.Rate { rating } => {
             if !state.card_revealed || state.modal_open || !(state.route is .ReviewSession) { return }
             match state.current_card {
                 .Some(card) => {
+                    discard_faces(mut state)
                     state.card_revealed = false
                     state.typed_answer = ""
                     state.pending_commands.push(.AudioStop)
@@ -839,6 +844,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         Msg.SuspendCurrentCard => {
             match state.current_card {
                 .Some(card) => {
+                    discard_faces(mut state)
                     state.card_revealed = false
                     state.typed_answer = ""
                     state.pending_commands.push(.AudioStop)
@@ -853,6 +859,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         Msg.BuryCurrentCard => {
             match state.current_card {
                 .Some(card) => {
+                    discard_faces(mut state)
                     state.card_revealed = false
                     state.typed_answer = ""
                     state.pending_commands.push(.AudioStop)

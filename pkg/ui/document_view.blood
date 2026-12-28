@@ -39,3 +39,43 @@ fn document_hint(s: AppState) -> str {
     }
     ""
 }
+
+/// Only precompose the other sanitized side of an ordinary review card.
+/// Typed comparisons depend on the next input. Referenced images can change
+/// outside the program, and unusually long documents need the bitmap budget.
+pub fn other_side(state: AppState) -> str {
+    if !state.linux_desktop || !(state.route is .ReviewSession) { return "" }
+    let .Some(card) = state.current_card else { return "" }
+    if card.has_type_answer || card.front_html.len() > 131072u64 || card.back_html.len() > 131072u64
+        || card.front_html.contains("<img") || card.back_html.contains("<img") {
+        return ""
+    }
+    if state.card_revealed { card.front_html.clone() } else { card.back_html.clone() }
+}
+
+/// Swap only after a deliberate flip and only when the displayed document
+/// and its companion were prepared together. Never stretch this across a
+/// change of card, editor preview, width refresh, vault, theme or stale reply.
+fn swap_review_faces(mut s: AppState, revision: u64) {
+    if !s.linux_desktop || !(s.route is .ReviewSession) || s.frame.revision != revision
+        || s.opposite.revision != revision || s.frame.texture == 0u32 || s.opposite.texture == 0u32
+        || s.frame.width != s.opposite.width { return }
+    let .Some(card) = s.current_card else { return }
+    if card.has_type_answer || s.paired_card_uid != card.card_uid { return }
+    let old = s.frame
+    s.frame = s.opposite
+    s.opposite = old
+    s.frame.revision = s.surface_doc_rev
+    s.opposite.revision = s.surface_doc_rev
+}
+
+/// Invalidate both the outgoing answer and any late completion before a
+/// controller command loads another card or editor. Do not keep an old
+/// answer visible below a freshly reset question label for even one frame.
+fn discard_faces(mut s: AppState) {
+    if !s.linux_desktop { return }
+    s.surface_doc_rev = s.surface_doc_rev + 1u64
+    s.frame = CardFrame {}
+    s.opposite = CardFrame {}
+    s.paired_card_uid = ""
+}

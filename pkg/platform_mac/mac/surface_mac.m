@@ -18,6 +18,9 @@
 /* AppKit owns the view and open/save panels natively. */
 int32_t recolo_mac_surface_desktop_init(uint32_t tick) { (void)tick; return 2; }
 void recolo_mac_surface_language(uint8_t chinese) { (void)chinese; }
+void recolo_mac_surface_prepare(uint64_t revision, const uint8_t *body, size_t n) {
+    (void)revision; (void)body; (void)n;
+}
 int32_t recolo_mac_surface_take_frame(uint64_t *m, size_t n) { (void)m; (void)n; return 0; }
 int32_t recolo_mac_surface_choose(uint32_t p, const char *s, const char *d, uint8_t *v, size_t n) {
     (void)p; (void)s; (void)d; (void)v; (void)n;

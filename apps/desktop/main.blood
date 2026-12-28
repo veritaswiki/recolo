@@ -469,6 +469,7 @@ priv fn run_gui_loop(
     defer runner.close()
 
     let focus_target = ui.Id.none()
+    let prepared_rev = 0u64
     while runner.next(
         mut session.ui,
         { s, mut sh =>
@@ -558,13 +559,25 @@ priv fn run_gui_loop(
         focus_target = target
         let fresh_frame = false
         if session.ui.linux_desktop {
-            let meta: [u64; 5] = [0u64; 5]
+            if session.ui.surface_doc_rev != prepared_rev {
+                prepared_rev = session.ui.surface_doc_rev
+                let next = recolo.ui.other_side(session.ui)
+                recolo.platform.mac.SurfaceSys.prepare(prepared_rev, std.bytes.of_str(next))
+            }
+            let meta: [u64; 9] = [0u64; 9]
             let result = recolo.platform.mac.SurfaceSys.take_frame(mut meta)
             if result != 0 && meta[0] == session.ui.surface_doc_rev {
                 session.ui.frame = recolo.ui.CardFrame {
                     revision: meta[0], width: meta[1].to_f32(), height: meta[2].to_f32(),
                     texture: meta[3].to_u32(), warnings: meta[4].to_u32(),
                 }
+                session.ui.opposite = recolo.ui.CardFrame {
+                    revision: meta[0], width: meta[5].to_f32(), height: meta[6].to_f32(),
+                    texture: meta[7].to_u32(), warnings: meta[8].to_u32(),
+                }
+                session.ui.paired_card_uid = if meta[7] != 0u64 && session.ui.current_card is .Some(card) {
+                    card.card_uid.clone()
+                } else { "" }
                 fresh_frame = true
             }
         }

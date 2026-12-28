@@ -504,6 +504,8 @@ pub struct AppState {
     pub playing: bool = false,
     pub viewport_height: f32 = 0.0,
     pub frame: CardFrame = CardFrame {},
+    pub opposite: CardFrame = CardFrame {},
+    pub paired_card_uid: str = "",
     pub route: AppRoute = .DeckOverview,
     pub theme: ThemeMode = .Dark,
     pub modal_open: bool = false,

@@ -4,6 +4,7 @@ namespace recolo.platform.mac
 pub extern service SurfaceSys {
     fn desktop_init(tick: u32) -> i32 = "recolo_mac_surface_desktop_init"
     fn language(chinese: u8) = "recolo_mac_surface_language"
+    fn prepare(revision: u64, html: [u8]) = "recolo_mac_surface_prepare"
     fn take_frame(mut meta: [u64]) -> i32 = "recolo_mac_surface_take_frame"
     fn choose(purpose: u32, start: std.ffi.CStr, name: std.ffi.CStr, mut path: [u8]) -> i32 = "recolo_mac_surface_choose"
     fn set_vault_root(path_utf8: std.ffi.CStr) -> i32 = "recolo_mac_surface_set_vault_root"

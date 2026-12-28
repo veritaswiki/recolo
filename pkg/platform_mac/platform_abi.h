@@ -49,6 +49,9 @@ enum {
  * Returns 0 for headless, 1 for Linux, 2 for AppKit. */
 int32_t recolo_mac_surface_desktop_init(uint32_t tick);
 void recolo_mac_surface_language(uint8_t chinese);
+void recolo_mac_surface_prepare(uint64_t revision, const uint8_t *body, size_t length);
+/* The first five words hold the revision plus width, height, texture, warnings.
+ * With nine words the final four describe the optional second side. */
 int32_t recolo_mac_surface_take_frame(uint64_t *metadata, size_t count);
 int32_t recolo_mac_surface_choose(uint32_t purpose, const char *start,
                                   const char *suggested, uint8_t *path, size_t capacity);

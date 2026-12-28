@@ -53,7 +53,11 @@ vault before opening data that matters. A new vault starts empty.
 
 * The Linux host uses a local Pango/Cairo renderer. It receives the sanitized
   question or answer from the domain layer. A background worker keeps at most
-  one pending layout. Only the current revision may become a window texture.
+  the newest document and an optional second side of the same review card.
+  It submits the requested side first. Two slots let prepared cards flip
+  without uploading the same pixels again. Typed comparisons, images, large
+  documents and editor previews skip this optimization. Both slots are
+  invalidated across edits, theme and width changes, and vault switches.
 * The optional offline math backend uses `/usr/bin/node` and
   `/usr/share/nodejs/mathjax-full/js` with base and AMS TeX. A fixed program
   reads the expression from standard input. It does not evaluate user code.
