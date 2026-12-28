@@ -6,13 +6,12 @@
 
 ## 开发环境怎么更新
 
-从仓库根目录执行以下命令。安装脚本会安装或更新官方 Blood。复现这次验收时，请先在测试环境提供 0.0.26，并从版本检查开始。若上游已发布新版，请在单独的开发分支评估下一次迁移，保留本候选的锁文件。
+从仓库根目录执行以下命令。安装脚本会复用已有的 Blood，缺少时才安装。需要升级时单独执行 `blood update`。复现这次验收时，请先在测试环境提供 0.0.26，并从版本检查开始。若上游已发布新版，请在单独的开发分支评估下一次迁移，保留本候选的锁文件。
 
 ```bash
 .agents/setup
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="${BLOOD_HOME:-$HOME/.blood}/bin:$PATH"
 blood --version
-scripts/fetch-locked.sh
 blood --frozen pkg fetch --offline
 git diff --exit-code HEAD -- package.lock
 blood --frozen check

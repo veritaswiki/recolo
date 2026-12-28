@@ -83,7 +83,7 @@ vault before opening data that matters. A new vault starts empty.
   and the scaletempo plugin from GStreamer Good for pitch preservation.
 * GTK file panels are local only. The Linux host and AppKit/WKWebView share
   the same card, scheduler and vault commands. Linux tests remain Layer B.
-  The separate macOS hardware gate in `AGENTS.md` is still required.
+  See the [macOS hardware checklist](MAC-LAYER-C-VERIFICATION.md) for physical-device sign-off.
 
 ## Repeatable Linux window regression
 

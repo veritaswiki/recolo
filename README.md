@@ -59,4 +59,4 @@ blood --frozen test
 blood --frozen test --release
 ```
 
-世界时区、临时库中断恢复、窗口操作和 macOS 实机验收分别记录结果。分包边界与验证要求见 [AGENTS.md](AGENTS.md)。代码许可见 [LICENSE](LICENSE)。
+世界时区、临时库中断恢复、窗口操作和 macOS 实机验收分别记录结果。各包依赖与权限见 [workspace.blood](workspace.blood) 和各包的 `package.blood`。实机测试见[验收清单](docs/GROK-MAC-ACCEPTANCE.md)。代码许可见 [LICENSE](LICENSE)。

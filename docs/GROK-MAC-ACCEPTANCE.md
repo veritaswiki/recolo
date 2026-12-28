@@ -13,7 +13,7 @@
 | 比较基线 | `v0.5.2` 解引用为 `08e83d29122c80a76e01a5358b9051a96dab7510` |
 | 历史记录 | 旧 VM 回执 `f7b1c270e020c65fe89b428702426c7bcab27f29`。Linux 中间版 `153c674c9fcd793aa4e06c2f297ea3e6fbdc6623`。迁移前的 QA3 为 `49e6a0f6a150ad1497872832d8ceed4e50b02aaa`。历史数据只作复现线索 |
 | 产品核对 | `989b098443d0a2fa2cb6cdf36128e58bb0c24007` 已完成 [Blood 0.0.26 迁移](BLOOD-UPGRADE.md)。v0.5.3 新增应用内更新。核对发布标签与发起人指定的完整 PIN，勿以迁移提交代替 |
-| 验收依据 | [仓库约定](../AGENTS.md)、[交互研究](DUET-INTERACTION-STUDY.md)、[工作区与快捷键](STUDY-WORKSPACE.md)、[第二轮行为与回归](ROUND-2.md)、[Layer C 详细清单第 3 节](MAC-LAYER-C-VERIFICATION.md) |
+| 验收依据 | [交互研究](DUET-INTERACTION-STUDY.md)、[工作区与快捷键](STUDY-WORKSPACE.md)、[第二轮行为与回归](ROUND-2.md)、[Layer C 详细清单第 3 节](MAC-LAYER-C-VERIFICATION.md) |
 
 **只验收和报告**。只需当前仓库代码读取权限和本地测试目录写权限。在自己的空白测试会话使用新克隆和合成数据。不要推送、改源码或锁文件、建 PR、合并、建标签、发 Release、触发发布流程、锁定后端、切换实现或使用任何签名账号。不要把测试结果发布到公开服务。已有清单中的修复和后端决策只作为建议返回。
 

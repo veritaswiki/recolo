@@ -2,21 +2,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BLOOD_HOME="${BLOOD_HOME:-$HOME/.blood}"
-BLOOD_BIN="$BLOOD_HOME/bin/blood"
-BLOOD_INSTALL_URL="https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh"
-
-if [ -x "$BLOOD_BIN" ]; then
-  echo "Updating existing blood installation at ${BLOOD_BIN}..."
-  "$BLOOD_BIN" update || echo "warning: blood update failed; continuing with installed toolchain" >&2
-else
-  echo "Installing latest official blood release..."
-  curl -fsSL "$BLOOD_INSTALL_URL" | sh -s -- --root "$BLOOD_HOME"
+# Reuse a working installation. Upgrades are explicit (blood update).
+if ! command -v blood >/dev/null 2>&1; then
+  root="${BLOOD_HOME:-$HOME/.blood}"
+  if [ ! -x "$root/bin/blood" ]; then
+    curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh | sh -s -- --root "$root"
+  fi
+  export PATH="$root/bin:$PATH"
+  if [ ! -e "$HOME/.local/bin/blood" ] && [ ! -L "$HOME/.local/bin/blood" ]; then
+    mkdir -p "$HOME/.local/bin"
+    ln -s "$root/bin/blood" "$HOME/.local/bin/blood"
+  fi
 fi
-
-# Expose blood on standard user PATH locations when available.
-mkdir -p "$HOME/.local/bin"
-ln -sfn "$BLOOD_BIN" "$HOME/.local/bin/blood"
 
 # On Linux (Debian/Ubuntu), ensure clang (16+) and libopenblas-dev are present for native builds.
 # Keep desktop development headers installed. Optional Linux GUI steps are in docs/LINUX.md.
@@ -42,6 +39,5 @@ if [ "$(uname -s)" = "Linux" ] && command -v apt-get >/dev/null 2>&1; then
   fi
 fi
 
-export PATH="$BLOOD_HOME/bin:$PATH"
 blood --version
 scripts/fetch-locked.sh

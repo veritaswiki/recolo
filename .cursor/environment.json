@@ -1,5 +1,4 @@
 {
   "platform": "macos",
-  "baseInstall": "curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh | sh",
   "install": ".agents/setup"
 }
