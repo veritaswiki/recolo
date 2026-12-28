@@ -47,6 +47,48 @@ class HandoffTests(unittest.TestCase):
             with patch.object(qa, "output", side_effect=[PIN.encode(), status]), self.assertRaises(ValueError):
                 qa.check_revision(expected)
 
+    def test_fetch_only_writes_in_disposable_manifests(self):
+        # Run the real helper against synthetic packages, including when a
+        # future package manager rewrites the lock or partially fails.
+        root = self.root / "path with spaces"
+        for name in ("scripts", "apps/desktop", "pkg/ui", "bin", "tmp"):
+            (root / name).mkdir(parents=True)
+        helper = root / "scripts/fetch-locked.sh"
+        helper.write_bytes((qa.ROOT / "scripts/fetch-locked.sh").read_bytes())
+        for name in ("workspace.blood", "package.lock", "apps/desktop/package.blood", "pkg/ui/package.blood"):
+            (root / name).write_text(name)
+        fake = root / "bin/blood"
+        fake.write_text("""#!/bin/sh
+set -eu
+echo "$*" >> "$BASE/calls"
+if [ "$*" = "--frozen pkg fetch --offline" ]; then
+    test "$PWD" = "$BASE"
+    test "$CASE" = warm || test -f "$BASE/receipt"
+    exit
+fi
+test "$*" = "pkg fetch"
+test "$PWD" != "$BASE"
+test -f apps/desktop/package.blood && test -f pkg/ui/package.blood || exit 9
+test -f workspace.blood
+test ! -f calls
+if [ "$CASE" = rewrite ]; then echo change >>package.lock; fi
+if [ "$CASE" = failure ]; then exit 7; fi
+touch "$BASE/receipt"
+""")
+        fake.chmod(0o700)
+        frozen = "--frozen pkg fetch --offline"
+        for mode, code, calls in (("warm", 0, [frozen]), ("cold", 0, [frozen, "pkg fetch", frozen]),
+                                  ("rewrite", 1, [frozen, "pkg fetch"]), ("failure", 7, [frozen, "pkg fetch"])):
+            (root / "calls").write_text("")
+            (root / "receipt").unlink(missing_ok=True)
+            env = dict(os.environ, PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
+                       TMPDIR=str(root / "tmp"), CASE=mode, BASE=str(root))
+            result = subprocess.run(["bash", helper], cwd=self.root, env=env, capture_output=True)
+            self.assertEqual(result.returncode, code, (mode, result.stderr))
+            self.assertEqual((root / "calls").read_text().splitlines(), calls)
+            self.assertEqual((root / "package.lock").read_text(), "package.lock")
+            self.assertEqual(list((root / "tmp").iterdir()), [])
+
     def test_non_mac_cannot_be_overridden(self):
         for command, flags in (("run", ["--physical-mac"]), ("diagnose", ["--window"]), ("probe", [])):
             out = self.root / "build" / command
@@ -261,6 +303,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(meta["totals"]["release"]["executed"], qa.TEST_COUNT)
         self.assertEqual([cmd[4] for cmd in commands if "build" in cmd], ["--dev", "--release"])
         self.assertEqual(sum("--smoke" in cmd for cmd in commands), 4)
+        self.assertIn(("scripts/fetch-locked.sh",), commands)
         self.assertIn(("scripts/test-mac-host.sh", "--window"), commands)
         self.assertTrue(any("scripts/qa-sample.py" in command for command in commands))
         self.assertEqual(len(commands), 24)

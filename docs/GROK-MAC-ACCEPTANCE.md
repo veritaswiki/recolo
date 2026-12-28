@@ -87,6 +87,8 @@ if test -f "$OUT/run.json"; then cat "$OUT/run.json"; fi
 
 ### 如何读结果
 
+在空缓存上，Blood 0.0.25 的 `--frozen` 无法补取缺失的包来源记录。两条入口均调用 `scripts/fetch-locked.sh`。缓存齐全时直接离线验证，需要下载时只在临时清单副本上运行 `blood pkg fetch`。锁文件必须与仓库逐字节一致，随后在原目录执行 `blood --frozen pkg fetch --offline`。请保留任何失败输出，不能使用 `pkg update` 更换版本。
+
 - `run` 正常路径有 10 个外层步骤，物理检查封装在 `layer-c` 中。`diagnose` 正常路径有 24 个独立步骤，分别保存 `tests.log`、`build-dev.log`、`link-release.log`、`recovery.log`、`rwkv.log` 等日志，不进入硬件签收脚本。两条路径都使用 `--frozen`。裸 `blood build` 会优化，开发与发布必须显式使用 `--dev` 和 `--release`。
 - 0 表示所选模式自动检查通过，仍待手工取证。1 表示失败或结果不全。2 表示环境或调用条件不足。保留首次失败，换新 `OUT` 复测。独立且安全的项目可以继续。诊断命令的失败单独报告，不改变真实机器的计数。
 - `run.json` 中 `steps` 是进程退出码，`checks` 含内容检查，`totals` 是实际测试计数。核对模式、窗口夹具参数、UTC、SHA、二进制和镜像哈希。`auto/layer-c-report.md` 仅在实机流程生成，4–7 是待执行项。保留原件，另填 `share/REPORT.md`。跳过中断、跳过构建、空跑以及历史结果均不能用于签收。

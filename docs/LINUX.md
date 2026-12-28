@@ -38,7 +38,7 @@ compiling dependencies. Rebuild in a fresh build cache after changing header
 availability. This project does not install a system-wide font override.
 
 ```sh
-blood --frozen pkg fetch
+scripts/fetch-locked.sh
 scripts/build-linux.sh --dev
 scripts/test-linux-host.sh
 ./build/recolo-linux-desktop-dev --gui --vault "$(mktemp -d)"

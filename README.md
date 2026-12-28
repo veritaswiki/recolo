@@ -26,7 +26,7 @@ Recolo 是一款本地优先的间隔复习桌面应用。打开卡组就能看�
 在安装好[桌面依赖](docs/LINUX.md)的 Linux 上运行以下命令。
 
 ```sh
-blood --frozen pkg fetch
+scripts/fetch-locked.sh
 scripts/build-linux.sh --release
 ./build/recolo-linux-desktop --gui --vault "$(mktemp -d)"
 ```
@@ -34,7 +34,7 @@ scripts/build-linux.sh --release
 在配有 Xcode 命令行工具的 Apple Silicon Mac 上，从仓库根目录运行以下命令。
 
 ```sh
-blood --frozen pkg fetch
+scripts/fetch-locked.sh
 mkdir -p build
 OUT="$(mktemp -d "$PWD/build/mac-dev.XXXXXX")"
 scripts/stage-mac-resources.sh "$OUT"

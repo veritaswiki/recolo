@@ -28,7 +28,7 @@ jobs:
         run: blood --version
 
       - name: Fetch locked Blood packages
-        run: blood --frozen pkg fetch
+        run: scripts/fetch-locked.sh
 
       - name: Workspace check
         run: blood --frozen check
@@ -82,7 +82,7 @@ jobs:
         run: blood --version
 
       - name: Fetch locked Blood packages
-        run: blood --frozen pkg fetch
+        run: scripts/fetch-locked.sh
 
       - name: Workspace check
         run: blood --frozen check

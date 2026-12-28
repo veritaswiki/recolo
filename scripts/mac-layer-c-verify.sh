@@ -246,7 +246,7 @@ build_and_smoke() {
   check_manifests || return 1
   check_developer_tools || return 1
   blood --version || return 1
-  blood --frozen pkg fetch || return 1
+  "$SCRIPT_DIR/fetch-locked.sh" || return 1
   blood --frozen check || return 1
   blood --frozen lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac || return 1
   run_tests tests || return 1

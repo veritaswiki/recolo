@@ -57,7 +57,7 @@ The runner writes a status table and logs for Items 1–3. A failed command, emp
 - **What is verified**:
   1. The script checks for an unpinned `workspace.blood` and Xcode or CLT 16.3+. Compare the recorded `blood --version` with the latest official release before sign-off.
   2. Zero `pkg/objc` dependency across `workspace.blood` and all `package.blood` manifests.
-  3. `blood pkg fetch`, `blood check`, `blood lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac` (`0 lint findings`), and `BLOOD_NO_VERDICT_CACHE=1 blood test --show-output` all exit `0`.
+  3. `scripts/fetch-locked.sh`, `blood --frozen check`, `blood --frozen lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac` (`0 lint findings`), and `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --show-output` all exit `0`.
   4. `blood build recolo.app.main -o <out>/recolo-macos` compiles `pkg/platform_mac/mac/surface_mac.m` and `pkg/platform_mac/mac/audio_mac.m` with `-std=c23 -fobjc-arc -Wall -Wextra` and zero compiler/linker warnings.
   5. `otool -L <out>/recolo-macos` confirms linkage against macOS frameworks (`AppKit`, `CoreFoundation`, `CoreGraphics`, `CoreVideo`, `Foundation`, `QuartzCore`, `WebKit`, `AVFoundation`, and `Accelerate` when BLAS CBLAS is linked).
   6. Run `<out>/recolo-macos --smoke` twice. Each invocation checks its disposable vault, removes it and exits `0`. Launching without flags opens the GUI.

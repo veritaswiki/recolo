@@ -244,7 +244,7 @@ def diagnosis(out, auto, step):
     """Run normal build commands directly. A VM must never call the hardware harness."""
     auto.mkdir()
     blood = ("blood", "--frozen")
-    step("fetch", *blood, "pkg", "fetch")
+    step("fetch", "scripts/fetch-locked.sh")
     step("check", *blood, "check")
     step("lint", *blood, "lint", "apps/desktop", "pkg/domain", "pkg/sched",
          "pkg/storage", "pkg/ui", "pkg/platform_mac")
