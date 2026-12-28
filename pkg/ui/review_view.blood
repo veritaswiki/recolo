@@ -175,7 +175,15 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
                 act_btn(mut v, "hide", tr(state, "隐藏答案", "Hide"), .Ghost, th, .ToggleCard)
             }
             if card.audio_rel_path is .Some(_) {
-                act_btn(mut v, "replay", if small { tr(state, "重播", "Replay") } else { tr(state, "重播   R", "Replay   R") }, .Secondary, th, .ReplayAudio)
+                if state.playing {
+                    act_btn(mut v, "stop", tr(state, "停止", "Stop"), .Secondary, th, .StopAudio)
+                } else {
+                    let replay = if small || answering_in_field(state) { tr(state, "重播", "Replay") } else { tr(state, "重播   R", "Replay   R") }
+                    act_btn(mut v, "replay", replay, .Secondary, th, .ReplayAudio)
+                }
+                let fast = state.audio_rate > 1.0f32
+                act_btn(mut v, "audio-rate", if fast { "1.5×" } else { "1×" }, .Ghost, th, .ChangeAudioRate)
+                v.describe_click_label(if fast { tr(state, "恢复原速", "Use normal speed") } else { tr(state, "切换到 1.5 倍速", "Use 1.5× speed") })
             }
             v.spacer("push", .Fill, .Fixed { pt: 1.0 })
             if state.undo_available { act_btn(mut v, "undo", if small { tr(state, "撤销", "Undo") } else { undo_hint(state) }, .Ghost, th, .Undo) }

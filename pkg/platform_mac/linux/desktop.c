@@ -245,7 +245,10 @@ int32_t rl_play(const char *vault, const uint8_t *path, size_t length, float rat
     player_fd = rl_open_media(vault, (const char *)path, length);
     if (player_fd < 0) return RECOLO_PLAT_ERR_IO;
     GError *err = NULL;
-    player = gst_parse_launch("fdsrc name=src ! decodebin caps=audio/x-raw ! audioconvert ! audioresample ! "
+    // Ogg/Opus needs pull-mode seeking. A bare fdsrc may accept a rate
+    // request but play at normal speed. filesrc reopens only our pinned
+    // descriptor, never a mutable filename from a card.
+    player = gst_parse_launch("filesrc name=src ! decodebin caps=audio/x-raw ! audioconvert ! audioresample ! scaletempo ! "
 #ifdef RECOLO_TEST_SILENT
                               "fakesink sync=true",
 #else
@@ -259,7 +262,9 @@ int32_t rl_play(const char *vault, const uint8_t *path, size_t length, float rat
         return RECOLO_PLAT_ERR_UNSUPPORTED;
     }
     GstElement *input = gst_bin_get_by_name(GST_BIN(player), "src");
-    g_object_set(input, "fd", player_fd, NULL);
+    char *anchored = g_strdup_printf("/proc/self/fd/%d", player_fd);
+    g_object_set(input, "location", anchored, NULL);
+    g_free(anchored);
     gst_object_unref(input);
     speed = rate;
     if (gst_element_set_state(player, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
@@ -279,9 +284,14 @@ int32_t rl_audio_state(void) {
         gst_message_unref(msg);
         if (type == GST_MESSAGE_ASYNC_DONE) {
             if (speed != 1.0f) {
-                gst_element_seek(player, speed, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH,
-                                 GST_SEEK_TYPE_SET, 0, GST_SEEK_TYPE_NONE, -1);
+                bool changed = gst_element_seek(player, speed, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH,
+                                                GST_SEEK_TYPE_SET, 0, GST_SEEK_TYPE_NONE, -1);
                 speed = 1.0f;
+                if (!changed) {
+                    rl_stop();
+                    audio_state = RECOLO_AUDIO_FAILED;
+                    break;
+                }
             }
             continue;
         }

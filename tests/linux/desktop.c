@@ -120,8 +120,36 @@ static void worker_tests(const char *dir) {
     puts("PASS  latest of 100 updates, one upload on the UI thread and one release");
 }
 
+static double duration(const char *dir, const char *file, float rate, int expected) {
+    gint64 start = g_get_monotonic_time();
+    assert(!rl_play(dir, (const uint8_t *)file, strlen(file), rate));
+    const gint64 end = start + 8 * G_TIME_SPAN_SECOND;
+    while (rl_audio_state() == RECOLO_AUDIO_PLAYING && g_get_monotonic_time() < end)
+        g_usleep(10000);
+    assert(rl_audio_state() == expected);
+    return (g_get_monotonic_time() - start) / (double)G_TIME_SPAN_SECOND;
+}
+
+static void audio_formats(const char *dir) {
+    const char *files[] = { "media/silent.mp3", "media/silent.m4a", "media/silent.wav",
+                            "media/silent.flac", "media/silent.opus" };
+    for (size_t i = 0; i < G_N_ELEMENTS(files); ++i) {
+        double normal = duration(dir, files[i], 1.0f, RECOLO_AUDIO_IDLE);
+        double fast = duration(dir, files[i], 1.5f, RECOLO_AUDIO_IDLE);
+        // A seek acknowledged by the demuxer does not establish that the
+        // sink actually played faster. Compare synchronous sink wall times.
+        printf("audio %s 1x %.3fs 1.5x %.3fs\n", files[i], normal, fast);
+        fflush(stdout);
+        assert(normal > 1.65 && fast > 0.96 && fast < 1.56 && fast < normal * 0.87);
+    }
+    duration(dir, "media/broken.wav", 1.0f, RECOLO_AUDIO_FAILED);
+    rl_stop();
+    assert(rl_audio_state() == RECOLO_AUDIO_IDLE);
+    puts("PASS  five silent formats at both speeds and corrupt audio rejection");
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 2 && !chdir(argv[1]));
+    assert((argc == 2 || argc == 3) && !chdir(argv[1]));
     main_thread = g_thread_self();
     assert(recolo_mac_surface_desktop_init(1) == 1);
     path_tests(argv[1]);
@@ -135,4 +163,5 @@ int main(int argc, char **argv) {
     assert(rl_play(argv[1], (const uint8_t *)"media/alias", 11, 1) == RECOLO_PLAT_ERR_IO);
     rl_stop();
     puts("PASS  PCM decode to a silent GStreamer sink, completion and invalid source");
+    if (argc == 3 && !strcmp(argv[2], "--audio")) audio_formats(argv[1]);
 }

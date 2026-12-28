@@ -67,6 +67,13 @@ vault before opening data that matters. A new vault starts empty.
   render requests, UTF-8, local pixels, valid and invalid equations, a missing
   TeX installation, audio decode and resource release. It does not certify
   audible output, accessibility tools or a physical display.
+* For the extended audio test, install ffmpeg and run
+  `scripts/test-linux-host.sh --audio`. Five 1.8-second silent samples are
+  generated in the disposable vault. MP3, M4A (AAC), WAV, FLAC and Opus
+  must reach the synchronous test sink in both normal and accelerated
+  playback. Run on an idle host. Overloaded hosts can fail the timing check.
+  The production reader uses Linux /proc/self/fd for seekable, pinned media
+  and the scaletempo plugin from GStreamer Good for pitch preservation.
 * GTK file panels are local only. The Linux host and AppKit/WKWebView share
   the same card, scheduler and vault commands. Linux tests remain Layer B.
   The separate macOS hardware gate in `AGENTS.md` is still required.

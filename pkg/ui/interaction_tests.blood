@@ -891,3 +891,38 @@ test "Resized panes fit at the transition widths in both languages" {
         }
     }
 }
+
+test "Speed controls change only the current audio, and return typing focus without showing the answer" {
+    let app = sample_review_state()?
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let scene = ui.Scene.open<Msg>(512u64, 520.0, 440.0)
+    scene.prefer(.Instant)
+    let tools = body_id().child("content").child("surface-card").child("tools")
+    let _ = scene.step_with(app, mut shell, text, draw)
+    let _ = in_view(scene, tools.child("audio-rate"), 520.0, 440.0)
+    scene.input_with(mut app, .Activate { id: tools.child("audio-rate") }, draw, on_for_scene)
+    assert app.audio_rate == 1.5f32 && app.pending_commands.is_empty()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: tools.child("replay") }, draw, on_for_scene)
+    let play = drain_commands(mut app)
+    assert play.len() == 1u64 && play[0] == .AudioPlay { rel_path: "media/neko.mp3", rate: 1.5f32 }
+    app.playing = true
+    let .Some(card) = app.current_card.clone() else { assert false; return }
+    card.has_type_answer = true
+    app.current_card = .Some(move card)
+    app.typed_answer = "ab 3"
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: tools.child("audio-rate") }, draw, on_for_scene)
+    let restarted = drain_commands(mut app)
+    assert app.audio_rate == 1.0f32 && restarted.len() == 1u64
+    assert restarted[0] == .AudioPlay { rel_path: "media/neko.mp3", rate: 1.0f32 }
+    let _ = scene.step_with(app, mut shell, text, draw)
+    scene.input_with(mut app, .Activate { id: tools.child("stop") }, draw, on_for_scene)
+    let stopped = drain_commands(mut app)
+    assert stopped.len() == 1u64 && stopped[0] == .AudioStop
+    assert app.typed_answer == "ab 3" && !app.card_revealed && answering_in_field(app)
+    let _ = scene.step_with(app, mut shell, text, draw)
+    assert scene.focused() == review_focus_key(app)
+}

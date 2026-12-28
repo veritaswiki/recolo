@@ -2281,6 +2281,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                 recolo.ui.SurfaceHost.set_modal_blocked(blocked)?
             }
             recolo.ui.Command.AudioPlay { rel_path, rate } => {
+                s.ui.playing = false
                 try {
                     recolo.ui.AudioPlayer.play_vault_media(rel_path, rate)?
                     s.ui.playing = true
