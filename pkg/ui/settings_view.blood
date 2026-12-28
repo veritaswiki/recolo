@@ -214,4 +214,46 @@ priv fn draw_appearance(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
         }
         detail(mut v, "local", tr(s, "偏好保存在当前学习库，下次打开时自动恢复。", "These choices are remembered for this vault."), th)
     }
+    if !(s.updates is .Absent) && !s.linux_desktop {
+        v.col("updates", panel(mut v, th, 12.0, 18.0)) { mut v =>
+            draw_software_updates(mut v, s, th)
+        }
+    }
+}
+
+pub fn update_blocked_notice() -> Notice {
+    notice("请先保存草稿、完成答题或等待备份与恢复结束，再更新。", "Finish your draft, answer or file transfer before updating.")
+}
+
+priv fn draw_software_updates(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
+    let version = s.app_version
+    v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        section_title(mut v, "title", tr(s, "软件更新", "Software update"), th)
+        badge(mut v, "version", "Recolo $version", .Link, th)
+    }
+    if s.updates is .ReadOnly {
+        detail(mut v, "move", tr(s, "将 Recolo 拖入“应用程序”，退出后从那里重新打开，即可更新。", "Move Recolo to Applications, quit and reopen it there to update."), th)
+        return
+    }
+    if s.updates is .Failed {
+        detail(mut v, "error", tr(s, "更新组件无法启动。请从 GitHub Releases 重新下载完整安装包。", "The updater could not start. Download a fresh copy from GitHub Releases."), th)
+        return
+    }
+    if !(s.updates is .Restart) {
+        let daily = s.updates is .Daily
+        v.row("daily", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            fill_text(mut v, "name", tr(s, "每天自动检查", "Check daily"), 15.0, ui.FACE_MEDIUM, pal(th).text, .Left)
+            act_btn(mut v, "switch", if daily { tr(s, "已开启", "On") } else { tr(s, "已关闭", "Off") },
+                .Secondary, th, .SoftwareUpdate { request: if daily { .DisableDaily } else { .EnableDaily } })
+            v.describe_switch(daily)
+        }
+        detail(mut v, "privacy", tr(s, "从 GitHub 检查新版本，不上传学习内容。由你确认安装，设置适用于这台 Mac 上的所有学习库。", "Checks GitHub without sending your study data. You choose when to install. Applies to all vaults on this Mac."), th)
+    }
+    if update_blocked(s) {
+        detail(mut v, "blocked", notice_text(s, update_blocked_notice()), th)
+    } else if s.updates is .Restart {
+        act_btn(mut v, "restart", tr(s, "安装更新并重新启动", "Install and restart"), .Primary, th, .SoftwareUpdate { request: .Restart })
+    } else {
+        act_btn(mut v, "check", tr(s, "检查更新…", "Check for updates…"), .Secondary, th, .SoftwareUpdate { request: .Check })
+    }
 }

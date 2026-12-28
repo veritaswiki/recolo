@@ -55,6 +55,17 @@ enum {
 /* GUI initialization is never called by --smoke, data tools, or platform tests.
  * Returns 0 for headless, 1 for Linux, 2 for AppKit. */
 int32_t recolo_mac_surface_desktop_init(uint32_t tick);
+/* Only the packaged Mac GUI starts an updater. CLI tools and vaults never do. */
+enum {
+    RECOLO_UPDATE_POLL, RECOLO_UPDATE_CHECK, RECOLO_UPDATE_DAILY_ON,
+    RECOLO_UPDATE_DAILY_OFF, RECOLO_UPDATE_RESTART
+};
+enum {
+    RECOLO_UPDATER_ABSENT, RECOLO_UPDATER_READ_ONLY, RECOLO_UPDATER_FAILED,
+    RECOLO_UPDATER_MANUAL, RECOLO_UPDATER_DAILY, RECOLO_UPDATER_RESTART
+};
+uint32_t recolo_mac_surface_updater(uint32_t action, uint8_t blocked);
+int32_t recolo_mac_surface_app_version(uint8_t *bytes, size_t capacity);
 /* AppKit content coordinates, in points. 0 means no usable measurement. */
 uint32_t recolo_mac_surface_controls_leading(uint64_t win_handle);
 void recolo_mac_surface_preferences(uint8_t chinese, uint8_t reduced_motion);

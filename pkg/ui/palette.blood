@@ -74,6 +74,14 @@ fn palette_rows(s: AppState) -> Vec<PaletteEntry> {
     add_entry(mut rows, q, "motion 减少动态效果 动画 显示", PaletteEntry {
         label: tr(s, "外观与语言", "Appearance and language"), hint: "", action: .SettingsTab { page: .Appearance },
     })
+    if !s.linux_desktop && (s.updates is .Manual || s.updates is .Daily || s.updates is .Restart) {
+        let restart = s.updates is .Restart
+        add_entry(mut rows, q, "check for updates software upgrade 版本 软件更新 检查更新 升级", PaletteEntry {
+            label: if restart { tr(s, "安装更新并重新启动", "Install and restart") } else { tr(s, "检查更新…", "Check for updates…") },
+            hint: s.app_version.clone(),
+            action: .SoftwareUpdate { request: if restart { .Restart } else { .Check } },
+        })
+    }
     add_entry(mut rows, q, "backup vault 备份 媒体", PaletteEntry {
         label: tr(s, "完整备份学习库与媒体…", "Back up vault and media…"), hint: "", action: .Vault { action: .BackUp },
     })

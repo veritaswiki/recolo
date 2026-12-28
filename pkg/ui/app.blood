@@ -507,6 +507,23 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
     match move msg {
         Msg.BackgroundTick | Msg.SearchReady { .. } => (),
+        Msg.SoftwareUpdate { request } => {
+            if state.linux_desktop || !(state.update_request is .None) { return }
+            let ready = state.updates is .Daily || state.updates is .Manual
+            let valid = match request {
+                .None => false,
+                .EnableDaily => state.updates is .Manual,
+                .DisableDaily => state.updates is .Daily,
+                .Check => ready,
+                .Restart => state.updates is .Restart,
+            }
+            if !valid { return }
+            if (request is .Check || request is .Restart) && update_blocked(state) {
+                state.status_notice = update_blocked_notice()
+                return
+            }
+            state.update_request = request
+        }
         Msg.SetLanguage { chinese } => {
             if state.chinese == chinese { return }
             state.chinese = chinese

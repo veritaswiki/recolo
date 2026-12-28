@@ -32,3 +32,11 @@
 *.pth
 *.pt
 *.safetensors
+
+# Release credentials must stay outside source control.
+*.p12
+*.p8
+*.pfx
+*.ed25519
+*.key
+*.pem

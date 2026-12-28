@@ -7,6 +7,12 @@ void recolo_mac_surface_preferences(uint8_t chinese, uint8_t reduced_motion) {
     zh = chinese != 0;
 }
 uint8_t recolo_mac_surface_chinese(void) { return zh; }
+uint32_t recolo_mac_surface_updater(uint32_t action, uint8_t blocked) {
+    (void)action; (void)blocked; return RECOLO_UPDATER_ABSENT;
+}
+int32_t recolo_mac_surface_app_version(uint8_t *bytes, size_t capacity) {
+    (void)bytes; (void)capacity; return 0;
+}
 
 #if !RECOLO_LINUX_GUI
 int32_t recolo_mac_surface_desktop_init(uint32_t tick) { (void)tick; return 0; }

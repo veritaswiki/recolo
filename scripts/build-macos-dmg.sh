@@ -26,11 +26,12 @@ Options:
 
 Environment variables (optional signing & notarization):
   APPLE_DEVELOPER_ID     Developer ID Application identity for hardened runtime signing.
-                         When unset, defaults to ad-hoc signing (`codesign --force --deep --sign -`).
+                         When unset, signs Recolo ad hoc and preserves Sparkle signatures.
   APPLE_NOTARY_PROFILE   Keychain profile for `xcrun notarytool submit --keychain-profile`.
   APPLE_ID               Apple ID email (used with APPLE_TEAM_ID & APPLE_APP_PASSWORD).
   APPLE_TEAM_ID          Apple Developer Team ID.
   APPLE_APP_PASSWORD     App-specific password for notarytool.
+  RECOLO_SPARKLE_ARCHIVE Optional offline copy of the pinned Sparkle distribution.
 EOF
 }
 
@@ -75,6 +76,10 @@ done
 if [ -z "$VERSION" ]; then
   RAW_VER="$(git -C "$REPO_ROOT" describe --tags --always 2>/dev/null || echo "0.1.0-dev")"
   VERSION="${RAW_VER#v}"
+fi
+if [[ ! "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z.+-]*$ ]]; then
+  echo "error: invalid version" >&2
+  exit 2
 fi
 # Sanitize CFBundleShortVersionString / CFBundleVersion to valid numeric macOS bundle version (MAJOR.MINOR.PATCH).
 BASE_VER="${VERSION%%-*}"
@@ -131,10 +136,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "DMG artifact  : $DMG_PATH"
   echo "Info.plist.in : $PLIST_TEMPLATE [OK]"
   echo "KaTeX assets  : $KATEX_SRC [OK]"
+  echo "Updater       : Sparkle with a signed GitHub Releases feed and signed DMG"
   if [ -n "${APPLE_DEVELOPER_ID:-}" ]; then
     echo "Code signing  : Developer ID configured + hardened runtime"
   else
-    echo "Code signing  : ad-hoc (codesign --force --deep --sign -)"
+    echo "Code signing  : ad-hoc (codesign --force --sign -)"
   fi
   if [ -n "${APPLE_DEVELOPER_ID:-}" ] && { [ -n "${APPLE_NOTARY_PROFILE:-}" ] || [ -n "${APPLE_ID:-}" ]; }; then
     echo "Notarization  : enabled (xcrun notarytool + stapler)"
@@ -160,7 +166,12 @@ for cmd in codesign hdiutil nm shasum plutil; do
 done
 
 mkdir -p "$OUT_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Frameworks"
+TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/recolo-package.XXXXXXXX")"
+trap 'rm -rf "$TEMP_ROOT"' EXIT
+SDK="$TEMP_ROOT/sdk"
+mkdir "$SDK"
+"$SCRIPT_DIR/fetch-sparkle.sh" "$SDK"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
   if ! command -v blood >/dev/null 2>&1; then
@@ -200,23 +211,36 @@ rm -rf "$APP_DIR/Contents/Resources/katex"
 cp -R "$KATEX_SRC" "$APP_DIR/Contents/Resources/katex"
 
 cp "$ICON_SRC" "$APP_DIR/Contents/Resources/Recolo.icns"
+FRAMEWORK="$APP_DIR/Contents/Frameworks/Sparkle.framework"
+rm -rf "$FRAMEWORK"
+ditto "$SDK/Sparkle.framework" "$FRAMEWORK"
+cp "$SDK/LICENSE" "$APP_DIR/Contents/Resources/Sparkle-LICENSE.txt"
 plutil -lint "$APP_DIR/Contents/Info.plist"
 cmp "$ICON_SRC" "$APP_DIR/Contents/Resources/Recolo.icns"
 diff -qr "$KATEX_SRC" "$APP_DIR/Contents/Resources/katex"
 
 echo "[3/5] Signing Recolo.app..."
 if [ -n "${APPLE_DEVELOPER_ID:-}" ]; then
-  codesign --force --deep --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID" "$APP_DIR"
+  # Sign nested components first. Retain Sparkle's sandbox entitlements.
+  sign=(codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID")
+  nested="$FRAMEWORK/Versions/B"
+  for service in "$nested"/XPCServices/*.xpc; do
+    "${sign[@]}" --preserve-metadata=entitlements "$service"
+  done
+  for component in "$nested/Autoupdate" "$nested/Updater.app" "$FRAMEWORK" "$APP_DIR"; do
+    "${sign[@]}" "$component"
+  done
 else
-  codesign --force --deep --sign - "$APP_DIR"
+  # Preserve Sparkle's upstream signatures when no Developer ID is available.
+  codesign --force --sign - "$APP_DIR"
 fi
 codesign --verify --deep --strict "$APP_DIR"
 "$APP_BINARY" --smoke
 
 echo "[4/5] Creating $DMG_NAME (ULMO LZMA)..."
-STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/recolo-dmg-staging.XXXXXX")"
-trap 'rm -rf "$STAGING_DIR"' EXIT
-cp -R "$APP_DIR" "$STAGING_DIR/Recolo.app"
+STAGING_DIR="$TEMP_ROOT/staging"
+mkdir "$STAGING_DIR"
+ditto "$APP_DIR" "$STAGING_DIR/Recolo.app"
 ln -s /Applications "$STAGING_DIR/Applications"
 
 rm -f "$DMG_PATH" "$SHA_PATH"
@@ -233,6 +257,7 @@ if [ -n "${APPLE_DEVELOPER_ID:-}" ]; then
     echo "[4b/5] Notarizing DMG via keychain profile..."
     xcrun notarytool submit "$DMG_PATH" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
     xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
   elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
     echo "[4b/5] Notarizing DMG via Apple ID..."
     xcrun notarytool submit "$DMG_PATH" \
@@ -241,13 +266,16 @@ if [ -n "${APPLE_DEVELOPER_ID:-}" ]; then
       --password "$APPLE_APP_PASSWORD" \
       --wait
     xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
   fi
 fi
 
+hdiutil verify "$DMG_PATH"
 echo "[5/5] Writing SHA-256 checksum..."
 (
   cd "$OUT_DIR"
   shasum -a 256 "$DMG_NAME" > "$(basename "$SHA_PATH")"
+  shasum -a 256 -c "$(basename "$SHA_PATH")"
 )
 
 echo "Done:"

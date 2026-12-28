@@ -14,7 +14,7 @@ Package {
         symbols: ["recolo_mac_surface_*", "recolo_mac_audio_*"]
         common: Link { include_dirs: ["."] }
         macos: Link {
-            c_sources: ["mac/surface_mac.m", "mac/audio_mac.m"]
+            c_sources: ["mac/surface_mac.m", "mac/audio_mac.m", "mac/updater_mac.m"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Oz", "-Wall", "-Wextra"]
             frameworks: ["AppKit", "CoreFoundation", "CoreGraphics", "CoreVideo", "Foundation", "QuartzCore", "WebKit", "AVFoundation"]
         }

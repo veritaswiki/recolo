@@ -1164,3 +1164,71 @@ test "Re-entering review and committing a rating invalidate the visible answer b
         assert app.opposite.texture == 0u32 && app.paired_card_uid.is_empty()
     }
 }
+
+test "Software updates are available only on an installed Mac and manual checks survive opt-out" {
+    let app = AppState { palette_query: "检查更新" }
+    let cmds = ui.Cmds.new<Msg>()
+    assert palette_rows(app).is_empty()
+    for status in [UpdateStatus.Absent, UpdateStatus.Failed, UpdateStatus.ReadOnly] {
+        app.updates = status
+        on(mut app, .SoftwareUpdate { request: .Check }, mut cmds)
+        assert app.update_request is .None
+    }
+    app.updates = .Daily
+    let rows = palette_rows(app)
+    assert rows.len() == 1u64
+    assert rows[0].action is .SoftwareUpdate { request: .Check }
+    on(mut app, .SoftwareUpdate { request: .DisableDaily }, mut cmds)
+    on(mut app, .SoftwareUpdate { request: .Check }, mut cmds)
+    assert app.update_request is .DisableDaily
+    app.update_request = .None
+    app.updates = .Manual
+    on(mut app, .SoftwareUpdate { request: .Check }, mut cmds)
+    assert app.update_request is .Check && app.updates is .Manual
+    app.update_request = .None
+    on(mut app, .SoftwareUpdate { request: .EnableDaily }, mut cmds)
+    assert app.update_request is .EnableDaily
+    app.update_request = .None
+    app.linux_desktop = true
+    assert palette_rows(app).is_empty()
+    on(mut app, .SoftwareUpdate { request: .Check }, mut cmds)
+    assert app.update_request is .None && app.pending_commands.is_empty()
+}
+
+test "An update cannot restart while editing, typing an answer or transferring a backup" {
+    let app = AppState { updates: .Restart }
+    let cmds = ui.Cmds.new<Msg>()
+    app.editor.dirty = true
+    on(mut app, .SoftwareUpdate { request: .Restart }, mut cmds)
+    assert app.update_request is .None && app.editor.dirty
+    app.editor.dirty = false
+    app.typed_answer = "ab 3"
+    on(mut app, .SoftwareUpdate { request: .Restart }, mut cmds)
+    assert app.update_request is .None && app.typed_answer == "ab 3"
+    app.typed_answer = ""
+    for status in [ArchiveStatus.Saving, ArchiveStatus.Restoring] {
+        app.archive = status
+        on(mut app, .SoftwareUpdate { request: .Restart }, mut cmds)
+        assert app.update_request is .None
+    }
+    app.archive = .Idle
+    on(mut app, .SoftwareUpdate { request: .Check }, mut cmds)
+    assert app.update_request is .None
+    on(mut app, .SoftwareUpdate { request: .Restart }, mut cmds)
+    assert app.update_request is .Restart
+    assert app.pending_commands.is_empty()
+}
+
+test "Update controls lay out in both languages on narrow and wide Mac windows" {
+    let app = AppState { route: .SettingsAndStats, settings_page: .Appearance, app_version: "0.5.3" }
+    for chinese in [true, false] {
+        app.chinese = chinese
+        for status in [UpdateStatus.Manual, UpdateStatus.Daily, UpdateStatus.ReadOnly, UpdateStatus.Failed, UpdateStatus.Restart] {
+            app.updates = status
+            app.theme = .Light
+            check_layout(app, 520.0, 440.0)?
+            app.theme = .Dark
+            check_layout(app, 1080.0, 720.0)?
+        }
+    }
+}

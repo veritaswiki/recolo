@@ -164,6 +164,8 @@ fn switch_open_vault(mut s: DesktopSession, dir: str) -> bool
     next.ui.browser_cache_revision = s.ui.browser_cache_revision + 1u64
     next.ui.surface_doc_rev = s.ui.surface_doc_rev + 1u64
     next.ui.linux_desktop = s.ui.linux_desktop
+    next.ui.app_version = s.ui.app_version.clone()
+    next.ui.updates = s.ui.updates
     next.ui.mac_leading = s.ui.mac_leading
     next.ui.inspector_leading = s.ui.inspector_leading
     next.ui.status_notice = recolo.ui.notice("已打开「${dir}」", "Opened ${dir}")

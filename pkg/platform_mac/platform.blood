@@ -3,6 +3,8 @@ namespace recolo.platform.mac
 /// Raw POD C ABI bindings for the macOS SurfaceHost (Linux links `stub/platform_stub.c`).
 pub extern service SurfaceSys {
     fn desktop_init(tick: u32) -> i32 = "recolo_mac_surface_desktop_init"
+    fn updater(action: u32, blocked: u8) -> u32 = "recolo_mac_surface_updater"
+    fn app_version(mut bytes: [u8]) -> i32 = "recolo_mac_surface_app_version"
     fn controls_leading(win_handle: u64) -> u32 = "recolo_mac_surface_controls_leading"
     fn preferences(chinese: u8, reduced_motion: u8) = "recolo_mac_surface_preferences"
     fn chinese() -> u8 = "recolo_mac_surface_chinese"
@@ -29,6 +31,40 @@ pub extern service SurfaceSys {
     fn inject_key(key_code: i32) -> i32 = "recolo_mac_surface_inject_key"
     fn capture_snapshot(external_slot: u32) -> i32 = "recolo_mac_surface_capture_snapshot"
     fn dispose() = "recolo_mac_surface_dispose"
+}
+
+/// A development executable has no bundle or update source.
+pub fn bundle_version() -> str needs { SurfaceSys } {
+    let bytes: [u8; 64] = [0u8; 64]
+    let n = SurfaceSys.app_version(mut bytes)
+    if n <= 0 || n.to_u64() > bytes.len() { return "" }
+    std.text.from_utf8_lossy(bytes[0u64..n.to_u64()])
+}
+
+pub fn sync_updater(mut s: recolo.ui.AppState) -> bool needs { SurfaceSys } {
+    if s.linux_desktop || s.app_version.is_empty() { return false }
+    let action = match s.update_request {
+        .None => 0u32,
+        .Check => 1u32,
+        .EnableDaily => 2u32,
+        .DisableDaily => 3u32,
+        .Restart => 4u32,
+    }
+    s.update_request = .None
+    let status: recolo.ui.UpdateStatus = match SurfaceSys.updater(action, if recolo.ui.update_blocked(s) { 1u8 } else { 0u8 }) {
+        0 => .Absent,
+        1 => .ReadOnly,
+        3 => .Manual,
+        4 => .Daily,
+        5 => .Restart,
+        _ => .Failed,
+    }
+    if s.updates == status { return false }
+    s.updates = status
+    if status is .Restart {
+        s.status_notice = recolo.ui.notice("更新已就绪。保存后可在设置中安装并重启。", "Update ready. Save your work, then restart from Settings.")
+    }
+    true
 }
 
 /// Raw POD C ABI bindings for the macOS offline AudioPlayer (Linux links `stub/platform_stub.c`).

@@ -483,8 +483,18 @@ pub struct CardFrame {
     pub warnings: u32 = 0,
 }
 
+/// Application-wide, owned by the native updater. Never put these in a vault.
+@derive(Copy, Eq, Show)
+pub enum UpdateStatus { Absent, ReadOnly, Failed, Manual, Daily, Restart }
+
+@derive(Copy, Eq, Show)
+pub enum UpdateRequest { None, Check, EnableDaily, DisableDaily, Restart }
+
 /// Pure UI state model for all five routes (zero hardcoded decks/cards/intervals).
 pub struct AppState {
+    pub app_version: str = "",
+    pub updates: UpdateStatus = .Absent,
+    pub update_request: UpdateRequest = .None,
     pub chinese: bool = false,
     pub reduce_motion: bool = false,
     pub sidebar_open: bool = true,
@@ -574,6 +584,7 @@ pub struct AppState {
 @derive(Eq, Show)
 pub enum Msg {
     BackgroundTick,
+    SoftwareUpdate { request: UpdateRequest },
     FocusReview,
     SetLanguage { chinese: bool },
     ToggleReducedMotion,
@@ -700,6 +711,11 @@ fn limits_changed(state: AppState) -> bool {
 pub fn has_unsaved_work(state: AppState) -> bool {
     state.editor.dirty || state.editor.template_dirty || limits_changed(state)
         || !state.new_deck_name.trim().is_empty()
+}
+
+pub fn update_blocked(state: AppState) -> bool {
+    has_unsaved_work(state) || state.confirming_quit || state.archive is .Saving
+        || state.archive is .Restoring || (!state.typed_answer.is_empty() && !state.card_revealed)
 }
 
 pub fn scheduler_label(s: SchedulerBadge) -> str {

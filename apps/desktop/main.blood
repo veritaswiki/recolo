@@ -464,6 +464,7 @@ priv fn run_gui_loop(
     defer session.close()
 
     session.ui.linux_desktop = backend == 1
+    if backend == 2 { session.ui.app_version = recolo.platform.mac.bundle_version() }
     sync_preferences(session.ui)
     let runner = ui.app.Runner.open<DesktopWindow, recolo.ui.Msg>()
     defer runner.close()
@@ -564,6 +565,7 @@ priv fn run_gui_loop(
             }
         }
         let archive_changed = pump_archives(mut session, transfers, results)
+        let updates_changed = handle != 0u64 && recolo.platform.mac.sync_updater(mut session.ui)
         client.submit(mut session, jobs)
         // The scheduler resolves the actual next card outside the Elm update.
         // Mount a type-answer field before dispatching the next text event.
@@ -621,7 +623,7 @@ priv fn run_gui_loop(
                 .None => (),
             }
         }
-        if titlebar_changed || old_height != session.ui.viewport_height || old_compact != session.ui.compact_host || audio_changed || focus_changed || fresh_frame || archive_changed || clock_changed || ranked || had_cmds || !cmd_ok || handled_key {
+        if updates_changed || titlebar_changed || old_height != session.ui.viewport_height || old_compact != session.ui.compact_host || audio_changed || focus_changed || fresh_frame || archive_changed || clock_changed || ranked || had_cmds || !cmd_ok || handled_key {
             // `invalidate` marks the next frame dirty, but macOS `WindowHost.poll`
             // stays asleep until an OS event. Wake it so Review can place WKWebView
             // without waiting for mouse movement.
