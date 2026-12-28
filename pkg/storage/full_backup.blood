@@ -347,7 +347,12 @@ priv fn checked_index_file(
     let key = fold_media_key(file.path)
     if seen.contains(key) { fail Error.Conflict { msg: "Duplicate entry ${file.path}" } }
     seen.insert(key, true)
-    let src = checked_file(source, file.path)?
+    // Report only the validated relative name. A missing source (or a
+    // directory we cannot inspect) is distinct from a write failure in staging.
+    let src = try { checked_file(source, file.path)? } catch {
+        std.sys.IoError { .. } => fail Error.CorruptExport { msg: "Missing or unreadable backup file ${file.path}" },
+        _ => ?
+    }
     let copied = copy_verified_file(src, file.path, std.path.join(destination, file.path))?
     if copied != file { fail Error.CorruptExport { msg: "Size or checksum mismatch for ${file.path}" } }
 }

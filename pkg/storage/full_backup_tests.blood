@@ -100,6 +100,13 @@ test "Full backup refuses malformed, missing and corrupt files without disturbin
         std.sys.Fs.remove(index_path)?
         assert try { let _ = restore_backup(archive, target, 0, true)?; false } catch { Error.CorruptExport { .. } => true, e => fail e }
         std.sys.write_text(index_path, raw)?
+        std.sys.Fs.remove("${archive}/media/voice.wav")?
+        assert try { let _ = restore_backup(archive, target, 0)?; false } catch {
+            Error.CorruptExport { msg } => msg == "Missing or unreadable backup file media/voice.wav",
+            e => fail e,
+        }
+        assert !std.sys.Fs.exists(target)?
+        assert std.sys.Fs.read_text("${root}/media/voice.wav")? == "audio"
         std.sys.write_text("${archive}/media/voice.wav", "other")?
         assert try { let _ = restore_backup(archive, target, 0)?; false } catch { Error.CorruptExport { .. } => true, e => fail e }
         std.sys.write_text("${archive}/media/voice.wav", "audio")?
