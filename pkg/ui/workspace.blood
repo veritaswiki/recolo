@@ -56,6 +56,12 @@ pub fn columns(s: AppState, width: f32) -> Columns {
     Columns { left, center: room - left, right }
 }
 
+/// Retain the inspector's selection across focus mode. At narrow widths
+/// a previously docked pane is collapsed until the user asks to open it.
+pub fn shows_inspector_window(s: AppState) -> bool {
+    s.inspector_open && s.detached && !(s.route is .ReviewSession && s.focus_mode)
+}
+
 fn center_width(mut v: ui.View<Msg>, s: AppState) -> f32 { columns(s, v.width()).center }
 fn small_page(mut v: ui.View<Msg>, s: AppState) -> bool { center_width(mut v, s) < 780.0 }
 

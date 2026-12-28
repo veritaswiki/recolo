@@ -158,6 +158,11 @@ fn switch_open_vault(mut s: DesktopSession, dir: str) -> bool
     }
     next.hybrid.generation = s.hybrid.generation + 1u64
     next.ui.search_revision = s.ui.search_revision + 1u64
+    // The runner, renderer and retained rows outlive a vault. Even a
+    // byte-for-byte restored copy must never reuse the previous bindings.
+    next.ui.deck_cache_revision = s.ui.deck_cache_revision + 1u64
+    next.ui.browser_cache_revision = s.ui.browser_cache_revision + 1u64
+    next.ui.surface_doc_rev = s.ui.surface_doc_rev + 1u64
     next.ui.linux_desktop = s.ui.linux_desktop
     next.ui.mac_leading = s.ui.mac_leading
     next.ui.status_notice = recolo.ui.notice("已打开「${dir}」", "Opened ${dir}")

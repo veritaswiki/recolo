@@ -176,6 +176,9 @@ pub enum BrowserStateFilter {
 /// One projected card row in the Card Browser table.
 @derive(Eq, Show)
 pub struct BrowserCardItem {
+    pub builtin: bool = false,
+    pub review_count: i64 = 0,
+    pub lapses: i64 = 0,
     pub card_uid: str,
     pub note_uid: str,
     pub deck_uid: str,
@@ -221,6 +224,7 @@ pub struct BrowserState {
 /// Selectable note type option for `CardEditor` (Basic, Basic & Reversed, Cloze, or imported Anki note types).
 @derive(Eq, Show)
 pub struct NoteTypeOption {
+    pub local_cloze: bool = false,
     pub local_basic: bool = false,
     pub uid: str,
     pub name: str,
@@ -246,6 +250,7 @@ pub struct ReviewPreviewItem {
 /// Active card currently presented on `ReviewSession`, projected from real storage & scheduler state.
 @derive(Eq, Show)
 pub struct ReviewCardView {
+    pub builtin: bool = false,
     pub card_uid: str,
     pub note_uid: str,
     pub deck_uid: str,
@@ -294,6 +299,7 @@ pub struct SourcePage {
 /// `front_md`, `back_md`, and `extra_md` are kept synchronized with `field_values[0..3]`.
 @derive(Eq, Show)
 pub struct EditorDraft {
+    pub local_cloze: bool = false,
     pub local_basic: bool = true,
     pub imported: bool = false,
     pub editing_note_uid: Option<str> = .None,
@@ -478,8 +484,11 @@ pub struct AppState {
     pub sidebar_sheet: bool = false,
     pub inspector_open: bool = false,
     pub detached: bool = false,
+    pub compact_host: bool = false,
     pub detail_deck: Option<str> = .None,
     pub detail_card: Option<str> = .None,
+    pub last_inspected: Option<str> = .None,
+    pub follow_review: bool = false,
     pub deck_grid: bool = false,
     pub sidebar_width: f32 = 212.0,
     pub inspector_width: f32 = 320.0,
@@ -565,6 +574,7 @@ pub enum Msg {
     InspectDeck { uid: str, separate: bool },
     InspectCard { uid: str, separate: bool },
     InspectorBack,
+    InspectReview { separate: bool },
     JumpDeck { uid: str },
     ResizePane { left: bool, kind: ui.DragKind, distance: f32 },
     ToggleFocusMode,
@@ -744,7 +754,7 @@ priv fn deck_has_collapsed_ancestor(
 }
 
 /// Preserve the original row order. Build the parent index only if needed.
-pub fn visible_decks(decks: [DeckListItem]) -> Vec<DeckListItem> {
+fn visible_deck_indices(decks: [DeckListItem]) -> Vec<u64> {
     let collapsed_paths: Map<str, bool> = Map.new()
     let has_collapsed = false
     for d in decks {
@@ -757,13 +767,21 @@ pub fn visible_decks(decks: [DeckListItem]) -> Vec<DeckListItem> {
     if has_collapsed {
         for i in 0u64..decks.len() { by_uid.insert(decks[i].uid.clone(), i) }
     }
-    let out: Vec<DeckListItem> = Vec.with_capacity(decks.len())
-    for d in decks {
-        if !has_collapsed || !deck_has_collapsed_ancestor(decks, by_uid, collapsed_paths, d) {
-            out.push(d.clone())
+    let out: Vec<u64> = Vec.with_capacity(decks.len())
+    for i in 0u64..decks.len() {
+        if !has_collapsed || !deck_has_collapsed_ancestor(decks, by_uid, collapsed_paths, decks[i]) {
+            out.push(i)
         }
     }
     out
+}
+
+/// Owning projection for callers that need the rows past the current frame.
+pub fn visible_decks(decks: [DeckListItem]) -> Vec<DeckListItem> {
+    let indices = visible_deck_indices(decks)
+    let result: Vec<DeckListItem> = Vec.with_capacity(indices.len())
+    for i in indices { result.push(decks[i].clone()) }
+    result
 }
 
 /// Formats an interval in seconds into a compact human-readable label (`<1m`, `10m`, `6h`, `3d`, `1.2y`).

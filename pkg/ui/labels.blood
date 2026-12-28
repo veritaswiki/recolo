@@ -48,11 +48,13 @@ fn engine_name(s: AppState) -> str {
 }
 
 fn field_name(s: AppState, name: str) -> str {
-    if !s.chinese || !s.editor.local_basic || s.editor.imported { return name.clone() }
+    if !s.chinese || !(s.editor.local_basic || s.editor.local_cloze) || s.editor.imported { return name.clone() }
     match name {
         "Front" => "正面",
         "Back" => "背面",
         "Extra" => "补充",
+        "Text" => "填空正文",
+        "Back Extra" => "背面补充",
         _ => name.clone(),
     }
 }
@@ -61,6 +63,7 @@ fn note_type_copy(s: AppState, name: str, local: bool) -> str {
     if !s.chinese || !local { return name.clone() }
     match name {
         "Basic" => "基础",
+        "Cloze" => "填空",
         "Basic (and reversed card)" => "基础（含反向卡片）",
         _ => name.clone(),
     }
@@ -79,3 +82,16 @@ pub fn notice(move zh: str, move en: str) -> Notice { Notice { zh, en } }
 pub fn Notice.is_empty(n: Notice) -> bool { n.zh.is_empty() && n.en.is_empty() }
 
 fn notice_text(s: AppState, n: Notice) -> str { tr(s, n.zh, n.en) }
+
+fn template_pair(s: AppState, name: str, template: str, builtin: bool) -> str {
+    let label = note_type_copy(s, name, builtin)
+    let kind = if s.chinese && builtin {
+        match template {
+            "Card 1" => "卡片 1",
+            "Card 2" => "卡片 2",
+            "Cloze" => "填空",
+            _ => template.clone(),
+        }
+    } else { template.clone() }
+    if label == kind { label } else { "${label} / ${kind}" }
+}

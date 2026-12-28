@@ -2,6 +2,14 @@ namespace recolo.ui
 
 /// The docked pane and the tool window are two presentations of the same
 /// selection. Looking inside a deck never commits a queue or scope change.
+fn inspected_deck(s: AppState) -> Option<str> {
+    if s.follow_review && s.route is .ReviewSession {
+        if s.current_card is .Some(card) { return .Some(card.deck_uid.clone()) }
+        return .None
+    }
+    s.detail_deck.clone()
+}
+
 priv fn inspect_line(mut v: ui.View<Msg>, key: str, name: str, value: str, th: ui.tokens.Theme) {
     let t = pal(th)
     v.row(key, ui.Box { gap: 12.0, align: .Center }) { mut v =>
@@ -34,7 +42,11 @@ priv fn inspector_deck(mut v: ui.View<Msg>, s: AppState, d: DeckListItem, th: ui
         fill_text(mut v, "ready", title, 22.0, ui.FACE_SEMIBOLD, t.text, .Left)
         fill_text(mut v, "counts", tr(s, "复习 ${d.ready_due+d.ready_ahead}    新卡 ${d.ready_new}    共 ${d.total_count} 张",
             "${d.ready_due+d.ready_ahead} reviews   ·   ${d.ready_new} new   ·   ${d.total_count} total"), 13.0, ui.FACE_MEDIUM, t.text, .Left)
-        act_btn(mut v, "open", tr(s, "打开卡组", "Open deck"), .Primary, th, .JumpDeck { uid: d.uid.clone() })
+        if s.follow_review && s.route is .ReviewSession {
+            label_text(mut v, "follow", tr(s, "跟随当前卡片", "Following current card"), 12.0, ui.FACE_MEDIUM, t.text)
+        } else {
+            act_btn(mut v, "open", tr(s, "打开卡组", "Open deck"), .Primary, th, .JumpDeck { uid: d.uid.clone() })
+        }
     }
     section_title(mut v, "limits", tr(s, "今日进度", "Daily limits"), th)
     inspect_line(mut v, "new", tr(s, "已学新卡", "New cards"), "${d.learned_today} / ${d.daily_new_limit}", th)
@@ -50,20 +62,45 @@ priv fn inspector_card(mut v: ui.View<Msg>, s: AppState, item: BrowserCardItem, 
         fill_text(mut v, "note", item.front_preview, 17.0, ui.FACE_MEDIUM, t.text, .Left)
         act_btn(mut v, "edit", tr(s, "编辑笔记", "Edit note"), .Primary, th, .BrowserOpenInEditor { note_uid: item.note_uid.clone() })
     }
-    detail(mut v, "type", "${item.note_type_name}   ·   ${item.template_name}", th)
+    inspect_line(mut v, "state", tr(s, "卡片状态", "Card state"), card_status(s, item.state_label), th)
+    if item.due_label != item.state_label {
+        inspect_line(mut v, "due", tr(s, "复习时间", "Schedule"), card_status(s, item.due_label), th)
+    }
+    inspect_line(mut v, "count", tr(s, "复习次数", "Reviews"), "${item.review_count}", th)
+    inspect_line(mut v, "lapses", tr(s, "遗忘次数", "Lapses"), "${item.lapses}", th)
+    ui.kit.divider_h(mut v, "rule", th)
+    detail(mut v, "type", template_pair(s, item.note_type_name, item.template_name, item.builtin), th)
     if !item.tags_csv.is_empty() { detail(mut v, "tags", item.tags_csv, th) }
+}
+
+priv fn card_steps(mut v: ui.View<Msg>, s: AppState, i: u64, th: ui.tokens.Theme) {
+    let t = pal(th)
+    let b = s.browser
+    let n = b.rows.len()
+    let heading = tr(s, "本页 ${i+1u64} / ${n}", "On page  ${i+1u64} / ${n}")
+    v.row("position", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets.xy(14.0, 2.0) }) { mut v =>
+        fill_text(mut v, "index", heading, 12.0, ui.FACE_MEDIUM, t.muted, .Left)
+        if i > 0u64 {
+            icon_button(mut v, "previous", "prev", tr(s, "上一张", "Previous card"), false, th,
+                .InspectCard { uid: b.rows[i-1u64].card_uid.clone(), separate: false })
+        }
+        if i+1u64 < n {
+            icon_button(mut v, "next", "next", tr(s, "下一张", "Next card"), false, th,
+                .InspectCard { uid: b.rows[i+1u64].card_uid.clone(), separate: false })
+        }
+    }
 }
 
 priv fn inspector_items(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
     let t = pal(th)
-    let decks = visible_decks(s.decks.view_of())
+    let decks = visible_deck_indices(s.decks.view_of())
     if decks.is_empty() {
         detail(mut v, "prompt", tr(s, "新建一个卡组，或导入已有的 Anki 牌组。", "Create a deck or import an Anki package."), th)
         act_btn(mut v, "import", tr(s, "导入 Anki…", "Import Anki…"), .Secondary, th, .ImportAnkiPackage)
     }
     for i in 0u64..decks.len() {
-        let d = decks[i]
-        let active = s.selected_deck_uid == .Some(d.uid.clone())
+        let d = s.decks[decks[i]]
+        let active = s.last_inspected == .Some(d.uid.clone()) || (s.last_inspected is .None && s.selected_deck_uid == .Some(d.uid.clone()))
         let style = detail_box(mut v, th, if active { peach(th) } else { t.bg }, false)
         v.row_at("entry", i, ui.Box { style, gap: 8.0, align: .Center }) { mut v =>
             if !s.reduce_motion { v.shared("context-${d.uid}") }
@@ -81,7 +118,7 @@ priv fn inspector_items(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
 
 fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separate: bool) {
     let t = pal(th)
-    let deck: Option<u64> = if s.detail_deck is .Some(uid) {
+    let deck: Option<u64> = if inspected_deck(s) is .Some(uid) {
         for i in 0u64..s.decks.len() { if s.decks[i].uid == uid { break .Some(i) } } else { .None }
     } else { .None }
     // A raw browser snippet can include cloze answers. Keep the selection
@@ -99,12 +136,19 @@ fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separ
         }
         let label = if detail { tr(s, "详情", "Details") } else { tr(s, "学习清单", "Study list") }
         fill_text(mut v, "title", label, 14.0, ui.FACE_SEMIBOLD, t.text, .Left)
-        icon_button(mut v, "detach", if separate { "right" } else { "pop" },
-            if separate { tr(s, "放回主窗口", "Dock in main window") } else { tr(s, "移到独立窗口", "Open in separate window") },
-            false, th, .DetachInspector { separate: !separate })
+        if !separate || !s.compact_host {
+            icon_button(mut v, "detach", if separate { "right" } else { "pop" },
+                if separate { tr(s, "放回主窗口", "Dock in main window") } else { tr(s, "移到独立窗口", "Open in separate window") },
+                false, th, .DetachInspector { separate: !separate })
+        }
         icon_button(mut v, "close", "close", tr(s, "关闭学习清单", "Close study list"), false, th, .CloseInspector)
     }
     if separate {
+        if s.compact_host {
+            v.row("compact", ui.Box { pad: ui.Insets.xy(14.0, 3.0) }) { mut v =>
+                fill_text(mut v, "help", tr(s, "调宽主窗口后，可将清单放回右侧。", "Widen the main window to dock this list."), 12.0, ui.FACE_REGULAR, t.muted, .Left)
+            }
+        }
         v.key(.Escape, ui.Mods {}, if detail { .InspectorBack } else { .CloseInspector })
         v.key(.Char { ch: 119u32 }, ui.Mods { cmd: true }, .CloseInspector)
     }
@@ -114,6 +158,7 @@ fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separ
         return
     }
     if card is .Some(i) {
+        card_steps(mut v, s, i, th)
         v.scroll("details", box) { mut v => inspector_card(mut v, s, s.browser.rows[i], th) }
         return
     }

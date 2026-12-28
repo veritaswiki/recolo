@@ -4,7 +4,13 @@ namespace recolo.ui
 /// presses are independent, including two fast taps of Space or Cmd/Ctrl+Z.
 fn review_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
     if e.kind is .Key { key, repeat } && repeat {
-        if key is .Space || (e.mods.cmd && key is .Char { ch } && ch == 122u32) { return .Take }
+        if key is .Space { return .Take }
+        if key is .Char { ch } {
+            if e.mods.cmd && (ch == 122u32 || ch == 90u32) { return .Take }
+            if !e.mods.cmd && ((ch >= 49u32 && ch <= 52u32) || ch == 64u32 || ch == 45u32 || ch == 114u32 || ch == 82u32) {
+                return .Take
+            }
+        }
     }
     .Pass
 }
@@ -136,8 +142,9 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
         return
     }
     v.row("review-header", ui.Box { gap: 9.0, align: .Center }) { mut v =>
-        symbol(mut v, "stack", "rectangle.stack", 18.0, t.accent)
-        v.decorative()
+        let separate = v.width() < 812.0
+        icon_button(mut v, "stack", "card", tr(state, "查看当前卡组的学习进度", "Inspect current deck progress"),
+            state.follow_review && state.inspector_open, th, .InspectReview { separate })
         fill_text(mut v, "deck", short_line(card.deck_full_path, width - (if small { 126.0 } else { 423.0 }), if small { 10.0 } else { 11.5 }), if small { 16.0 } else { 19.0 }, ui.FACE_SEMIBOLD, t.text, .Left)
         v.describe_heading()
         if !small {
@@ -156,7 +163,7 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
             if small {
                 fill_text(mut v, "counts", tr(state, "已答 ${scope.done}  ·  待学 ${scope.due + scope.ahead + scope.fresh}", "${scope.done} answered  ·  ${scope.due + scope.ahead + scope.fresh} ready"), 12.0, ui.FACE_MEDIUM, t.muted, .Right)
             } else {
-                fill_text(mut v, "type", short_line("${card.note_type_name}   /   ${card.template_name}", width - 284.0, 7.5), 12.0, ui.FACE_MEDIUM, t.muted, .Right)
+                fill_text(mut v, "type", short_line(template_pair(state, card.note_type_name, card.template_name, card.builtin), width - 284.0, 7.5), 12.0, ui.FACE_MEDIUM, t.muted, .Right)
             }
         }
         // Never expose the raw fields. They can contain answers, even on the front.
@@ -182,7 +189,12 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
             } else {
                 let st = action_style(mut v, "flip-btn", .Primary, th, true)
                 let label = if card.has_type_answer { tr(state, "显示答案", "Show answer") } else { tr(state, "显示答案     空格", "Show answer     Space") }
-                v.button_box("flip-btn", label, .Fixed { pt: if small { 232.0 } else { 288.0 } }, .Fill, st, .ToggleCard)
+                v.row("flip-btn", ui.Box { w: .Fixed { pt: if small { 232.0 } else { 288.0 } }, h: .Fill,
+                    style: st, justify: .Center, align: .Center }) { mut v =>
+                    label_text(mut v, "label", label, 14.0, ui.FACE_SEMIBOLD, t.surface)
+                }
+                v.on_click(.ToggleCard)
+                v.describe_click_label(label)
             }
         }
     }

@@ -94,7 +94,7 @@ priv fn draw_picker(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
     } else {
         for i in 0u64..state.note_types.len() {
             let nt = state.note_types[i]
-            row_action(mut v, "type-${i}", note_type_copy(state, nt.name, nt.local_basic), nt.uid == state.editor.note_type_uid, th, .EditorSelectNoteType { note_type_uid: nt.uid.clone() })
+            row_action(mut v, "type-${i}", note_type_copy(state, nt.name, nt.local_basic || nt.local_cloze), nt.uid == state.editor.note_type_uid, th, .EditorSelectNoteType { note_type_uid: nt.uid.clone() })
         }
     }
 }
@@ -110,7 +110,7 @@ priv fn draw_editor_form(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
     let pane = if center_width(mut v, state) < 828.0 { w - 26.0 } else { (w - 14.0) / 2.0 - 34.0 }
     let budget = if state.note_types.is_empty() { pane } else { (pane - 10.0) / 2.0 }
     let (original, _, _) = editor_note_type_name(state)
-    let kind = note_type_copy(state, original, state.editor.local_basic && !state.editor.imported)
+    let kind = note_type_copy(state, original, (state.editor.local_basic || state.editor.local_cloze) && !state.editor.imported)
     v.row("choices", ui.Box { gap: 10.0, align: .Center }) { mut v =>
         v.col("deck", ui.Box { gap: 3.0 }) { mut v =>
             field_caption(mut v, "label", tr(state, "卡组", "Deck"), th)

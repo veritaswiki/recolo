@@ -223,36 +223,44 @@ priv fn draw_browser_rows(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Th
         for i in 0u64..state.browser.rows.len() {
             let row = state.browser.rows[i]
             let checked = selected.contains(row.card_uid)
+            let inspecting = state.inspector_open && state.detail_card == .Some(row.card_uid.clone())
+            let selected = if th is .Dark { rgb(0x26394eu32) } else { rgb(0xe6f1fcu32) }
+            let bulk = if th is .Dark { rgb(0x1c373cu32) } else { rgb(0xeaf5f2u32) }
             let style = v.style(ui.Style {
-                bg: .Some(if checked { if th is .Dark { rgb(0x1c373cu32) } else { rgb(0xeaf5f2u32) } } else { ui.Color.clear() }),
-                radius: 8.0, pad: ui.Insets.xy(5.0, 7.0),
+                bg: .Some(if inspecting { selected } else if checked { bulk } else { ui.Color.clear() }),
+                radius: 8.0, pad: ui.Insets.xy(5.0, 0.0),
             })
             let title = if row.front_preview.is_empty() { tr(state, "无标题卡片", "Untitled card") } else { row.front_preview.clone() }
             let tags = if row.tags_csv.is_empty() { "" } else { "   ·   #${row.tags_csv}" }
-            let meta = if narrow { row.deck_full_path.clone() } else { "${row.deck_full_path}   ·   ${row.note_type_name} / ${row.template_name}${tags}" }
+            let meta = if narrow { row.deck_full_path.clone() } else { "${row.deck_full_path}   ·   ${template_pair(state, row.note_type_name, row.template_name, row.builtin)}${tags}" }
             v.row_at("browser-row", i, ui.Box { gap: 8.0, align: .Center, style }) { mut v =>
                 let selection = if checked { tr(state, "取消选择 ${title}", "Deselect ${title}") } else { tr(state, "选择 ${title}", "Select ${title}") }
                 icon_button(mut v, "select", if checked { "check" } else { "box" }, selection, checked, th,
                     .BrowserToggleSelectCard { card_uid: row.card_uid.clone() })
-                v.col("info", ui.Box { gap: 4.0 }) { mut v =>
-                    fill_text(mut v, "title", title, 14.0, ui.FACE_MEDIUM, t.text, .Left)
-                    fill_text(mut v, "meta", meta, 12.0, ui.FACE_REGULAR, t.muted, .Left)
+                let info = v.style(ui.Style {
+                    hover_bg: .Some(t.text.with_alpha(0.05)), radius: 7.0, pad: ui.Insets.xy(2.0, 7.0),
+                })
+                v.row("info", ui.Box { gap: 8.0, align: .Center, style: info }) { mut v =>
+                    v.col("caption", ui.Box { gap: 4.0 }) { mut v =>
+                        fill_text(mut v, "title", title, 14.0, ui.FACE_MEDIUM, t.text, .Left)
+                        fill_text(mut v, "meta", meta, 12.0, ui.FACE_REGULAR, t.muted, .Left)
+                    }
+                    v.row("status", ui.Box { w: .Fixed { pt: 84.0 }, align: .Center }) { mut v =>
+                        match browser_row_status(row) {
+                            .Some(pill) => {
+                                let (label, tone) = pill
+                                badge(mut v, "pill", card_status(state, label), tone, th)
+                            }
+                            .None => fill_text(mut v, "state", card_status(state, row.state_label), 12.5, ui.FACE_MEDIUM, t.muted, .Left),
+                        }
+                    }
+                    if !narrow {
+                        let due = if row.due_label.starts_with("in ") { card_status(state, row.due_label) } else { "" }
+                        cell_text(mut v, "due", due, 84.0, 12.5, ui.FACE_REGULAR, t.muted, .Left)
+                    }
                 }
                 v.on_click(.InspectCard { uid: row.card_uid.clone(), separate: narrow_window })
                 v.describe_click_label(title)
-                v.row("status", ui.Box { w: .Fixed { pt: 84.0 }, align: .Center }) { mut v =>
-                    match browser_row_status(row) {
-                        .Some(pill) => {
-                            let (label, tone) = pill
-                            badge(mut v, "pill", card_status(state, label), tone, th)
-                        }
-                        .None => fill_text(mut v, "state", card_status(state, row.state_label), 12.5, ui.FACE_MEDIUM, t.muted, .Left),
-                    }
-                }
-                if !narrow {
-                    let due = if row.due_label.starts_with("in ") { card_status(state, row.due_label) } else { "" }
-                    cell_text(mut v, "due", due, 84.0, 12.5, ui.FACE_REGULAR, t.muted, .Left)
-                }
                 act_btn(mut v, "edit", tr(state, "编辑", "Edit"), .Ghost, th, .BrowserOpenInEditor { note_uid: row.note_uid.clone() })
                 v.describe_click_label(tr(state, "编辑 ${title}", "Edit ${title}"))
             }

@@ -370,6 +370,7 @@ priv fn reset_editor(mut state: AppState) {
     state.editor = EditorDraft {
         deck_uid,
         local_basic: state.editor.local_basic,
+        local_cloze: state.editor.local_cloze,
         note_type_uid: keep_nt_uid,
         note_type_kind: keep_nt_kind,
         field_names: keep_names,
@@ -449,6 +450,12 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         if !target.is_none() { cmds.focus(target) }
         return
     }
+    // Content selected for inspection is independent of bulk operations.
+    if msg is .InspectDeck { .. } || msg is .InspectCard { .. } || msg is .InspectReview { .. }
+        || msg is .InspectorBack || msg is .CloseInspector || msg is .ToggleInspector { .. } {
+        state.browser_cache_revision = state.browser_cache_revision + 1u64
+        state.deck_cache_revision = state.deck_cache_revision + 1u64
+    }
     // Closing a tool window must not cancel a confirmation in the main one.
     if msg is .CloseInspector {
         state.inspector_open = false
@@ -510,6 +517,10 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if state.route is .ReviewSession && !state.modal_open { state.focus_mode = !state.focus_mode }
         }
         Msg.ToggleSidebar { sheet } => {
+            if state.focus_mode {
+                state.focus_mode = false
+                state.sidebar_open = true
+            }
             if sheet {
                 state.sidebar_sheet = true
                 state.modal_open = true
@@ -518,7 +529,11 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         Msg.ResizePane { .. } => (),
         Msg.ToggleInspector { separate } => {
-            if state.detached || (state.inspector_open && !separate) {
+            if state.focus_mode {
+                state.focus_mode = false
+                state.inspector_open = true
+                state.detached = state.detached || separate
+            } else if state.detached || (state.inspector_open && !separate) {
                 state.detached = false
                 state.inspector_open = false
             } else {
@@ -531,19 +546,34 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             state.detached = separate
         }
         Msg.CloseInspector | Msg.FocusReview => (),
+        Msg.InspectReview { separate } => {
+            if state.route is .ReviewSession && state.current_card is .Some(card) {
+                state.follow_review = true
+                state.detail_deck = .Some(card.deck_uid.clone())
+                state.detail_card = .None
+                state.inspector_open = true
+                state.detached = state.detached || separate
+                state.focus_mode = false
+                if answering_in_field(state) { cmds.focus(review_focus_key(state)) }
+            }
+        }
         Msg.InspectDeck { uid, separate } => {
+            state.follow_review = false
             state.detail_deck = .Some(uid)
             state.detail_card = .None
             state.inspector_open = true
             state.detached = state.detached || separate
         }
         Msg.InspectCard { uid, separate } => {
+            state.follow_review = false
             state.detail_card = .Some(uid)
             state.detail_deck = .None
             state.inspector_open = true
             state.detached = state.detached || separate
         }
         Msg.InspectorBack => {
+            state.last_inspected = inspected_deck(state)
+            state.follow_review = false
             state.detail_deck = .None
             state.detail_card = .None
         }
@@ -926,6 +956,7 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     }
                     state.editor.source_page = .None
                     state.editor.local_basic = nt.local_basic
+                    state.editor.local_cloze = nt.local_cloze
                     state.editor.note_type_uid = nt.uid.clone()
                     state.editor.note_type_kind = nt.kind.clone()
                     state.editor.field_names = nt.field_names.clone()

@@ -620,7 +620,13 @@ priv fn run_browser_query_into_ui(
             let secs = ((r.due_at_ms - now_ms).to_f64() / 1000.0).to_f32()
             "in ${recolo.ui.format_interval_seconds(secs)}"
         }
+        let local = local_basic_type(r.note_type_uid)
+        let front = if local && r.sort_field_preview.contains("**") {
+            recolo.domain.strip_html_to_plain_text(recolo.domain.render_safe_html(r.sort_field_preview))
+        } else { r.sort_field_preview.clone() }
         items.push(recolo.ui.BrowserCardItem {
+            builtin: local || r.note_type_uid == recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID,
+            review_count: r.review_count, lapses: r.lapses,
             card_uid: r.card_uid.clone(),
             note_uid: r.note_uid.clone(),
             deck_uid: r.deck_uid.clone(),
@@ -628,7 +634,7 @@ priv fn run_browser_query_into_ui(
             note_type_name: r.note_type_name.clone(),
             template_name: r.template_name.clone(),
             ordinal: if r.ordinal < 0 { 0u32 } else { r.ordinal.to_u32() },
-            front_preview: r.sort_field_preview.clone(),
+            front_preview: front,
             tags_csv: join_csv_tags(r.tags.view_of()),
             state_label: card_state_label(st),
             due_label,
@@ -802,6 +808,7 @@ pub fn refresh_ui_state(mut s: DesktopSession, after_rating: bool = false)
         }
         nt_options.push(recolo.ui.NoteTypeOption {
             local_basic: local_basic_type(b.note_type.uid),
+            local_cloze: b.note_type.uid == recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID,
             uid: b.note_type.uid.clone(),
             name: b.note_type.name.clone(),
             kind: b.note_type.kind.clone(),
@@ -1215,6 +1222,7 @@ pub fn refresh_ui_state(mut s: DesktopSession, after_rating: bool = false)
             }
 
             s.ui.current_card = .Some(recolo.ui.ReviewCardView {
+                builtin: local_basic_type(nt_uid) || nt_uid == recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID,
                 card_uid: card.uid.clone(),
                 note_uid: card.note_uid.clone(),
                 deck_uid: card.deck_uid.clone(),
@@ -1735,6 +1743,7 @@ pub fn DesktopSession.process_commands(mut s: DesktopSession)
                         s.ui.editor = recolo.ui.EditorDraft {
                             editing_note_uid: .Some(note.uid.clone()),
                             local_basic: local_basic_type(nt_uid),
+                            local_cloze: nt_uid == recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID,
                             imported: note.anki_guid is .Some(_),
                             deck_uid: note.deck_uid.clone(),
                             front_md: front_val,

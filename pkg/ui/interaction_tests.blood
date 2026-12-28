@@ -616,6 +616,11 @@ test "Review consumes repeated flip and undo without debouncing deliberate taps 
     assert review_input(e.clone()) is .Take
     e.kind = .Key { key: .Char { ch: 122u32 }, repeat: false }
     assert review_input(e.clone()) is .Pass
+    e.mods = ui.Mods {}
+    for ch in [49u32, 50u32, 51u32, 52u32, 64u32, 45u32, 114u32] {
+        e.kind = .Key { key: .Char { ch }, repeat: true }
+        assert review_input(e.clone()) is .Take
+    }
     e.kind = .Text { text: "ab 3" }
     assert review_input(e.clone()) is .Pass
 }
@@ -709,6 +714,11 @@ test "Study list switches presentation without changing study scope, losing sele
     assert columns(app, 520.0).center == 520.0
     on(mut app, .DetachInspector { separate: true }, mut cmds)
     assert app.detached && columns(app, 1280.0).right == 0.0
+    assert shows_inspector_window(app)
+    on(mut app, .ToggleFocusMode, mut cmds)
+    assert !shows_inspector_window(app)
+    on(mut app, .ToggleFocusMode, mut cmds)
+    assert shows_inspector_window(app)
     assert app.detail_deck == .Some("deck-01")
     on(mut app, .DetachInspector { separate: false }, mut cmds)
     assert !app.detached && app.detail_deck == .Some("deck-01")
@@ -822,4 +832,62 @@ test "Notices and command search follow language changes without changing data o
     let _ = scene.step_with(app, mut shell, text, draw)
     assert palette_rows(app).is_empty()
     assert in_view(scene, palette_field_id(), 520.0, 440.0) == before
+}
+
+test "Card steps keep bulk selection separate and review context follows the current deck without rating" {
+    let app = sample_review_state()?
+    app.chinese = true
+    app.route = .CardBrowser
+    let cmds = ui.Cmds.new<Msg>()
+    for i in 0u64..3u64 {
+        app.browser.rows.push(BrowserCardItem {
+            card_uid: "c-${i}", note_uid: "n-${i}", deck_uid: "deck-01", deck_full_path: "Languages::Japanese",
+            note_type_name: "Basic", template_name: "Card 1", ordinal: 0u32, front_preview: "Q ${i}",
+            tags_csv: "", state_label: "Review", due_label: "Due",
+        })
+    }
+    assert template_pair(app, "Basic", "Card 1", true) == "基础 / 卡片 1"
+    assert template_pair(app, "Basic", "Card 1", false) == "Basic / Card 1"
+    app.browser.selected_card_uids.push("c-0")
+    on(mut app, .InspectCard { uid: "c-1", separate: true }, mut cmds)
+    let scene = ui.Scene.open<Msg>(512u64, 320.0, 450.0)
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let nav = ui.key("study-window").child("position")
+    let _ = scene.step_with(app, mut shell, text, draw_inspector_window)
+    scene.input_with(mut app, .Activate { id: nav.child("next") }, draw_inspector_window, on_for_scene)
+    assert app.detail_card == .Some("c-2") && app.detached
+    let _ = scene.step_with(app, mut shell, text, draw_inspector_window)
+    assert scene.rect_of(nav.child("next")) is .None
+    scene.input_with(mut app, .Activate { id: nav.child("previous") }, draw_inspector_window, on_for_scene)
+    assert app.detail_card == .Some("c-1") && app.detached
+    assert app.browser.selected_card_uids.len() == 1u64 && app.browser.selected_card_uids[0] == "c-0"
+    app.route = .ReviewSession
+    app.typed_answer = "ab 3"
+    on(mut app, .InspectReview { separate: false }, mut cmds)
+    assert inspected_deck(app) == .Some("deck-01") && app.detail_card is .None && app.detached
+    assert app.typed_answer == "ab 3" && !app.card_revealed && app.pending_commands.is_empty()
+    let .Some(next) = app.current_card.clone() else { assert false; return }
+    next.deck_uid = "other"
+    app.current_card = .Some(move next)
+    assert inspected_deck(app) == .Some("other")
+    on(mut app, .InspectorBack, mut cmds)
+    assert app.last_inspected == .Some("other") && inspected_deck(app) is .None
+    assert app.selected_deck_uid is .None && app.pending_commands.is_empty()
+}
+
+test "Resized panes fit at the transition widths in both languages" {
+    let app = sample_review_state()?
+    app.inspector_open = true
+    app.sidebar_width = 184.0
+    app.inspector_width = 292.0
+    for chinese in [false, true] {
+        app.chinese = chinese
+        for width in [744.0f32, 811.0f32, 812.0f32, 1036.0f32] {
+            for route in [AppRoute.ReviewSession, AppRoute.DeckOverview, AppRoute.CardBrowser] {
+                app.route = route
+                check_layout(app, width, 480.0)?
+            }
+        }
+    }
 }

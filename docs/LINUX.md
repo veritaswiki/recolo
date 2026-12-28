@@ -70,3 +70,24 @@ vault before opening data that matters. A new vault starts empty.
 * GTK file panels are local only. The Linux host and AppKit/WKWebView share
   the same card, scheduler and vault commands. Linux tests remain Layer B.
   The separate macOS hardware gate in `AGENTS.md` is still required.
+
+## Repeatable Linux window regression
+
+On a test machine with the desktop runtime, install Xvfb, Xauth, xdotool,
+xclip, ImageMagick and Pillow. The test needs permission to run a local
+virtual X server. It supplies its own X authority file via xvfb-run and
+disables TCP access. No running desktop, existing vault or model is needed.
+
+```sh
+sudo apt-get install xvfb xauth xdotool xclip imagemagick python3-pil
+python3 scripts/test-linux-ui.py build/recolo-linux-desktop-dev build/ui-dev
+python3 scripts/test-linux-ui.py build/recolo-linux-desktop build/ui-release
+```
+
+Use a fresh output folder for every attempt. The test captures only Recolo's
+own windows. It creates the first UTF-8 note in the editor and extends the
+fixture with synthetic rows only after closing its connection. It checks the
+typed answer via the private clipboard, reads event counts from SQLite, tests
+both appearances at six sizes, and compares selected regions before and after
+moving a panel to a tool window. Read `run.json` and inspect the PNGs.
+There is no timing or pixel parity claim for another GPU, compositor, or OS.

@@ -58,7 +58,7 @@ priv fn draw_nav(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, layout: 
             if !small {
                 icon_button(mut v, "theme-btn", if s.theme is .Dark { "light" } else { "dark" }, tr(s, "切换外观", "Switch appearance"), false, th, .ToggleTheme)
             }
-            icon_button(mut v, "inspector", "right", tr(s, "学习清单", "Study list"), s.inspector_open, th, .ToggleInspector { separate })
+            icon_button(mut v, "inspector", "right", tr(s, "学习清单", "Study list"), s.inspector_open && (!separate || s.detached), th, .ToggleInspector { separate })
             if !small || layout.left > 0.0 {
                 icon_button(mut v, "add", "plus", tr(s, "新建笔记", "New note"), false, th, .StartNewNote)
             }
@@ -192,7 +192,7 @@ pub fn draw(state: AppState, mut v: ui.View<Msg>) {
                     .SettingsAndStats => v.col("settings", page, |mut v| draw_settings_and_stats(mut v, state, th)),
                     .ReviewSession => {
                         v.col("content", page, |mut v| draw_review_session(mut v, state, th))
-                        v.on_input(review_input)
+                        if review_hotkeys_enabled(state) { v.on_input(review_input) }
                     }
                     .CardBrowser => v.col("content", page, |mut v| draw_card_browser(mut v, state, th)),
                     .CardEditor => v.col("content", page, |mut v| draw_card_editor(mut v, state, th)),

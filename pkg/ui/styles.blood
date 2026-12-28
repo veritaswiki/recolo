@@ -302,8 +302,6 @@ priv fn dock_button(
     let c = tone_color(th, tone)
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
-        font: ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
-        text_align: .Some(.Center)
         bg: .Some(c.with_alpha(0.09))
         hover_bg: .Some(c.with_alpha(0.14))
         pressed_bg: .Some(c.with_alpha(0.17))
@@ -312,10 +310,14 @@ priv fn dock_button(
         border: .Some(c.with_alpha(0.40))
         radius: 10.0
         corners: .Rounded
-        pad: ui.Insets.xy(if compact(mut v) { 4.0 } else { 10.0 }, 8.0)
+        pad: ui.Insets.xy(3.0, 6.0)
         focus_for: id
     })
-    v.button_box(key, label, .Fill, .Fixed { pt: 46.0 }, st, move msg)
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        label_text(mut v, "label", label, 13.0, ui.FACE_SEMIBOLD, c)
+    }
+    v.on_click(move msg)
+    v.describe_click_label(label)
 }
 
 /// Quiet centered empty state (title + detail) usable inside Hug-height cards.

@@ -85,7 +85,12 @@ test "Archive worker backs up the chosen revision, reports failure and opens onl
         s.dispatch(.Vault { action: .OpenRestored })?
         assert s.vault_dir == "/library"
         s.ui.editor.dirty = false
+        let deck_rev = s.ui.deck_cache_revision
+        let browser_rev = s.ui.browser_cache_revision
+        let doc_rev = s.ui.surface_doc_rev
         s.dispatch(.Vault { action: .OpenRestored })?
+        assert s.ui.deck_cache_revision > deck_rev && s.ui.browser_cache_revision > browser_rev
+        assert s.ui.surface_doc_rev > doc_rev && s.ui.frame.texture == 0u32
         assert s.vault_dir == copy && s.ui.vault_path == copy
         assert s.ui.theme == theme && s.tz_offset_s == -18_000
         assert s.ui.stats.total_cards == cards && s.ui.stats.total_effective_events == 0u64

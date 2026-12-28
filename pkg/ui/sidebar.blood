@@ -27,7 +27,7 @@ fn deck_ink(i: u64, th: ui.tokens.Theme) -> ui.Color {
     }
 }
 
-priv fn rail_route(mut v: ui.View<Msg>, key: str, route: AppRoute, s: AppState, th: ui.tokens.Theme) {
+priv fn rail_route(mut v: ui.View<Msg>, key: str, route: AppRoute, s: AppState, th: ui.tokens.Theme, w: f32) {
     let t = pal(th)
     let active = s.route == route
     let label = route_name(s, route)
@@ -36,7 +36,7 @@ priv fn rail_route(mut v: ui.View<Msg>, key: str, route: AppRoute, s: AppState, 
         bg: .Some(if active { peach(th) } else { ui.Color.clear() }),
         hover_bg: .Some(if active { peach(th) } else { t.text.with_alpha(0.07) }),
         pressed_bg: .Some(t.text.with_alpha(0.12)), focus_for: id,
-        radius: 8.0, pad: ui.Insets.xy(9.0, 0.0),
+        radius: if w < 200.0 { 3.0 } else { 8.0 }, pad: ui.Insets.xy(9.0, 0.0),
     })
     v.row(key, ui.Box { h: .Fixed { pt: 34.0 }, style: st, align: .Center, gap: 10.0 }) { mut v =>
         symbol(mut v, "icon", page_icon(route), 18.0, if active { t.accent } else { t.text })
@@ -58,9 +58,9 @@ priv fn rail_route(mut v: ui.View<Msg>, key: str, route: AppRoute, s: AppState, 
 
 priv fn rail_decks(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
     let t = pal(th)
-    let visible = visible_decks(s.decks.view_of())
+    let visible = visible_deck_indices(s.decks.view_of())
     for i in 0u64..visible.len() {
-        let d = visible[i]
+        let d = s.decks[visible[i]]
         let selected = s.selected_deck_uid == .Some(d.uid.clone())
         let indent: f32 = if d.depth == 0 { 0.0 } else if d.depth == 1 { 12.0 } else { 22.0 }
         let st = v.style(ui.Style {
@@ -110,22 +110,25 @@ fn rail_body(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32, shee
             }
         }
     }
-    rail_route(mut v, "nav-decks", .DeckOverview, s, th)
-    rail_route(mut v, "nav-review", .ReviewSession, s, th)
-    rail_route(mut v, "nav-browser", .CardBrowser, s, th)
-    rail_route(mut v, "nav-editor", .CardEditor, s, th)
+    rail_route(mut v, "nav-decks", .DeckOverview, s, th, w)
+    rail_route(mut v, "nav-review", .ReviewSession, s, th, w)
+    rail_route(mut v, "nav-browser", .CardBrowser, s, th, w)
+    rail_route(mut v, "nav-editor", .CardEditor, s, th, w)
     v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 14.0 })
     v.row("title", ui.Box { pad: ui.Insets.xy(8.0, 1.0), gap: 6.0, align: .Center }) { mut v =>
         fill_text(mut v, "decks", tr(s, "我的卡组", "My decks"), 12.0, ui.FACE_MEDIUM, t.muted, .Left)
         label_text(mut v, "number", "${s.decks.len()}", 11.5, ui.FACE_REGULAR, t.muted)
     }
-    v.scroll("shortcuts", ui.Box { h: .Fill, gap: 1.0 }) { mut v => rail_decks(mut v, s, th, w) }
+    let rev = s.deck_cache_revision * 512u64 + w.to_u64()
+    v.scroll("shortcuts", ui.Box { h: .Fill }) { mut v =>
+        v.col_rev("visible", rev, ui.Box { gap: 1.0 }) { mut v => rail_decks(mut v, s, th, w) }
+    }
     if s.archive is .Saving || s.archive is .Restoring {
         let progress = if s.archive is .Saving { tr(s, "正在备份…", "Backing up…") } else { tr(s, "正在恢复…", "Restoring…") }
         act_btn(mut v, "transfer", progress, .Secondary, th, .SettingsTab { page: .Vault })
     }
     ui.kit.divider_h(mut v, "rule", th)
-    rail_route(mut v, "nav-settings", .SettingsAndStats, s, th)
+    rail_route(mut v, "nav-settings", .SettingsAndStats, s, th, w)
     if !sheet && v.height() >= 560.0 {
         v.row("bottom", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 3.0) }) { mut v =>
             let mark = v.style(ui.Style { bg: .Some(peach(th)), radius: 12.0 })
