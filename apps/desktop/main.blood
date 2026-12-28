@@ -574,12 +574,12 @@ priv fn run_gui_loop(
         }
         focus_target = target
         let fresh_frame = false
+        if session.ui.surface_doc_rev != prepared_rev {
+            prepared_rev = session.ui.surface_doc_rev
+            let next = recolo.ui.other_side(session.ui)
+            recolo.platform.mac.SurfaceSys.prepare(prepared_rev, std.bytes.of_str(next))
+        }
         if session.ui.linux_desktop {
-            if session.ui.surface_doc_rev != prepared_rev {
-                prepared_rev = session.ui.surface_doc_rev
-                let next = recolo.ui.other_side(session.ui)
-                recolo.platform.mac.SurfaceSys.prepare(prepared_rev, std.bytes.of_str(next))
-            }
             let meta: [u64; 9] = [0u64; 9]
             let result = recolo.platform.mac.SurfaceSys.take_frame(mut meta)
             if result != 0 && meta[0] == session.ui.surface_doc_rev {

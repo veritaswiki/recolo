@@ -40,11 +40,12 @@ fn document_hint(s: AppState) -> str {
     ""
 }
 
-/// Only precompose the other sanitized side of an ordinary review card.
+/// Linux precomposes the other sanitized side of an ordinary review card.
+/// AppKit keeps it outside WebKit to validate the next explicit flip.
 /// Typed comparisons depend on the next input. Referenced images can change
 /// outside the program, and unusually long documents need the bitmap budget.
 pub fn other_side(state: AppState) -> str {
-    if !state.linux_desktop || !(state.route is .ReviewSession) { return "" }
+    if !(state.route is .ReviewSession) { return "" }
     let .Some(card) = state.current_card else { return "" }
     if card.has_type_answer || card.front_html.len() > 131072u64 || card.back_html.len() > 131072u64
         || card.front_html.contains("<img") || card.back_html.contains("<img") {

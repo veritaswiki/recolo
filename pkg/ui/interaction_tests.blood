@@ -1050,6 +1050,9 @@ test "A prepared review pair only flips within a matching card and document gene
     app.paired_card_uid = "card-01"
     let .Some(card) = app.current_card.clone() else { assert false; return }
     assert other_side(app) == card.back_html && !app.card_revealed
+    app.linux_desktop = false
+    assert other_side(app) == card.back_html && !app.card_revealed
+    app.linux_desktop = true
     let original = app.surface_doc_rev
     for i in 0u64..20u64 {
         on(mut app, .ToggleCard, mut cmds)
