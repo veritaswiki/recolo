@@ -508,11 +508,20 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         Msg.BackgroundTick | Msg.SearchReady { .. } => (),
         Msg.SetLanguage { chinese } => {
+            if state.chinese == chinese { return }
             state.chinese = chinese
             state.deck_cache_revision = state.deck_cache_revision + 1u64
             state.browser_cache_revision = state.browser_cache_revision + 1u64
+            if !state.linux_desktop && (state.route is .ReviewSession || state.route is .CardEditor) {
+                queue_surface_render(mut state)
+            }
         }
-        Msg.ToggleReducedMotion => state.reduce_motion = !state.reduce_motion,
+        Msg.ToggleReducedMotion => {
+            state.reduce_motion = !state.reduce_motion
+            if !state.linux_desktop && (state.route is .ReviewSession || state.route is .CardEditor) {
+                queue_surface_render(mut state)
+            }
+        }
         Msg.GridMode { grid } => state.deck_grid = grid,
         Msg.History { forward } => change_history(mut state, forward),
         Msg.ToggleFocusMode => {

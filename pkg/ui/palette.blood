@@ -47,7 +47,7 @@ fn palette_rows(s: AppState) -> Vec<PaletteEntry> {
     let language = if zh { "简体中文" } else { "English" }
     let tags = if zh { "chinese 简体中文 language 语言" } else { "english 英文 language 语言" }
     add_entry(mut rows, q, tags, PaletteEntry {
-        label: if current { language } else { "切换到 ${language}" },
+        label: if current { language } else { tr(s, "切换到 ${language}", "Switch to ${language}") },
         hint: if current { tr(s, "当前语言", "Current language") } else { tr(s, "语言", "Language") },
         action: .SetLanguage { chinese: zh },
     })

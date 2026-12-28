@@ -464,7 +464,7 @@ priv fn run_gui_loop(
     defer session.close()
 
     session.ui.linux_desktop = backend == 1
-    recolo.platform.mac.SurfaceSys.language(if session.ui.chinese { 1u8 } else { 0u8 })
+    sync_preferences(session.ui)
     let runner = ui.app.Runner.open<DesktopWindow, recolo.ui.Msg>()
     defer runner.close()
 
@@ -534,7 +534,7 @@ priv fn run_gui_loop(
         let clock_changed = false
         let cmd_ok = try {
             clock_changed = session.observe_clock(had_cmds)?
-            recolo.platform.mac.SurfaceSys.language(if session.ui.chinese { 1u8 } else { 0u8 })
+            sync_preferences(session.ui)
             session.process_commands()?
             // WebKit owns key events after text selection. Route its keys to
             // the real window so Cmd+K and Cmd+N also deliver field focus.
@@ -634,6 +634,11 @@ priv fn run_gui_loop(
         }
     }
     0u8
+}
+
+priv fn sync_preferences(s: recolo.ui.AppState) needs { recolo.platform.mac.SurfaceSys } {
+    recolo.platform.mac.SurfaceSys.preferences(if s.chinese { 1u8 } else { 0u8 },
+        if s.reduce_motion { 1u8 } else { 0u8 })
 }
 
 /// Root desktop entry point (RFC v2 §2.1–2.2).

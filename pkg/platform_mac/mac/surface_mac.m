@@ -17,7 +17,15 @@
 
 /* AppKit owns the view and open/save panels natively. */
 int32_t recolo_mac_surface_desktop_init(uint32_t tick) { (void)tick; return 2; }
-void recolo_mac_surface_language(uint8_t chinese) { (void)chinese; }
+/* GUI preferences and picker labels are accessed by the desktop event loop.
+ * Changing the language does not modify the user's content or templates. */
+static bool g_chinese = true;
+static bool g_reduced_motion = false;
+void recolo_mac_surface_preferences(uint8_t chinese, uint8_t reduced_motion) {
+    g_chinese = chinese != 0;
+    g_reduced_motion = reduced_motion != 0;
+}
+uint8_t recolo_mac_surface_chinese(void) { return g_chinese; }
 void recolo_mac_surface_prepare(uint64_t revision, const uint8_t *body, size_t n) {
     (void)revision; (void)body; (void)n;
 }
@@ -303,10 +311,10 @@ static NSString *recolo_bundle_css(void) {
         @":root {\n"
         @"  color-scheme: light;\n"
         @"  --rc-bg: #ffffff;\n"
-        @"  --rc-fg: #192d3c;\n"
-        @"  --rc-muted: #506476;\n"
+        @"  --rc-fg: #232220;\n"
+        @"  --rc-muted: #666460;\n"
         @"  --rc-border: rgba(60, 60, 67, 0.18);\n"
-        @"  --rc-accent: #00695f;\n"
+        @"  --rc-accent: #9f4120;\n"
         @"  --rc-code-bg: rgba(120, 120, 128, 0.12);\n"
         @"  --rc-cloze-bg: rgba(0, 122, 255, 0.12);\n"
         @"  --rc-cloze-fg: #0060df;\n"
@@ -322,11 +330,11 @@ static NSString *recolo_bundle_css(void) {
         @"}\n"
         @":root[data-theme='dark'] {\n"
         @"  color-scheme: dark;\n"
-        @"  --rc-bg: #19232c;\n"
-        @"  --rc-fg: #f2f7f8;\n"
-        @"  --rc-muted: #b2c1cb;\n"
+        @"  --rc-bg: #272725;\n"
+        @"  --rc-fg: #f7f6f3;\n"
+        @"  --rc-muted: #c4c3bf;\n"
         @"  --rc-border: rgba(235, 235, 245, 0.16);\n"
-        @"  --rc-accent: #64dfc3;\n"
+        @"  --rc-accent: #ffae8b;\n"
         @"  --rc-code-bg: rgba(235, 235, 245, 0.10);\n"
         @"  --rc-cloze-bg: rgba(10, 132, 255, 0.22);\n"
         @"  --rc-cloze-fg: #8ec5ff;\n"
@@ -340,9 +348,9 @@ static NSString *recolo_bundle_css(void) {
         @"  --rc-missed-fg: #a1a1a6;\n"
         @"  --rc-selection: rgba(10, 132, 255, 0.35);\n"
         @"}\n"
-        @"html { background: transparent; -webkit-text-size-adjust: 100%; height: 100%; }\n"
+        @"html { -webkit-text-size-adjust: 100%; height: 100%; }\n"
         @"html, body {\n"
-        @"  margin: 0; padding: 0; background: transparent; color: var(--rc-fg);\n"
+        @"  margin: 0; padding: 0; background: var(--rc-bg); color: var(--rc-fg);\n"
         @"  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Helvetica Neue', sans-serif;\n"
         @"  font-size: 18px; line-height: 1.7; letter-spacing: -0.003em;\n"
         @"  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;\n"
@@ -412,6 +420,7 @@ static NSString *recolo_bundle_css(void) {
         @".katex-display { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }\n"
         @":focus-visible { outline: 2px solid var(--rc-accent); outline-offset: 3px; }\n"
         @"@media (max-height: 240px) { main.recolo-card { padding: 8px 12px; } html, body { font-size: 16px; line-height: 1.5; } }\n"
+        @":root[data-motion='reduced'] .recolo-hint > summary::before { transition: none; }\n"
         @"@media (prefers-reduced-motion: reduce) { .recolo-hint > summary::before { transition: none; } }\n";
 }
 
@@ -725,7 +734,7 @@ static void recolo_apply_theme_appearance(BOOL dark) {
     NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
     g_webview.appearance = [NSAppearance appearanceNamed:name];
     NSColor *bg = dark
-        ? [NSColor colorWithSRGBRed:0.078 green:0.090 blue:0.122 alpha:1.0]
+        ? [NSColor colorWithSRGBRed:39.0/255.0 green:39.0/255.0 blue:37.0/255.0 alpha:1.0]
         : [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:1.0];
     if (g_webview.layer != nil) {
         g_webview.layer.backgroundColor = bg.CGColor;
@@ -832,11 +841,6 @@ static void recolo_prepare_webview_main(void) {
     g_navigation = [RecoloNavigation new];
     g_webview = [[RecoloCardWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
     g_webview.navigationDelegate = g_navigation;
-    /* P0-1: WKWebView does not expose a public drawsBackground property in macOS SDK headers. */
-    [g_webview setValue:@NO forKey:@"drawsBackground"];
-    if (@available(macOS 12.0, *)) {
-        g_webview.underPageBackgroundColor = [NSColor clearColor];
-    }
     /* P0-4: wantsLayer MUST be enabled before configuring layer properties on AppKit. */
     g_webview.wantsLayer = YES;
     g_webview.layer.cornerRadius = 12.0;
@@ -1049,7 +1053,7 @@ int32_t recolo_mac_surface_render_document(
         ++g_document_id;
         NSString *doc = [NSString stringWithFormat:
             @"<!DOCTYPE html>"
-            @"<html lang='en' data-theme='%@' data-card-document='%@'>"
+            @"<html lang='%@' data-motion='%@' data-theme='%@' data-card-document='%@'>"
             @"<head>"
             @"<meta charset='utf-8'>"
             @"<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline' recolo-asset:; script-src recolo-asset://bundle recolo-asset://katex; img-src recolo-asset:; media-src recolo-asset:; font-src recolo-asset:; connect-src 'none'; frame-src 'none'; object-src 'none';\">"
@@ -1060,6 +1064,8 @@ int32_t recolo_mac_surface_render_document(
             @"</head>"
             @"<body><main class='recolo-card'>%@</main></body>"
             @"</html>",
+            g_chinese ? @"zh-Hans" : @"en",
+            g_reduced_motion ? @"reduced" : @"full",
             themeAttr,
             @(g_document_id).stringValue,
             bodyHtml

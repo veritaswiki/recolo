@@ -1,9 +1,15 @@
 #define _GNU_SOURCE
 #include "linux_host.h"
 
+static bool zh = true;
+void recolo_mac_surface_preferences(uint8_t chinese, uint8_t reduced_motion) {
+    (void)reduced_motion;
+    zh = chinese != 0;
+}
+uint8_t recolo_mac_surface_chinese(void) { return zh; }
+
 #if !RECOLO_LINUX_GUI
 int32_t recolo_mac_surface_desktop_init(uint32_t tick) { (void)tick; return 0; }
-void recolo_mac_surface_language(uint8_t chinese) { (void)chinese; }
 void recolo_mac_surface_prepare(uint64_t revision, const uint8_t *body, size_t n) {
     (void)revision; (void)body; (void)n;
 }
@@ -43,7 +49,6 @@ extern uint64_t blood_linux_image(uint64_t, uint64_t, const uint8_t *, uint64_t,
 extern uint64_t blood_linux_image_release(uint64_t, uint64_t) __attribute__((weak));
 
 static bool interactive;
-static bool zh = true;
 static uint32_t tick_event;
 bool rl_live(void) { return interactive; }
 
@@ -66,7 +71,6 @@ int32_t recolo_mac_surface_desktop_init(uint32_t tick) {
     }
     return 1;
 }
-void recolo_mac_surface_language(uint8_t chinese) { zh = chinese != 0; }
 
 /* Open an ordinary file below media without following a symlink, including a
  * substituted directory at any level. The open descriptor pins the bytes. */

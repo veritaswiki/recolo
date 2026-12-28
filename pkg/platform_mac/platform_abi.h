@@ -57,7 +57,8 @@ enum {
 int32_t recolo_mac_surface_desktop_init(uint32_t tick);
 /* AppKit content coordinates, in points. 0 means no usable measurement. */
 uint32_t recolo_mac_surface_controls_leading(uint64_t win_handle);
-void recolo_mac_surface_language(uint8_t chinese);
+void recolo_mac_surface_preferences(uint8_t chinese, uint8_t reduced_motion);
+uint8_t recolo_mac_surface_chinese(void);
 void recolo_mac_surface_prepare(uint64_t revision, const uint8_t *body, size_t length);
 /* The first five words hold the revision plus width, height, texture, warnings.
  * With nine words the final four describe the optional second side. */
