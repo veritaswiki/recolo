@@ -25,9 +25,8 @@ with wave.open(sys.argv[1], "wb") as wav:
 PY
     extra=()
     if [[ $mode == live && ${1:-} == --audio ]]; then
-        command -v ffmpeg >/dev/null || { echo 'Install ffmpeg for --audio' >&2; exit 1; }
         for ext in mp3 m4a wav flac opus; do
-            ffmpeg -v error -nostdin -f lavfi -i "anullsrc=r=44100:cl=mono" -t 1.8 "$temp/$mode/media/silent.$ext"
+            cp "tests/audio/check.$ext" "$temp/$mode/media/"
         done
         printf 'invalid audio' >"$temp/$mode/media/broken.wav"
         extra+=(--audio)

@@ -2,6 +2,7 @@
  * Run only with scripts/test-linux-host.sh on a fresh, throwaway vault. */
 #define _GNU_SOURCE
 #include "linux_host.h"
+#include <gst/gst.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -144,19 +145,94 @@ static void worker_tests(const char *dir) {
     puts("PASS  revision-fenced secondary face, no upload on flip, resize/theme invalidation, both handles released");
 }
 
+static GMutex audio_lock;
+static gint64 first_sample;
+static guint64 rendered_ns;
+static unsigned rendered;
+
+void rl_test_handoff(GstElement *sink, GstBuffer *buffer, GstPad *pad, gpointer data) {
+    (void)sink; (void)pad; (void)data;
+    g_mutex_lock(&audio_lock);
+    if (!rendered++) first_sample = g_get_monotonic_time();
+    if (GST_BUFFER_DURATION_IS_VALID(buffer)) rendered_ns += GST_BUFFER_DURATION(buffer);
+    g_mutex_unlock(&audio_lock);
+}
+
 static double duration(const char *dir, const char *file, float rate, int expected) {
+    g_mutex_lock(&audio_lock);
+    first_sample = rendered_ns = rendered = 0;
+    g_mutex_unlock(&audio_lock);
     gint64 start = g_get_monotonic_time();
     assert(!rl_play(dir, (const uint8_t *)file, strlen(file), rate));
+    // Simulate the 140 ms desktop poll cadence instead of continuous polling.
+    if (rate != 1.0f) g_usleep(140000);
     const gint64 end = start + 8 * G_TIME_SPAN_SECOND;
     while (rl_audio_state() == RECOLO_AUDIO_PLAYING && g_get_monotonic_time() < end)
         g_usleep(10000);
     assert(rl_audio_state() == expected);
-    return (g_get_monotonic_time() - start) / (double)G_TIME_SPAN_SECOND;
+    if (expected == RECOLO_AUDIO_FAILED) return 0;
+    gint64 end_at = g_get_monotonic_time();
+    g_mutex_lock(&audio_lock);
+    assert(first_sample >= start);
+    double seconds = (end_at - first_sample) / (double)G_TIME_SPAN_SECOND;
+    double content = rendered_ns / (double)GST_SECOND;
+    printf("%s %.1fx startup=%.3fs elapsed=%.3fs rendered=%.3fs blocks=%u\n", file, rate,
+           (first_sample - start) / (double)G_TIME_SPAN_SECOND, seconds, content, rendered);
+    fflush(stdout);
+    // Scaletempo alignment and codec padding can shift output by a few blocks.
+    if (rate == 1.0f) assert(content > 1.70 && content < 1.90);
+    else assert(content > 1.10 && content < 1.27);
+    g_mutex_unlock(&audio_lock);
+    return seconds;
+}
+
+static void cancel_audio(const char *dir) {
+    const char *file = "media/check.wav";
+    rl_place(45, 700.0f, dir);
+    g_mutex_lock(&lock);
+    wakes = 0;
+    g_mutex_unlock(&lock);
+    g_mutex_lock(&audio_lock);
+    rendered = 0;
+    g_mutex_unlock(&audio_lock);
+    assert(!rl_play(dir, (const uint8_t *)file, strlen(file), 1.5f));
+    gint64 end = g_get_monotonic_time() + 4 * G_TIME_SPAN_SECOND;
+    g_mutex_lock(&lock);
+    while (!wakes) assert(g_cond_wait_until(&notified, &lock, end));
+    g_mutex_unlock(&lock);
+    g_usleep(140000);
+    rl_stop();
+    assert(rl_audio_state() == RECOLO_AUDIO_IDLE);
+    g_mutex_lock(&audio_lock);
+    assert(!rendered);
+    g_mutex_unlock(&audio_lock);
+
+    assert(!rl_play(dir, (const uint8_t *)file, strlen(file), 1.5f));
+    end = g_get_monotonic_time() + 4 * G_TIME_SPAN_SECOND;
+    unsigned count = 0;
+    while (!count) {
+        assert(rl_audio_state() == RECOLO_AUDIO_PLAYING && g_get_monotonic_time() < end);
+        g_usleep(10000);
+        g_mutex_lock(&audio_lock);
+        count = rendered;
+        g_mutex_unlock(&audio_lock);
+    }
+    rl_stop();
+    g_mutex_lock(&audio_lock);
+    count = rendered;
+    g_mutex_unlock(&audio_lock);
+    g_usleep(140000);
+    assert(rl_audio_state() == RECOLO_AUDIO_IDLE);
+    g_mutex_lock(&audio_lock);
+    assert(rendered == count);
+    g_mutex_unlock(&audio_lock);
+    rl_dispose();
+    puts("PASS  preroll wakes UI, cancelling before or during playback prevents further samples");
 }
 
 static void audio_formats(const char *dir) {
-    const char *files[] = { "media/silent.mp3", "media/silent.m4a", "media/silent.wav",
-                            "media/silent.flac", "media/silent.opus" };
+    const char *files[] = { "media/check.mp3", "media/check.m4a", "media/check.wav",
+                            "media/check.flac", "media/check.opus" };
     for (size_t i = 0; i < G_N_ELEMENTS(files); ++i) {
         double normal = duration(dir, files[i], 1.0f, RECOLO_AUDIO_IDLE);
         double fast = duration(dir, files[i], 1.5f, RECOLO_AUDIO_IDLE);
@@ -169,7 +245,8 @@ static void audio_formats(const char *dir) {
     duration(dir, "media/broken.wav", 1.0f, RECOLO_AUDIO_FAILED);
     rl_stop();
     assert(rl_audio_state() == RECOLO_AUDIO_IDLE);
-    puts("PASS  five silent formats at both speeds and corrupt audio rejection");
+    puts("PASS  five formats to a silent sink at both speeds and corrupt audio rejection");
+    cancel_audio(dir);
 }
 
 int main(int argc, char **argv) {

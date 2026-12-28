@@ -303,7 +303,25 @@ void rl_dispose(void) {
 static GstElement *player;
 static int player_fd = -1;
 static int32_t audio_state;
-static float speed = 1;
+static float pending_speed = 1;
+
+// Wake the desktop promptly after preroll. The message stays on the bus so
+// that all state changes and error handling still run on the UI thread.
+static GstBusSyncReply audio_wake(GstBus *bus, GstMessage *msg, gpointer data) {
+    (void)bus;
+    if (GST_MESSAGE_TYPE(msg) & (GST_MESSAGE_ASYNC_DONE | GST_MESSAGE_ERROR | GST_MESSAGE_EOS))
+        blood_linux_post_event((uintptr_t)data, tick_event, 0, 0, 0);
+    return GST_BUS_PASS;
+}
+
+static bool start_at_speed(void) {
+    float rate = pending_speed;
+    pending_speed = 1.0f;
+    return gst_element_seek(player, rate, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH,
+                            GST_SEEK_TYPE_SET, 0, GST_SEEK_TYPE_NONE, -1)
+        && gst_element_set_state(player, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE;
+}
+
 void rl_stop(void) {
     if (player) {
         gst_element_set_state(player, GST_STATE_NULL);
@@ -312,6 +330,7 @@ void rl_stop(void) {
     }
     if (player_fd >= 0) close(player_fd);
     player_fd = -1;
+    pending_speed = 1.0f;
     audio_state = RECOLO_AUDIO_IDLE;
 }
 int32_t rl_play(const char *vault, const uint8_t *path, size_t length, float rate) {
@@ -326,7 +345,7 @@ int32_t rl_play(const char *vault, const uint8_t *path, size_t length, float rat
     // descriptor, never a mutable filename from a card.
     player = gst_parse_launch("filesrc name=src ! decodebin caps=audio/x-raw ! audioconvert ! audioresample ! scaletempo ! "
 #ifdef RECOLO_TEST_SILENT
-                              "fakesink sync=true",
+                              "fakesink name=observer sync=true signal-handoffs=true",
 #else
                               "autoaudiosink",
 #endif
@@ -337,13 +356,30 @@ int32_t rl_play(const char *vault, const uint8_t *path, size_t length, float rat
         audio_state = RECOLO_AUDIO_FAILED;
         return RECOLO_PLAT_ERR_UNSUPPORTED;
     }
+#ifdef RECOLO_TEST_SILENT
+    // Observe rendered buffers in the host fixture, after time stretching and sync.
+    extern void rl_test_handoff(GstElement *, GstBuffer *, GstPad *, gpointer);
+    GstElement *sink = gst_bin_get_by_name(GST_BIN(player), "observer");
+    g_signal_connect(sink, "handoff", G_CALLBACK(rl_test_handoff), NULL);
+    gst_object_unref(sink);
+#endif
     GstElement *input = gst_bin_get_by_name(GST_BIN(player), "src");
     char *anchored = g_strdup_printf("/proc/self/fd/%d", player_fd);
     g_object_set(input, "location", anchored, NULL);
     g_free(anchored);
     gst_object_unref(input);
-    speed = rate;
-    if (gst_element_set_state(player, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
+    if (source.window && blood_linux_post_event) {
+        GstBus *bus = gst_element_get_bus(player);
+        gst_bus_set_sync_handler(bus, audio_wake, (gpointer)(uintptr_t)source.window, NULL);
+        gst_object_unref(bus);
+    }
+    // Do not play a normal-speed prefix then restart at time zero on the next
+    // UI poll. Seek only after preroll, while the sink is still paused.
+    pending_speed = rate;
+    GstStateChangeReturn result = gst_element_set_state(player,
+        rate == 1.0f ? GST_STATE_PLAYING : GST_STATE_PAUSED);
+    if (result == GST_STATE_CHANGE_FAILURE ||
+        (result != GST_STATE_CHANGE_ASYNC && rate != 1.0f && !start_at_speed())) {
         rl_stop();
         audio_state = RECOLO_AUDIO_FAILED;
         return RECOLO_PLAT_ERR_IO;
@@ -359,15 +395,10 @@ int32_t rl_audio_state(void) {
         GstMessageType type = GST_MESSAGE_TYPE(msg);
         gst_message_unref(msg);
         if (type == GST_MESSAGE_ASYNC_DONE) {
-            if (speed != 1.0f) {
-                bool changed = gst_element_seek(player, speed, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH,
-                                                GST_SEEK_TYPE_SET, 0, GST_SEEK_TYPE_NONE, -1);
-                speed = 1.0f;
-                if (!changed) {
-                    rl_stop();
-                    audio_state = RECOLO_AUDIO_FAILED;
-                    break;
-                }
+            if (pending_speed != 1.0f && !start_at_speed()) {
+                rl_stop();
+                audio_state = RECOLO_AUDIO_FAILED;
+                break;
             }
             continue;
         }
