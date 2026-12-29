@@ -1,0 +1,90 @@
+namespace recolo.ui
+
+fn handle_settings_msg(mut state: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        Msg.SettingsTab { page } => {
+            state.settings_page = page
+            if !(state.route is .SettingsAndStats) { navigate(mut state, .SettingsAndStats, .None) }
+        }
+        Msg.SoftwareUpdate { request } => {
+            if state.linux_desktop || !(state.update_request is .None) { return }
+            let ready = state.updates is .Daily || state.updates is .Manual
+            let valid = match request {
+                .None => false,
+                .EnableDaily => state.updates is .Manual,
+                .DisableDaily => state.updates is .Daily,
+                .Check => ready,
+                .Restart => state.updates is .Restart,
+            }
+            if !valid { return }
+            if (request is .Check || request is .Restart) && update_blocked(state) {
+                state.status_notice = update_blocked_notice()
+                return
+            }
+            state.update_request = request
+        }
+        Msg.SwitchFsrs => {
+            state.scheduler = .Fsrs7
+            state.rebuild_want_instant = false
+            state.rebuild_done = 0u64
+            state.rebuild_total = 0u64
+            state.pending_commands.push(.SwitchToFsrs7)
+        }
+        Msg.SwitchRwkvCurve => {
+            state.rebuild_want_instant = false
+            state.scheduler = .RebuildingFallback
+            state.rebuild_done = 0u64
+            state.pending_commands.push(.SwitchToRwkv { want_instant: false })
+        }
+        Msg.SwitchRwkvHybrid => {
+            state.rebuild_want_instant = true
+            state.scheduler = .RebuildingFallback
+            state.rebuild_done = 0u64
+            state.pending_commands.push(.SwitchToRwkv { want_instant: true })
+        }
+        Msg.StepRebuild { amount } => {
+            let step = if amount == 0u64 { 1u64 } else { amount }
+            state.pending_commands.push(.StepRwkvRebuild { max_events: step })
+        }
+        Msg.ApplyRebuildProgress { done, total } => {
+            state.rebuild_total = total
+            state.rebuild_done = if done < total { done } else { total }
+            if state.scheduler is .RebuildingFallback && total > 0u64 && state.rebuild_done >= total {
+                state.scheduler = if state.rebuild_want_instant {
+                    SchedulerBadge.RwkvHybrid
+                } else {
+                    SchedulerBadge.RwkvCurve
+                }
+            }
+        }
+        Msg.SyncScheduler { badge, want_instant, done, total } => {
+            state.scheduler = badge
+            state.rebuild_want_instant = want_instant
+            state.rebuild_done = done
+            state.rebuild_total = total
+        }
+        Msg.ImportModel => state.pending_commands.push(.ImportGgufModel),
+        Msg.Vault { action } => {
+            if state.archive is .Saving || state.archive is .Restoring {
+                state.status_notice = notice("正在备份或恢复，请等待当前操作完成。", "A backup or restore is already running.")
+            } else if (action == .OpenRestored || action == .OpenExisting) && has_unsaved_work(state) {
+                state.status_notice = notice("切换学习库前，请先保存或放弃更改。", "Save or discard your changes before switching vaults.")
+            } else {
+                state.pending_commands.push(.Vault { action })
+            }
+        }
+        Msg.ExportVault => state.pending_commands.push(.ExportVault),
+        Msg.ImportAnkiPackage => {
+            if state.archive is .Saving {
+                state.status_notice = notice("请等备份完成后再导入媒体。", "Wait for the backup to finish before importing media.")
+            } else {
+                state.pending_commands.push(.ImportAnkiPackage)
+            }
+        }
+        Msg.ExportAnkiPackage { include_scheduling } => {
+            state.pending_commands.push(.ExportAnkiPackage { include_scheduling })
+        }
+        Msg.DismissNotice => state.status_notice = Notice {},
+        _ => (),
+    }
+}

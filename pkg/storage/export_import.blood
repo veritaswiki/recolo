@@ -519,23 +519,33 @@ pub fn import_vault_into_db(
     needs { std.sys.Fs }
     fails { bsqlite.Error, std.sys.IoError, std.Malformed, Error, std.json.Bad, recolo.sched.Error }
 {
-    let snapshot_raw = std.sys.Fs.read_text(std.path.join(export_dir, "snapshot.json"))?
-    let snapshot = std.json.decode<VaultSnapshot>(snapshot_raw)?
+    let snapshot = {
+        let snapshot_raw = std.sys.Fs.read_text(std.path.join(export_dir, "snapshot.json"))?
+        std.json.decode<VaultSnapshot>(snapshot_raw)?
+    }
     if snapshot.schema_version != 1 && snapshot.schema_version != SCHEMA_VERSION {
         fail Error.CorruptExport { msg: "unsupported snapshot schema_version" }
     }
 
-    let events_raw = std.sys.Fs.read_text(std.path.join(export_dir, "review_events.jsonl"))?
-    let review_events = decode_review_events_jsonl(events_raw)?
+    let review_events = {
+        let events_raw = std.sys.Fs.read_text(std.path.join(export_dir, "review_events.jsonl"))?
+        decode_review_events_jsonl(events_raw)?
+    }
 
-    let rets_raw = std.sys.Fs.read_text(std.path.join(export_dir, "event_retractions.jsonl"))?
-    let retractions = decode_retractions_jsonl(rets_raw)?
+    let retractions = {
+        let rets_raw = std.sys.Fs.read_text(std.path.join(export_dir, "event_retractions.jsonl"))?
+        decode_retractions_jsonl(rets_raw)?
+    }
 
-    let rwkv_raw = std.sys.Fs.read_text(std.path.join(export_dir, "rwkv_manifest_ref.json"))?
-    let _ = std.json.decode<RwkvManifestRef>(rwkv_raw)?
+    {
+        let rwkv_raw = std.sys.Fs.read_text(std.path.join(export_dir, "rwkv_manifest_ref.json"))?
+        let _ = std.json.decode<RwkvManifestRef>(rwkv_raw)?
+    }
 
-    let media_raw = std.sys.Fs.read_text(std.path.join(export_dir, "media/manifest.json"))?
-    let media_manifest = std.json.decode<MediaManifest>(media_raw)?
+    let media_manifest = {
+        let media_raw = std.sys.Fs.read_text(std.path.join(export_dir, "media/manifest.json"))?
+        std.json.decode<MediaManifest>(media_raw)?
+    }
     for entry in media_manifest.entries {
         let _ = validate_media_rel_path(entry.rel_path)?
     }
@@ -575,137 +585,208 @@ pub fn import_vault_into_db(
             upsert_note_type_bundle_in_tx(mut tx, nt)?
         }
 
-        for p in snapshot.presets {
-            let _ = parse_fsrs7_params_json(p.fsrs7_params_json)?
-            let params: Vec<bsqlite.OwnedVal> = [
-                bsqlite.OwnedVal.text(p.uid.clone()),
-                bsqlite.OwnedVal.text(p.name.clone()),
-                bsqlite.OwnedVal.Real(p.desired_retention),
-                bsqlite.OwnedVal.text(p.fsrs7_params_json.clone()),
-                bsqlite.OwnedVal.bool(p.rwkv_instant_on),
-                bsqlite.OwnedVal.Int(p.instant_pool_size),
-                bsqlite.OwnedVal.Int(p.max_interval_days),
-                bsqlite.OwnedVal.Int(p.updated_at_ms),
-                opt_i64_param(p.deleted_at_ms),
-            ]
-            let _ = tx.exec_params(
+        if !snapshot.presets.is_empty() {
+            for p in snapshot.presets {
+                let _ = parse_fsrs7_params_json(p.fsrs7_params_json)?
+            }
+            let st_p = tx.prepare(
                 r#"INSERT INTO presets (
                     uid, name, desired_retention, fsrs7_params_json,
                     rwkv_instant_on, instant_pool_size, max_interval_days,
                     updated_at_ms, deleted_at_ms
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
-                params.view_of(),
             )?
+            let p_res: Result<(), bsqlite.Error> = try {
+                for p in snapshot.presets {
+                    st_p.bind(1u32, bsqlite.OwnedVal.text(p.uid.clone()))?
+                    st_p.bind(2u32, bsqlite.OwnedVal.text(p.name.clone()))?
+                    st_p.bind(3u32, bsqlite.OwnedVal.Real(p.desired_retention))?
+                    st_p.bind(4u32, bsqlite.OwnedVal.text(p.fsrs7_params_json.clone()))?
+                    st_p.bind(5u32, bsqlite.OwnedVal.bool(p.rwkv_instant_on))?
+                    st_p.bind(6u32, bsqlite.OwnedVal.Int(p.instant_pool_size))?
+                    st_p.bind(7u32, bsqlite.OwnedVal.Int(p.max_interval_days))?
+                    st_p.bind(8u32, bsqlite.OwnedVal.Int(p.updated_at_ms))?
+                    st_p.bind(9u32, opt_i64_param(p.deleted_at_ms))?
+                    step_and_reset_stmt(mut st_p, mut tx)?
+                }
+            }
+            finish_prepared_stmt_bsqlite(move st_p, mut tx, p_res)?
         }
 
-        for d in sorted_decks {
-            let params: Vec<bsqlite.OwnedVal> = [
-                bsqlite.OwnedVal.text(d.uid.clone()),
-                opt_str_param(d.parent_uid.clone()),
-                bsqlite.OwnedVal.text(d.full_path.clone()),
-                bsqlite.OwnedVal.text(d.name.clone()),
-                bsqlite.OwnedVal.Int(d.depth),
-                bsqlite.OwnedVal.text(d.preset_uid.clone()),
-                bsqlite.OwnedVal.Int(d.daily_new_limit),
-                bsqlite.OwnedVal.Int(d.daily_review_limit),
-                bsqlite.OwnedVal.bool(d.collapsed),
-                bsqlite.OwnedVal.Int(d.updated_at_ms),
-                opt_i64_param(d.deleted_at_ms),
-            ]
-            let _ = tx.exec_params(
+        if !sorted_decks.is_empty() {
+            let st_d = tx.prepare(
                 r#"INSERT INTO decks (
                     uid, parent_uid, full_path, name, depth, preset_uid,
                     daily_new_limit, daily_review_limit, collapsed, updated_at_ms, deleted_at_ms
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
-                params.view_of(),
             )?
+            let d_res: Result<(), bsqlite.Error> = try {
+                for d in sorted_decks {
+                    st_d.bind(1u32, bsqlite.OwnedVal.text(d.uid.clone()))?
+                    st_d.bind(2u32, opt_str_param(d.parent_uid.clone()))?
+                    st_d.bind(3u32, bsqlite.OwnedVal.text(d.full_path.clone()))?
+                    st_d.bind(4u32, bsqlite.OwnedVal.text(d.name.clone()))?
+                    st_d.bind(5u32, bsqlite.OwnedVal.Int(d.depth))?
+                    st_d.bind(6u32, bsqlite.OwnedVal.text(d.preset_uid.clone()))?
+                    st_d.bind(7u32, bsqlite.OwnedVal.Int(d.daily_new_limit))?
+                    st_d.bind(8u32, bsqlite.OwnedVal.Int(d.daily_review_limit))?
+                    st_d.bind(9u32, bsqlite.OwnedVal.bool(d.collapsed))?
+                    st_d.bind(10u32, bsqlite.OwnedVal.Int(d.updated_at_ms))?
+                    st_d.bind(11u32, opt_i64_param(d.deleted_at_ms))?
+                    step_and_reset_stmt(mut st_d, mut tx)?
+                }
+            }
+            finish_prepared_stmt_bsqlite(move st_d, mut tx, d_res)?
         }
 
-        for n in snapshot.notes {
-            let tags = decode_str_list_json(n.tags_json)?
-            let media_refs = decode_str_list_json(n.media_refs_json)?
-            for r in media_refs {
-                let _ = validate_media_rel_path(r)?
-            }
-            let resolved_nt: Option<str> = match n.note_type_uid {
-                .Some(u) => if u.is_empty() {
-                    if n.note_kind == "cloze" { .Some(BUILTIN_NOTETYPE_CLOZE_UID) } else { .Some(BUILTIN_NOTETYPE_BASIC_UID) }
+        if !snapshot.notes.is_empty() {
+            let note_resolved: Vec<(Option<str>, str, str)> = Vec.with_capacity(snapshot.notes.len())
+            for n in snapshot.notes {
+                let tags = decode_str_list_json(n.tags_json)?
+                let media_refs = decode_str_list_json(n.media_refs_json)?
+                for r in media_refs {
+                    let _ = validate_media_rel_path(r)?
+                }
+                let resolved_nt: Option<str> = match n.note_type_uid {
+                    .Some(u) => if u.is_empty() {
+                        if n.note_kind == "cloze" { .Some(BUILTIN_NOTETYPE_CLOZE_UID) } else { .Some(BUILTIN_NOTETYPE_BASIC_UID) }
+                    } else {
+                        .Some(u.clone())
+                    },
+                    .None => if n.note_kind == "cloze" {
+                        .Some(BUILTIN_NOTETYPE_CLOZE_UID)
+                    } else {
+                        .Some(BUILTIN_NOTETYPE_BASIC_UID)
+                    },
+                }
+                let decoded_fields = try { decode_str_list_json(n.fields_json)? } catch {
+                    std.json.Bad { .. } => Vec.new(),
+                }
+                let resolved_fields: Vec<str> = if decoded_fields.is_empty() {
+                    [n.front_md.clone(), n.back_md.clone(), n.extra_md.clone()]
                 } else {
-                    .Some(u.clone())
-                },
-                .None => if n.note_kind == "cloze" {
-                    .Some(BUILTIN_NOTETYPE_CLOZE_UID)
-                } else {
-                    .Some(BUILTIN_NOTETYPE_BASIC_UID)
-                },
+                    decoded_fields
+                }
+                let resolved_fields_json = encode_str_list_json(resolved_fields.view_of())
+                let recomputed_norm = compute_note_fields_search_norm(
+                    resolved_fields.view_of(),
+                    tags.view_of(),
+                )
+                note_resolved.push((resolved_nt, resolved_fields_json, recomputed_norm))
             }
-            let decoded_fields = try { decode_str_list_json(n.fields_json)? } catch {
-                std.json.Bad { .. } => Vec.new(),
-            }
-            let resolved_fields: Vec<str> = if decoded_fields.is_empty() {
-                [n.front_md.clone(), n.back_md.clone(), n.extra_md.clone()]
-            } else {
-                decoded_fields
-            }
-            let resolved_fields_json = encode_str_list_json(resolved_fields.view_of())
-            let recomputed_norm = compute_note_fields_search_norm(
-                resolved_fields.view_of(),
-                tags.view_of(),
-            )
-            let params: Vec<bsqlite.OwnedVal> = [
-                bsqlite.OwnedVal.text(n.uid.clone()),
-                bsqlite.OwnedVal.text(n.deck_uid.clone()),
-                bsqlite.OwnedVal.text(n.note_kind.clone()),
-                bsqlite.OwnedVal.text(n.front_md.clone()),
-                bsqlite.OwnedVal.text(n.back_md.clone()),
-                bsqlite.OwnedVal.text(n.extra_md.clone()),
-                bsqlite.OwnedVal.text(n.tags_json.clone()),
-                bsqlite.OwnedVal.text(n.media_refs_json.clone()),
-                bsqlite.OwnedVal.text(recomputed_norm),
-                opt_str_param(resolved_nt),
-                bsqlite.OwnedVal.text(resolved_fields_json),
-                opt_str_param(n.anki_guid.clone()),
-                bsqlite.OwnedVal.Int(n.created_at_ms),
-                bsqlite.OwnedVal.Int(n.updated_at_ms),
-                opt_i64_param(n.deleted_at_ms),
-            ]
-            let _ = tx.exec_params(
+            let st_n = tx.prepare(
                 r#"INSERT INTO notes (
                     uid, deck_uid, note_kind, front_md, back_md, extra_md,
                     tags_json, media_refs_json, search_norm,
                     note_type_uid, fields_json, anki_guid,
                     created_at_ms, updated_at_ms, deleted_at_ms
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
-                params.view_of(),
             )?
+            let n_res: Result<(), bsqlite.Error> = try {
+                for ni in 0u64..snapshot.notes.len() {
+                    let n = snapshot.notes[ni]
+                    let (resolved_nt, resolved_fields_json, recomputed_norm) = note_resolved[ni]
+                    st_n.bind(1u32, bsqlite.OwnedVal.text(n.uid.clone()))?
+                    st_n.bind(2u32, bsqlite.OwnedVal.text(n.deck_uid.clone()))?
+                    st_n.bind(3u32, bsqlite.OwnedVal.text(n.note_kind.clone()))?
+                    st_n.bind(4u32, bsqlite.OwnedVal.text(n.front_md.clone()))?
+                    st_n.bind(5u32, bsqlite.OwnedVal.text(n.back_md.clone()))?
+                    st_n.bind(6u32, bsqlite.OwnedVal.text(n.extra_md.clone()))?
+                    st_n.bind(7u32, bsqlite.OwnedVal.text(n.tags_json.clone()))?
+                    st_n.bind(8u32, bsqlite.OwnedVal.text(n.media_refs_json.clone()))?
+                    st_n.bind(9u32, bsqlite.OwnedVal.text(recomputed_norm))?
+                    st_n.bind(10u32, opt_str_param(resolved_nt))?
+                    st_n.bind(11u32, bsqlite.OwnedVal.text(resolved_fields_json))?
+                    st_n.bind(12u32, opt_str_param(n.anki_guid.clone()))?
+                    st_n.bind(13u32, bsqlite.OwnedVal.Int(n.created_at_ms))?
+                    st_n.bind(14u32, bsqlite.OwnedVal.Int(n.updated_at_ms))?
+                    st_n.bind(15u32, opt_i64_param(n.deleted_at_ms))?
+                    step_and_reset_stmt(mut st_n, mut tx)?
+                }
+            }
+            finish_prepared_stmt_bsqlite(move st_n, mut tx, n_res)?
         }
 
-        for c in snapshot.cards {
-            let params: Vec<bsqlite.OwnedVal> = [
-                bsqlite.OwnedVal.text(c.uid.clone()),
-                bsqlite.OwnedVal.text(c.note_uid.clone()),
-                bsqlite.OwnedVal.text(c.deck_uid.clone()),
-                bsqlite.OwnedVal.Int(c.ordinal),
-                bsqlite.OwnedVal.bool(c.suspended),
-                bsqlite.OwnedVal.Int(c.buried_until_day),
-                bsqlite.OwnedVal.Int(c.updated_at_ms),
-                opt_i64_param(c.deleted_at_ms),
-            ]
-            let _ = tx.exec_params(
+        if !snapshot.cards.is_empty() {
+            let st_c = tx.prepare(
                 r#"INSERT INTO cards (
                     uid, note_uid, deck_uid, ordinal,
                     suspended, buried_until_day, updated_at_ms, deleted_at_ms
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
-                params.view_of(),
             )?
+            let c_res: Result<(), bsqlite.Error> = try {
+                for c in snapshot.cards {
+                    st_c.bind(1u32, bsqlite.OwnedVal.text(c.uid.clone()))?
+                    st_c.bind(2u32, bsqlite.OwnedVal.text(c.note_uid.clone()))?
+                    st_c.bind(3u32, bsqlite.OwnedVal.text(c.deck_uid.clone()))?
+                    st_c.bind(4u32, bsqlite.OwnedVal.Int(c.ordinal))?
+                    st_c.bind(5u32, bsqlite.OwnedVal.bool(c.suspended))?
+                    st_c.bind(6u32, bsqlite.OwnedVal.Int(c.buried_until_day))?
+                    st_c.bind(7u32, bsqlite.OwnedVal.Int(c.updated_at_ms))?
+                    st_c.bind(8u32, opt_i64_param(c.deleted_at_ms))?
+                    step_and_reset_stmt(mut st_c, mut tx)?
+                }
+            }
+            finish_prepared_stmt_bsqlite(move st_c, mut tx, c_res)?
         }
 
-        for ev in review_events {
-            let _ = insert_review_event_returning_seq(mut tx, ev)?
+        if !review_events.is_empty() {
+            let st_ev = tx.prepare(
+                r#"INSERT INTO review_events (
+                    event_uid, device_uid, hlc_ms, hlc_counter,
+                    card_uid, note_uid, deck_uid, preset_uid,
+                    reviewed_at_ms, day_offset, duration_ms, rating, state_before,
+                    is_first_review, elapsed_seconds, elapsed_days,
+                    scheduler_kind, model_sha256, feature_schema_ver
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+            )?
+            let ev_res: Result<(), bsqlite.Error> = try {
+                for ev in review_events {
+                    st_ev.bind(1u32, bsqlite.OwnedVal.text(ev.event_uid.clone()))?
+                    st_ev.bind(2u32, bsqlite.OwnedVal.text(ev.device_uid.clone()))?
+                    st_ev.bind(3u32, bsqlite.OwnedVal.Int(ev.hlc_ms))?
+                    st_ev.bind(4u32, bsqlite.OwnedVal.Int(ev.hlc_counter))?
+                    st_ev.bind(5u32, bsqlite.OwnedVal.text(ev.card_uid.clone()))?
+                    st_ev.bind(6u32, bsqlite.OwnedVal.text(ev.note_uid.clone()))?
+                    st_ev.bind(7u32, bsqlite.OwnedVal.text(ev.deck_uid.clone()))?
+                    st_ev.bind(8u32, bsqlite.OwnedVal.text(ev.preset_uid.clone()))?
+                    st_ev.bind(9u32, bsqlite.OwnedVal.Int(ev.reviewed_at_ms))?
+                    st_ev.bind(10u32, bsqlite.OwnedVal.Int(ev.day_offset))?
+                    st_ev.bind(11u32, bsqlite.OwnedVal.Int(ev.duration_ms))?
+                    st_ev.bind(12u32, bsqlite.OwnedVal.Int(ev.rating))?
+                    st_ev.bind(13u32, bsqlite.OwnedVal.Int(ev.state_before))?
+                    st_ev.bind(14u32, bsqlite.OwnedVal.bool(ev.is_first_review))?
+                    st_ev.bind(15u32, opt_f64_param(ev.elapsed_seconds))?
+                    st_ev.bind(16u32, opt_f64_param(ev.elapsed_days))?
+                    st_ev.bind(17u32, bsqlite.OwnedVal.text(ev.scheduler_kind.clone()))?
+                    st_ev.bind(18u32, opt_str_param(ev.model_sha256.clone()))?
+                    st_ev.bind(19u32, bsqlite.OwnedVal.Int(ev.feature_schema_ver))?
+                    step_and_reset_stmt(mut st_ev, mut tx)?
+                }
+            }
+            finish_prepared_stmt_bsqlite(move st_ev, mut tx, ev_res)?
         }
 
-        for r in retractions {
-            let _ = insert_retraction_returning_seq(mut tx, r)?
+        if !retractions.is_empty() {
+            let st_ret = tx.prepare(
+                r#"INSERT INTO event_retractions (
+                    retraction_uid, target_event_uid, device_uid,
+                    hlc_ms, hlc_counter, reason, created_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+            )?
+            let ret_res: Result<(), bsqlite.Error> = try {
+                for r in retractions {
+                    st_ret.bind(1u32, bsqlite.OwnedVal.text(r.retraction_uid.clone()))?
+                    st_ret.bind(2u32, bsqlite.OwnedVal.text(r.target_event_uid.clone()))?
+                    st_ret.bind(3u32, bsqlite.OwnedVal.text(r.device_uid.clone()))?
+                    st_ret.bind(4u32, bsqlite.OwnedVal.Int(r.hlc_ms))?
+                    st_ret.bind(5u32, bsqlite.OwnedVal.Int(r.hlc_counter))?
+                    st_ret.bind(6u32, bsqlite.OwnedVal.text(r.reason.clone()))?
+                    st_ret.bind(7u32, bsqlite.OwnedVal.Int(r.created_at_ms))?
+                    step_and_reset_stmt(mut st_ret, mut tx)?
+                }
+            }
+            finish_prepared_stmt_bsqlite(move st_ret, mut tx, ret_res)?
         }
 
         rebuild_projections_in_tx(mut tx, tz_offset_s)?

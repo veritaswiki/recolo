@@ -253,15 +253,59 @@ priv fn ReplayFeatureTracker.advance_and_build_features(
     feats
 }
 
+/// Advances tracker counters for `ev` using pure O(1) arithmetic (zero SHA-256 / trig / log).
+priv fn ReplayFeatureTracker.advance_counters_only(
+    mut tr: ReplayFeatureTracker,
+    ev: ReviewEventRecord,
+) {
+    let card_c = tr.cards.lookup(ev.card_uid) ?? CardReplayCounters.fresh()
+    let is_first = card_c.review_count == 0u64
+    let elapsed_s: f64 = if is_first || !card_c.has_last_ms {
+        0.0
+    } else if ev.reviewed_at_ms > card_c.last_review_ms {
+        (ev.reviewed_at_ms - card_c.last_review_ms).to_f64() / 1000.0
+    } else {
+        0.0
+    }
+    let elapsed_d: f64 = elapsed_s / 86_400.0
+    let cum_s = if is_first { 0.0 } else { card_c.cum_elapsed_seconds + elapsed_s }
+    let cum_d = if is_first { 0.0 } else { card_c.cum_elapsed_days + elapsed_d }
+    let prev_day_new = tr.day_new.lookup(ev.day_offset) ?? 0u64
+    let prev_day_rev = tr.day_rev.lookup(ev.day_offset) ?? 0u64
+    let new_inc: u64 = if is_first { 1u64 } else { 0u64 }
+    let next_global_new = tr.global_new + new_inc
+    let next_global_rev = tr.global_rev + 1u64
+
+    let updated_card = CardReplayCounters {
+        review_count: card_c.review_count + 1u64,
+        state: next_card_state_i64(card_c.state, ev.rating),
+        first_review_day: if card_c.has_first_day { card_c.first_review_day } else { ev.day_offset },
+        has_first_day: true,
+        last_review_ms: ev.reviewed_at_ms,
+        has_last_ms: true,
+        cum_elapsed_days: cum_d,
+        cum_elapsed_seconds: cum_s,
+        last_global_new_seen: next_global_new,
+        last_global_rev_seen: next_global_rev,
+    }
+    tr.cards.insert(ev.card_uid.clone(), updated_card)
+    tr.day_new.insert(ev.day_offset, prev_day_new + new_inc)
+    tr.day_rev.insert(ev.day_offset, prev_day_rev + 1u64)
+    tr.global_new = next_global_new
+    tr.global_rev = next_global_rev
+    tr.has_last_global_day = true
+    tr.last_global_day = ev.day_offset
+}
+
 /// Advances tracker counters through `events[0..count]` without running RWKV inference
-/// (used before incremental commits or checkpoint tail replays).
+/// or building 92-dim feature vectors (zero SHA-256 / trig / log overhead).
 priv fn ReplayFeatureTracker.fast_forward_prefix(
     mut tr: ReplayFeatureTracker,
     events: [ReviewEventRecord],
     count: u64,
-) fails { StateStoreError } {
+) {
     for i in 0u64..count {
-        let _ = ReplayFeatureTracker.advance_and_build_features(mut tr, events[i])?
+        ReplayFeatureTracker.advance_counters_only(mut tr, events[i])
     }
 }
 
@@ -532,8 +576,186 @@ pub fn StateStore.apply_event_steps_2_to_4(
     )?
 }
 
+priv fn read_db_eff_watermark(mut db: bsqlite.Database) -> (i64, i64, i64, i64)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = db.query(r#"
+SELECT
+    (SELECT COUNT(*) FROM review_events),
+    (SELECT COALESCE(MAX(seq), 0) FROM review_events),
+    (SELECT COUNT(*) FROM event_retractions),
+    (SELECT COALESCE(MAX(seq), 0) FROM event_retractions)
+"#)?
+    if rows.is_empty() {
+        return (0, 0, 0, 0)
+    }
+    (
+        cell_i64(rows, 0, 0),
+        cell_i64(rows, 0, 1),
+        cell_i64(rows, 0, 2),
+        cell_i64(rows, 0, 3),
+    )
+}
+
+priv fn build_eff_cache_from_events(
+    mut db: bsqlite.Database,
+    events: [ReviewEventRecord],
+    prefix_sha256: [u8; 32],
+) -> EffStreamCache
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let (rev_count, rev_max_seq, ret_count, ret_max_seq) = read_db_eff_watermark(mut db)?
+    let n = events.len()
+    let tail_event_uid = if n > 0u64 { events[n - 1u64].event_uid.clone() } else { "" }
+    let has_last_global_day = n > 0u64
+    let last_global_day = if n > 0u64 { events[n - 1u64].day_offset } else { 0 }
+    let seen_cards: Map<str, bool> = Map.new()
+    let global_new: u64 = 0u64
+    for i in 0u64..n {
+        let cuid = events[i].card_uid
+        if !seen_cards.contains(cuid) {
+            seen_cards.insert(cuid.clone(), true)
+            global_new = global_new + 1u64
+        }
+    }
+    EffStreamCache {
+        rev_count,
+        rev_max_seq,
+        ret_count,
+        ret_max_seq,
+        eff_count: n,
+        prefix_sha256,
+        tail_event_uid,
+        has_last_global_day,
+        last_global_day,
+        global_new,
+        global_rev: n,
+    }
+}
+
+priv fn try_build_commit_features_o1(
+    mut db: bsqlite.Database,
+    card: CardRecord,
+    ev: ReviewEventRecord,
+    cache: EffStreamCache,
+) -> Option<[f32; 92]>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, StateStoreError }
+{
+    // Sanity check that `cards` & `daily_counters` match the effective stream (protects against
+    // synthetic tests that bypass `commit_review` via raw SQL inserts).
+    let is_first = card.review_count == 0
+    if is_first != (card.fsrs_s is .None) {
+        return .None
+    }
+    let dc_sum = db.query(
+        "SELECT COALESCE(SUM(new_cards_today), 0), COALESCE(SUM(reviews_today), 0) FROM daily_counters",
+    )?
+    let dc_g_new = if dc_sum.is_empty() { 0 } else { cell_i64(dc_sum, 0, 0) }
+    let dc_g_rev = if dc_sum.is_empty() { 0 } else { cell_i64(dc_sum, 0, 1) }
+    if dc_g_rev < 0 || dc_g_new < 0
+        || dc_g_rev.to_u64() != cache.global_rev
+        || dc_g_new.to_u64() != cache.global_new
+    {
+        return .None
+    }
+
+    let dc_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(ev.day_offset)]
+    let dc_day = db.query_params(
+        "SELECT new_cards_today, reviews_today FROM daily_counters WHERE day_offset = ?",
+        dc_p.view_of(),
+    )?
+    let prev_day_new: u64 = if dc_day.is_empty() {
+        0u64
+    } else {
+        let v = cell_i64(dc_day, 0, 0)
+        if v < 0 { 0u64 } else { v.to_u64() }
+    }
+    let prev_day_rev: u64 = if dc_day.is_empty() {
+        0u64
+    } else {
+        let v = cell_i64(dc_day, 0, 1)
+        if v < 0 { 0u64 } else { v.to_u64() }
+    }
+
+    let elapsed_s: f64 = match (is_first, card.last_review_ms) {
+        (true, _) | (false, .None) => 0.0,
+        (false, .Some(prev_ms)) => if ev.reviewed_at_ms > prev_ms {
+            (ev.reviewed_at_ms - prev_ms).to_f64() / 1000.0
+        } else {
+            0.0
+        },
+    }
+    let elapsed_d: f64 = elapsed_s / 86_400.0
+    let cum_s = if is_first { 0.0 } else { card.cum_elapsed_seconds + elapsed_s }
+    let cum_d = if is_first { 0.0 } else { card.cum_elapsed_days + elapsed_d }
+    let elapsed = if is_first {
+        recolo.sched.ElapsedKind.FirstReview
+    } else {
+        try { recolo.sched.ElapsedKind.subsequent_seconds(elapsed_s.to_f32())? } catch {
+            e => fail StateStoreError.Scheduler { err: e }
+        }
+    }
+    let rating = match recolo.domain.Rating.from_i64(ev.rating) {
+        .Some(r) => r,
+        .None => fail StateStoreError.InvalidArgument { msg: "invalid rating in review_event" },
+    }
+    let dur_u32: u32 = if ev.duration_ms < 0 {
+        0u32
+    } else if ev.duration_ms > 4_294_967_295 {
+        4_294_967_295u32
+    } else {
+        ev.duration_ms.to_u32()
+    }
+    let state_before = recolo.domain.CardState.from_i64(card.state) ?? .New
+    let day_diff: i64 = if cache.has_last_global_day && ev.day_offset > cache.last_global_day {
+        ev.day_offset - cache.last_global_day
+    } else {
+        0
+    }
+    let last_gn: u64 = if card.last_global_new_seen < 0 { 0u64 } else { card.last_global_new_seen.to_u64() }
+    let last_gr: u64 = if card.last_global_rev_seen < 0 { 0u64 } else { card.last_global_rev_seen.to_u64() }
+    let diff_new: u64 = if !is_first && cache.global_new > last_gn { cache.global_new - last_gn } else { 0u64 }
+    let diff_rev: u64 = if !is_first && cache.global_rev > last_gr { cache.global_rev - last_gr } else { 0u64 }
+    let new_inc: u64 = if is_first { 1u64 } else { 0u64 }
+
+    let review_input = recolo.sched.ReviewInput {
+        card_uid: ev.card_uid.clone(),
+        note_uid: ev.note_uid.clone(),
+        deck_uid: ev.deck_uid.clone(),
+        preset_uid: ev.preset_uid.clone(),
+        state_before,
+        elapsed,
+        mode: recolo.sched.EvalMode.CommittedReview {
+            rating,
+            duration: recolo.sched.DurationPolicy.ActualMs { ms: dur_u32 },
+        },
+    }
+    let ctx = recolo.sched.RwkvFeatureContext {
+        elapsed_days_cumulative: cum_d,
+        elapsed_seconds_cumulative: cum_s,
+        day_offset: ev.day_offset,
+        day_offset_diff: day_diff,
+        first_review_day: card.first_review_day,
+        diff_new_cards: diff_new,
+        diff_reviews: diff_rev,
+        cum_new_cards_today: prev_day_new + new_inc,
+        cum_reviews_today: prev_day_rev,
+        note_id_is_nan: ev.note_uid.len() == 0u64,
+        deck_id_is_nan: ev.deck_uid.len() == 0u64,
+        preset_id_is_nan: ev.preset_uid.len() == 0u64,
+    }
+    let feats = try { recolo.sched.build_rwkv_features(review_input, ctx)? } catch {
+        e => fail StateStoreError.Scheduler { err: e }
+    }
+    .Some(feats)
+}
+
 /// Full 4-step RWKV review commit (RFC v2 §3.4):
-/// 1. Computes deterministic 92-dim features + RWKV-7 forward step in memory (pure).
+/// 1. Verifies `StateStore` alignment (O(1) via watermarked `eff_cache` with full-scan fallback)
+///    and computes deterministic 92-dim features + RWKV-7 forward step in memory (pure).
 /// 2. Step 1: Single SQLite transaction (`review_events` + `cards`/`daily_counters` + `card_rwkv_curve`).
 /// 3. Step 2: Append 5-entity pre-image to `tail_undo_ring.bin` + `Fs.sync(.Stable)`.
 /// 4. Step 3: Update 5 shard slots + `slot_index.bin` + `Fs.sync(.Stable)`.
@@ -552,16 +774,76 @@ pub fn commit_review_rwkv(
     if model.identity != store.identity {
         fail StateStoreError.IdentityMismatch
     }
-    // Load existing effective stream to build deterministic feature tracker identical to full replay.
-    let prev_events = list_effective_events(mut db)?
-    let prev_prefix = compute_effective_prefix(prev_events.view_of())
-    if store.manifest.applied_event_count != prev_events.len()
-        || store.manifest.effective_prefix_sha256 != prev_prefix
-    {
-        fail StateStoreError.CorruptManifest {
-            msg: "StateStore manifest prefix is out of sync with SQLite E_eff; reconcile before committing",
+    let (wm_rev_cnt, wm_rev_max, wm_ret_cnt, wm_ret_max) = read_db_eff_watermark(mut db)?
+    let matched_cache: Option<EffStreamCache> = if wm_rev_cnt == 0 && wm_ret_cnt == 0 {
+        .Some(EffStreamCache {
+            rev_count: 0,
+            rev_max_seq: 0,
+            ret_count: 0,
+            ret_max_seq: 0,
+            eff_count: 0u64,
+            prefix_sha256: effective_prefix_genesis(),
+            tail_event_uid: "",
+            has_last_global_day: false,
+            last_global_day: 0,
+            global_new: 0u64,
+            global_rev: 0u64,
+        })
+    } else {
+        match store.eff_cache {
+            .Some(c) => if c.rev_count == wm_rev_cnt
+                && c.rev_max_seq == wm_rev_max
+                && c.ret_count == wm_ret_cnt
+                && c.ret_max_seq == wm_ret_max
+            {
+                .Some(EffStreamCache {
+                    rev_count: c.rev_count,
+                    rev_max_seq: c.rev_max_seq,
+                    ret_count: c.ret_count,
+                    ret_max_seq: c.ret_max_seq,
+                    eff_count: c.eff_count,
+                    prefix_sha256: c.prefix_sha256,
+                    tail_event_uid: c.tail_event_uid.clone(),
+                    has_last_global_day: c.has_last_global_day,
+                    last_global_day: c.last_global_day,
+                    global_new: c.global_new,
+                    global_rev: c.global_rev,
+                })
+            } else {
+                .None
+            },
+            .None => .None,
         }
     }
+
+    let prev_events_opt: Option<Vec<ReviewEventRecord>> = .None
+    let verified_cache: EffStreamCache = match matched_cache {
+        .Some(c) => {
+            if store.manifest.applied_event_count != c.eff_count
+                || store.manifest.effective_prefix_sha256 != c.prefix_sha256
+            {
+                fail StateStoreError.CorruptManifest {
+                    msg: "StateStore manifest prefix is out of sync with SQLite E_eff; reconcile before committing",
+                }
+            }
+            c
+        }
+        .None => {
+            let prev_events = list_effective_events(mut db)?
+            let prev_prefix = compute_effective_prefix(prev_events.view_of())
+            if store.manifest.applied_event_count != prev_events.len()
+                || store.manifest.effective_prefix_sha256 != prev_prefix
+            {
+                fail StateStoreError.CorruptManifest {
+                    msg: "StateStore manifest prefix is out of sync with SQLite E_eff; reconcile before committing",
+                }
+            }
+            let built = build_eff_cache_from_events(mut db, prev_events.view_of(), prev_prefix)?
+            prev_events_opt = .Some(move prev_events)
+            built
+        }
+    }
+
     let card = match get_card(mut db, req.card_uid)? {
         .Some(c) => {
             if c.deleted_at_ms is .Some(_) {
@@ -620,9 +902,20 @@ pub fn commit_review_rwkv(
         model_sha256: .Some(model_sha_hex.clone()),
         feature_schema_ver: 1,
     }
-    let tracker = ReplayFeatureTracker.new()
-    ReplayFeatureTracker.fast_forward_prefix(mut tracker, prev_events.view_of(), prev_events.len())?
-    let feats = ReplayFeatureTracker.advance_and_build_features(mut tracker, preview_ev)?
+
+    let feats_o1 = try_build_commit_features_o1(mut db, card, preview_ev, verified_cache)?
+    let feats: [f32; 92] = match feats_o1 {
+        .Some(f) => f,
+        .None => {
+            let evs = match move prev_events_opt {
+                .Some(e) => e,
+                .None => list_effective_events(mut db)?,
+            }
+            let tracker = ReplayFeatureTracker.new()
+            ReplayFeatureTracker.fast_forward_prefix(mut tracker, evs.view_of(), evs.len())
+            ReplayFeatureTracker.advance_and_build_features(mut tracker, preview_ev)?
+        }
+    }
 
     let five = StateStore.load_five_state(
         mut store,
@@ -685,6 +978,7 @@ pub fn commit_review_rwkv(
     }
     let sqlite_out = commit_review(mut db, step1_req)?
     if crash_at == .AfterStep1Sqlite {
+        store.eff_cache = .None
         return CommitRwkvOutcome {
             sqlite: sqlite_out,
             step_output: step_out,
@@ -696,6 +990,24 @@ pub fn commit_review_rwkv(
 
     // Steps 2 -> 3 -> 4 on `StateStore`.
     let completed = StateStore.apply_event_steps_2_to_4(mut store, sqlite_out.event, five, prev_curve, crash_at)?
+    if completed {
+        let new_inc: u64 = if sqlite_out.event.is_first_review { 1u64 } else { 0u64 }
+        store.eff_cache = .Some(EffStreamCache {
+            rev_count: verified_cache.rev_count + 1,
+            rev_max_seq: sqlite_out.event_seq,
+            ret_count: verified_cache.ret_count,
+            ret_max_seq: verified_cache.ret_max_seq,
+            eff_count: store.manifest.applied_event_count,
+            prefix_sha256: store.manifest.effective_prefix_sha256,
+            tail_event_uid: sqlite_out.event.event_uid.clone(),
+            has_last_global_day: true,
+            last_global_day: sqlite_out.event.day_offset,
+            global_new: verified_cache.global_new + new_inc,
+            global_rev: verified_cache.global_rev + 1u64,
+        })
+    } else {
+        store.eff_cache = .None
+    }
     CommitRwkvOutcome {
         sqlite: sqlite_out,
         step_output: step_out,
@@ -732,26 +1044,16 @@ priv fn restore_entity_pre_image_for_tail_undo(
             pcrc,
         )
         write_slot_to_shard(sp, pre.kind, pre.prev_slot_id, hdr, pre.prev_payload.view_of())?
-        match SlotIndex.find_pos(staged_idx, pre.kind, pre.uid) {
-            .Some(pos) => {
-                staged_idx.entries[pos] = SlotIndexEntry {
-                    kind: pre.kind,
-                    uid: pre.uid.clone(),
-                    slot_id: pre.prev_slot_id,
-                    slot_generation: next_gen,
-                    tombstone: false,
-                }
-            }
-            .None => {
-                staged_idx.entries.push(SlotIndexEntry {
-                    kind: pre.kind,
-                    uid: pre.uid.clone(),
-                    slot_id: pre.prev_slot_id,
-                    slot_generation: next_gen,
-                    tombstone: false,
-                })
-            }
-        }
+        SlotIndex.upsert_entry(
+            mut staged_idx,
+            SlotIndexEntry {
+                kind: pre.kind,
+                uid: pre.uid.clone(),
+                slot_id: pre.prev_slot_id,
+                slot_generation: next_gen,
+                tombstone: false,
+            },
+        )
         let mod_idx = EntityKind.to_module_idx(pre.kind)
         let restored_st = try {
             recolo.sched.RwkvEntityState.from_le_bytes(mod_idx, pre.prev_payload.view_of())?
@@ -776,13 +1078,7 @@ priv fn restore_entity_pre_image_for_tail_undo(
                     crc32c(zero_payload.view_of()),
                 )
                 write_slot_to_shard(sp, pre.kind, cur.slot_id, tomb_hdr, zero_payload.view_of())?
-                staged_idx.entries[pos] = SlotIndexEntry {
-                    kind: cur.kind,
-                    uid: cur.uid.clone(),
-                    slot_id: cur.slot_id,
-                    slot_generation: tomb_gen,
-                    tombstone: true,
-                }
+                SlotIndex.set_tombstone_at(mut staged_idx, pos, tomb_gen)
             }
             .None => ()
         }
@@ -818,32 +1114,22 @@ priv fn restore_entity_pre_image_exact_to_manifest(
             crc32c(pre.prev_payload.view_of()),
         )
         write_slot_to_shard(sp, pre.kind, pre.prev_slot_id, hdr, pre.prev_payload.view_of())?
-        if SlotIndex.find_pos(idx, pre.kind, pre.uid) is .Some(pos) {
-            idx.entries[pos] = SlotIndexEntry {
-                kind: pre.kind,
-                uid: pre.uid.clone(),
-                slot_id: pre.prev_slot_id,
-                slot_generation: pre.prev_slot_generation,
-                tombstone: pre.prev_tombstone,
-            }
+        if SlotIndex.find_pos(idx, pre.kind, pre.uid) is .Some(_) {
+            SlotIndex.upsert_entry(
+                mut idx,
+                SlotIndexEntry {
+                    kind: pre.kind,
+                    uid: pre.uid.clone(),
+                    slot_id: pre.prev_slot_id,
+                    slot_generation: pre.prev_slot_generation,
+                    tombstone: pre.prev_tombstone,
+                },
+            )
         }
     } else {
         // Remove the uncommitted newly-allocated entry from `slot_index` so `slot_index` matches
         // the pre-Step-3 manifest exactly (shard will be truncated back to `manifest.shards[k].file_len`).
-        let kept: Vec<SlotIndexEntry> = Vec.with_capacity(idx.entries.len())
-        for i in 0u64..idx.entries.len() {
-            let e = idx.entries[i]
-            if !(e.kind == pre.kind && e.uid == pre.uid) {
-                kept.push(SlotIndexEntry {
-                    kind: e.kind,
-                    uid: e.uid.clone(),
-                    slot_id: e.slot_id,
-                    slot_generation: e.slot_generation,
-                    tombstone: e.tombstone,
-                })
-            }
-        }
-        idx.entries = kept
+        SlotIndex.remove_entry(mut idx, pre.kind, pre.uid)
     }
 }
 
@@ -900,8 +1186,9 @@ priv fn try_rollback_pending_step3(
 
 /// Keeps `rwkv_due_at_ms` (and visible `due_at_ms`/`due_day` when `update_visible_due`
 /// is true) synchronized with a solved curve result for `card`.
-priv fn update_card_rwkv_due_in_db(
+priv fn update_card_rwkv_due_with_meta_in_db(
     mut db: bsqlite.Database,
+    meta: VaultMeta,
     card: CardRecord,
     rwkv_due_opt: Option<i64>,
     update_visible_due: bool,
@@ -911,7 +1198,6 @@ priv fn update_card_rwkv_due_in_db(
     fails { bsqlite.Error }
 {
     if update_visible_due {
-        let meta = read_vault_meta(mut db)?
         let due = match rwkv_due_opt { .Some(v) => v, .None => card.fsrs_due_at_ms }
         let day = recolo.domain.day_offset_since_epoch(due, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour)
         let params: Vec<bsqlite.OwnedVal> = [
@@ -936,28 +1222,28 @@ priv fn update_card_rwkv_due_in_db(
     }
 }
 
-/// Solves a decoded RWKV curve for `card` anchored at `anchor_ms`. Returns `.None` on
-/// `InvalidNumerical` or missing deck/preset/anchor without swallowing `bsqlite.Error`.
-priv fn solve_rwkv_curve_due_at_ms(
+priv fn update_card_rwkv_due_in_db(
     mut db: bsqlite.Database,
     card: CardRecord,
-    out_w: [f32; 128],
-    out_ahead_logits: [f32; 128],
-    anchor_ms: Option<i64>,
-) -> Option<i64>
+    rwkv_due_opt: Option<i64>,
+    update_visible_due: bool,
+    tz_offset_s: i64,
+)
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
+    let meta = read_vault_meta(mut db)?
+    update_card_rwkv_due_with_meta_in_db(mut db, meta, card, rwkv_due_opt, update_visible_due, tz_offset_s)?
+}
+
+priv fn solve_rwkv_curve_due_with_preset(
+    preset: PresetRecord,
+    out_w: [f32; 128],
+    out_ahead_logits: [f32; 128],
+    anchor_ms: Option<i64>,
+) -> Option<i64> {
     let base_ms = match anchor_ms {
         .Some(t) => t,
-        .None => return .None,
-    }
-    let deck = match get_deck(mut db, card.deck_uid)? {
-        .Some(d) => d,
-        .None => return .None,
-    }
-    let preset = match get_preset(mut db, deck.preset_uid)? {
-        .Some(p) => p,
         .None => return .None,
     }
     let max_curve_s = if preset.max_interval_days < 1 {
@@ -982,9 +1268,484 @@ priv fn solve_rwkv_curve_due_at_ms(
     }
 }
 
-/// Replays `events[start_idx..end_idx]` into `store` ONLY (without touching SQLite
-/// `card_rwkv_curve` or `cards.rwkv_due_at_ms`/`due_at_ms`), used for incremental
-/// `step_rwkv_rebuild` batches while FSRS-7 owns the visible due projection.
+priv fn solve_rwkv_curve_due_with_maps(
+    card: CardRecord,
+    deck_map: Map<str, DeckRecord>,
+    preset_map: Map<str, PresetRecord>,
+    out_w: [f32; 128],
+    out_ahead_logits: [f32; 128],
+    anchor_ms: Option<i64>,
+) -> Option<i64> {
+    let deck = match deck_map.lookup(card.deck_uid) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let preset = match preset_map.lookup(deck.preset_uid) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    solve_rwkv_curve_due_with_preset(preset, out_w, out_ahead_logits, anchor_ms)
+}
+
+/// Solves a decoded RWKV curve for `card` anchored at `anchor_ms`. Returns `.None` on
+/// `InvalidNumerical` or missing deck/preset/anchor without swallowing `bsqlite.Error`.
+priv fn solve_rwkv_curve_due_at_ms(
+    mut db: bsqlite.Database,
+    card: CardRecord,
+    out_w: [f32; 128],
+    out_ahead_logits: [f32; 128],
+    anchor_ms: Option<i64>,
+) -> Option<i64>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let deck = match get_deck(mut db, card.deck_uid)? {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let preset = match get_preset(mut db, deck.preset_uid)? {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    solve_rwkv_curve_due_with_preset(preset, out_w, out_ahead_logits, anchor_ms)
+}
+
+priv fn preload_deck_and_preset_maps(mut db: bsqlite.Database) -> (Map<str, DeckRecord>, Map<str, PresetRecord>)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let deck_map: Map<str, DeckRecord> = Map.new()
+    let decks = list_decks(mut db, true)?
+    for d in decks {
+        deck_map.insert(d.uid.clone(), d.clone())
+    }
+    let preset_map: Map<str, PresetRecord> = Map.new()
+    let presets = list_presets(mut db, true)?
+    for p in presets {
+        preset_map.insert(p.uid.clone(), p.clone())
+    }
+    (deck_map, preset_map)
+}
+
+priv fn preload_card_map(mut db: bsqlite.Database) -> Map<str, CardRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let card_map: Map<str, CardRecord> = Map.new()
+    let cards = list_cards(mut db, true)?
+    for c in cards {
+        card_map.insert(c.uid.clone(), c.clone())
+    }
+    card_map
+}
+
+priv fn flush_dirty_shard_map(
+    store_dir: str,
+    kind: EntityKind,
+    mut staged_idx: SlotIndex,
+    dirty_uids: [str],
+    dirty_map: Map<str, recolo.sched.RwkvEntityState>,
+    next_rev: u64,
+) needs { std.sys.Fs } fails { StateStoreError } {
+    if dirty_uids.is_empty() {
+        return
+    }
+    let sp = std.path.join(store_dir, EntityKind.shard_filename(kind))
+    let fd = open_rw_or_create(sp)?
+    defer std.sys.close_quiet(move fd)
+    for i in 0u64..dirty_uids.len() {
+        let uid = dirty_uids[i]
+        if dirty_map.lookup(uid) is .Some(st) {
+            let entry = SlotIndex.allocate_or_get(mut staged_idx, kind, uid)
+            let payload = recolo.sched.RwkvEntityState.to_le_bytes(st)
+            let hdr = SlotHeader.new(
+                SLOT_FLAG_LIVE,
+                uid_hash64(uid),
+                entry.slot_generation,
+                next_rev,
+                crc32c(payload.view_of()),
+            )
+            write_slot_to_fd(fd, kind, entry.slot_id, hdr, payload.view_of())?
+        }
+    }
+    try {
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        e => fail io_err("sync shard ${sp}", e)
+    }
+}
+
+priv fn replay_batch_core(
+    mut store: StateStore,
+    events: [ReviewEventRecord],
+    start_idx: u64,
+    end_idx: u64,
+    model: recolo.sched.RwkvModel,
+    backend: recolo.sched.RwkvBackend,
+    mut tracker: ReplayFeatureTracker,
+    collect_curves: bool,
+) -> (u64, Vec<str>, Map<str, (recolo.sched.RwkvStepOutput, i64)>)
+    needs { std.sys.Fs, blas.Blas }
+    fails { StateStoreError }
+{
+    let empty_keys: Vec<str> = Vec.new()
+    let empty_curves: Map<str, (recolo.sched.RwkvStepOutput, i64)> = Map.new()
+    if start_idx >= end_idx || start_idx >= events.len() {
+        return (0u64, empty_keys, empty_curves)
+    }
+    let limit = if end_idx > events.len() { events.len() } else { end_idx }
+    let batch_len = limit - start_idx
+
+    let dirty_card: Map<str, recolo.sched.RwkvEntityState> = Map.new()
+    let dirty_card_uids: Vec<str> = Vec.new()
+    let dirty_note: Map<str, recolo.sched.RwkvEntityState> = Map.new()
+    let dirty_note_uids: Vec<str> = Vec.new()
+    let dirty_deck: Map<str, recolo.sched.RwkvEntityState> = Map.new()
+    let dirty_deck_uids: Vec<str> = Vec.new()
+    let dirty_preset: Map<str, recolo.sched.RwkvEntityState> = Map.new()
+    let dirty_preset_uids: Vec<str> = Vec.new()
+    let dirty_user: Option<recolo.sched.RwkvEntityState> = .None
+
+    let curve_uids: Vec<str> = Vec.new()
+    let curve_map: Map<str, (recolo.sched.RwkvStepOutput, i64)> = Map.new()
+
+    let running_prefix = store.manifest.effective_prefix_sha256
+    for i in start_idx..limit {
+        let ev = events[i]
+        let feats = ReplayFeatureTracker.advance_and_build_features(mut tracker, ev)?
+        let st_c = match dirty_card.lookup(ev.card_uid) {
+            .Some(s) => s,
+            .None => StateStore.load_entity(mut store, EntityKind.Card, ev.card_uid)?,
+        }
+        let st_d = match dirty_deck.lookup(ev.deck_uid) {
+            .Some(s) => s,
+            .None => StateStore.load_entity(mut store, EntityKind.Deck, ev.deck_uid)?,
+        }
+        let st_n = match dirty_note.lookup(ev.note_uid) {
+            .Some(s) => s,
+            .None => StateStore.load_entity(mut store, EntityKind.Note, ev.note_uid)?,
+        }
+        let st_p = match dirty_preset.lookup(ev.preset_uid) {
+            .Some(s) => s,
+            .None => StateStore.load_entity(mut store, EntityKind.Preset, ev.preset_uid)?,
+        }
+        let st_u = match dirty_user {
+            .Some(s) => s,
+            .None => StateStore.load_entity(mut store, EntityKind.User, USER_ENTITY_UID)?,
+        }
+        let five = recolo.sched.RwkvFiveState {
+            card: st_c,
+            deck: st_d,
+            note: st_n,
+            preset: st_p,
+            user: st_u,
+        }
+        let step_out = try { recolo.sched.rwkv_step(model, backend, feats, mut five, false)? } catch {
+            e => fail StateStoreError.RwkvEngine { err: e }
+        }
+        if !dirty_card.contains(ev.card_uid) {
+            dirty_card_uids.push(ev.card_uid.clone())
+        }
+        dirty_card.insert(ev.card_uid.clone(), five.card)
+        if !dirty_note.contains(ev.note_uid) {
+            dirty_note_uids.push(ev.note_uid.clone())
+        }
+        dirty_note.insert(ev.note_uid.clone(), five.note)
+        if !dirty_deck.contains(ev.deck_uid) {
+            dirty_deck_uids.push(ev.deck_uid.clone())
+        }
+        dirty_deck.insert(ev.deck_uid.clone(), five.deck)
+        if !dirty_preset.contains(ev.preset_uid) {
+            dirty_preset_uids.push(ev.preset_uid.clone())
+        }
+        dirty_preset.insert(ev.preset_uid.clone(), five.preset)
+        dirty_user = .Some(five.user)
+
+        running_prefix = effective_prefix_step(running_prefix, ev)
+        if collect_curves {
+            if !curve_map.contains(ev.card_uid) {
+                curve_uids.push(ev.card_uid.clone())
+            }
+            curve_map.insert(ev.card_uid.clone(), (step_out, ev.reviewed_at_ms))
+        }
+    }
+
+    // Flush all dirty entity slots once per touched shard (at most 5 fsyncs + 1 slot_index + 1 manifest).
+    let next_rev = store.manifest.state_revision + batch_len
+    let staged_idx = SlotIndex.clone_index(store.slot_index)
+    flush_dirty_shard_map(store.store_dir, EntityKind.Card, mut staged_idx, dirty_card_uids.view_of(), dirty_card, next_rev)?
+    flush_dirty_shard_map(store.store_dir, EntityKind.Note, mut staged_idx, dirty_note_uids.view_of(), dirty_note, next_rev)?
+    flush_dirty_shard_map(store.store_dir, EntityKind.Deck, mut staged_idx, dirty_deck_uids.view_of(), dirty_deck, next_rev)?
+    flush_dirty_shard_map(store.store_dir, EntityKind.Preset, mut staged_idx, dirty_preset_uids.view_of(), dirty_preset, next_rev)?
+    if dirty_user is .Some(st_u) {
+        let entry = SlotIndex.allocate_or_get(mut staged_idx, EntityKind.User, USER_ENTITY_UID)
+        let payload = recolo.sched.RwkvEntityState.to_le_bytes(st_u)
+        let hdr = SlotHeader.new(
+            SLOT_FLAG_LIVE,
+            uid_hash64(USER_ENTITY_UID),
+            entry.slot_generation,
+            next_rev,
+            crc32c(payload.view_of()),
+        )
+        write_slot_to_shard(
+            std.path.join(store.store_dir, EntityKind.shard_filename(EntityKind.User)),
+            EntityKind.User,
+            entry.slot_id,
+            hdr,
+            payload.view_of(),
+        )?
+    }
+
+    let idx_bytes = SlotIndex.encode(staged_idx)
+    let idx_crc = crc32c(idx_bytes.view_of())
+    atomic_write_synced(StateStore.slot_index_path(store), idx_bytes.view_of())?
+
+    let kinds = all_entity_kinds()
+    let shards = store.manifest.shards
+    for k in 0u64..5u64 {
+        let kind = kinds[k]
+        let total = staged_idx.next_slot_id[k].to_u64()
+        let (live, _tomb) = SlotIndex.counts_for_kind(staged_idx, kind)
+        shards[k] = ShardManifestEntry {
+            file_len: total * EntityKind.slot_bytes(kind),
+            generation: shards[k].generation,
+            live_slots: live,
+            total_slots: total,
+        }
+    }
+    let last_ev = events[limit - 1u64]
+    let next_manifest = StateManifest {
+        state_revision: next_rev,
+        applied_event_count: store.manifest.applied_event_count + batch_len,
+        applied_cursor: .Some(EventCursor.from_event(last_ev)),
+        effective_prefix_sha256: running_prefix,
+        shards,
+        slot_index_len: idx_bytes.len(),
+        slot_index_crc32c: idx_crc,
+        ..StateManifest.clone_manifest(store.manifest)
+    }
+    let mf_bytes = StateManifest.encode(next_manifest)
+    atomic_write_synced(StateStore.manifest_path(store), mf_bytes.view_of())?
+
+    store.slot_index = staged_idx
+    store.manifest = next_manifest
+    store.eff_cache = .None
+    for i in 0u64..dirty_card_uids.len() {
+        let uid = dirty_card_uids[i]
+        if dirty_card.lookup(uid) is .Some(st) { StateLruCache.put(mut store.lru, EntityKind.Card, uid, st) }
+    }
+    for i in 0u64..dirty_note_uids.len() {
+        let uid = dirty_note_uids[i]
+        if dirty_note.lookup(uid) is .Some(st) { StateLruCache.put(mut store.lru, EntityKind.Note, uid, st) }
+    }
+    for i in 0u64..dirty_deck_uids.len() {
+        let uid = dirty_deck_uids[i]
+        if dirty_deck.lookup(uid) is .Some(st) { StateLruCache.put(mut store.lru, EntityKind.Deck, uid, st) }
+    }
+    for i in 0u64..dirty_preset_uids.len() {
+        let uid = dirty_preset_uids[i]
+        if dirty_preset.lookup(uid) is .Some(st) { StateLruCache.put(mut store.lru, EntityKind.Preset, uid, st) }
+    }
+    if dirty_user is .Some(st_u) {
+        StateLruCache.put(mut store.lru, EntityKind.User, USER_ENTITY_UID, st_u)
+    }
+
+    (batch_len, curve_uids, curve_map)
+}
+
+/// Persists a batch of solved RWKV curve blobs into `card_rwkv_curve` (and optionally updates
+/// `cards.rwkv_due_at_ms` / `due_at_ms` / `due_day`) inside a single prepared-statement transaction.
+priv fn persist_curve_batch_in_db(
+    mut db: bsqlite.Database,
+    model_sha_hex: str,
+    schema_sha_hex: str,
+    state_rev: i64,
+    curve_uids: [str],
+    curve_map: Map<str, (recolo.sched.RwkvStepOutput, i64)>,
+    update_cards: bool,
+    update_visible_due: bool,
+    tz_offset_s: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if curve_uids.is_empty() {
+        return
+    }
+    let meta = read_vault_meta(mut db)?
+    let (deck_map, preset_map) = preload_deck_and_preset_maps(mut db)?
+    let card_map = preload_card_map(mut db)?
+
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let st_upsert = tx.prepare(
+            r#"INSERT INTO card_rwkv_curve (
+                card_uid, model_sha256, feature_schema_hash,
+                state_revision, curve_blob, updated_at_ms
+               ) VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(card_uid) DO UPDATE SET
+                   model_sha256 = excluded.model_sha256,
+                   feature_schema_hash = excluded.feature_schema_hash,
+                   state_revision = excluded.state_revision,
+                   curve_blob = excluded.curve_blob,
+                   updated_at_ms = excluded.updated_at_ms"#,
+        )?
+        let st_del = match try tx.prepare("DELETE FROM card_rwkv_curve WHERE card_uid = ?") {
+            .Ok(s) => s,
+            .Err(e) => {
+                let _ = finish_owned_statement(move st_upsert, mut tx)
+                fail e
+            }
+        }
+        let st_upd_vis = match try tx.prepare(
+            "UPDATE cards SET rwkv_due_at_ms = ?, due_at_ms = ?, due_day = ? WHERE uid = ?",
+        ) {
+            .Ok(s) => s,
+            .Err(e) => {
+                let _ = finish_owned_statement(move st_del, mut tx)
+                let _ = finish_owned_statement(move st_upsert, mut tx)
+                fail e
+            }
+        }
+        let st_upd_hidden = match try tx.prepare(
+            "UPDATE cards SET rwkv_due_at_ms = ? WHERE uid = ?",
+        ) {
+            .Ok(s) => s,
+            .Err(e) => {
+                let _ = finish_owned_statement(move st_upd_vis, mut tx)
+                let _ = finish_owned_statement(move st_del, mut tx)
+                let _ = finish_owned_statement(move st_upsert, mut tx)
+                fail e
+            }
+        }
+        let loop_res: Result<(), bsqlite.Error> = try {
+            for i in 0u64..curve_uids.len() {
+                let cuid = curve_uids[i]
+                let .Some((step_out, rev_ms)) = curve_map.lookup(cuid) else { continue }
+                match card_map.lookup(cuid) {
+                    .Some(card) => {
+                        let due_opt = solve_rwkv_curve_due_with_maps(
+                            card, deck_map, preset_map,
+                            step_out.out_w, step_out.out_ahead_logits, .Some(rev_ms),
+                        )
+                        match due_opt {
+                            .Some(rwkv_due) => {
+                                let blob = encode_rwkv_curve_blob(step_out)
+                                st_upsert.bind(1u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                st_upsert.bind(2u32, bsqlite.OwnedVal.text(model_sha_hex.clone()))?
+                                st_upsert.bind(3u32, bsqlite.OwnedVal.text(schema_sha_hex.clone()))?
+                                st_upsert.bind(4u32, bsqlite.OwnedVal.Int(state_rev))?
+                                st_upsert.bind(5u32, bsqlite.OwnedVal.Blob(blob))?
+                                st_upsert.bind(6u32, bsqlite.OwnedVal.Int(rev_ms))?
+                                step_and_reset_stmt(mut st_upsert, mut tx)?
+                                if update_cards {
+                                    if update_visible_due {
+                                        let day = recolo.domain.day_offset_since_epoch(
+                                            rwkv_due, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                                        )
+                                        st_upd_vis.bind(1u32, bsqlite.OwnedVal.Int(rwkv_due))?
+                                        st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(rwkv_due))?
+                                        st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(day))?
+                                        st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                        step_and_reset_stmt(mut st_upd_vis, mut tx)?
+                                    } else {
+                                        st_upd_hidden.bind(1u32, bsqlite.OwnedVal.Int(rwkv_due))?
+                                        st_upd_hidden.bind(2u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                        step_and_reset_stmt(mut st_upd_hidden, mut tx)?
+                                    }
+                                }
+                            }
+                            .None => {
+                                st_del.bind(1u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                step_and_reset_stmt(mut st_del, mut tx)?
+                                if update_cards {
+                                    if update_visible_due {
+                                        let day = recolo.domain.day_offset_since_epoch(
+                                            card.fsrs_due_at_ms, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                                        )
+                                        st_upd_vis.bind(1u32, bsqlite.OwnedVal.Null)?
+                                        st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(card.fsrs_due_at_ms))?
+                                        st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(day))?
+                                        st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                        step_and_reset_stmt(mut st_upd_vis, mut tx)?
+                                    } else {
+                                        st_upd_hidden.bind(1u32, bsqlite.OwnedVal.Null)?
+                                        st_upd_hidden.bind(2u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                        step_and_reset_stmt(mut st_upd_hidden, mut tx)?
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        let valid_check = recolo.sched.rwkv_solve_curve(
+                            step_out.out_w, step_out.out_ahead_logits, 0.9f32, 1.0f32, 86_400.0f32,
+                        )
+                        if valid_check is .InvalidNumerical {
+                            st_del.bind(1u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                            step_and_reset_stmt(mut st_del, mut tx)?
+                        } else {
+                            let blob = encode_rwkv_curve_blob(step_out)
+                            st_upsert.bind(1u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                            st_upsert.bind(2u32, bsqlite.OwnedVal.text(model_sha_hex.clone()))?
+                            st_upsert.bind(3u32, bsqlite.OwnedVal.text(schema_sha_hex.clone()))?
+                            st_upsert.bind(4u32, bsqlite.OwnedVal.Int(state_rev))?
+                            st_upsert.bind(5u32, bsqlite.OwnedVal.Blob(blob))?
+                            st_upsert.bind(6u32, bsqlite.OwnedVal.Int(rev_ms))?
+                            step_and_reset_stmt(mut st_upsert, mut tx)?
+                        }
+                    }
+                }
+            }
+        }
+        let del_res = finish_owned_statement(move st_del, mut tx)
+        let vis_res = finish_owned_statement(move st_upd_vis, mut tx)
+        let hid_res = finish_owned_statement(move st_upd_hidden, mut tx)
+        finish_prepared_stmt_bsqlite(move st_upsert, mut tx, loop_res)?
+        match del_res { .Ok => (), .SqlError(e) => fail e, .WrongOwner => () }
+        match vis_res { .Ok => (), .SqlError(e) => fail e, .WrongOwner => () }
+        match hid_res { .Ok => (), .SqlError(e) => fail e, .WrongOwner => () }
+    })?
+}
+
+/// Replays `events[start_idx..end_idx]` into `store` (batched shard flush) AND progressively
+/// persists each replayed card's latest `card_rwkv_curve` row for `model.identity` without
+/// modifying `cards.rwkv_due_at_ms` or `cards.due_at_ms` (keeping FSRS-7 authoritative during
+/// `step_rwkv_rebuild` while eliminating the 2nd full replay in `promote_ready_rwkv_atomically`).
+priv fn replay_batch_into_store_and_curves(
+    mut db: bsqlite.Database,
+    mut store: StateStore,
+    events: [ReviewEventRecord],
+    start_idx: u64,
+    end_idx: u64,
+    model: recolo.sched.RwkvModel,
+    backend: recolo.sched.RwkvBackend,
+    tz_offset_s: i64,
+) -> u64 needs { std.sys.Fs, blas.Blas } fails { bsqlite.Error, StateStoreError } {
+    if start_idx >= end_idx || start_idx >= events.len() {
+        return 0u64
+    }
+    let tracker = ReplayFeatureTracker.new()
+    ReplayFeatureTracker.fast_forward_prefix(mut tracker, events, start_idx)
+    StateStore.clear_tail_undo_ring(store)?
+    let (replayed, curve_uids, curve_map) = replay_batch_core(
+        mut store, events, start_idx, end_idx, model, backend, mut tracker, true,
+    )?
+    if replayed > 0u64 && !curve_uids.is_empty() {
+        let model_sha_hex = recolo.domain.sha256_to_hex(model.identity.model_sha256)
+        let schema_sha_hex = recolo.domain.sha256_to_hex(model.identity.feature_schema_sha256)
+        persist_curve_batch_in_db(
+            mut db,
+            model_sha_hex,
+            schema_sha_hex,
+            store.manifest.state_revision.to_i64(),
+            curve_uids.view_of(),
+            curve_map,
+            false,
+            false,
+            tz_offset_s,
+        )?
+    }
+    replayed
+}
+
+/// Replays `events[start_idx..end_idx]` into `store` ONLY (batched shard flush, without touching SQLite).
 priv fn replay_batch_into_store_only(
     mut store: StateStore,
     events: [ReviewEventRecord],
@@ -996,30 +1757,12 @@ priv fn replay_batch_into_store_only(
     if start_idx >= end_idx || start_idx >= events.len() {
         return 0u64
     }
-    let limit = if end_idx > events.len() { events.len() } else { end_idx }
     let tracker = ReplayFeatureTracker.new()
-    ReplayFeatureTracker.fast_forward_prefix(mut tracker, events, start_idx)?
+    ReplayFeatureTracker.fast_forward_prefix(mut tracker, events, start_idx)
     StateStore.clear_tail_undo_ring(store)?
-
-    let replayed: u64 = 0
-    for i in start_idx..limit {
-        let ev = events[i]
-        let feats = ReplayFeatureTracker.advance_and_build_features(mut tracker, ev)?
-        let five = StateStore.load_five_state(
-            mut store,
-            recolo.sched.ReviewTarget {
-                card_uid: ev.card_uid.clone(),
-                note_uid: ev.note_uid.clone(),
-                deck_uid: ev.deck_uid.clone(),
-                preset_uid: ev.preset_uid.clone(),
-            },
-        )?
-        let _step_out = try { recolo.sched.rwkv_step(model, backend, feats, mut five, false)? } catch {
-            e => fail StateStoreError.RwkvEngine { err: e }
-        }
-        let _ = apply_event_steps_internal(mut store, ev, five, .None, CommitCrashPoint.None)?
-        replayed = replayed + 1u64
-    }
+    let (replayed, _cu, _cm) = replay_batch_core(
+        mut store, events, start_idx, end_idx, model, backend, mut tracker, false,
+    )?
     replayed
 }
 
@@ -1033,143 +1776,124 @@ priv fn replay_tail_into_store(
     update_visible_due: bool,
     tz_offset_s: i64,
 ) -> u64 needs { std.sys.Fs, blas.Blas } fails { bsqlite.Error, StateStoreError } {
+    let total = events.len()
+    if start_idx >= total {
+        return 0u64
+    }
     let model_sha_hex = recolo.domain.sha256_to_hex(model.identity.model_sha256)
     let schema_sha_hex = recolo.domain.sha256_to_hex(model.identity.feature_schema_sha256)
     let tracker = ReplayFeatureTracker.new()
-    ReplayFeatureTracker.fast_forward_prefix(mut tracker, events, start_idx)?
+    ReplayFeatureTracker.fast_forward_prefix(mut tracker, events, start_idx)
 
-    // NEVER read current SQLite `card_rwkv_curve` as an undo `prev_curve` during replay:
-    // after a crash (e.g. `AfterStep1Sqlite`), SQLite already holds the POST-event curve.
-    // - Always clear & sync `tail_undo_ring.bin` before publishing any replayed `manifest.bin`.
-    // - For full from-zero replay (`start_idx == 0`), track exact curve pre-images purely in memory.
-    // - For partial tail replay (`start_idx > 0`, Case B catch-up / Case C checkpoint replay),
-    //   omit pushing untrusted entries to `tail_undo_ring.bin` so any undo of replayed tail events
-    //   uses deterministic `CheckpointReplay`, while subsequent live commits resume O(1) `TailFastPath`.
+    // Always clear & sync `tail_undo_ring.bin` before publishing any replayed `manifest.bin`.
+    // - For partial tail replay (`start_idx > 0`), batch-flush all events in one pass (at most 5 fsyncs).
+    // - For full from-zero replay (`start_idx == 0`), batch-flush `0..(total - 32)` in one pass and
+    //   populate exact `tail_undo_ring.bin` pre-images for the final `<= 32` events.
     StateStore.clear_tail_undo_ring(store)?
     let from_zero = start_idx == 0u64
+    let bulk_end = if from_zero {
+        if total > TAIL_UNDO_RING_SLOTS { total - TAIL_UNDO_RING_SLOTS } else { 0u64 }
+    } else {
+        total
+    }
+
+    let replayed: u64 = 0u64
+    let curve_uids: Vec<str> = Vec.new()
+    let curve_map: Map<str, (recolo.sched.RwkvStepOutput, i64)> = Map.new()
     let replayed_curves: Map<str, TailUndoCurvePreImage> = Map.new()
 
-    let replayed: u64 = 0
-    for i in start_idx..events.len() {
-        let ev = events[i]
-        let feats = ReplayFeatureTracker.advance_and_build_features(mut tracker, ev)?
-        let five = StateStore.load_five_state(
-            mut store,
-            recolo.sched.ReviewTarget {
-                card_uid: ev.card_uid.clone(),
-                note_uid: ev.note_uid.clone(),
-                deck_uid: ev.deck_uid.clone(),
-                preset_uid: ev.preset_uid.clone(),
-            },
+    if bulk_end > start_idx {
+        let (bulk_n, b_uids, b_map) = replay_batch_core(
+            mut store, events, start_idx, bulk_end, model, backend, mut tracker, true,
         )?
-        let step_out = try { recolo.sched.rwkv_step(model, backend, feats, mut five, false)? } catch {
-            e => fail StateStoreError.RwkvEngine { err: e }
+        replayed = replayed + bulk_n
+        let bulk_rev = store.manifest.state_revision.to_i64()
+        for i in 0u64..b_uids.len() {
+            let cuid = b_uids[i]
+            if b_map.lookup(cuid) is .Some((so, rms)) {
+                if from_zero {
+                    let blob = encode_rwkv_curve_blob(so)
+                    replayed_curves.insert(
+                        cuid.clone(),
+                        TailUndoCurvePreImage {
+                            existed: true,
+                            state_revision: bulk_rev,
+                            updated_at_ms: rms,
+                            curve_blob: blob,
+                        },
+                    )
+                }
+                curve_uids.push(cuid.clone())
+                curve_map.insert(cuid.clone(), (so, rms))
+            }
         }
-        let undo_curve: Option<TailUndoCurvePreImage> = if from_zero {
-            match replayed_curves.lookup(ev.card_uid) {
+    }
+
+    if from_zero && bulk_end < total {
+        for i in bulk_end..total {
+            let ev = events[i]
+            let feats = ReplayFeatureTracker.advance_and_build_features(mut tracker, ev)?
+            let five = StateStore.load_five_state(
+                mut store,
+                recolo.sched.ReviewTarget {
+                    card_uid: ev.card_uid.clone(),
+                    note_uid: ev.note_uid.clone(),
+                    deck_uid: ev.deck_uid.clone(),
+                    preset_uid: ev.preset_uid.clone(),
+                },
+            )?
+            let step_out = try { recolo.sched.rwkv_step(model, backend, feats, mut five, false)? } catch {
+                e => fail StateStoreError.RwkvEngine { err: e }
+            }
+            let undo_curve: Option<TailUndoCurvePreImage> = match replayed_curves.lookup(ev.card_uid) {
                 .Some(prev_c) => .Some(TailUndoCurvePreImage.clone_curve(prev_c)),
                 .None => .Some(TailUndoCurvePreImage.none()),
             }
-        } else {
-            .None
-        }
-        let _ = apply_event_steps_internal(mut store, ev, five, undo_curve, CommitCrashPoint.None)?
-        let cur_rev = store.manifest.state_revision.to_i64()
-
-        // Solve the curve BEFORE persisting so `InvalidNumerical` never writes a corrupt
-        // blob and instead clears any prior stale curve + `rwkv_due_at_ms`.
-        match get_card(mut db, ev.card_uid)? {
-            .Some(card) => {
-                let due_opt = solve_rwkv_curve_due_at_ms(
-                    mut db,
-                    card,
-                    step_out.out_w,
-                    step_out.out_ahead_logits,
-                    .Some(ev.reviewed_at_ms),
-                )?
-                match due_opt {
-                    .Some(rwkv_due) => {
-                        let curve_blob = encode_rwkv_curve_blob(step_out)
-                        upsert_card_rwkv_curve_raw(
-                            mut db,
-                            ev.card_uid,
-                            model_sha_hex,
-                            schema_sha_hex,
-                            cur_rev,
-                            curve_blob,
-                            ev.reviewed_at_ms,
-                        )?
-                        update_card_rwkv_due_in_db(mut db, card, .Some(rwkv_due), update_visible_due, tz_offset_s)?
-                        if from_zero {
-                            replayed_curves.insert(
-                                ev.card_uid.clone(),
-                                TailUndoCurvePreImage {
-                                    existed: true,
-                                    state_revision: cur_rev,
-                                    updated_at_ms: ev.reviewed_at_ms,
-                                    curve_blob,
-                                },
-                            )
-                        }
-                    }
-                    .None => {
-                        delete_card_rwkv_curve_in_tx(mut db, ev.card_uid)?
-                        update_card_rwkv_due_in_db(mut db, card, .None, update_visible_due, tz_offset_s)?
-                        if from_zero {
-                            replayed_curves.insert(ev.card_uid.clone(), TailUndoCurvePreImage.none())
-                        }
-                    }
-                }
-            }
-            .None => {
-                let valid_check = recolo.sched.rwkv_solve_curve(
-                    step_out.out_w, step_out.out_ahead_logits, 0.9f32, 1.0f32, 86_400.0f32,
+            let _ = apply_event_steps_internal(mut store, ev, five, undo_curve, CommitCrashPoint.None)?
+            let cur_rev = store.manifest.state_revision.to_i64()
+            let valid_check = recolo.sched.rwkv_solve_curve(
+                step_out.out_w, step_out.out_ahead_logits, 0.9f32, 1.0f32, 86_400.0f32,
+            )
+            if valid_check is .InvalidNumerical {
+                replayed_curves.insert(ev.card_uid.clone(), TailUndoCurvePreImage.none())
+            } else {
+                replayed_curves.insert(
+                    ev.card_uid.clone(),
+                    TailUndoCurvePreImage {
+                        existed: true,
+                        state_revision: cur_rev,
+                        updated_at_ms: ev.reviewed_at_ms,
+                        curve_blob: encode_rwkv_curve_blob(step_out),
+                    },
                 )
-                if valid_check is .InvalidNumerical {
-                    delete_card_rwkv_curve_in_tx(mut db, ev.card_uid)?
-                    if from_zero {
-                        replayed_curves.insert(ev.card_uid.clone(), TailUndoCurvePreImage.none())
-                    }
-                } else {
-                    let curve_blob = encode_rwkv_curve_blob(step_out)
-                    upsert_card_rwkv_curve_raw(
-                        mut db,
-                        ev.card_uid,
-                        model_sha_hex,
-                        schema_sha_hex,
-                        cur_rev,
-                        curve_blob,
-                        ev.reviewed_at_ms,
-                    )?
-                    if from_zero {
-                        replayed_curves.insert(
-                            ev.card_uid.clone(),
-                            TailUndoCurvePreImage {
-                                existed: true,
-                                state_revision: cur_rev,
-                                updated_at_ms: ev.reviewed_at_ms,
-                                curve_blob,
-                            },
-                        )
-                    }
-                }
             }
+            if !curve_map.contains(ev.card_uid) {
+                curve_uids.push(ev.card_uid.clone())
+            }
+            curve_map.insert(ev.card_uid.clone(), (step_out, ev.reviewed_at_ms))
+            replayed = replayed + 1u64
         }
-        replayed = replayed + 1u64
+    }
+
+    // Persist final curves & due dates for all touched cards in ONE prepared-statement transaction.
+    if !curve_uids.is_empty() {
+        persist_curve_batch_in_db(
+            mut db,
+            model_sha_hex,
+            schema_sha_hex,
+            store.manifest.state_revision.to_i64(),
+            curve_uids.view_of(),
+            curve_map,
+            true,
+            update_visible_due,
+            tz_offset_s,
+        )?
     }
     replayed
 }
 
 /// Ensures SQLite `card_rwkv_curve` and `cards.rwkv_due_at_ms` are strictly synchronized
-/// with `E_eff` and `model.identity`:
-/// - Deletes any curve rows from other models/schemas, from uncommitted revisions ahead of
-///   `store.manifest.state_revision`, or for cards with 0 effective reviews, and clears their
-///   `cards.rwkv_due_at_ms` (falling visible `due_at_ms` back to FSRS when `update_visible_due`).
-/// - Backfills any active cards in `E_eff` whose curve row was cleared (e.g., after
-///   `rebuild_projections_in_tx` + `RebuiltFromCheckpoint` or switching models) and updates
-///   `cards.rwkv_due_at_ms` (+ `due_at_ms`/`due_day` when `update_visible_due`).
-/// - Synchronizes any valid existing curve row whose `cards.rwkv_due_at_ms` or visible `due_at_ms`
-///   is missing or out of sync.
+/// with `E_eff` and `model.identity` using preloaded maps and prepared statements (no N+1 queries).
 priv fn sync_card_rwkv_curves_after_reconcile(
     mut db: bsqlite.Database,
     store: StateStore,
@@ -1231,18 +1955,6 @@ priv fn sync_card_rwkv_curves_after_reconcile(
         r = r + 1u64
     }
 
-    if !stale_uids.is_empty() {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-            for i in 0u64..stale_uids.len() {
-                let uid = stale_uids[i]
-                delete_card_rwkv_curve_in_tx(mut tx, uid)?
-                if get_card(mut tx, uid)? is .Some(card) {
-                    update_card_rwkv_due_in_db(mut tx, card, .None, update_visible_due, tz_offset_s)?
-                }
-            }
-        })?
-    }
-
     let missing_uids: Vec<str> = Vec.new()
     for i in 0u64..active_list.len() {
         let cuid = active_list[i]
@@ -1250,114 +1962,274 @@ priv fn sync_card_rwkv_curves_after_reconcile(
             missing_uids.push(cuid.clone())
         }
     }
-    if !missing_uids.is_empty() {
-        let oracle = replay_rwkv_from_zero_in_memory(events, model, backend)?
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-            for i in 0u64..missing_uids.len() {
-                let cuid = missing_uids[i]
-                if oracle.card_curves.lookup(cuid) is .Some((blob, updated_at_ms)) {
-                    let card_opt = get_card(mut tx, cuid)?
-                    match try recolo.sched.decode_rwkv_curve_blob(blob.view_of()) {
-                        .Ok(curve) => match card_opt {
-                            .Some(card) => {
-                                let anchor: Option<i64> = match card.last_review_ms {
-                                    .Some(t) => .Some(t),
-                                    .None => .Some(updated_at_ms),
-                                }
-                                match solve_rwkv_curve_due_at_ms(
-                                    mut tx,
-                                    card,
-                                    curve.out_w,
-                                    curve.out_ahead_logits,
-                                    anchor,
-                                )? {
-                                    .Some(rwkv_due) => {
-                                        upsert_card_rwkv_curve_raw(
-                                            mut tx,
-                                            cuid,
-                                            model_sha_hex,
-                                            schema_sha_hex,
-                                            max_rev,
-                                            blob,
-                                            updated_at_ms,
-                                        )?
-                                        update_card_rwkv_due_in_db(mut tx, card, .Some(rwkv_due), update_visible_due, tz_offset_s)?
-                                    }
-                                    .None => {
-                                        delete_card_rwkv_curve_in_tx(mut tx, cuid)?
-                                        update_card_rwkv_due_in_db(mut tx, card, .None, update_visible_due, tz_offset_s)?
-                                    }
-                                }
-                            }
-                            .None => {
-                                upsert_card_rwkv_curve_raw(
-                                    mut tx,
-                                    cuid,
-                                    model_sha_hex,
-                                    schema_sha_hex,
-                                    max_rev,
-                                    blob,
-                                    updated_at_ms,
-                                )?
-                            }
-                        },
-                        .Err(_) => {
-                            delete_card_rwkv_curve_in_tx(mut tx, cuid)?
-                            if card_opt is .Some(card) {
-                                update_card_rwkv_due_in_db(mut tx, card, .None, update_visible_due, tz_offset_s)?
-                            }
-                        }
+
+    let meta = read_vault_meta(mut db)?
+    let card_map = preload_card_map(mut db)?
+
+    // Check upfront whether any already-valid curve card actually needs its due columns aligned.
+    let align_uids: Vec<str> = Vec.new()
+    for i in 0u64..valid_list.len() {
+        let cuid = valid_list[i]
+        if card_map.lookup(cuid) is .Some(card) {
+            let needs_solve = card.rwkv_due_at_ms is .None
+            let needs_visible = update_visible_due && match card.rwkv_due_at_ms {
+                .Some(rd) => card.due_at_ms != rd,
+                .None => true,
+            }
+            if needs_solve || needs_visible {
+                align_uids.push(cuid.clone())
+            }
+        }
+    }
+
+    if stale_uids.is_empty() && missing_uids.is_empty() && align_uids.is_empty() {
+        return
+    }
+
+    let (deck_map, preset_map) = preload_deck_and_preset_maps(mut db)?
+    let oracle_opt: Option<InMemoryRwkvReplay> = if !missing_uids.is_empty() {
+        .Some(replay_rwkv_from_zero_in_memory(events, model, backend)?)
+    } else {
+        .None
+    }
+
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let st_upsert = tx.prepare(
+            r#"INSERT INTO card_rwkv_curve (
+                card_uid, model_sha256, feature_schema_hash,
+                state_revision, curve_blob, updated_at_ms
+               ) VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(card_uid) DO UPDATE SET
+                   model_sha256 = excluded.model_sha256,
+                   feature_schema_hash = excluded.feature_schema_hash,
+                   state_revision = excluded.state_revision,
+                   curve_blob = excluded.curve_blob,
+                   updated_at_ms = excluded.updated_at_ms"#,
+        )?
+        let st_del = match try tx.prepare("DELETE FROM card_rwkv_curve WHERE card_uid = ?") {
+            .Ok(s) => s,
+            .Err(e) => {
+                let _ = finish_owned_statement(move st_upsert, mut tx)
+                fail e
+            }
+        }
+        let st_upd_vis = match try tx.prepare(
+            "UPDATE cards SET rwkv_due_at_ms = ?, due_at_ms = ?, due_day = ? WHERE uid = ?",
+        ) {
+            .Ok(s) => s,
+            .Err(e) => {
+                let _ = finish_owned_statement(move st_del, mut tx)
+                let _ = finish_owned_statement(move st_upsert, mut tx)
+                fail e
+            }
+        }
+        let st_upd_hidden = match try tx.prepare(
+            "UPDATE cards SET rwkv_due_at_ms = ? WHERE uid = ?",
+        ) {
+            .Ok(s) => s,
+            .Err(e) => {
+                let _ = finish_owned_statement(move st_upd_vis, mut tx)
+                let _ = finish_owned_statement(move st_del, mut tx)
+                let _ = finish_owned_statement(move st_upsert, mut tx)
+                fail e
+            }
+        }
+
+        let loop_res: Result<(), bsqlite.Error> = try {
+            for i in 0u64..stale_uids.len() {
+                let uid = stale_uids[i]
+                st_del.bind(1u32, bsqlite.OwnedVal.text(uid.clone()))?
+                step_and_reset_stmt(mut st_del, mut tx)?
+                if card_map.lookup(uid) is .Some(card) {
+                    if update_visible_due {
+                        let day = recolo.domain.day_offset_since_epoch(
+                            card.fsrs_due_at_ms, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                        )
+                        st_upd_vis.bind(1u32, bsqlite.OwnedVal.Null)?
+                        st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(card.fsrs_due_at_ms))?
+                        st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(day))?
+                        st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(uid.clone()))?
+                        step_and_reset_stmt(mut st_upd_vis, mut tx)?
+                    } else {
+                        st_upd_hidden.bind(1u32, bsqlite.OwnedVal.Null)?
+                        st_upd_hidden.bind(2u32, bsqlite.OwnedVal.text(uid.clone()))?
+                        step_and_reset_stmt(mut st_upd_hidden, mut tx)?
                     }
                 }
             }
-        })?
-    }
 
-    // Ensure every card with an already-present valid curve also has its `rwkv_due_at_ms`
-    // (and visible `due_at_ms` when active) aligned.
-    if !valid_list.is_empty() {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-            for i in 0u64..valid_list.len() {
-                let cuid = valid_list[i]
-                if get_card(mut tx, cuid)? is .Some(card) {
-                    let needs_solve = card.rwkv_due_at_ms is .None
-                    let needs_visible = update_visible_due && match card.rwkv_due_at_ms {
-                        .Some(rd) => card.due_at_ms != rd,
-                        .None => true,
-                    }
-                    if needs_solve {
-                        if valid_blobs.lookup(cuid) is .Some((blob, updated_at_ms)) {
-                            match try recolo.sched.decode_rwkv_curve_blob(blob.view_of()) {
-                                .Ok(curve) => {
+            if oracle_opt is .Some(oracle) {
+                for i in 0u64..missing_uids.len() {
+                    let cuid = missing_uids[i]
+                    if oracle.card_curves.lookup(cuid) is .Some((blob, updated_at_ms)) {
+                        let card_opt = card_map.lookup(cuid)
+                        match try recolo.sched.decode_rwkv_curve_blob(blob.view_of()) {
+                            .Ok(curve) => match card_opt {
+                                .Some(card) => {
                                     let anchor: Option<i64> = match card.last_review_ms {
                                         .Some(t) => .Some(t),
                                         .None => .Some(updated_at_ms),
                                     }
-                                    let due_opt = solve_rwkv_curve_due_at_ms(
-                                        mut tx,
-                                        card,
-                                        curve.out_w,
-                                        curve.out_ahead_logits,
-                                        anchor,
-                                    )?
-                                    if due_opt is .None {
-                                        delete_card_rwkv_curve_in_tx(mut tx, cuid)?
+                                    match solve_rwkv_curve_due_with_maps(
+                                        card, deck_map, preset_map,
+                                        curve.out_w, curve.out_ahead_logits, anchor,
+                                    ) {
+                                        .Some(rwkv_due) => {
+                                            st_upsert.bind(1u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                            st_upsert.bind(2u32, bsqlite.OwnedVal.text(model_sha_hex.clone()))?
+                                            st_upsert.bind(3u32, bsqlite.OwnedVal.text(schema_sha_hex.clone()))?
+                                            st_upsert.bind(4u32, bsqlite.OwnedVal.Int(max_rev))?
+                                            st_upsert.bind(5u32, bsqlite.OwnedVal.Blob(blob))?
+                                            st_upsert.bind(6u32, bsqlite.OwnedVal.Int(updated_at_ms))?
+                                            step_and_reset_stmt(mut st_upsert, mut tx)?
+                                            if update_visible_due {
+                                                let day = recolo.domain.day_offset_since_epoch(
+                                                    rwkv_due, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                                                )
+                                                st_upd_vis.bind(1u32, bsqlite.OwnedVal.Int(rwkv_due))?
+                                                st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(rwkv_due))?
+                                                st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(day))?
+                                                st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                                step_and_reset_stmt(mut st_upd_vis, mut tx)?
+                                            } else {
+                                                st_upd_hidden.bind(1u32, bsqlite.OwnedVal.Int(rwkv_due))?
+                                                st_upd_hidden.bind(2u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                                step_and_reset_stmt(mut st_upd_hidden, mut tx)?
+                                            }
+                                        }
+                                        .None => {
+                                            st_del.bind(1u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                            step_and_reset_stmt(mut st_del, mut tx)?
+                                            if update_visible_due {
+                                                let day = recolo.domain.day_offset_since_epoch(
+                                                    card.fsrs_due_at_ms, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                                                )
+                                                st_upd_vis.bind(1u32, bsqlite.OwnedVal.Null)?
+                                                st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(card.fsrs_due_at_ms))?
+                                                st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(day))?
+                                                st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                                step_and_reset_stmt(mut st_upd_vis, mut tx)?
+                                            } else {
+                                                st_upd_hidden.bind(1u32, bsqlite.OwnedVal.Null)?
+                                                st_upd_hidden.bind(2u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                                step_and_reset_stmt(mut st_upd_hidden, mut tx)?
+                                            }
+                                        }
                                     }
-                                    update_card_rwkv_due_in_db(mut tx, card, due_opt, update_visible_due, tz_offset_s)?
                                 }
-                                .Err(_) => {
-                                    delete_card_rwkv_curve_in_tx(mut tx, cuid)?
-                                    update_card_rwkv_due_in_db(mut tx, card, .None, update_visible_due, tz_offset_s)?
+                                .None => {
+                                    st_upsert.bind(1u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                    st_upsert.bind(2u32, bsqlite.OwnedVal.text(model_sha_hex.clone()))?
+                                    st_upsert.bind(3u32, bsqlite.OwnedVal.text(schema_sha_hex.clone()))?
+                                    st_upsert.bind(4u32, bsqlite.OwnedVal.Int(max_rev))?
+                                    st_upsert.bind(5u32, bsqlite.OwnedVal.Blob(blob))?
+                                    st_upsert.bind(6u32, bsqlite.OwnedVal.Int(updated_at_ms))?
+                                    step_and_reset_stmt(mut st_upsert, mut tx)?
+                                }
+                            },
+                            .Err(_) => {
+                                st_del.bind(1u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                step_and_reset_stmt(mut st_del, mut tx)?
+                                if card_opt is .Some(card) {
+                                    if update_visible_due {
+                                        let day = recolo.domain.day_offset_since_epoch(
+                                            card.fsrs_due_at_ms, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                                        )
+                                        st_upd_vis.bind(1u32, bsqlite.OwnedVal.Null)?
+                                        st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(card.fsrs_due_at_ms))?
+                                        st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(day))?
+                                        st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                        step_and_reset_stmt(mut st_upd_vis, mut tx)?
+                                    } else {
+                                        st_upd_hidden.bind(1u32, bsqlite.OwnedVal.Null)?
+                                        st_upd_hidden.bind(2u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                        step_and_reset_stmt(mut st_upd_hidden, mut tx)?
+                                    }
                                 }
                             }
                         }
-                    } else if needs_visible {
-                        update_card_rwkv_due_in_db(mut tx, card, card.rwkv_due_at_ms, true, tz_offset_s)?
                     }
                 }
             }
-        })?
-    }
+
+            for i in 0u64..align_uids.len() {
+                let cuid = align_uids[i]
+                let .Some(card) = card_map.lookup(cuid) else { continue }
+                let needs_solve = card.rwkv_due_at_ms is .None
+                if needs_solve {
+                    if valid_blobs.lookup(cuid) is .Some((blob, updated_at_ms)) {
+                        match try recolo.sched.decode_rwkv_curve_blob(blob.view_of()) {
+                            .Ok(curve) => {
+                                let anchor: Option<i64> = match card.last_review_ms {
+                                    .Some(t) => .Some(t),
+                                    .None => .Some(updated_at_ms),
+                                }
+                                let due_opt = solve_rwkv_curve_due_with_maps(
+                                    card, deck_map, preset_map,
+                                    curve.out_w, curve.out_ahead_logits, anchor,
+                                )
+                                if due_opt is .None {
+                                    st_del.bind(1u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                    step_and_reset_stmt(mut st_del, mut tx)?
+                                }
+                                if update_visible_due {
+                                    let vis_due = match due_opt { .Some(v) => v, .None => card.fsrs_due_at_ms }
+                                    let day = recolo.domain.day_offset_since_epoch(
+                                        vis_due, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                                    )
+                                    st_upd_vis.bind(1u32, match due_opt { .Some(v) => bsqlite.OwnedVal.Int(v), .None => bsqlite.OwnedVal.Null })?
+                                    st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(vis_due))?
+                                    st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(day))?
+                                    st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                    step_and_reset_stmt(mut st_upd_vis, mut tx)?
+                                } else {
+                                    st_upd_hidden.bind(1u32, match due_opt { .Some(v) => bsqlite.OwnedVal.Int(v), .None => bsqlite.OwnedVal.Null })?
+                                    st_upd_hidden.bind(2u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                    step_and_reset_stmt(mut st_upd_hidden, mut tx)?
+                                }
+                            }
+                            .Err(_) => {
+                                st_del.bind(1u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                step_and_reset_stmt(mut st_del, mut tx)?
+                                if update_visible_due {
+                                    let day = recolo.domain.day_offset_since_epoch(
+                                        card.fsrs_due_at_ms, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                                    )
+                                    st_upd_vis.bind(1u32, bsqlite.OwnedVal.Null)?
+                                    st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(card.fsrs_due_at_ms))?
+                                    st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(day))?
+                                    st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                    step_and_reset_stmt(mut st_upd_vis, mut tx)?
+                                } else {
+                                    st_upd_hidden.bind(1u32, bsqlite.OwnedVal.Null)?
+                                    st_upd_hidden.bind(2u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                                    step_and_reset_stmt(mut st_upd_hidden, mut tx)?
+                                }
+                            }
+                        }
+                    }
+                } else if update_visible_due {
+                    if card.rwkv_due_at_ms is .Some(rd) {
+                        let day = recolo.domain.day_offset_since_epoch(
+                            rd, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                        )
+                        st_upd_vis.bind(1u32, bsqlite.OwnedVal.Int(rd))?
+                        st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(rd))?
+                        st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(day))?
+                        st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(cuid.clone()))?
+                        step_and_reset_stmt(mut st_upd_vis, mut tx)?
+                    }
+                }
+            }
+        }
+        let del_res = finish_owned_statement(move st_del, mut tx)
+        let vis_res = finish_owned_statement(move st_upd_vis, mut tx)
+        let hid_res = finish_owned_statement(move st_upd_hidden, mut tx)
+        finish_prepared_stmt_bsqlite(move st_upsert, mut tx, loop_res)?
+        match del_res { .Ok => (), .SqlError(e) => fail e, .WrongOwner => () }
+        match vis_res { .Ok => (), .SqlError(e) => fail e, .WrongOwner => () }
+        match hid_res { .Ok => (), .SqlError(e) => fail e, .WrongOwner => () }
+    })?
 }
 
 /// Reconciles `store` (or heals a damaged store directory) against SQLite's immutable `E_eff`:
@@ -1463,6 +2335,7 @@ pub fn reconcile_state_store_with_db_tz(
             sync_card_rwkv_curves_after_reconcile(
                 mut db, store, events.view_of(), model, backend, update_visible_due, tz_offset_s,
             )?
+            store.eff_cache = .Some(build_eff_cache_from_events(mut db, events.view_of(), target_prefix)?)
             return ReconcileAction.Ready
         }
         if applied < total_events && store.manifest.effective_prefix_sha256 == prefixes[applied] {
@@ -1473,6 +2346,7 @@ pub fn reconcile_state_store_with_db_tz(
             sync_card_rwkv_curves_after_reconcile(
                 mut db, store, events.view_of(), model, backend, update_visible_due, tz_offset_s,
             )?
+            store.eff_cache = .Some(build_eff_cache_from_events(mut db, events.view_of(), target_prefix)?)
             return ReconcileAction.CatchUpTail {
                 replayed_events: replayed,
                 rolled_back_partial_step3: rolled_back_partial,
@@ -1518,6 +2392,7 @@ pub fn reconcile_state_store_with_db_tz(
             sync_card_rwkv_curves_after_reconcile(
                 mut db, store, events.view_of(), model, backend, update_visible_due, tz_offset_s,
             )?
+            store.eff_cache = .Some(build_eff_cache_from_events(mut db, events.view_of(), target_prefix)?)
             ReconcileAction.RebuiltFromCheckpoint {
                 checkpoint_revision: cp.state_revision,
                 checkpoint_events: cp.applied_event_count,
@@ -1533,6 +2408,7 @@ pub fn reconcile_state_store_with_db_tz(
             sync_card_rwkv_curves_after_reconcile(
                 mut db, store, events.view_of(), model, backend, update_visible_due, tz_offset_s,
             )?
+            store.eff_cache = .Some(build_eff_cache_from_events(mut db, events.view_of(), target_prefix)?)
             ReconcileAction.RebuiltFromZero {
                 replayed_events: replayed,
                 reason: failure_reason,
@@ -1570,6 +2446,7 @@ pub fn open_and_reconcile_state_store(
                 manifest: empty_mf,
                 slot_index: empty_idx,
                 lru: StateLruCache.new(lru_config),
+                eff_cache: .None,
             }
         }
     }
@@ -1605,13 +2482,33 @@ pub fn undo_review_rwkv(
     if model.identity != store.identity {
         fail StateStoreError.IdentityMismatch
     }
-    // Inspect pre-retraction `E_eff` and top of `tail_undo_ring.bin` to decide O(1) eligibility.
-    let pre_events = list_effective_events(mut db)?
-    let pre_count = pre_events.len()
-    let pre_prefix = compute_effective_prefix(pre_events.view_of())
+    // Check pre-retraction `E_eff` in O(1) via watermarked `eff_cache` (falling back to full scan if cold).
+    let (wm_rev_cnt, wm_rev_max, wm_ret_cnt, wm_ret_max) = read_db_eff_watermark(mut db)?
+    let (pre_count, pre_prefix, pre_tail_uid) = match store.eff_cache {
+        .Some(c) => if c.rev_count == wm_rev_cnt
+            && c.rev_max_seq == wm_rev_max
+            && c.ret_count == wm_ret_cnt
+            && c.ret_max_seq == wm_ret_max
+        {
+            (c.eff_count, c.prefix_sha256, c.tail_event_uid.clone())
+        } else {
+            let pre_events = list_effective_events(mut db)?
+            let cnt = pre_events.len()
+            let pref = compute_effective_prefix(pre_events.view_of())
+            let tail = if cnt > 0u64 { pre_events[cnt - 1u64].event_uid.clone() } else { "" }
+            (cnt, pref, tail)
+        },
+        .None => {
+            let pre_events = list_effective_events(mut db)?
+            let cnt = pre_events.len()
+            let pref = compute_effective_prefix(pre_events.view_of())
+            let tail = if cnt > 0u64 { pre_events[cnt - 1u64].event_uid.clone() } else { "" }
+            (cnt, pref, tail)
+        }
+    }
 
     let fast_entry: Option<TailUndoEntry> = if pre_count > 0u64
-        && pre_events[pre_count - 1u64].event_uid == target_event_uid
+        && pre_tail_uid == target_event_uid
         && store.manifest.applied_event_count == pre_count
         && store.manifest.effective_prefix_sha256 == pre_prefix
     {
@@ -1638,7 +2535,7 @@ pub fn undo_review_rwkv(
 
     match fast_entry {
         .Some(top) => {
-            // Step 1 (SQLite): Append immutable `event_retractions`, rebuild FSRS-7 projections,
+            // Step 1 (SQLite): Append immutable `event_retractions`, roll back `top.card.uid` in O(k_card),
             // and synchronously restore or delete ONLY `top.card.uid`'s `card_rwkv_curve` row (P0-2).
             let retraction = retract_review_event_for_rwkv_tail_undo(
                 mut db,
@@ -1702,6 +2599,36 @@ pub fn undo_review_rwkv(
             apply_lru_restored_entity(mut store.lru, EntityKind.Deck, top.deck.uid, rest_d)
             apply_lru_restored_entity(mut store.lru, EntityKind.Preset, top.preset.uid, rest_p)
             apply_lru_restored_entity(mut store.lru, EntityKind.User, top.user.uid, rest_u)
+
+            // Refresh `eff_cache` in O(1) so chained tail undos and subsequent commits stay O(1).
+            let (post_rc, post_rm, post_rtc, post_rtm) = read_db_eff_watermark(mut db)?
+            let post_tail = probe_effective_tail_in_tx(mut db)?
+            let post_dc = db.query(
+                "SELECT COALESCE(SUM(new_cards_today), 0), COALESCE(SUM(reviews_today), 0) FROM daily_counters",
+            )?
+            let post_g_new = if post_dc.is_empty() { 0 } else { cell_i64(post_dc, 0, 0) }
+            let post_g_rev = if post_dc.is_empty() { 0 } else { cell_i64(post_dc, 0, 1) }
+            if post_g_new >= 0 && post_g_rev >= 0 && post_g_rev.to_u64() == top.prev_applied_count {
+                let (pt_uid, pt_has_day, pt_day): (str, bool, i64) = match post_tail {
+                    .Some(t) => (t.event_uid, true, t.day_offset),
+                    .None => ("", false, 0i64),
+                }
+                store.eff_cache = .Some(EffStreamCache {
+                    rev_count: post_rc,
+                    rev_max_seq: post_rm,
+                    ret_count: post_rtc,
+                    ret_max_seq: post_rtm,
+                    eff_count: top.prev_applied_count,
+                    prefix_sha256: top.prev_prefix_sha256,
+                    tail_event_uid: pt_uid,
+                    has_last_global_day: pt_has_day,
+                    last_global_day: pt_day,
+                    global_new: post_g_new.to_u64(),
+                    global_rev: post_g_rev.to_u64(),
+                })
+            } else {
+                store.eff_cache = .None
+            }
 
             UndoRwkvOutcome.TailFastPath {
                 retraction,

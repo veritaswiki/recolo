@@ -16,8 +16,17 @@ priv fn ReportClock.offset(clock: ReportClock, stamp: i64) -> i64 needs { std.sy
     if clock.follow_system_zone { local_offset_at(stamp) ?? clock.offset_s } else { clock.offset_s }
 }
 
-priv fn ReportClock.day(clock: ReportClock, stamp: i64) -> i64 needs { std.sys.Clock } {
-    recolo.domain.day_offset_since_epoch(stamp, clock.epoch_day, clock.offset(stamp), clock.rollover_hour)
+priv fn ReportClock.offset_cached(clock: ReportClock, mut tz: TzCache, stamp: i64) -> i64 needs { std.sys.Clock } {
+    if clock.follow_system_zone { TzCache.offset_at(mut tz, stamp, clock.offset_s) } else { clock.offset_s }
+}
+
+priv fn ReportClock.day_cached(clock: ReportClock, mut tz: TzCache, stamp: i64) -> i64 needs { std.sys.Clock } {
+    recolo.domain.day_offset_since_epoch(stamp, clock.epoch_day, clock.offset_cached(mut tz, stamp), clock.rollover_hour)
+}
+
+priv fn ReportClock.hour_cached(clock: ReportClock, mut tz: TzCache, stamp: i64) -> u64 needs { std.sys.Clock } {
+    let ms = stamp % 86_400_000 + clock.offset_cached(mut tz, stamp) * 1000
+    (((ms % 86_400_000 + 86_400_000) % 86_400_000) / 3_600_000).to_u64()
 }
 
 pub fn ReportClock.hour(clock: ReportClock, stamp: i64) -> u64 needs { std.sys.Clock } {
@@ -40,7 +49,7 @@ priv fn bind_report_scope(mut st: bsqlite.Statement, prefix: Option<str>) fails 
     }
 }
 
-priv fn report_history(mut db: bsqlite.Database, clock: ReportClock, prefix: Option<str>)
+priv fn report_history(mut db: bsqlite.Database, clock: ReportClock, mut tz: TzCache, prefix: Option<str>)
     -> Vec<recolo.domain.StudyDay> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
 {
     let join = if prefix is .Some(p) && !p.is_empty() {
@@ -69,7 +78,7 @@ priv fn report_history(mut db: bsqlite.Database, clock: ReportClock, prefix: Opt
                     }
                     day.record(recolo.domain.StatAnswer {
                         first_today: day.totals.answers == 0u64 || previous != card,
-                        hour: clock.hour(st.column(2)?.as_i64() ?? 0),
+                        hour: clock.hour_cached(mut tz, st.column(2)?.as_i64() ?? 0),
                         rating: st.column(3)?.as_i64() ?? 0,
                         state_before: st.column(4)?.as_i64() ?? 0,
                         duration_ms: st.column(5)?.as_i64() ?? 0,
@@ -86,7 +95,7 @@ priv fn report_history(mut db: bsqlite.Database, clock: ReportClock, prefix: Opt
     out
 }
 
-priv fn report_additions(mut db: bsqlite.Database, clock: ReportClock, prefix: Option<str>)
+priv fn report_additions(mut db: bsqlite.Database, clock: ReportClock, mut tz: TzCache, prefix: Option<str>)
     -> Vec<recolo.domain.AddedDay> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
 {
     let sql = "SELECT n.created_at_ms FROM notes n JOIN decks d ON d.uid = n.deck_uid WHERE n.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL"
@@ -100,7 +109,7 @@ priv fn report_additions(mut db: bsqlite.Database, clock: ReportClock, prefix: O
             match st.step(mut db)? {
                 .Done => break,
                 .Row => {
-                    let day = clock.day(st.column(0)?.as_i64() ?? 0)
+                    let day = clock.day_cached(mut tz, st.column(0)?.as_i64() ?? 0)
                     if day > clock.today { continue }
                     if !out.is_empty() && out[out.len() - 1u64].day == day {
                         let i = out.len() - 1u64
@@ -114,7 +123,7 @@ priv fn report_additions(mut db: bsqlite.Database, clock: ReportClock, prefix: O
     out
 }
 
-priv fn report_cards(mut db: bsqlite.Database, clock: ReportClock, prefix: Option<str>)
+priv fn report_cards(mut db: bsqlite.Database, clock: ReportClock, mut tz: TzCache, prefix: Option<str>)
     -> recolo.domain.CardProfile needs { std.sys.Fs, std.sys.Clock }
     fails { bsqlite.Error, std.json.Bad, recolo.sched.Error }
 {
@@ -143,7 +152,7 @@ priv fn report_cards(mut db: bsqlite.Database, clock: ReportClock, prefix: Optio
                     let interval: Option<f64> = if last is .Some(stamp) && due >= stamp {
                         .Some((due.to_f64() - stamp.to_f64()) / 86_400_000.0)
                     } else { .None }
-                    let gap = if state == 0 || suspended { 0 } else { clock.day(due) - clock.today }
+                    let gap = if state == 0 || suspended { 0 } else { clock.day_cached(mut tz, due) - clock.today }
                     if buried && gap <= until - clock.today { gap = until - clock.today + 1 }
                     profile.record_card(recolo.domain.CardSample { state, suspended, buried, due_in: gap, interval })
                     if state == 0 || suspended || buried { continue }
@@ -172,9 +181,10 @@ pub fn study_report(mut db: bsqlite.Database, clock: ReportClock, prefix: Option
     -> recolo.domain.StudyReport needs { std.sys.Fs, std.sys.Clock }
     fails { bsqlite.Error, std.json.Bad, recolo.sched.Error }
 {
-    let days = report_history(mut db, clock, prefix)?
-    let cards = report_cards(mut db, clock, prefix)?
-    let additions = report_additions(mut db, clock, prefix)?
+    let tz = TzCache.new()
+    let days = report_history(mut db, clock, mut tz, prefix)?
+    let cards = report_cards(mut db, clock, mut tz, prefix)?
+    let additions = report_additions(mut db, clock, mut tz, prefix)?
     recolo.domain.StudyReport {
         today: clock.today, epoch_day: clock.epoch_day, days: move days, cards, additions: move additions,
     }
@@ -184,6 +194,7 @@ pub fn study_report(mut db: bsqlite.Database, clock: ReportClock, prefix: Option
 pub fn card_history(mut db: bsqlite.Database, card_uid: str, offset: u64, clock: ReportClock)
     -> recolo.domain.CardHistory needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
 {
+    let tz = TzCache.new()
     let history = recolo.domain.CardHistory { card_uid: card_uid.clone(), offset }
     let st = db.prepare(r#"SELECT e.reviewed_at_ms, e.rating, e.duration_ms, e.elapsed_days, e.is_first_review
         FROM review_events e WHERE e.card_uid = ?
@@ -203,7 +214,7 @@ pub fn card_history(mut db: bsqlite.Database, card_uid: str, offset: u64, clock:
                         break
                     }
                     let stamp = st.column(0)?.as_i64() ?? 0
-                    let zone = clock.offset(stamp)
+                    let zone = clock.offset_cached(mut tz, stamp)
                     let local_ms = stamp % 86_400_000 + zone*1000
                     let minute = ((local_ms%86_400_000 + 86_400_000)%86_400_000)/60_000
                     let .Some(rating) = recolo.domain.Rating.from_i64(st.column(1)?.as_i64() ?? 0) else { continue }

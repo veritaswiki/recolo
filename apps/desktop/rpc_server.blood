@@ -1,0 +1,4069 @@
+namespace recolo.app
+
+// ============================================================================
+// Headless Platform Layers for `--rpc` and `--seed-demo`
+// ============================================================================
+
+/// No-op `SurfaceHost` provider for headless `--rpc` daemon mode (never touches GTK/WebKit).
+pub layer RpcSurfaceHost: recolo.ui.SurfaceHost {
+    fn set_vault_root(_vault_root: str) fails { recolo.ui.PlatformError } {}
+    fn set_katex_root(_katex_root: str) fails { recolo.ui.PlatformError } {}
+    fn attach(_win_handle: u64, _slot_id: u32) fails { recolo.ui.PlatformError } {}
+    fn sync_placement(
+        _slot_id: u32,
+        _rect: recolo.ui.SurfaceRect,
+        _corner_radius: f32,
+        _visible: bool,
+        _interactive: bool,
+    ) fails { recolo.ui.PlatformError } {}
+    fn render_document(_doc_rev: u64, _html: str, _theme_mode: recolo.ui.ThemeMode) fails { recolo.ui.PlatformError } {}
+    fn set_modal_blocked(_blocked: bool) fails { recolo.ui.PlatformError } {}
+    fn is_visible() -> bool { false }
+    fn poll_key() -> recolo.ui.SurfaceKeyEvent { .None }
+    fn capture_snapshot(_external_slot: u32) fails { recolo.ui.PlatformError } {}
+    fn dispose() {}
+}
+
+/// No-op `AudioPlayer` provider for headless `--rpc` daemon mode (browser plays `/media/*`).
+pub layer RpcAudioPlayer: recolo.ui.AudioPlayer {
+    fn set_vault_root(_vault_root: str) fails { recolo.ui.PlatformError } {}
+    fn play_vault_media(_rel_path: str, _rate: f32) fails { recolo.ui.PlatformError } {}
+    fn stop() {}
+    fn poll_state() -> recolo.ui.AudioState { .Idle }
+}
+
+/// No-op `FileDialog` provider for headless `--rpc` daemon mode (paths arrive over JSON-RPC).
+pub layer RpcFileDialog: recolo.ui.FileDialog {
+    fn pick_folder(_purpose: recolo.ui.FolderPurpose, _start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } { .None }
+    fn pick_gguf_file(_start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } { .None }
+    fn pick_export_dir(_start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } { .None }
+    fn pick_anki_package(_start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } { .None }
+    fn pick_save_anki_package(_start_dir: Option<str>, _default_name: str) -> Option<str> fails { recolo.ui.PlatformError } { .None }
+}
+
+// ============================================================================
+// Wire Protocol Types (`recolo.rpc.v1`)
+// ============================================================================
+
+/// Structured RPC error mapped onto `{"id": ..., "ok": false, "error": {"code", "message"}}`.
+@derive(Eq, Show)
+pub struct RpcErr {
+    pub code: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct RpcErrorWire {
+    code: str,
+    message: str,
+}
+
+@derive(Copy, std.Json)
+priv struct RpcOkResult {
+    ok: bool,
+}
+
+@derive(std.Json)
+priv struct RpcVaultMeta {
+    language: str,
+    theme: str,
+    reduced_motion: bool,
+    rollover_hour: i64,
+    follow_system_zone: bool,
+    tz_offset_s: i64,
+    active_scheduler: str,
+    rwkv_status: str,
+    rwkv_model_name: str,
+    rwkv_rebuild_done: u64,
+    rwkv_rebuild_total: u64,
+}
+
+@derive(std.Json)
+priv struct RpcMetaEnvelope {
+    meta: RpcVaultMeta,
+}
+
+@derive(std.Json)
+priv struct RpcStudyDay {
+    day_offset: i64,
+    day_iso: str,
+    reset_label: str,
+    studied_today: u64,
+    daily_goal: u64,
+}
+
+@derive(Copy, std.Json)
+priv struct RpcTotals {
+    decks: u64,
+    notes: u64,
+    cards: u64,
+    due: u64,
+    @std.Json(rename: "new")
+    new_cards: u64,
+    events: u64,
+}
+
+@derive(std.Json)
+priv struct RpcDeckItem {
+    uid: str,
+    name: str,
+    full_path: str,
+    depth: i64,
+    parent_uid: Option<str>,
+    preset_uid: str,
+    new_limit: i64,
+    review_limit: i64,
+    due_count: u64,
+    new_count: u64,
+    total_count: u64,
+    reviewed_today: u64,
+    new_today: u64,
+}
+
+@derive(std.Json)
+priv struct RpcNoteTypeTemplate {
+    ordinal: i64,
+    name: str,
+    qfmt: str,
+    afmt: str,
+}
+
+@derive(std.Json)
+priv struct RpcNoteTypeItem {
+    uid: str,
+    name: str,
+    kind: str,
+    fields: Vec<str>,
+    css: str,
+    templates: Vec<RpcNoteTypeTemplate>,
+}
+
+@derive(std.Json)
+priv struct RpcIntervalOption {
+    rating: i64,
+    label_zh: str,
+    label_en: str,
+    secs: f64,
+}
+
+@derive(Copy, std.Json)
+priv struct RpcQueueRemaining {
+    due: u64,
+    @std.Json(rename: "new")
+    new_cards: u64,
+    learning: u64,
+}
+
+@derive(std.Json)
+priv struct RpcActiveCard {
+    card_uid: str,
+    note_uid: str,
+    deck_uid: str,
+    deck_path: str,
+    note_type_uid: str,
+    note_type_name: str,
+    template_name: str,
+    ordinal: i64,
+    state: str,
+    reps: i64,
+    lapses: i64,
+    suspended: bool,
+    buried: bool,
+    front_html: str,
+    back_html: str,
+    css: str,
+    front_audio: Vec<str>,
+    back_audio: Vec<str>,
+    has_type_answer: bool,
+    type_answer_expected: Option<str>,
+    intervals: Vec<RpcIntervalOption>,
+    queue_remaining: RpcQueueRemaining,
+}
+
+@derive(std.Json)
+priv struct RpcVaultState {
+    vault_path: str,
+    meta: RpcVaultMeta,
+    study_day: RpcStudyDay,
+    totals: RpcTotals,
+    decks: Vec<RpcDeckItem>,
+    note_types: Vec<RpcNoteTypeItem>,
+    can_undo: bool,
+    active_card: Option<RpcActiveCard>,
+}
+
+@derive(std.Json)
+priv struct RpcReviewSlice {
+    can_undo: bool,
+    study_day: RpcStudyDay,
+    totals: RpcTotals,
+    decks: Vec<RpcDeckItem>,
+    active_card: Option<RpcActiveCard>,
+}
+
+@derive(std.Json)
+priv struct RpcReviewUndoResult {
+    undone_card_uid: str,
+    can_undo: bool,
+    study_day: RpcStudyDay,
+    totals: RpcTotals,
+    decks: Vec<RpcDeckItem>,
+    active_card: Option<RpcActiveCard>,
+}
+
+@derive(std.Json)
+priv struct RpcReviewRenderResult {
+    front_html: str,
+    back_html: str,
+    css: str,
+    front_audio: Vec<str>,
+    back_audio: Vec<str>,
+    type_answer_expected: Option<str>,
+    exact_match: bool,
+}
+
+@derive(std.Json)
+priv struct RpcDeckCreateResult {
+    deck_uid: str,
+    full_path: str,
+}
+
+@derive(std.Json)
+priv struct RpcDeckRenameResult {
+    ok: bool,
+    deck_uid: str,
+    name: str,
+    full_path: str,
+}
+
+@derive(std.Json)
+priv struct RpcDeckLimitsResult {
+    ok: bool,
+    deck_uid: str,
+    new_limit: i64,
+    review_limit: i64,
+}
+
+@derive(std.Json)
+priv struct RpcBrowserRow {
+    card_uid: str,
+    note_uid: str,
+    deck_uid: str,
+    deck_path: str,
+    note_type_name: str,
+    template_name: str,
+    ordinal: i64,
+    title: str,
+    preview: str,
+    state: str,
+    due_label_zh: str,
+    due_label_en: str,
+    due_at_ms: i64,
+    reps: i64,
+    lapses: i64,
+    suspended: bool,
+    buried: bool,
+    tags: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct RpcBrowserQueryResult {
+    total: u64,
+    offset: u64,
+    limit: u64,
+    rows: Vec<RpcBrowserRow>,
+}
+
+@derive(std.Json)
+priv struct RpcCardHistoryRow {
+    reviewed_at_ms: i64,
+    day_iso: str,
+    rating: i64,
+    duration_ms: i64,
+    elapsed_days: Option<f64>,
+    scheduled_days: Option<f64>,
+    state_before: str,
+    state_after: str,
+}
+
+@derive(std.Json)
+priv struct RpcBrowserCardDetail {
+    card_uid: str,
+    note_uid: str,
+    deck_path: str,
+    note_type_name: str,
+    template_name: str,
+    state: str,
+    reps: i64,
+    lapses: i64,
+    suspended: bool,
+    buried: bool,
+    front_html: str,
+    back_html: str,
+    css: str,
+    front_audio: Vec<str>,
+    back_audio: Vec<str>,
+    tags: Vec<str>,
+    history: Vec<RpcCardHistoryRow>,
+}
+
+@derive(Copy, std.Json)
+priv struct RpcBulkResult {
+    affected: u64,
+}
+
+@derive(std.Json)
+priv struct RpcEditorLoadNoteResult {
+    note_uid: str,
+    deck_uid: str,
+    note_type_uid: str,
+    field_values: Vec<str>,
+    tags: Vec<str>,
+    cloze_ordinals: Vec<u32>,
+}
+
+@derive(std.Json)
+priv struct RpcEditorPreviewResult {
+    front_html: str,
+    back_html: str,
+    css: str,
+    cloze_ordinals: Vec<u32>,
+}
+
+@derive(std.Json)
+priv struct RpcEditorSaveNoteResult {
+    note_uid: str,
+    card_count: u64,
+}
+
+@derive(Copy, std.Json)
+priv struct RpcStatsToday {
+    reviews: u64,
+    cards: u64,
+    total_ms: u64,
+    avg_ms: u64,
+}
+
+@derive(std.Json)
+priv struct RpcStatsDailyRow {
+    day_iso: str,
+    reviews: u64,
+    total_ms: u64,
+    new_cards: u64,
+    added_notes: u64,
+    again: u64,
+    hard: u64,
+    good: u64,
+    easy: u64,
+}
+
+@derive(std.Json)
+priv struct RpcStatsForecastRow {
+    day_offset: i64,
+    day_iso: str,
+    count: u64,
+}
+
+@derive(std.Json)
+priv struct RpcStatsYearRow {
+    day_iso: str,
+    reviews: u64,
+}
+
+@derive(Copy, std.Json)
+priv struct RpcStatsHourRow {
+    hour: u64,
+    reviews: u64,
+    retention_pct: f64,
+}
+
+@derive(Copy, std.Json)
+priv struct RpcStatsButtons {
+    again: u64,
+    hard: u64,
+    good: u64,
+    easy: u64,
+}
+
+@derive(Copy, std.Json)
+priv struct RpcStatsMaturity {
+    new_count: u64,
+    learning: u64,
+    young: u64,
+    mature: u64,
+    suspended: u64,
+}
+
+@derive(std.Json)
+priv struct RpcStatsSelectedDay {
+    day_iso: str,
+    reviews: u64,
+    cards: u64,
+    total_ms: u64,
+    again: u64,
+    hard: u64,
+    good: u64,
+    easy: u64,
+    new_cards: u64,
+}
+
+@derive(std.Json)
+priv struct RpcStatsReport {
+    loaded: bool,
+    day_iso: str,
+    streak_days: u64,
+    today: RpcStatsToday,
+    daily: Vec<RpcStatsDailyRow>,
+    forecast: Vec<RpcStatsForecastRow>,
+    overdue_count: u64,
+    tomorrow_count: u64,
+    year_activity: Vec<RpcStatsYearRow>,
+    hours: Vec<RpcStatsHourRow>,
+    buttons: RpcStatsButtons,
+    maturity: RpcStatsMaturity,
+    total_cards: u64,
+    selected_day: RpcStatsSelectedDay,
+}
+
+@derive(std.Json)
+priv struct RpcFingerprint {
+    loaded: bool,
+    model_sha256: str,
+    manifest_sha256: str,
+    feature_schema_sha256: str,
+    converter_version: str,
+    sentinel_check_status: str,
+}
+
+@derive(std.Json)
+priv struct RpcImportGgufResult {
+    meta: RpcVaultMeta,
+    fingerprint: RpcFingerprint,
+}
+
+@derive(std.Json)
+priv struct RpcStepRebuildResult {
+    meta: RpcVaultMeta,
+    done: u64,
+    total: u64,
+    completed: bool,
+    rwkv_status: str,
+}
+
+@derive(std.Json)
+priv struct RpcAnkiImportResult {
+    note_type_count: u64,
+    preset_count: u64,
+    deck_count: u64,
+    note_count: u64,
+    card_count: u64,
+    notes_imported: u64,
+    cards_imported: u64,
+    revlog_count: u64,
+    replayed_events: u64,
+    media_files_imported: u64,
+    media_files_skipped: u64,
+}
+
+@derive(std.Json)
+priv struct RpcAnkiExportResult {
+    path: str,
+    note_type_count: u64,
+    deck_count: u64,
+    note_count: u64,
+    card_count: u64,
+    revlog_count: u64,
+    media_files_exported: u64,
+    package_bytes: u64,
+}
+
+@derive(std.Json)
+priv struct RpcBackupResult {
+    path: str,
+    cards: u64,
+    events: u64,
+    files: u64,
+    media_bytes: u64,
+    includes_media: bool,
+}
+
+@derive(Copy, std.Json)
+priv struct RpcDemoSeedResult {
+    seeded: bool,
+    decks: u64,
+    notes: u64,
+    cards: u64,
+    events: u64,
+}
+
+// ============================================================================
+// Persistent RPC Server Context
+// ============================================================================
+
+/// Owns the live `DesktopSession` inside an `Option` so `backup.restore` can
+/// cleanly close, atomically swap, and reopen the SQLite database in place.
+pub struct RpcServer {
+    pub vault_dir: str,
+    pub session: Option<DesktopSession>,
+}
+
+pub fn RpcServer.open(vault_dir: str, tz_offset_s: i64 = 0, follow_system_zone: bool = true) -> RpcServer
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+    }
+    fails {
+        std.sys.IoError,
+        bsqlite.Error,
+        std.os.Errno,
+        recolo.storage.Error,
+        recolo.ui.PlatformError,
+        std.json.Bad,
+        recolo.sched.Error,
+    }
+{
+    let session = DesktopSession.open(vault_dir, tz_offset_s, follow_system_zone, .Blas, .Sync)?
+    errdefer session.close()
+    rpc_load_zone_prefs(mut session)?
+    RpcServer {
+        vault_dir: vault_dir.clone(),
+        session: .Some(move session),
+    }
+}
+
+pub fn RpcServer.close(move srv: RpcServer)
+    needs { std.sys.Fs, recolo.ui.SurfaceHost, recolo.ui.AudioPlayer }
+{
+    if move srv.session is .Some(s) {
+        s.close()
+    }
+}
+
+priv fn rpc_load_zone_prefs(mut s: DesktopSession)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error }
+{
+    if recolo.storage.get_meta(mut s.db, "follow_system_zone")? is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed == "false" || trimmed == "0" {
+            s.follow_system_zone = false
+        } else if trimmed == "true" || trimmed == "1" {
+            s.follow_system_zone = true
+        }
+    }
+    if !s.follow_system_zone {
+        if recolo.storage.get_meta(mut s.db, "tz_offset_s")? is .Some(raw) {
+            let parsed: Option<i64> = try { .Some(std.num.parse_i64(raw.trim())?) } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(tz) && tz >= -86_400 && tz <= 86_400 {
+                s.tz_offset_s = tz
+                s.ui.zone_offset_s = tz
+                recolo.storage.sync_db_clock(mut s.db, tz)
+            }
+        }
+    } else {
+        if recolo.storage.local_offset_at(now_unix_ms()) is .Some(tz) {
+            s.tz_offset_s = tz
+            s.ui.zone_offset_s = tz
+            s.ui.zone_available = true
+            recolo.storage.sync_db_clock(mut s.db, tz)
+        }
+    }
+}
+
+// ============================================================================
+// Formatting, Date & Parameter Extraction Helpers
+// ============================================================================
+
+priv fn rpc_pad2(n: i64) -> str {
+    let v = if n < 0 { 0 } else { n }
+    if v < 10 { "0${v}" } else { "${v}" }
+}
+
+priv fn rpc_pad4(n: i64) -> str {
+    let v = if n < 0 { 0 } else { n }
+    if v < 10 { "000${v}" }
+    else if v < 100 { "00${v}" }
+    else if v < 1000 { "0${v}" }
+    else { "${v}" }
+}
+
+/// Formats `epoch_day + day_offset` as canonical Gregorian ISO `"YYYY-MM-DD"`.
+pub fn rpc_format_day_iso(epoch_day: i64, day_offset: i64) -> str {
+    let d = recolo.ui.calendar_date(epoch_day + day_offset)
+    "${rpc_pad4(d.year)}-${rpc_pad2(d.month)}-${rpc_pad2(d.day)}"
+}
+
+/// Parses `"YYYY-MM-DD"` into a civil day number (`1970-01-01 = 0`).
+pub fn rpc_parse_day_iso(iso: str) -> Option<i64> {
+    let trimmed = iso.trim()
+    let parts = trimmed.split("-")
+    if parts.len() != 3u64 { return .None }
+    let year = try { std.num.parse_i64(parts[0u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let month = try { std.num.parse_i64(parts[1u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let day = try { std.num.parse_i64(parts[2u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if month < 1 || month > 12 { return .None }
+    let max_day = recolo.ui.month_length(year, month)
+    if day < 1 || day > max_day { return .None }
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = recolo.domain.floor_div_i64(y, 400)
+    let yoe = y - era * 400
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    .Some(era * 146_097 + doe - 719_468)
+}
+
+priv fn rpc_format_reset_label(rollover_hour: i64) -> str {
+    let h = if rollover_hour < 0 { 0 } else if rollover_hour > 23 { 23 } else { rollover_hour }
+    "${rpc_pad2(h)}:00"
+}
+
+priv fn rpc_state_lower(state: i64) -> str {
+    match state {
+        0 => "new",
+        1 => "learning",
+        2 => "review",
+        3 => "relearning",
+        _ => "new",
+    }
+}
+
+priv fn rpc_next_card_state_i64(state_before: i64, rating: i64) -> i64 {
+    match state_before {
+        0 => if rating == 1 { 1 } else { 2 },
+        1 => if rating == 1 { 1 } else { 2 },
+        2 => if rating == 1 { 3 } else { 2 },
+        3 => if rating == 1 { 3 } else { 2 },
+        _ => 2,
+    }
+}
+
+priv fn rpc_interval_label_zh(en: str) -> str {
+    if en.is_empty() { return "" }
+    if en == "<1m" { return "<1分" }
+    let n = en.len()
+    let prefix: view str = en[0u64..(n - 1u64)]
+    if en.ends_with("m") { return "${prefix.to_owned()}分" }
+    if en.ends_with("h") { return "${prefix.to_owned()}时" }
+    if en.ends_with("d") { return "${prefix.to_owned()}天" }
+    if en.ends_with("y") { return "${prefix.to_owned()}年" }
+    en.clone()
+}
+
+priv fn rpc_basename(path: str) -> str {
+    if path.is_empty() { return "" }
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        let b = std.text.byte(path, i)
+        if b == 47u8 || b == 92u8 {
+            let tail: view str = path[(i + 1u64)..n]
+            return tail.to_owned()
+        }
+    }
+    path.clone()
+}
+
+priv fn rpc_parent_dir(path: str) -> Option<str> {
+    try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn rpc_strip_media_prefix(rel: str) -> str {
+    if rel.starts_with("media/") {
+        let tail: view str = rel[6u64..rel.len()]
+        return tail.to_owned()
+    }
+    rel.clone()
+}
+
+priv fn rpc_push_unique_str(mut dst: Vec<str>, item: str) {
+    if item.is_empty() { return }
+    for existing in dst {
+        if existing == item { return }
+    }
+    dst.push(item.clone())
+}
+
+priv fn rpc_is_audio_filename(name: str) -> bool {
+    for suffix in [".mp3", ".m4a", ".wav", ".flac", ".opus", ".ogg"] {
+        if name.len() < suffix.len() { continue }
+        let start = name.len() - suffix.len()
+        let matches = for i in 0u64..suffix.len() {
+            if std.text.ascii_lower(std.text.byte(name, start + i)) != std.text.byte(suffix, i) {
+                break false
+            }
+        } else { true }
+        if matches { return true }
+    }
+    false
+}
+
+/// Collects clean vault-relative media filenames (e.g. `"chime.wav"`) for front and back audio.
+priv fn rpc_collect_card_audio(
+    rendered: recolo.domain.RenderedCard,
+    media_refs_json: str,
+) -> (Vec<str>, Vec<str>) {
+    let front_audio: Vec<str> = Vec.new()
+    let back_audio: Vec<str> = Vec.new()
+    for s in rendered.front_sounds {
+        rpc_push_unique_str(mut front_audio, rpc_strip_media_prefix(s))
+    }
+    for s in rendered.back_sounds {
+        rpc_push_unique_str(mut back_audio, rpc_strip_media_prefix(s))
+    }
+    if front_audio.is_empty() && back_audio.is_empty() {
+        let refs: Vec<str> = try { recolo.storage.decode_str_list_json(media_refs_json)? } catch {
+            std.json.Bad { .. } => Vec.new(),
+        }
+        for item in refs {
+            if !rpc_is_audio_filename(item) { continue }
+            let path_res = try recolo.storage.media_ref_path(item)
+            if path_res is .Ok(clean) {
+                rpc_push_unique_str(mut front_audio, rpc_strip_media_prefix(clean))
+            }
+        }
+    }
+    (front_audio, back_audio)
+}
+
+priv fn rpc_unwrap_cloze_markers(raw: str) -> str {
+    let n = raw.len()
+    let first = std.text.find_byte_in(raw, 0u64, n, 123u8)
+    if first == n { return raw.clone() }
+    let out = std.text.with_capacity(n)
+    let seg_start = 0u64
+    let i = first
+    while i < n {
+        if i + 4u64 < n
+            && std.text.byte(raw, i) == 123u8
+            && std.text.byte(raw, i + 1u64) == 123u8
+            && (std.text.byte(raw, i + 2u64) == 99u8 || std.text.byte(raw, i + 2u64) == 67u8)
+        {
+            let j = i + 3u64
+            let d0 = j
+            while j < n && std.text.byte(raw, j) >= 48u8 && std.text.byte(raw, j) <= 57u8 {
+                j = j + 1u64
+            }
+            if j > d0 && j + 1u64 < n && std.text.byte(raw, j) == 58u8 && std.text.byte(raw, j + 1u64) == 58u8 {
+                let body_start = j + 2u64
+                let k = body_start
+                let close_pos: Option<u64> = .None
+                let hint_pos: Option<u64> = .None
+                while k + 1u64 < n {
+                    let b0 = std.text.byte(raw, k)
+                    let b1 = std.text.byte(raw, k + 1u64)
+                    if b0 == 125u8 && b1 == 125u8 {
+                        close_pos = .Some(k)
+                        break
+                    }
+                    if hint_pos is .None && b0 == 58u8 && b1 == 58u8 {
+                        hint_pos = .Some(k)
+                        k = k + 2u64
+                        continue
+                    }
+                    k = k + 1u64
+                }
+                if close_pos is .Some(end_pos) {
+                    if i > seg_start { out.push(raw[seg_start..i]) }
+                    let ans_end = hint_pos ?? end_pos
+                    out.push(raw[body_start..ans_end])
+                    seg_start = end_pos + 2u64
+                    if seg_start >= n { break }
+                    i = std.text.find_byte_in(raw, seg_start, n, 123u8)
+                    continue
+                }
+            }
+        }
+        i = std.text.find_byte_in(raw, i + 1u64, n, 123u8)
+    }
+    if seg_start == 0u64 { return raw.clone() }
+    if seg_start < n { out.push(raw[seg_start..n]) }
+    out
+}
+
+priv fn rpc_truncate_plain(plain: str, max_chars: u64) -> str {
+    let trimmed = plain.trim()
+    let i = 0u64
+    let count = 0u64
+    while i < trimmed.len() && count < max_chars {
+        let dec = std.text.decode_char(trimmed, i)
+        i = i + dec.len
+        count = count + 1u64
+    }
+    if i >= trimmed.len() { return trimmed }
+    let cut: view str = trimmed[0u64..i]
+    "${cut.to_owned()}..."
+}
+
+priv fn rpc_clean_plain_snippet(raw: str, is_markdown: bool, max_chars: u64) -> str {
+    if raw.trim().is_empty() { return "" }
+    let no_sound = recolo.domain.extract_sound_tags(raw).text_without_sounds
+    let unwrapped = rpc_unwrap_cloze_markers(no_sound)
+    let plain = if is_markdown && !unwrapped.contains("<") {
+        recolo.domain.strip_html_to_plain_text(recolo.domain.render_safe_html(unwrapped))
+    } else {
+        recolo.domain.strip_html_to_plain_text(unwrapped)
+    }
+    rpc_truncate_plain(plain, max_chars)
+}
+
+priv fn rpc_ascii_lower_str(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b < 128u8 {
+            out.push_byte(std.text.ascii_lower(b))
+            i = i + 1u64
+        } else {
+            let dec = std.text.decode_char(s, i)
+            out.push(s[i..(i + dec.len)])
+            i = i + dec.len
+        }
+    }
+    out
+}
+
+priv fn rpc_ok_line(id_json: str, result_json: str) -> str {
+    "{\"id\":${id_json},\"ok\":true,\"result\":${result_json}}"
+}
+
+priv fn rpc_err_line(id_json: str, code: str, message: str) -> str {
+    let err_json = std.json.encode<RpcErrorWire>(RpcErrorWire { code: code.clone(), message: message.clone() })
+    "{\"id\":${id_json},\"ok\":false,\"error\":${err_json}}"
+}
+
+priv fn rpc_param_opt_str(params: std.json.Value, key: str) -> Option<str> fails { RpcErr } {
+    let .Some(v) = params.get_view(key) else { return .None }
+    match v {
+        .Null => .None,
+        .Str { value } => .Some(value.clone()),
+        _ => fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' must be a string." },
+    }
+}
+
+priv fn rpc_param_opt_nonempty_str(params: std.json.Value, key: str) -> Option<str> fails { RpcErr } {
+    match rpc_param_opt_str(params, key)? {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn rpc_param_req_str(params: std.json.Value, key: str) -> str fails { RpcErr } {
+    match rpc_param_opt_str(params, key)? {
+        .Some(s) => s,
+        .None => fail RpcErr { code: "INVALID_PARAMS", message: "Missing required string parameter '${key}'." },
+    }
+}
+
+priv fn rpc_param_opt_bool(params: std.json.Value, key: str) -> Option<bool> fails { RpcErr } {
+    let .Some(v) = params.get_view(key) else { return .None }
+    match v {
+        .Null => .None,
+        .Bool { value } => .Some(value),
+        _ => fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' must be a boolean." },
+    }
+}
+
+priv fn rpc_param_opt_i64(params: std.json.Value, key: str) -> Option<i64> fails { RpcErr } {
+    let .Some(v) = params.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    if v.as_f64() is .Some(f) && std.f64.is_finite(f) {
+        let rounded = if f >= 0.0 { f + 0.5 } else { f - 0.5 }
+        return .Some(rounded.to_i64())
+    }
+    fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' must be a number." }
+}
+
+priv fn rpc_param_req_i64(params: std.json.Value, key: str) -> i64 fails { RpcErr } {
+    match rpc_param_opt_i64(params, key)? {
+        .Some(n) => n,
+        .None => fail RpcErr { code: "INVALID_PARAMS", message: "Missing required integer parameter '${key}'." },
+    }
+}
+
+priv fn rpc_param_opt_u64(params: std.json.Value, key: str) -> Option<u64> fails { RpcErr } {
+    match rpc_param_opt_i64(params, key)? {
+        .Some(n) => {
+            if n < 0 {
+                fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' must be non-negative." }
+            }
+            .Some(n.to_u64())
+        }
+        .None => .None,
+    }
+}
+
+priv fn rpc_param_str_list(params: std.json.Value, key: str, required: bool) -> Vec<str> fails { RpcErr } {
+    let .Some(v) = params.get_view(key) else {
+        if required {
+            fail RpcErr { code: "INVALID_PARAMS", message: "Missing required array parameter '${key}'." }
+        }
+        return Vec.new()
+    }
+    if v.is_null() {
+        if required {
+            fail RpcErr { code: "INVALID_PARAMS", message: "Missing required array parameter '${key}'." }
+        }
+        return Vec.new()
+    }
+    if !v.is_array() {
+        fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' must be a string array." }
+    }
+    let out: Vec<str> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() {
+        let .Some(elem) = v.at_view(i) else { continue }
+        match elem {
+            .Str { value } => out.push(value.clone()),
+            _ => fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}[${i}]' must be a string." },
+        }
+    }
+    out
+}
+
+
+// ============================================================================
+// Core Vault & Review Projections (Zero Duplicated Scheduling/Rendering Logic)
+// ============================================================================
+
+priv fn rpc_build_meta(mut s: DesktopSession) -> RpcVaultMeta
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error }
+{
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    s.epoch_day = meta.epoch_day_utc
+    s.ui.rollover_hour = meta.day_rollover_hour
+    if s.follow_system_zone {
+        if recolo.storage.local_offset_at(now_unix_ms()) is .Some(tz) {
+            s.tz_offset_s = tz
+            s.ui.zone_offset_s = tz
+            s.ui.zone_available = true
+            recolo.storage.sync_db_clock(mut s.db, tz)
+        }
+    }
+    let active_str = match s.active_scheduler {
+        .Fsrs7 => "fsrs7",
+        .RwkvCurve { .. } => "rwkv_curve",
+        .RwkvHybrid { .. } => "rwkv_hybrid",
+        .RwkvRebuildingFallbackFsrs7 { .. } => "rwkv_rebuilding",
+    }
+    let (rwkv_status, rebuild_done, rebuild_total) = match s.active_scheduler {
+        .RwkvRebuildingFallbackFsrs7 { done, total, .. } => ("rebuilding", done, total),
+        _ => if s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+            ("ready", 0u64, 0u64)
+        } else {
+            ("not_loaded", 0u64, 0u64)
+        },
+    }
+    let model_name = if s.rwkv_model is .Some(_) {
+        match recolo.storage.get_meta(mut s.db, "last_rwkv_gguf_path")? {
+            .Some(p) => rpc_basename(p),
+            .None => "srswkv.gguf",
+        }
+    } else { "" }
+
+    RpcVaultMeta {
+        language: if s.ui.chinese { "zh" } else { "en" },
+        theme: if s.ui.theme is .Dark { "dark" } else { "light" },
+        reduced_motion: s.ui.reduce_motion,
+        rollover_hour: meta.day_rollover_hour,
+        follow_system_zone: s.follow_system_zone,
+        tz_offset_s: s.tz_offset_s,
+        active_scheduler: active_str,
+        rwkv_status,
+        rwkv_model_name: model_name,
+        rwkv_rebuild_done: rebuild_done,
+        rwkv_rebuild_total: rebuild_total,
+    }
+}
+
+priv fn rpc_build_note_types(mut s: DesktopSession) -> Vec<RpcNoteTypeItem>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    ensure_note_types_loaded(mut s, false)?
+    let out: Vec<RpcNoteTypeItem> = Vec.with_capacity(s.cached_note_types.len())
+    for b in s.cached_note_types {
+        let fields: Vec<str> = Vec.with_capacity(b.fields.len())
+        for f in b.fields {
+            fields.push(f.name.clone())
+        }
+        let templates: Vec<RpcNoteTypeTemplate> = Vec.with_capacity(b.templates.len())
+        for t in b.templates {
+            templates.push(RpcNoteTypeTemplate {
+                ordinal: t.ord,
+                name: t.name.clone(),
+                qfmt: t.qfmt.clone(),
+                afmt: t.afmt.clone(),
+            })
+        }
+        out.push(RpcNoteTypeItem {
+            uid: b.note_type.uid.clone(),
+            name: b.note_type.name.clone(),
+            kind: b.note_type.kind.clone(),
+            fields,
+            css: b.note_type.css.clone(),
+            templates,
+        })
+    }
+    out
+}
+
+priv fn rpc_intervals_from_previews(items: [recolo.ui.ReviewPreviewItem]) -> Vec<RpcIntervalOption> {
+    let out: Vec<RpcIntervalOption> = Vec.with_capacity(items.len())
+    for pv in items {
+        let label_en = pv.interval_label.clone()
+        out.push(RpcIntervalOption {
+            rating: pv.rating.to_i64(),
+            label_zh: rpc_interval_label_zh(label_en),
+            label_en,
+            secs: pv.interval_seconds.to_f64(),
+        })
+    }
+    out
+}
+
+priv fn rpc_select_next_card_uid(
+    mut s: DesktopSession,
+    snapshot: recolo.sched.QueueSnapshot,
+    policy: recolo.sched.QueuePolicy,
+) -> Option<str>
+    needs { std.sys.Fs, blas.Blas }
+{
+    if s.active_scheduler is .RwkvHybrid { id, pool_size } {
+        let queue = recolo.sched.build_session_queue(
+            snapshot, policy, s.queue_progress.history, s.queue_progress.reviews_since_new,
+        )
+        if queue.is_empty() { return .None }
+        if !snapshot.candidate_pool.is_empty() && s.rwkv_model is .Some(m) && m.identity == id && s.rwkv_store is .Some(_) {
+            let taken = std.mem.replace(mut s.rwkv_store, .None)
+            if move taken is .Some(st) {
+                let st_mut = move st
+                defer { s.rwkv_store = .Some(move st_mut) }
+                let epoch = recolo.sched.QueueEpoch.for_snapshot(1u64, 1u64, snapshot)
+                let snap_opt: Option<Option<recolo.sched.InstantJobSnapshot>> = try recolo.storage.capture_instant_snapshot(
+                    mut s.db, mut st_mut, snapshot, policy, epoch, s.tz_offset_s, pool_size.to_u64(),
+                )
+                if move snap_opt is .Some(.Some(job)) {
+                    let local_cancel = std.sync.Atomic.new(false)
+                    let rank_opt: Option<recolo.sched.InstantBatchOutcome> = try recolo.sched.run_instant_rerank(m, s.rwkv_backend, job, local_cancel)
+                    if move rank_opt is .Some(.Completed { result }) {
+                        let applied = recolo.sched.apply_instant_rerank(
+                            queue.view_of(), epoch, result, policy, s.queue_progress.history,
+                        )
+                        if move applied is .Applied { queue: ranked_q, .. } {
+                            if !ranked_q.is_empty() {
+                                return .Some(ranked_q[0u64].card_uid.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return .Some(queue[0u64].card_uid.clone())
+    }
+    match recolo.sched.next_fair_card(
+        snapshot, policy, s.queue_progress.history, s.queue_progress.reviews_since_new,
+    ) {
+        .Some(card) => .Some(card.card_uid),
+        .None => .None,
+    }
+}
+
+priv fn rpc_build_active_card(
+    mut s: DesktopSession,
+    card_uid: str,
+    decks: [recolo.storage.DeckRecord],
+    plan: recolo.storage.StudyPlan,
+    now_ms: i64,
+    current_day: i64,
+    cum_new_global: i64,
+    cum_rev_global: i64,
+    new_today: u64,
+    reviewed_today: u64,
+    queue_remaining: RpcQueueRemaining,
+) -> Option<RpcActiveCard>
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error }
+{
+    let .Some(card) = recolo.storage.get_card(mut s.db, card_uid)? else { return .None }
+    let .Some(note) = recolo.storage.get_note(mut s.db, card.note_uid)? else { return .None }
+    ensure_presets_loaded(mut s, false)?
+
+    let (deck_path, preset): (str, Option<recolo.storage.PresetRecord>) = match plan.indices.lookup(card.deck_uid) {
+        .Some(idx) => {
+            let d = decks[idx]
+            let found: Option<recolo.storage.PresetRecord> = match find_preset_by_uid(s.cached_presets.view_of(), d.preset_uid) {
+                .Some(p) => .Some(p),
+                .None => {
+                    ensure_presets_loaded(mut s, true)?
+                    find_preset_by_uid(s.cached_presets.view_of(), d.preset_uid)
+                }
+            }
+            (d.full_path.clone(), found)
+        }
+        .None => (
+            "Default",
+            if !s.cached_presets.is_empty() { .Some(s.cached_presets[0u64].clone()) } else { .None },
+        ),
+    }
+    let (preset_uid, desired_ret, fsrs_model) = match preset {
+        .Some(p) => (
+            p.uid.clone(),
+            p.desired_retention.to_f32(),
+            recolo.storage.parse_fsrs7_params_json(p.fsrs7_params_json)?,
+        ),
+        .None => (s.default_preset_uid.clone(), 0.90f32, recolo.sched.Fsrs7Model.default()),
+    }
+
+    let card_state = recolo.domain.CardState.from_i64(card.state) ?? .New
+    let nt_uid = resolve_note_type_uid(note)
+    let bundle_opt = lookup_note_type_bundle_cached(mut s, nt_uid)?
+    let css = match bundle_opt {
+        .Some(b) => b.note_type.css.clone(),
+        .None => "",
+    }
+    let (rendered, note_type_name, template_name) = render_card_with_bundle(
+        note,
+        card,
+        deck_path,
+        bundle_opt,
+        .None,
+    )
+    let (front_audio, back_audio) = rpc_collect_card_audio(rendered, note.media_refs_json)
+
+    let prev_fsrs = fsrs_state_from_card(card)
+    let elapsed = elapsed_for_card(card, now_ms)
+    let target = recolo.sched.ReviewTarget {
+        card_uid: card.uid.clone(),
+        note_uid: card.note_uid.clone(),
+        deck_uid: card.deck_uid.clone(),
+        preset_uid: preset_uid.clone(),
+    }
+
+    let has_rwkv = s.active_scheduler is .RwkvCurve { .. } || s.active_scheduler is .RwkvHybrid { .. }
+    let preview_items = if has_rwkv && s.rwkv_model is .Some(_) {
+        let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+        let states = match move taken_store {
+            .Some(st) => {
+                let st_mut = move st
+                let loaded_st = try {
+                    recolo.storage.StateStore.load_five_state(mut st_mut, target)?
+                } catch {
+                    recolo.storage.StateStoreError.Io { .. }
+                    | recolo.storage.StateStoreError.CorruptHeader { .. }
+                    | recolo.storage.StateStoreError.CorruptPayload { .. }
+                    | recolo.storage.StateStoreError.UidHashMismatch { .. }
+                    | recolo.storage.StateStoreError.CorruptSlotIndex { .. }
+                    | recolo.storage.StateStoreError.CorruptManifest { .. }
+                    | recolo.storage.StateStoreError.CorruptUndoRing { .. }
+                    | recolo.storage.StateStoreError.IdentityMismatch
+                    | recolo.storage.StateStoreError.CheckpointNotFound { .. }
+                    | recolo.storage.StateStoreError.CorruptCheckpoint { .. }
+                    | recolo.storage.StateStoreError.SlotOutOfRange { .. }
+                    | recolo.storage.StateStoreError.InvalidArgument { .. }
+                    | recolo.storage.StateStoreError.RwkvEngine { .. }
+                    | recolo.storage.StateStoreError.Scheduler { .. } => {
+                        recolo.sched.RwkvFiveState.fresh()
+                    }
+                }
+                s.rwkv_store = .Some(move st_mut)
+                loaded_st
+            }
+            .None => recolo.sched.RwkvFiveState.fresh(),
+        }
+        let base_input = recolo.sched.ReviewInput {
+            card_uid: card.uid.clone(),
+            note_uid: card.note_uid.clone(),
+            deck_uid: card.deck_uid.clone(),
+            preset_uid: preset_uid.clone(),
+            state_before: card_state,
+            elapsed,
+            mode: .CounterfactualPreview {
+                rating: .Good,
+                duration: .EstimatedMs { ms: DEFAULT_ESTIMATED_REVIEW_MS },
+            },
+        }
+        let day_diff = match card.last_review_day {
+            .Some(prev_day) => if current_day > prev_day { current_day - prev_day } else { 0 },
+            .None => 0,
+        }
+        let diff_new = if cum_new_global > card.last_global_new_seen {
+            (cum_new_global - card.last_global_new_seen).to_u64()
+        } else { 0u64 }
+        let diff_rev = if cum_rev_global > card.last_global_rev_seen {
+            (cum_rev_global - card.last_global_rev_seen).to_u64()
+        } else { 0u64 }
+        let ctx = recolo.sched.RwkvFeatureContext {
+            elapsed_days_cumulative: card.cum_elapsed_days,
+            elapsed_seconds_cumulative: card.cum_elapsed_seconds,
+            day_offset: current_day,
+            day_offset_diff: day_diff,
+            first_review_day: card.first_review_day,
+            diff_new_cards: diff_new,
+            diff_reviews: diff_rev,
+            cum_new_cards_today: new_today,
+            cum_reviews_today: reviewed_today,
+            note_id_is_nan: false,
+            deck_id_is_nan: false,
+            preset_id_is_nan: false,
+        }
+        let set = recolo.sched.counterfactual_preview(
+            s.active_scheduler,
+            s.rwkv_model,
+            s.rwkv_backend,
+            base_input,
+            ctx,
+            states,
+            desired_ret,
+            DEFAULT_MIN_INTERVAL_S,
+            DEFAULT_MAX_INTERVAL_S,
+            DEFAULT_ESTIMATED_REVIEW_MS,
+            fsrs_model,
+            prev_fsrs,
+        )?
+        recolo.ui.preview_items_from_curve(set)
+    } else {
+        let rows = recolo.sched.fsrs7_preview_all(
+            fsrs_model,
+            prev_fsrs,
+            target,
+            card_state,
+            elapsed,
+            DEFAULT_ESTIMATED_REVIEW_MS,
+            desired_ret,
+        )?
+        recolo.ui.preview_items_from_fsrs7(rows.view_of())
+    }
+
+    .Some(RpcActiveCard {
+        card_uid: card.uid.clone(),
+        note_uid: card.note_uid.clone(),
+        deck_uid: card.deck_uid.clone(),
+        deck_path,
+        note_type_uid: nt_uid,
+        note_type_name,
+        template_name,
+        ordinal: card.ordinal,
+        state: rpc_state_lower(card.state),
+        reps: card.review_count,
+        lapses: card.lapses,
+        suspended: card.suspended,
+        buried: card_is_buried_on_day(card.buried_until_day, current_day),
+        front_html: rendered.front_html,
+        back_html: rendered.back_html,
+        css,
+        front_audio,
+        back_audio,
+        has_type_answer: rendered.has_type_answer,
+        type_answer_expected: rendered.type_answer_expected,
+        intervals: rpc_intervals_from_previews(preview_items.view_of()),
+        queue_remaining,
+    })
+}
+
+priv struct RpcVaultProjection {
+    study_day: RpcStudyDay,
+    totals: RpcTotals,
+    decks: Vec<RpcDeckItem>,
+    can_undo: bool,
+    active_card: Option<RpcActiveCard>,
+}
+
+priv fn rpc_compute_projection(
+    mut s: DesktopSession,
+    deck_prefix: Option<str>,
+    include_review: bool,
+) -> RpcVaultProjection
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error }
+{
+    let now_ms = now_unix_ms()
+    if s.follow_system_zone {
+        if recolo.storage.local_offset_at(now_ms) is .Some(tz) {
+            s.tz_offset_s = tz
+            s.ui.zone_offset_s = tz
+            s.ui.zone_available = true
+            recolo.storage.sync_db_clock(mut s.db, tz)
+        }
+    }
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    let epoch_day = meta.epoch_day_utc
+    let rollover_hour = meta.day_rollover_hour
+    let current_day = recolo.domain.day_offset_since_epoch(now_ms, epoch_day, s.tz_offset_s, rollover_hour)
+    if s.study_day is .Some(prev_day) && prev_day != current_day {
+        s.queue_progress = recolo.sched.QueueProgress.empty()
+    }
+    s.study_day = .Some(current_day)
+    s.epoch_day = epoch_day
+    s.ui.rollover_hour = rollover_hour
+
+    let decks = recolo.storage.list_decks(mut s.db, false)?
+    let daily = recolo.storage.list_daily_counters(mut s.db)?
+    let deck_counts = recolo.storage.deck_card_counts(mut s.db, now_ms, current_day, true)?
+    let total_notes = recolo.storage.count_live_notes(mut s.db)?
+    let total_effective_events = recolo.storage.count_effective_events_u64(mut s.db)?
+
+    let counts_by_deck: Map<str, recolo.storage.DeckCardCounts> = Map.new()
+    let total_cards = 0u64
+    for dc in deck_counts {
+        total_cards = total_cards + dc.total_count
+        counts_by_deck.insert(dc.deck_uid.clone(), dc.clone())
+    }
+    let deck_count = decks.len()
+    let plan = recolo.storage.study_plan(mut s.db, decks.view_of(), current_day)?
+    let policy = recolo.sched.QueuePolicy.default(now_ms, current_day)
+    let curves = recolo.storage.study_curves_for(s.active_scheduler)
+
+    let snapshot_opt: Option<recolo.sched.QueueSnapshot> = .None
+    let ready_ahead: Vec<u64> = if include_review || !(curves is .Disabled) {
+        let candidates = recolo.storage.project_study_queue(
+            mut s.db, policy, deck_prefix, plan, curves, s.queue_progress.history,
+        )?
+        let recolo.storage.StudyCandidates { snapshot, ahead_by_deck } = move candidates
+        snapshot_opt = .Some(move snapshot)
+        move ahead_by_deck
+    } else {
+        std.Vec.filled(deck_count, 0u64)
+    }
+
+    let ready_due: Vec<u64> = Vec.with_capacity(deck_count)
+    let ready_new: Vec<u64> = Vec.with_capacity(deck_count)
+    let sub_total: Vec<u64> = Vec.with_capacity(deck_count)
+    let all_ready_due = 0u64
+    let all_ready_ahead = 0u64
+    let all_ready_new = 0u64
+
+    for i in 0u64..deck_count {
+        let d = decks[i]
+        let (d_due, d_new, d_total) = match counts_by_deck.lookup(d.uid) {
+            .Some(dc) => (dc.due_count, dc.new_count, dc.total_count),
+            .None => (0u64, 0u64, 0u64),
+        }
+        ready_due.push(d_due)
+        ready_new.push(d_new)
+        sub_total.push(d_total)
+    }
+
+    let rev_i = deck_count
+    while rev_i > 0u64 {
+        rev_i = rev_i - 1u64
+        let balance = plan.balances[rev_i]
+        if ready_due[rev_i] > balance.review_left { ready_due[rev_i] = balance.review_left }
+        let spare = balance.review_left - ready_due[rev_i]
+        if ready_ahead[rev_i] > spare { ready_ahead[rev_i] = spare }
+        if ready_new[rev_i] > balance.new_left { ready_new[rev_i] = balance.new_left }
+        match balance.parent {
+            .Some(p_idx) => {
+                sub_total[p_idx] = sub_total[p_idx] + sub_total[rev_i]
+                ready_due[p_idx] = ready_due[p_idx] + ready_due[rev_i]
+                ready_ahead[p_idx] = ready_ahead[p_idx] + ready_ahead[rev_i]
+                ready_new[p_idx] = ready_new[p_idx] + ready_new[rev_i]
+            }
+            .None => {
+                all_ready_due = all_ready_due + ready_due[rev_i]
+                all_ready_ahead = all_ready_ahead + ready_ahead[rev_i]
+                all_ready_new = all_ready_new + ready_new[rev_i]
+            }
+        }
+    }
+
+    let deck_items: Vec<RpcDeckItem> = Vec.with_capacity(deck_count)
+    for i in 0u64..deck_count {
+        let d = decks[i]
+        deck_items.push(RpcDeckItem {
+            uid: d.uid.clone(),
+            name: d.name.clone(),
+            full_path: d.full_path.clone(),
+            depth: d.depth,
+            parent_uid: d.parent_uid.clone(),
+            preset_uid: d.preset_uid.clone(),
+            new_limit: d.daily_new_limit,
+            review_limit: d.daily_review_limit,
+            due_count: ready_due[i] + ready_ahead[i],
+            new_count: ready_new[i],
+            total_count: sub_total[i],
+            reviewed_today: plan.usage[i].reviewed,
+            new_today: plan.usage[i].learned,
+        })
+    }
+
+    let cum_new_global: i64 = 0
+    let cum_rev_global: i64 = 0
+    let reviewed_today: u64 = 0u64
+    let new_today: u64 = 0u64
+    for row in daily {
+        if row.cum_new_cards_global > cum_new_global { cum_new_global = row.cum_new_cards_global }
+        if row.cum_reviews_global > cum_rev_global { cum_rev_global = row.cum_reviews_global }
+        if row.day_offset == current_day {
+            if row.reviews_today > 0 { reviewed_today = row.reviews_today.to_u64() }
+            if row.new_cards_today > 0 { new_today = row.new_cards_today.to_u64() }
+        }
+    }
+
+    let total_ready_due = all_ready_due + all_ready_ahead
+    let remaining_today = total_ready_due + all_ready_new
+    let daily_goal = if reviewed_today + remaining_today > 0u64 {
+        reviewed_today + remaining_today
+    } else {
+        20u64
+    }
+
+    let study_day = RpcStudyDay {
+        day_offset: current_day,
+        day_iso: rpc_format_day_iso(epoch_day, current_day),
+        reset_label: rpc_format_reset_label(rollover_hour),
+        studied_today: reviewed_today,
+        daily_goal,
+    }
+    let totals = RpcTotals {
+        decks: deck_count,
+        notes: total_notes,
+        cards: total_cards,
+        due: total_ready_due,
+        new_cards: all_ready_new,
+        events: total_effective_events,
+    }
+
+    let active_card: Option<RpcActiveCard> = if include_review {
+        if move snapshot_opt is .Some(snapshot) {
+            let rem_learning = 0u64
+            let rem_due = 0u64
+            for qc in snapshot.candidate_pool {
+                if qc.state == .Learning || qc.state == .Relearning {
+                    rem_learning = rem_learning + 1u64
+                } else {
+                    rem_due = rem_due + 1u64
+                }
+            }
+            let queue_remaining = RpcQueueRemaining {
+                due: rem_due,
+                new_cards: snapshot.new_cards.len(),
+                learning: rem_learning,
+            }
+            match rpc_select_next_card_uid(mut s, snapshot, policy) {
+                .Some(cid) => rpc_build_active_card(
+                    mut s,
+                    cid,
+                    decks.view_of(),
+                    plan,
+                    now_ms,
+                    current_day,
+                    cum_new_global,
+                    cum_rev_global,
+                    new_today,
+                    reviewed_today,
+                    queue_remaining,
+                )?,
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    RpcVaultProjection {
+        study_day,
+        totals,
+        decks: move deck_items,
+        can_undo: total_effective_events > 0u64,
+        active_card,
+    }
+}
+
+// ============================================================================
+// Method Handlers (1..19)
+// ============================================================================
+
+priv fn rpc_handle_vault_state(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas }
+    fails { RpcErr, bsqlite.Error, std.json.Bad, recolo.sched.Error }
+{
+    let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
+    let include_review = rpc_param_opt_bool(params, "include_review")? ?? true
+    let meta = rpc_build_meta(mut s)?
+    let note_types = rpc_build_note_types(mut s)?
+    let proj = rpc_compute_projection(mut s, deck_prefix, include_review)?
+    std.json.encode<RpcVaultState>(RpcVaultState {
+        vault_path: s.vault_dir.clone(),
+        meta,
+        study_day: proj.study_day,
+        totals: proj.totals,
+        decks: proj.decks,
+        note_types,
+        can_undo: proj.can_undo,
+        active_card: proj.active_card,
+    })
+}
+
+priv fn rpc_handle_deck_create(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { RpcErr, bsqlite.Error, std.os.Errno, recolo.storage.Error }
+{
+    let raw_name = rpc_param_req_str(params, "name")?.trim()
+    if raw_name.is_empty() {
+        fail RpcErr { code: "INVALID_PARAMS", message: "Deck name cannot be empty." }
+    }
+    let parent_opt = rpc_param_opt_nonempty_str(params, "parent_path")?
+    let full_path = match parent_opt {
+        .Some(pp) => if raw_name == pp || raw_name.starts_with("${pp}::") {
+            raw_name
+        } else {
+            "${pp}::${raw_name}"
+        },
+        .None => raw_name,
+    }
+    let deck = recolo.storage.ensure_deck_path(
+        mut s.db,
+        full_path,
+        s.default_preset_uid.clone(),
+        now_unix_ms(),
+    )?
+    s.record_write_commit()?
+    std.json.encode<RpcDeckCreateResult>(RpcDeckCreateResult {
+        deck_uid: deck.uid,
+        full_path: deck.full_path,
+    })
+}
+
+priv fn rpc_handle_deck_rename(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error, recolo.storage.Error }
+{
+    let deck_uid = rpc_param_req_str(params, "deck_uid")?
+    let name = rpc_param_req_str(params, "name")?.trim()
+    if name.is_empty() {
+        fail RpcErr { code: "INVALID_PARAMS", message: "Deck name cannot be empty." }
+    }
+    let .Some(cur) = recolo.storage.get_deck(mut s.db, deck_uid)? else {
+        fail RpcErr { code: "NOT_FOUND", message: "Deck '${deck_uid}' not found." }
+    }
+    if cur.deleted_at_ms is .Some(_) {
+        fail RpcErr { code: "NOT_FOUND", message: "Deck '${deck_uid}' not found." }
+    }
+    let updated = recolo.storage.update_deck(
+        mut s.db,
+        deck_uid,
+        recolo.storage.UpdateDeck {
+            parent_uid: cur.parent_uid,
+            name,
+            preset_uid: cur.preset_uid,
+            daily_new_limit: cur.daily_new_limit,
+            daily_review_limit: cur.daily_review_limit,
+            updated_at_ms: now_unix_ms(),
+        },
+    )?
+    s.record_write_commit()?
+    std.json.encode<RpcDeckRenameResult>(RpcDeckRenameResult {
+        ok: true,
+        deck_uid: updated.uid,
+        name: updated.name,
+        full_path: updated.full_path,
+    })
+}
+
+priv fn rpc_handle_deck_delete(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error, recolo.storage.Error }
+{
+    let deck_uid = rpc_param_req_str(params, "deck_uid")?
+    let .Some(cur) = recolo.storage.get_deck(mut s.db, deck_uid)? else {
+        fail RpcErr { code: "NOT_FOUND", message: "Deck '${deck_uid}' not found." }
+    }
+    if cur.deleted_at_ms is .Some(_) {
+        fail RpcErr { code: "NOT_FOUND", message: "Deck '${deck_uid}' not found." }
+    }
+    let ts = now_unix_ms()
+    let subtree = recolo.storage.list_decks_under_prefix(mut s.db, cur.full_path)?
+    s.db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        for d in subtree {
+            let p_cards: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(ts),
+                bsqlite.OwnedVal.Int(ts),
+                bsqlite.OwnedVal.text(d.uid.clone()),
+            ]
+            let _ = tx.exec_params(
+                "UPDATE cards SET deleted_at_ms = ?, updated_at_ms = ? WHERE deck_uid = ? AND deleted_at_ms IS NULL",
+                p_cards.view_of(),
+            )?
+            let p_notes: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(ts),
+                bsqlite.OwnedVal.Int(ts),
+                bsqlite.OwnedVal.text(d.uid.clone()),
+            ]
+            let _ = tx.exec_params(
+                "UPDATE notes SET deleted_at_ms = ?, updated_at_ms = ? WHERE deck_uid = ? AND deleted_at_ms IS NULL",
+                p_notes.view_of(),
+            )?
+            recolo.storage.soft_delete_deck(mut tx, d.uid.clone(), ts)?
+        }
+    })?
+    s.record_write_commit()?
+    std.json.encode<RpcOkResult>(RpcOkResult { ok: true })
+}
+
+priv fn rpc_handle_deck_set_limits(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error, recolo.storage.Error }
+{
+    let deck_uid = rpc_param_req_str(params, "deck_uid")?
+    let new_limit = rpc_param_req_i64(params, "new_limit")?
+    let review_limit = rpc_param_req_i64(params, "review_limit")?
+    recolo.storage.set_deck_limits(mut s.db, deck_uid, new_limit, review_limit, now_unix_ms())?
+    s.record_write_commit()?
+    std.json.encode<RpcDeckLimitsResult>(RpcDeckLimitsResult {
+        ok: true,
+        deck_uid,
+        new_limit,
+        review_limit,
+    })
+}
+
+priv fn rpc_handle_review_render(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs }
+    fails { RpcErr, bsqlite.Error }
+{
+    let card_uid = rpc_param_req_str(params, "card_uid")?
+    let typed_answer = rpc_param_opt_str(params, "typed_answer")? ?? ""
+    let .Some(card) = recolo.storage.get_card(mut s.db, card_uid)? else {
+        fail RpcErr { code: "NOT_FOUND", message: "Card '${card_uid}' not found." }
+    }
+    if card.deleted_at_ms is .Some(_) {
+        fail RpcErr { code: "NOT_FOUND", message: "Card '${card_uid}' not found." }
+    }
+    let .Some(note) = recolo.storage.get_note(mut s.db, card.note_uid)? else {
+        fail RpcErr { code: "NOT_FOUND", message: "Note '${card.note_uid}' not found." }
+    }
+    let deck_path = match recolo.storage.get_deck(mut s.db, card.deck_uid)? {
+        .Some(d) => d.full_path,
+        .None => "Default",
+    }
+    let nt_uid = resolve_note_type_uid(note)
+    let bundle_opt = lookup_note_type_bundle_cached(mut s, nt_uid)?
+    let css = match bundle_opt {
+        .Some(b) => b.note_type.css.clone(),
+        .None => "",
+    }
+    let (rendered, _, _) = render_card_with_bundle(
+        note,
+        card,
+        deck_path,
+        bundle_opt,
+        .Some(typed_answer.clone()),
+    )
+    let (front_audio, back_audio) = rpc_collect_card_audio(rendered, note.media_refs_json)
+    let exact_match = match rendered.type_answer_expected {
+        .Some(exp) => recolo.domain.normalize_nfc(typed_answer.trim()) == recolo.domain.normalize_nfc(exp.trim()),
+        .None => false,
+    }
+    std.json.encode<RpcReviewRenderResult>(RpcReviewRenderResult {
+        front_html: rendered.front_html,
+        back_html: rendered.back_html,
+        css,
+        front_audio,
+        back_audio,
+        type_answer_expected: rendered.type_answer_expected,
+        exact_match,
+    })
+}
+
+priv fn rpc_handle_review_commit(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, blas.Blas }
+    fails {
+        RpcErr,
+        bsqlite.Error,
+        std.os.Errno,
+        recolo.storage.Error,
+        recolo.storage.StateStoreError,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.domain.HlcError,
+    }
+{
+    let card_uid = rpc_param_req_str(params, "card_uid")?
+    let rating_i64 = rpc_param_req_i64(params, "rating")?
+    let .Some(rating) = recolo.domain.Rating.from_i64(rating_i64) else {
+        fail RpcErr { code: "INVALID_PARAMS", message: "Rating must be 1 (Again), 2 (Hard), 3 (Good), or 4 (Easy)." }
+    }
+    let duration_u64 = rpc_param_opt_u64(params, "duration_ms")? ?? 0u64
+    let duration_ms = if duration_u64 > 4_294_967_295u64 { 4_294_967_295u32 } else { duration_u64.to_u32() }
+    let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
+
+    let ts = now_unix_ms()
+    if s.follow_system_zone {
+        if recolo.storage.local_offset_at(ts) is .Some(tz) {
+            s.tz_offset_s = tz
+            recolo.storage.sync_db_clock(mut s.db, tz)
+        }
+    }
+    let is_rwkv_ready = s.active_scheduler is .RwkvCurve { .. } || s.active_scheduler is .RwkvHybrid { .. }
+    let sched_kind = match s.active_scheduler {
+        .RwkvHybrid { .. } => "rwkv_hybrid",
+        .RwkvCurve { .. } => "rwkv_curve",
+        _ => "fsrs7",
+    }
+    let req = recolo.storage.CommitReviewRequest {
+        card_uid: card_uid.clone(),
+        rating,
+        duration_ms,
+        reviewed_at_ms: ts,
+        tz_offset_s: s.tz_offset_s,
+        scheduler_kind: sched_kind,
+    }
+    if is_rwkv_ready && s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+        let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+        if move taken_store is .Some(st) {
+            let st_mut = move st
+            defer { s.rwkv_store = .Some(move st_mut) }
+            if s.rwkv_model is .Some(m) {
+                let res = recolo.storage.commit_review_rwkv(
+                    mut s.db,
+                    mut st_mut,
+                    m,
+                    s.rwkv_backend,
+                    req,
+                    .None,
+                )?
+                s.queue_progress.record_commit(res.sqlite.event.event_uid, card_uid, rating, res.sqlite.event.state_before == 0)
+            }
+        }
+    } else {
+        let res = recolo.storage.commit_review(mut s.db, req)?
+        s.queue_progress.record_commit(res.event.event_uid, card_uid, rating, res.event.state_before == 0)
+    }
+    s.record_write_commit()?
+    let proj = rpc_compute_projection(mut s, deck_prefix, true)?
+    std.json.encode<RpcReviewSlice>(RpcReviewSlice {
+        can_undo: proj.can_undo,
+        study_day: proj.study_day,
+        totals: proj.totals,
+        decks: proj.decks,
+        active_card: proj.active_card,
+    })
+}
+
+priv fn rpc_latest_effective_event(mut db: bsqlite.Database) -> Option<(str, str)>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = db.query(
+        r#"SELECT e.event_uid, e.card_uid
+           FROM review_events e
+           WHERE NOT EXISTS (
+               SELECT 1 FROM event_retractions r WHERE r.target_event_uid = e.event_uid
+           )
+           ORDER BY e.hlc_ms DESC, e.hlc_counter DESC, e.device_uid DESC, e.event_uid DESC
+           LIMIT 1"#,
+    )?
+    if rows.is_empty() { return .None }
+    let ev_uid = match rows.cell(0u64, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+    let card_uid = match rows.cell(0u64, 1u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+    if ev_uid.is_empty() { .None } else { .Some((ev_uid, card_uid)) }
+}
+
+priv fn rpc_handle_review_undo(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, blas.Blas }
+    fails {
+        RpcErr,
+        bsqlite.Error,
+        std.os.Errno,
+        recolo.storage.Error,
+        recolo.storage.StateStoreError,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.domain.HlcError,
+    }
+{
+    let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
+    let target: Option<(str, str)> = match s.queue_progress.latest_event_uid() {
+        .Some(ev_uid) => match recolo.storage.read_review_event_by_uid(mut s.db, ev_uid.clone())? {
+            .Some(ev) => .Some((ev.event_uid, ev.card_uid)),
+            .None => rpc_latest_effective_event(mut s.db)?,
+        },
+        .None => rpc_latest_effective_event(mut s.db)?,
+    }
+    let .Some((event_uid, undone_card_uid)) = target else {
+        fail RpcErr { code: "INVALID_STATE", message: "No effective review event to undo." }
+    }
+
+    let ts = now_unix_ms()
+    let is_rwkv_ready = s.active_scheduler is .RwkvCurve { .. } || s.active_scheduler is .RwkvHybrid { .. }
+    if is_rwkv_ready && s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+        let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+        if move taken_store is .Some(st) {
+            let st_mut = move st
+            defer { s.rwkv_store = .Some(move st_mut) }
+            if s.rwkv_model is .Some(m) {
+                let _ = recolo.storage.undo_review_rwkv(
+                    mut s.db,
+                    mut st_mut,
+                    m,
+                    s.rwkv_backend,
+                    event_uid.clone(),
+                    "undo",
+                    ts,
+                    s.tz_offset_s,
+                    .None,
+                )?
+            }
+        }
+    } else {
+        let _ = recolo.storage.retract_review_event(
+            mut s.db,
+            event_uid.clone(),
+            "undo",
+            ts,
+            s.tz_offset_s,
+            .None,
+        )?
+    }
+    s.queue_progress.retract(event_uid)
+    s.record_write_commit()?
+    let proj = rpc_compute_projection(mut s, deck_prefix, true)?
+    std.json.encode<RpcReviewUndoResult>(RpcReviewUndoResult {
+        undone_card_uid,
+        can_undo: proj.can_undo,
+        study_day: proj.study_day,
+        totals: proj.totals,
+        decks: proj.decks,
+        active_card: proj.active_card,
+    })
+}
+
+priv fn rpc_handle_review_bury(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas }
+    fails { RpcErr, bsqlite.Error, std.json.Bad, recolo.sched.Error }
+{
+    let card_uid = rpc_param_req_str(params, "card_uid")?
+    let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
+    let ts = now_unix_ms()
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    let today_day = recolo.domain.day_offset_since_epoch(ts, meta.epoch_day_utc, s.tz_offset_s, meta.day_rollover_hour)
+    let uids: Vec<str> = [card_uid]
+    let _ = recolo.storage.bulk_set_buried(mut s.db, uids.view_of(), bury_until_day_for_today(today_day), ts)?
+    s.record_write_commit()?
+    let proj = rpc_compute_projection(mut s, deck_prefix, true)?
+    std.json.encode<RpcReviewSlice>(RpcReviewSlice {
+        can_undo: proj.can_undo,
+        study_day: proj.study_day,
+        totals: proj.totals,
+        decks: proj.decks,
+        active_card: proj.active_card,
+    })
+}
+
+priv fn rpc_handle_review_suspend(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas }
+    fails { RpcErr, bsqlite.Error, std.json.Bad, recolo.sched.Error }
+{
+    let card_uid = rpc_param_req_str(params, "card_uid")?
+    let suspended = rpc_param_opt_bool(params, "suspended")? ?? true
+    let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
+    let ts = now_unix_ms()
+    let uids: Vec<str> = [card_uid]
+    let _ = recolo.storage.bulk_set_suspended(mut s.db, uids.view_of(), suspended, ts)?
+    s.record_write_commit()?
+    let proj = rpc_compute_projection(mut s, deck_prefix, true)?
+    std.json.encode<RpcReviewSlice>(RpcReviewSlice {
+        can_undo: proj.can_undo,
+        study_day: proj.study_day,
+        totals: proj.totals,
+        decks: proj.decks,
+        active_card: proj.active_card,
+    })
+}
+
+priv fn rpc_parse_browser_state_filter(raw: Option<str>) -> recolo.storage.CardBrowserStateFilter fails { RpcErr } {
+    let .Some(s) = raw else { return .All }
+    match rpc_ascii_lower_str(s.trim()) {
+        "" | "all" => .All,
+        "new" => .New,
+        "learning" => .Learning,
+        "review" => .Review,
+        "relearning" => .Relearning,
+        "due" => .Due,
+        "suspended" => .Suspended,
+        "buried" => .Buried,
+        _ => fail RpcErr { code: "INVALID_PARAMS", message: "Unknown browser state filter '${s}'." },
+    }
+}
+
+priv fn rpc_handle_browser_query(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error }
+{
+    let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
+    let query = rpc_param_opt_str(params, "query")? ?? ""
+    let state_filter = rpc_parse_browser_state_filter(rpc_param_opt_str(params, "state")?)?
+    let tag_filter = rpc_param_opt_nonempty_str(params, "tag")?
+    let offset = rpc_param_opt_u64(params, "offset")? ?? 0u64
+    let raw_limit = rpc_param_opt_u64(params, "limit")? ?? 50u64
+    let limit = if raw_limit == 0u64 { 50u64 } else if raw_limit > 500u64 { 500u64 } else { raw_limit }
+
+    let now_ms = now_unix_ms()
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    let current_day = recolo.domain.day_offset_since_epoch(now_ms, meta.epoch_day_utc, s.tz_offset_s, meta.day_rollover_hour)
+
+    let filter = recolo.storage.CardBrowserFilter {
+        search_query: query,
+        deck_prefix,
+        tag_filter,
+        state_filter,
+        now_ms,
+        current_day,
+        limit,
+        offset,
+    }
+    let page = recolo.storage.query_card_browser_with_total(mut s.db, filter)?
+    let rows: Vec<RpcBrowserRow> = Vec.with_capacity(page.rows.len())
+    let note_snippets: Map<str, (str, str)> = Map.new()
+    for r in page.rows {
+        let buried = card_is_buried_on_day(r.buried_until_day, current_day)
+        let (due_en, due_zh) = if r.suspended {
+            ("Suspended", "已暂停")
+        } else if buried {
+            ("Buried", "已搁置")
+        } else if r.state == 0 {
+            ("New", "新卡")
+        } else if r.due_at_ms <= now_ms {
+            ("Due now", "已到期")
+        } else {
+            let secs = ((r.due_at_ms - now_ms).to_f64() / 1000.0).to_f32()
+            let ivl_en = recolo.ui.format_interval_seconds(secs)
+            let ivl_zh = rpc_interval_label_zh(ivl_en)
+            ("in ${ivl_en}", "${ivl_zh}后")
+        }
+        let local = local_basic_type(r.note_type_uid)
+        let (title, preview): (str, str) = match note_snippets.lookup(r.note_uid) {
+            .Some((t, p)) => (t.clone(), p.clone()),
+            .None => {
+                let (raw_front, raw_back): (str, str) = match recolo.storage.get_note(mut s.db, r.note_uid)? {
+                    .Some(note) => {
+                        let fvals = recolo.storage.note_field_values(note)
+                        let f0 = if !fvals.is_empty() { fvals[0u64].clone() } else { note.front_md.clone() }
+                        let f1 = if fvals.len() > 1u64 { fvals[1u64].clone() } else { note.back_md.clone() }
+                        (f0, f1)
+                    }
+                    .None => (r.sort_field_preview.clone(), ""),
+                }
+                let clean_front_title = rpc_clean_plain_snippet(raw_front, local, 64u64)
+                let clean_back = rpc_clean_plain_snippet(raw_back, local, 100u64)
+                let clean_preview = if !clean_back.is_empty() {
+                    clean_back
+                } else {
+                    rpc_clean_plain_snippet(raw_front, local, 100u64)
+                }
+                note_snippets.insert(r.note_uid.clone(), (clean_front_title.clone(), clean_preview.clone()))
+                (clean_front_title, clean_preview)
+            }
+        }
+        rows.push(RpcBrowserRow {
+            card_uid: r.card_uid.clone(),
+            note_uid: r.note_uid.clone(),
+            deck_uid: r.deck_uid.clone(),
+            deck_path: r.deck_full_path.clone(),
+            note_type_name: r.note_type_name.clone(),
+            template_name: r.template_name.clone(),
+            ordinal: r.ordinal,
+            title,
+            preview,
+            state: rpc_state_lower(r.state),
+            due_label_zh: due_zh,
+            due_label_en: due_en,
+            due_at_ms: r.due_at_ms,
+            reps: r.review_count,
+            lapses: r.lapses,
+            suspended: r.suspended,
+            buried,
+            tags: r.tags.clone(),
+        })
+    }
+    std.json.encode<RpcBrowserQueryResult>(RpcBrowserQueryResult {
+        total: page.total_matching,
+        offset,
+        limit,
+        rows,
+    })
+}
+
+priv fn rpc_load_card_detail_history(
+    mut s: DesktopSession,
+    card: recolo.storage.CardRecord,
+    epoch_day: i64,
+) -> Vec<RpcCardHistoryRow>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(card.uid)]
+    let rows = s.db.query_params(
+        r#"SELECT e.reviewed_at_ms, e.day_offset, e.rating, e.duration_ms,
+                  e.elapsed_days, e.elapsed_seconds, e.state_before, e.is_first_review, e.preset_uid
+           FROM review_events e
+           WHERE e.card_uid = ?
+             AND NOT EXISTS (SELECT 1 FROM event_retractions r WHERE r.target_event_uid = e.event_uid)
+           ORDER BY e.hlc_ms ASC, e.hlc_counter ASC, e.device_uid ASC, e.event_uid ASC"#,
+        params.view_of(),
+    )?
+    if rows.is_empty() { return Vec.new() }
+
+    ensure_presets_loaded(mut s, false)?
+    let fsrs_state: Option<recolo.sched.Fsrs7State> = .None
+    let asc: Vec<RpcCardHistoryRow> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        let reviewed_at_ms = match rows.cell(i, 0u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let day_offset = match rows.cell(i, 1u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let rating_i64 = match rows.cell(i, 2u64) { .Some(v) => v.as_i64() ?? 3, .None => 3 }
+        let duration_ms = match rows.cell(i, 3u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let elapsed_days: Option<f64> = match rows.cell(i, 4u64) { .Some(v) => v.as_f64(), .None => .None }
+        let elapsed_secs: Option<f64> = match rows.cell(i, 5u64) { .Some(v) => v.as_f64(), .None => .None }
+        let state_before_i64 = match rows.cell(i, 6u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let is_first = (match rows.cell(i, 7u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }) != 0
+        let preset_uid = match rows.cell(i, 8u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+
+        let (desired_ret, model) = match find_preset_by_uid(s.cached_presets.view_of(), preset_uid) {
+            .Some(p) => {
+                let parsed = try { recolo.storage.parse_fsrs7_params_json(p.fsrs7_params_json)? } catch {
+                    std.json.Bad { .. } | recolo.sched.Error.InvalidElapsed | recolo.sched.Error.InvalidParameters
+                    | recolo.sched.Error.InvalidRetention | recolo.sched.Error.InvalidState
+                    | recolo.sched.Error.InvalidInput => recolo.sched.Fsrs7Model.default(),
+                }
+                (p.desired_retention.to_f32(), parsed)
+            }
+            .None => (0.90f32, recolo.sched.Fsrs7Model.default()),
+        }
+
+        let sched_days: Option<f64> = .None
+        if recolo.domain.Rating.from_i64(rating_i64) is .Some(rating_enum) {
+            let elapsed_kind = if is_first || fsrs_state is .None {
+                recolo.sched.ElapsedKind.FirstReview
+            } else {
+                let secs = match elapsed_secs {
+                    .Some(s_val) => if s_val < 0.0 { 0.0f32 } else { s_val.to_f32() },
+                    .None => match elapsed_days {
+                        .Some(d_val) => if d_val < 0.0 { 0.0f32 } else { (d_val * 86_400.0).to_f32() },
+                        .None => 0.0f32,
+                    },
+                }
+                recolo.sched.ElapsedKind.Subsequent { seconds: secs, days: secs / recolo.sched.SECONDS_PER_DAY_F32 }
+            }
+            let dur_u32 = if duration_ms <= 0 { 0u32 } else if duration_ms > 4_294_967_295 { 4_294_967_295u32 } else { duration_ms.to_u32() }
+            let eval_res = try recolo.sched.fsrs7_evaluate(
+                model,
+                fsrs_state,
+                recolo.sched.ReviewInput {
+                    card_uid: card.uid.clone(),
+                    note_uid: card.note_uid.clone(),
+                    deck_uid: card.deck_uid.clone(),
+                    preset_uid: preset_uid.clone(),
+                    state_before: recolo.domain.CardState.from_i64(state_before_i64) ?? .New,
+                    elapsed: elapsed_kind,
+                    mode: .CommittedReview { rating: rating_enum, duration: .ActualMs { ms: dur_u32 } },
+                },
+                desired_ret,
+            )
+            if eval_res is .Ok(out) {
+                fsrs_state = out.next_state
+                sched_days = .Some(out.interval_days.to_f64())
+            }
+        }
+
+        let state_after_i64 = rpc_next_card_state_i64(state_before_i64, rating_i64)
+        asc.push(RpcCardHistoryRow {
+            reviewed_at_ms,
+            day_iso: rpc_format_day_iso(epoch_day, day_offset),
+            rating: rating_i64,
+            duration_ms,
+            elapsed_days,
+            scheduled_days: sched_days,
+            state_before: rpc_state_lower(state_before_i64),
+            state_after: rpc_state_lower(state_after_i64),
+        })
+    }
+
+    // Return newest first, capped at 64 entries.
+    let desc: Vec<RpcCardHistoryRow> = Vec.with_capacity(if asc.len() > 64u64 { 64u64 } else { asc.len() })
+    let idx = asc.len()
+    while idx > 0u64 && desc.len() < 64u64 {
+        idx = idx - 1u64
+        desc.push(asc[idx].clone())
+    }
+    desc
+}
+
+priv fn rpc_handle_browser_card_detail(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error }
+{
+    let card_uid = rpc_param_req_str(params, "card_uid")?
+    let .Some(card) = recolo.storage.get_card(mut s.db, card_uid)? else {
+        fail RpcErr { code: "NOT_FOUND", message: "Card '${card_uid}' not found." }
+    }
+    if card.deleted_at_ms is .Some(_) {
+        fail RpcErr { code: "NOT_FOUND", message: "Card '${card_uid}' not found." }
+    }
+    let .Some(note) = recolo.storage.get_note(mut s.db, card.note_uid)? else {
+        fail RpcErr { code: "NOT_FOUND", message: "Note '${card.note_uid}' not found." }
+    }
+    let deck_path = match recolo.storage.get_deck(mut s.db, card.deck_uid)? {
+        .Some(d) => d.full_path,
+        .None => "Default",
+    }
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    let current_day = recolo.domain.day_offset_since_epoch(
+        now_unix_ms(), meta.epoch_day_utc, s.tz_offset_s, meta.day_rollover_hour,
+    )
+    let nt_uid = resolve_note_type_uid(note)
+    let bundle_opt = lookup_note_type_bundle_cached(mut s, nt_uid)?
+    let css = match bundle_opt {
+        .Some(b) => b.note_type.css.clone(),
+        .None => "",
+    }
+    let (rendered, note_type_name, template_name) = render_card_with_bundle(
+        note,
+        card,
+        deck_path,
+        bundle_opt,
+        .None,
+    )
+    let (front_audio, back_audio) = rpc_collect_card_audio(rendered, note.media_refs_json)
+    let tags: Vec<str> = try { recolo.storage.decode_str_list_json(note.tags_json)? } catch {
+        std.json.Bad { .. } => Vec.new(),
+    }
+    let history = rpc_load_card_detail_history(mut s, card, meta.epoch_day_utc)?
+    std.json.encode<RpcBrowserCardDetail>(RpcBrowserCardDetail {
+        card_uid: card.uid.clone(),
+        note_uid: card.note_uid.clone(),
+        deck_path,
+        note_type_name,
+        template_name,
+        state: rpc_state_lower(card.state),
+        reps: card.review_count,
+        lapses: card.lapses,
+        suspended: card.suspended,
+        buried: card_is_buried_on_day(card.buried_until_day, current_day),
+        front_html: rendered.front_html,
+        back_html: rendered.back_html,
+        css,
+        front_audio,
+        back_audio,
+        tags,
+        history,
+    })
+}
+
+priv fn rpc_handle_browser_bulk(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error, recolo.storage.Error }
+{
+    let action = rpc_param_req_str(params, "action")?
+    let card_uids = rpc_param_str_list(params, "card_uids", true)?
+    let ts = now_unix_ms()
+    let affected = match action {
+        "add_tag" | "remove_tag" => {
+            let raw_tag = rpc_param_req_str(params, "tag")?
+            let parsed_tags = split_csv_tags(raw_tag)
+            if parsed_tags.is_empty() {
+                fail RpcErr { code: "INVALID_PARAMS", message: "Tag cannot be empty." }
+            }
+            let note_uids: Vec<str> = Vec.new()
+            let seen: Map<str, bool> = Map.new()
+            for cuid in card_uids {
+                if recolo.storage.get_card(mut s.db, cuid)? is .Some(c) {
+                    if !seen.contains(c.note_uid) {
+                        seen.insert(c.note_uid.clone(), true)
+                        note_uids.push(c.note_uid)
+                    }
+                }
+            }
+            let empty_tags: Vec<str> = Vec.new()
+            if action == "remove_tag" {
+                recolo.storage.bulk_add_remove_note_tags(
+                    mut s.db, note_uids.view_of(), empty_tags.view_of(), parsed_tags.view_of(), ts,
+                )?
+            } else {
+                recolo.storage.bulk_add_remove_note_tags(
+                    mut s.db, note_uids.view_of(), parsed_tags.view_of(), empty_tags.view_of(), ts,
+                )?
+            }
+        }
+        "move_deck" => {
+            let target_deck_uid = rpc_param_req_str(params, "target_deck_uid")?
+            recolo.storage.bulk_move_cards_to_deck(mut s.db, card_uids.view_of(), target_deck_uid, ts)?
+        }
+        "suspend" => recolo.storage.bulk_set_suspended(mut s.db, card_uids.view_of(), true, ts)?,
+        "unsuspend" => recolo.storage.bulk_set_suspended(mut s.db, card_uids.view_of(), false, ts)?,
+        "bury" => {
+            let meta = recolo.storage.read_vault_meta(mut s.db)?
+            let today_day = recolo.domain.day_offset_since_epoch(ts, meta.epoch_day_utc, s.tz_offset_s, meta.day_rollover_hour)
+            recolo.storage.bulk_set_buried(mut s.db, card_uids.view_of(), bury_until_day_for_today(today_day), ts)?
+        }
+        "unbury" => recolo.storage.bulk_set_buried(mut s.db, card_uids.view_of(), -1, ts)?,
+        "delete" => recolo.storage.bulk_soft_delete_cards(mut s.db, card_uids.view_of(), ts)?,
+        _ => fail RpcErr { code: "INVALID_PARAMS", message: "Unknown bulk action '${action}'." },
+    }
+    s.record_write_commit()?
+    std.json.encode<RpcBulkResult>(RpcBulkResult { affected })
+}
+
+priv fn rpc_handle_editor_load_note(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs }
+    fails { RpcErr, bsqlite.Error }
+{
+    let note_uid = rpc_param_req_str(params, "note_uid")?
+    let .Some(note) = recolo.storage.get_note(mut s.db, note_uid)? else {
+        fail RpcErr { code: "NOT_FOUND", message: "Note '${note_uid}' not found." }
+    }
+    if note.deleted_at_ms is .Some(_) {
+        fail RpcErr { code: "NOT_FOUND", message: "Note '${note_uid}' not found." }
+    }
+    let nt_uid = resolve_note_type_uid(note)
+    let bundle_opt = lookup_note_type_bundle_cached(mut s, nt_uid)?
+    let raw_vals = recolo.storage.note_field_values(note)
+    let tags: Vec<str> = try { recolo.storage.decode_str_list_json(note.tags_json)? } catch {
+        std.json.Bad { .. } => Vec.new(),
+    }
+
+    let field_values: Vec<str> = Vec.new()
+    let t_fields: Vec<recolo.domain.TemplateField> = Vec.new()
+    let (nt_kind, qfmt) = match bundle_opt {
+        .Some(b) => {
+            for i in 0u64..b.fields.len() {
+                let v = if i < raw_vals.len() { raw_vals[i].clone() } else { "" }
+                field_values.push(v.clone())
+                t_fields.push(recolo.domain.TemplateField { name: b.fields[i].name.clone(), value: v })
+            }
+            while field_values.len() < raw_vals.len() {
+                let idx = field_values.len()
+                let v = raw_vals[idx].clone()
+                field_values.push(v.clone())
+                t_fields.push(recolo.domain.TemplateField {
+                    name: if idx == 2u64 { "Extra" } else { "Field ${idx + 1u64}" },
+                    value: v,
+                })
+            }
+            let qf = if !b.templates.is_empty() { b.templates[0u64].qfmt.clone() } else { "" }
+            (b.note_type.kind.clone(), qf)
+        }
+        .None => {
+            field_values.push(note.front_md.clone())
+            field_values.push(note.back_md.clone())
+            field_values.push(note.extra_md.clone())
+            t_fields.push(recolo.domain.TemplateField { name: "Front", value: note.front_md.clone() })
+            t_fields.push(recolo.domain.TemplateField { name: "Back", value: note.back_md.clone() })
+            t_fields.push(recolo.domain.TemplateField { name: "Extra", value: note.extra_md.clone() })
+            (if note.note_kind == "cloze" { "cloze" } else { "normal" }, "{{Front}}")
+        }
+    }
+    let cloze_ordinals: Vec<u32> = if nt_kind == "cloze" {
+        let specs: Vec<(u32, str)> = if !qfmt.is_empty() { [(0u32, qfmt)] } else { Vec.new() }
+        recolo.domain.compute_note_card_ordinals("cloze", t_fields.view_of(), specs.view_of())
+    } else {
+        Vec.new()
+    }
+    std.json.encode<RpcEditorLoadNoteResult>(RpcEditorLoadNoteResult {
+        note_uid: note.uid,
+        deck_uid: note.deck_uid,
+        note_type_uid: nt_uid,
+        field_values,
+        tags,
+        cloze_ordinals,
+    })
+}
+
+priv fn rpc_handle_editor_preview(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs }
+    fails { RpcErr, bsqlite.Error }
+{
+    let note_type_uid = rpc_param_req_str(params, "note_type_uid")?
+    let field_values = rpc_param_str_list(params, "field_values", true)?
+    let template_ordinal = rpc_param_opt_i64(params, "template_ordinal")? ?? 0
+    let cloze_ordinal_opt = rpc_param_opt_u64(params, "cloze_ordinal")?
+    let qfmt_override = rpc_param_opt_str(params, "qfmt")?
+    let afmt_override = rpc_param_opt_str(params, "afmt")?
+    let css_override = rpc_param_opt_str(params, "css")?
+    let tags = rpc_param_str_list(params, "tags", false)?
+
+    let bundle_opt = lookup_note_type_bundle_cached(mut s, note_type_uid)?
+    let t_fields: Vec<recolo.domain.TemplateField> = Vec.new()
+    let (nt_kind, nt_name, tmpl_name, base_qfmt, base_afmt, base_css) = match bundle_opt {
+        .Some(b) => {
+            for i in 0u64..b.fields.len() {
+                let v = if i < field_values.len() { field_values[i].clone() } else { "" }
+                t_fields.push(recolo.domain.TemplateField { name: b.fields[i].name.clone(), value: v })
+            }
+            let chosen: Option<recolo.storage.NoteTypeTemplateRecord> = .None
+            for t in b.templates {
+                if t.ord == template_ordinal {
+                    chosen = .Some(t.clone())
+                    break
+                }
+            }
+            if chosen is .None && !b.templates.is_empty() {
+                chosen = .Some(b.templates[0u64].clone())
+            }
+            let (tn, qf, af) = match chosen {
+                .Some(t) => (t.name.clone(), t.qfmt.clone(), t.afmt.clone()),
+                .None => ("Card 1", "{{Front}}", "{{FrontSide}}<hr id=answer>{{Back}}"),
+            }
+            (b.note_type.kind.clone(), b.note_type.name.clone(), tn, qf, af, b.note_type.css.clone())
+        }
+        .None => {
+            let defaults: [str; 3] = ["Front", "Back", "Extra"]
+            for i in 0u64..3u64 {
+                let v = if i < field_values.len() { field_values[i].clone() } else { "" }
+                t_fields.push(recolo.domain.TemplateField { name: defaults[i].clone(), value: v })
+            }
+            ("normal", "Basic", "Card 1", "{{Front}}", "{{FrontSide}}<hr id=answer>{{Back}}", "")
+        }
+    }
+    let qfmt = qfmt_override ?? base_qfmt
+    let afmt = afmt_override ?? base_afmt
+    let css = css_override ?? base_css
+
+    let cloze_ordinals: Vec<u32> = if nt_kind == "cloze" {
+        let specs: Vec<(u32, str)> = if !qfmt.is_empty() { [(0u32, qfmt.clone())] } else { Vec.new() }
+        recolo.domain.compute_note_card_ordinals("cloze", t_fields.view_of(), specs.view_of())
+    } else {
+        Vec.new()
+    }
+    let active_cloze = if nt_kind == "cloze" {
+        match cloze_ordinal_opt {
+            .Some(o) => if o > 0u64 && o <= 4_294_967_295u64 { o.to_u32() } else if !cloze_ordinals.is_empty() { cloze_ordinals[0u64] } else { 1u32 },
+            .None => if !cloze_ordinals.is_empty() { cloze_ordinals[0u64] } else { 1u32 },
+        }
+    } else {
+        0u32
+    }
+
+    let rendered = recolo.domain.render_note_card(
+        qfmt,
+        afmt,
+        css.clone(),
+        t_fields.view_of(),
+        tags.view_of(),
+        "",
+        nt_name,
+        tmpl_name,
+        active_cloze,
+        .None,
+        local_basic_type(note_type_uid),
+    )
+    std.json.encode<RpcEditorPreviewResult>(RpcEditorPreviewResult {
+        front_html: rendered.front_html,
+        back_html: rendered.back_html,
+        css,
+        cloze_ordinals,
+    })
+}
+
+priv fn rpc_handle_editor_save_note(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { RpcErr, bsqlite.Error, std.os.Errno, recolo.storage.Error, std.json.Bad }
+{
+    let note_uid_opt = rpc_param_opt_nonempty_str(params, "note_uid")?
+    let deck_uid = rpc_param_req_str(params, "deck_uid")?
+    let raw_nt_uid = rpc_param_opt_str(params, "note_type_uid")? ?? ""
+    let field_values = rpc_param_str_list(params, "field_values", true)?
+    let tags = rpc_param_str_list(params, "tags", false)?
+
+    let nt_uid = if !raw_nt_uid.trim().is_empty() {
+        raw_nt_uid.trim()
+    } else if !field_values.is_empty() && !recolo.domain.extract_cloze_ordinals(field_values[0u64]).is_empty() {
+        recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID
+    } else {
+        recolo.storage.BUILTIN_NOTETYPE_BASIC_UID
+    }
+    let ts = now_unix_ms()
+    let outcome = match note_uid_opt {
+        .Some(nuid) => {
+            let prev_media = match recolo.storage.get_note(mut s.db, nuid)? {
+                .Some(n) => recolo.storage.decode_str_list_json(n.media_refs_json)?,
+                .None => fail RpcErr { code: "NOT_FOUND", message: "Note '${nuid}' not found." },
+            }
+            recolo.storage.update_typed_note_with_cards(mut s.db, nuid, recolo.storage.UpdateTypedNote {
+                deck_uid,
+                note_type_uid: nt_uid,
+                fields: field_values,
+                tags,
+                media_refs: prev_media,
+                updated_at_ms: ts,
+                require_cards: true,
+            })?
+        }
+        .None => recolo.storage.create_typed_note_with_cards(mut s.db, recolo.storage.NewTypedNote {
+            deck_uid,
+            note_type_uid: nt_uid,
+            fields: field_values,
+            tags,
+            created_at_ms: ts,
+            require_cards: true,
+        })?,
+    }
+    s.record_write_commit()?
+    std.json.encode<RpcEditorSaveNoteResult>(RpcEditorSaveNoteResult {
+        note_uid: outcome.note.uid,
+        card_count: outcome.cards.len(),
+    })
+}
+
+priv fn rpc_handle_editor_save_template(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error, recolo.storage.Error }
+{
+    let note_type_uid = rpc_param_req_str(params, "note_type_uid")?
+    let template_ordinal = rpc_param_opt_i64(params, "template_ordinal")? ?? 0
+    let qfmt = rpc_param_req_str(params, "qfmt")?
+    let afmt = rpc_param_req_str(params, "afmt")?
+    let css = rpc_param_opt_str(params, "css")? ?? ""
+    let _ = recolo.storage.update_note_type_template(
+        mut s.db, note_type_uid, template_ordinal, qfmt, afmt, css, now_unix_ms(),
+    )?
+    s.note_types_loaded = false
+    s.record_write_commit()?
+    std.json.encode<RpcOkResult>(RpcOkResult { ok: true })
+}
+
+priv fn rpc_handle_editor_delete_note(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error, recolo.storage.Error }
+{
+    let note_uid = rpc_param_req_str(params, "note_uid")?
+    let .Some(note) = recolo.storage.get_note(mut s.db, note_uid)? else {
+        fail RpcErr { code: "NOT_FOUND", message: "Note '${note_uid}' not found." }
+    }
+    if note.deleted_at_ms is .Some(_) {
+        fail RpcErr { code: "NOT_FOUND", message: "Note '${note_uid}' not found." }
+    }
+    let ts = now_unix_ms()
+    s.db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let p_cards: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(ts),
+            bsqlite.OwnedVal.Int(ts),
+            bsqlite.OwnedVal.text(note_uid.clone()),
+        ]
+        let _ = tx.exec_params(
+            "UPDATE cards SET deleted_at_ms = ?, updated_at_ms = ? WHERE note_uid = ? AND deleted_at_ms IS NULL",
+            p_cards.view_of(),
+        )?
+        recolo.storage.soft_delete_note(mut tx, note_uid.clone(), ts)?
+    })?
+    s.record_write_commit()?
+    std.json.encode<RpcOkResult>(RpcOkResult { ok: true })
+}
+
+priv fn rpc_handle_stats_report(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error, std.json.Bad, recolo.sched.Error }
+{
+    let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
+    let period_days_opt = rpc_param_opt_i64(params, "period_days")?
+    let selected_iso_opt = rpc_param_opt_nonempty_str(params, "selected_day_iso")?
+    let _cal_year = rpc_param_opt_i64(params, "cal_year")?
+    let _cal_month = rpc_param_opt_i64(params, "cal_month")?
+
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    s.epoch_day = meta.epoch_day_utc
+    s.ui.rollover_hour = meta.day_rollover_hour
+    let clock = s.report_clock()
+    let raw_report = recolo.storage.study_report(mut s.db, clock, deck_prefix)?
+
+    let st = recolo.ui.StatisticsState {}
+    recolo.ui.set_statistics(mut st, move raw_report)
+    let epoch_day = st.report.epoch_day
+    let today = st.report.today
+    let today_iso = rpc_format_day_iso(epoch_day, today)
+
+    let days_by_offset: Map<i64, u64> = Map.new()
+    for i in 0u64..st.report.days.len() {
+        days_by_offset.insert(st.report.days[i].day, i)
+    }
+    let adds_by_offset: Map<i64, u64> = Map.new()
+    for a in st.report.additions {
+        adds_by_offset.insert(a.day, a.notes)
+    }
+
+    let today_stats = match days_by_offset.lookup(today) {
+        .Some(i) => {
+            let d = st.report.days[i]
+            let avg = if d.totals.timed > 0u64 { d.totals.duration_ms / d.totals.timed } else { 0u64 }
+            RpcStatsToday {
+                reviews: d.totals.answers,
+                cards: d.distinct_cards,
+                total_ms: d.totals.duration_ms,
+                avg_ms: avg,
+            }
+        }
+        .None => RpcStatsToday { reviews: 0u64, cards: 0u64, total_ms: 0u64, avg_ms: 0u64 },
+    }
+
+    let span_days: i64 = match period_days_opt {
+        .Some(n) => if n <= 0 {
+            let oldest = recolo.ui.oldest_day(st.report)
+            let diff = today - oldest + 1
+            if diff < 1 { 1 } else if diff > 3650 { 3650 } else { diff }
+        } else if n > 3650 {
+            3650
+        } else {
+            n
+        },
+        .None => 30,
+    }
+    let first_day = today - span_days + 1
+
+    let daily: Vec<RpcStatsDailyRow> = Vec.with_capacity(span_days.to_u64())
+    let hours_reviews: [u64; 24] = [0u64; 24]
+    let hours_passed: [u64; 24] = [0u64; 24]
+    let btn_again = 0u64
+    let btn_hard = 0u64
+    let btn_good = 0u64
+    let btn_easy = 0u64
+
+    let d_cur = first_day
+    while d_cur <= today {
+        let added = adds_by_offset.lookup(d_cur) ?? 0u64
+        match days_by_offset.lookup(d_cur) {
+            .Some(idx) => {
+                let d = st.report.days[idx]
+                btn_again = btn_again + d.totals.ratings[0u64]
+                btn_hard = btn_hard + d.totals.ratings[1u64]
+                btn_good = btn_good + d.totals.ratings[2u64]
+                btn_easy = btn_easy + d.totals.ratings[3u64]
+                for h in 0u64..24u64 {
+                    hours_reviews[h] = hours_reviews[h] + d.hours[h]
+                    hours_passed[h] = hours_passed[h] + d.passed[h]
+                }
+                daily.push(RpcStatsDailyRow {
+                    day_iso: rpc_format_day_iso(epoch_day, d_cur),
+                    reviews: d.totals.answers,
+                    total_ms: d.totals.duration_ms,
+                    new_cards: d.totals.new_cards,
+                    added_notes: added,
+                    again: d.totals.ratings[0u64],
+                    hard: d.totals.ratings[1u64],
+                    good: d.totals.ratings[2u64],
+                    easy: d.totals.ratings[3u64],
+                })
+            }
+            .None => {
+                daily.push(RpcStatsDailyRow {
+                    day_iso: rpc_format_day_iso(epoch_day, d_cur),
+                    reviews: 0u64,
+                    total_ms: 0u64,
+                    new_cards: 0u64,
+                    added_notes: added,
+                    again: 0u64,
+                    hard: 0u64,
+                    good: 0u64,
+                    easy: 0u64,
+                })
+            }
+        }
+        d_cur = d_cur + 1
+    }
+
+    let forecast: Vec<RpcStatsForecastRow> = Vec.with_capacity(90u64)
+    for i in 0u64..90u64 {
+        let off = i.to_i64()
+        forecast.push(RpcStatsForecastRow {
+            day_offset: off,
+            day_iso: rpc_format_day_iso(epoch_day, today + off),
+            count: st.report.cards.due[i],
+        })
+    }
+
+    let year_activity: Vec<RpcStatsYearRow> = Vec.with_capacity(365u64)
+    let year_start = today - 364
+    for i in 0u64..365u64 {
+        let day_off = year_start + i.to_i64()
+        year_activity.push(RpcStatsYearRow {
+            day_iso: rpc_format_day_iso(epoch_day, day_off),
+            reviews: st.year_counts[i],
+        })
+    }
+
+    let hours: Vec<RpcStatsHourRow> = Vec.with_capacity(24u64)
+    for h in 0u64..24u64 {
+        let rev = hours_reviews[h]
+        let pct = if rev > 0u64 {
+            let tenths = (hours_passed[h].to_f64() * 1000.0 / rev.to_f64() + 0.5).to_u64()
+            tenths.to_f64() / 10.0
+        } else {
+            0.0
+        }
+        hours.push(RpcStatsHourRow { hour: h, reviews: rev, retention_pct: pct })
+    }
+
+    let selected_offset = match selected_iso_opt {
+        .Some(iso) => match rpc_parse_day_iso(iso) {
+            .Some(unix_day) => unix_day - epoch_day,
+            .None => today,
+        },
+        .None => today,
+    }
+    let selected_day_iso = rpc_format_day_iso(epoch_day, selected_offset)
+    let selected_day = match days_by_offset.lookup(selected_offset) {
+        .Some(idx) => {
+            let d = st.report.days[idx]
+            RpcStatsSelectedDay {
+                day_iso: selected_day_iso,
+                reviews: d.totals.answers,
+                cards: d.distinct_cards,
+                total_ms: d.totals.duration_ms,
+                again: d.totals.ratings[0u64],
+                hard: d.totals.ratings[1u64],
+                good: d.totals.ratings[2u64],
+                easy: d.totals.ratings[3u64],
+                new_cards: d.totals.new_cards,
+            }
+        }
+        .None => RpcStatsSelectedDay {
+            day_iso: selected_day_iso,
+            reviews: 0u64,
+            cards: 0u64,
+            total_ms: 0u64,
+            again: 0u64,
+            hard: 0u64,
+            good: 0u64,
+            easy: 0u64,
+            new_cards: 0u64,
+        },
+    }
+
+    let c = st.report.cards
+    let maturity = RpcStatsMaturity {
+        new_count: c.counts[0u64],
+        learning: c.counts[1u64] + c.counts[2u64],
+        young: c.counts[3u64],
+        mature: c.counts[4u64],
+        suspended: c.counts[5u64],
+    }
+    if c.counts[6u64] > 0u64 {
+        rpc_fold_buried_maturity(mut s.db, today, deck_prefix, mut maturity)?
+    }
+    std.json.encode<RpcStatsReport>(RpcStatsReport {
+        loaded: true,
+        day_iso: today_iso,
+        streak_days: st.streak,
+        today: today_stats,
+        daily,
+        forecast,
+        overdue_count: c.overdue,
+        tomorrow_count: c.due[1u64],
+        year_activity,
+        hours,
+        buttons: RpcStatsButtons { again: btn_again, hard: btn_hard, good: btn_good, easy: btn_easy },
+        maturity,
+        total_cards: c.total,
+        selected_day,
+    })
+}
+
+/// Maps buried non-suspended cards into their underlying maturity state (`new_count`, `learning`,
+/// `young`, `mature`) using the exact same state & 21-day interval rule as `recolo.storage.study_report`,
+/// ensuring `sum(maturity) == total_cards` so Donut Legend and Breakdown Table percentages match 100%.
+priv fn rpc_fold_buried_maturity(
+    mut db: bsqlite.Database,
+    today: i64,
+    deck_prefix: Option<str>,
+    mut mat: RpcStatsMaturity,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = r#"SELECT c.state, c.due_at_ms, c.last_review_ms
+                   FROM cards c JOIN decks d ON d.uid = c.deck_uid
+                  WHERE c.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL
+                    AND c.suspended = 0 AND c.buried_until_day >= 0 AND c.buried_until_day >= ?"#
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(today)]
+    if deck_prefix is .Some(p) && !p.is_empty() {
+        sql.push(" AND (d.full_path = ? OR (d.full_path >= ? AND d.full_path < ?))")
+        params.push(bsqlite.OwnedVal.text(p))
+        params.push(bsqlite.OwnedVal.text("${p}::"))
+        params.push(bsqlite.OwnedVal.text("${p}:;"))
+    }
+    let rows = db.query_params(sql, params.view_of())?
+    for i in 0u64..rows.len() {
+        let state = match rows.cell(i, 0u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let due = match rows.cell(i, 1u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let last: Option<i64> = match rows.cell(i, 2u64) { .Some(v) => v.as_i64(), .None => .None }
+        if state == 0 {
+            mat.new_count = mat.new_count + 1u64
+        } else if state == 1 || state == 3 {
+            mat.learning = mat.learning + 1u64
+        } else if last is .Some(stamp) && due >= stamp && ((due.to_f64() - stamp.to_f64()) / 86_400_000.0) >= 21.0 {
+            mat.mature = mat.mature + 1u64
+        } else {
+            mat.young = mat.young + 1u64
+        }
+    }
+}
+
+priv fn rpc_handle_settings_update(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error }
+{
+    let prefs_changed = false
+    if rpc_param_opt_str(params, "language")? is .Some(lang) {
+        match rpc_ascii_lower_str(lang.trim()) {
+            "zh" | "zh-cn" | "zh-hans" => { s.ui.chinese = true; prefs_changed = true }
+            "en" | "en-us" => { s.ui.chinese = false; prefs_changed = true }
+            _ => fail RpcErr { code: "INVALID_PARAMS", message: "Unsupported language '${lang}' (expected 'zh' or 'en')." },
+        }
+    }
+    if rpc_param_opt_str(params, "theme")? is .Some(th) {
+        match rpc_ascii_lower_str(th.trim()) {
+            "light" => { s.ui.theme = .Light; prefs_changed = true }
+            "dark" => { s.ui.theme = .Dark; prefs_changed = true }
+            _ => fail RpcErr { code: "INVALID_PARAMS", message: "Unsupported theme '${th}' (expected 'light' or 'dark')." },
+        }
+    }
+    if rpc_param_opt_bool(params, "reduced_motion")? is .Some(rm) {
+        s.ui.reduce_motion = rm
+        prefs_changed = true
+    }
+    if prefs_changed {
+        let current = recolo.ui.preferences(s.ui)
+        recolo.storage.set_meta(mut s.db, "display_preferences_v1", std.json.encode<recolo.ui.DisplayPreferences>(current))?
+        s.saved_display = current
+    }
+    if rpc_param_opt_i64(params, "rollover_hour")? is .Some(hr) {
+        if hr < 0 || hr > 23 {
+            fail RpcErr { code: "INVALID_PARAMS", message: "rollover_hour must be between 0 and 23." }
+        }
+        recolo.storage.set_meta(mut s.db, "day_rollover_hour", "${hr}")?
+        s.ui.rollover_hour = hr
+    }
+    if rpc_param_opt_bool(params, "follow_system_zone")? is .Some(follow) {
+        s.follow_system_zone = follow
+        recolo.storage.set_meta(mut s.db, "follow_system_zone", if follow { "true" } else { "false" })?
+    }
+    if rpc_param_opt_i64(params, "tz_offset_s")? is .Some(tz) {
+        if tz < -86_400 || tz > 86_400 {
+            fail RpcErr { code: "INVALID_PARAMS", message: "tz_offset_s must be between -86400 and 86400." }
+        }
+        recolo.storage.set_meta(mut s.db, "tz_offset_s", "${tz}")?
+        if !s.follow_system_zone {
+            s.tz_offset_s = tz
+            s.ui.zone_offset_s = tz
+            recolo.storage.sync_db_clock(mut s.db, tz)
+        }
+    }
+    s.record_write_commit()?
+    std.json.encode<RpcMetaEnvelope>(RpcMetaEnvelope { meta: rpc_build_meta(mut s)? })
+}
+
+priv fn rpc_handle_scheduler_switch(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails {
+        RpcErr,
+        bsqlite.Error,
+        recolo.storage.StateStoreError,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.ui.PlatformError,
+    }
+{
+    let mode = rpc_ascii_lower_str(rpc_param_req_str(params, "mode")?.trim())
+    let want_instant_opt = rpc_param_opt_bool(params, "want_instant")?
+    if mode == "fsrs7" {
+        handle_switch_to_fsrs7(mut s)?
+    } else if mode == "rwkv" || mode == "rwkv_hybrid" || mode == "rwkv_curve" {
+        if !(s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_)) {
+            fail RpcErr {
+                code: "INVALID_STATE",
+                message: "Import a verified SrsRWKV GGUF v3 model before switching to RWKV.",
+            }
+        }
+        let want_instant = want_instant_opt ?? (mode != "rwkv_curve")
+        handle_switch_to_rwkv(mut s, want_instant)?
+    } else {
+        fail RpcErr { code: "INVALID_PARAMS", message: "Unknown scheduler mode '${mode}' (expected 'fsrs7' or 'rwkv')." }
+    }
+    std.json.encode<RpcMetaEnvelope>(RpcMetaEnvelope { meta: rpc_build_meta(mut s)? })
+}
+
+priv fn rpc_load_gguf_strict_rpc(raw: [u8]) -> recolo.sched.RwkvLoadOutcome
+    fails { RpcErr }
+{
+    try {
+        recolo.sched.load_rwkv_gguf_strict(raw, raw.len())?
+    } catch {
+        err => fail RpcErr { code: "MODEL_ERROR", message: rwkv_load_error_reason(err).en },
+    }
+}
+
+priv fn rpc_handle_scheduler_import_gguf(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas }
+    fails {
+        RpcErr,
+        std.sys.IoError,
+        recolo.storage.StateStoreError,
+        bsqlite.Error,
+    }
+{
+    let path = rpc_param_req_str(params, "path")?
+    if path.trim().is_empty() {
+        fail RpcErr { code: "INVALID_PARAMS", message: "GGUF path cannot be empty." }
+    }
+    let raw = std.sys.Fs.read(path)?
+    let loaded = rpc_load_gguf_strict_rpc(raw.view_of())?
+    let (store, _action) = recolo.storage.open_and_reconcile_state_store(
+        mut s.db,
+        s.vault_dir,
+        loaded.model,
+        s.rwkv_backend,
+        recolo.storage.StateLruConfig {},
+        s.tz_offset_s,
+    )?
+    recolo.storage.set_meta(mut s.db, "last_rwkv_gguf_path", path)?
+    s.rwkv_model = .Some(loaded.model)
+    s.rwkv_store = .Some(store)
+    s.rwkv_diagnostics = .Some(loaded.diagnostics)
+    let fp = match s.rwkv_diagnostics {
+        .Some(diag) => RpcFingerprint {
+            loaded: true,
+            model_sha256: recolo.domain.sha256_to_hex(diag.identity.model_sha256),
+            manifest_sha256: recolo.domain.sha256_to_hex(diag.manifest_sha256),
+            feature_schema_sha256: recolo.domain.sha256_to_hex(diag.identity.feature_schema_sha256),
+            converter_version: diag.converter_version.clone(),
+            sentinel_check_status: sentinel_status_text(diag.sentinel_status),
+        },
+        .None => RpcFingerprint {
+            loaded: false,
+            model_sha256: "",
+            manifest_sha256: "",
+            feature_schema_sha256: recolo.domain.FEATURE_SCHEMA_SHA256_HEX,
+            converter_version: "",
+            sentinel_check_status: "not run",
+        },
+    }
+    std.json.encode<RpcImportGgufResult>(RpcImportGgufResult {
+        meta: rpc_build_meta(mut s)?,
+        fingerprint: fp,
+    })
+}
+
+priv fn rpc_handle_scheduler_step_rebuild(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails {
+        RpcErr,
+        bsqlite.Error,
+        recolo.storage.StateStoreError,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.ui.PlatformError,
+    }
+{
+    let raw_max = rpc_param_opt_u64(params, "max_events")? ?? 256u64
+    let max_events = if raw_max == 0u64 { 256u64 } else { raw_max }
+    if !(s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_)) {
+        fail RpcErr { code: "INVALID_STATE", message: "No RWKV model loaded for rebuild." }
+    }
+    handle_step_rwkv_rebuild(mut s, max_events)?
+    let meta = rpc_build_meta(mut s)?
+    let completed = meta.rwkv_status != "rebuilding"
+    let done = meta.rwkv_rebuild_done
+    let total = meta.rwkv_rebuild_total
+    let rwkv_status = meta.rwkv_status.clone()
+    std.json.encode<RpcStepRebuildResult>(RpcStepRebuildResult {
+        meta,
+        done,
+        total,
+        completed,
+        rwkv_status,
+    })
+}
+
+priv fn rpc_handle_anki_import(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, blas.Blas }
+    fails {
+        RpcErr,
+        bsqlite.Error,
+        std.sys.IoError,
+        std.os.Errno,
+        recolo.storage.Error,
+        recolo.domain.AnkiCodecError,
+        std.json.Bad,
+        recolo.sched.Error,
+    }
+{
+    let path = rpc_param_req_str(params, "path")?
+    let rep = recolo.storage.import_anki_package(
+        mut s.db,
+        s.vault_dir,
+        path,
+        s.tz_offset_s,
+        s.follow_system_zone,
+    )?
+    if s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+        let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+        let reconcile_failed = false
+        if move taken_store is .Some(st) {
+            let st_mut = move st
+            if s.rwkv_model is .Some(m) {
+                let ok_rec = try {
+                    let _ = recolo.storage.reconcile_state_store_with_db_tz(
+                        mut s.db, mut st_mut, m, s.rwkv_backend, s.tz_offset_s,
+                    )?
+                    true
+                } catch {
+                    recolo.storage.StateStoreError.Io { .. }
+                    | recolo.storage.StateStoreError.CorruptHeader { .. }
+                    | recolo.storage.StateStoreError.CorruptPayload { .. }
+                    | recolo.storage.StateStoreError.UidHashMismatch { .. }
+                    | recolo.storage.StateStoreError.CorruptSlotIndex { .. }
+                    | recolo.storage.StateStoreError.CorruptManifest { .. }
+                    | recolo.storage.StateStoreError.CorruptUndoRing { .. }
+                    | recolo.storage.StateStoreError.IdentityMismatch
+                    | recolo.storage.StateStoreError.CheckpointNotFound { .. }
+                    | recolo.storage.StateStoreError.CorruptCheckpoint { .. }
+                    | recolo.storage.StateStoreError.SlotOutOfRange { .. }
+                    | recolo.storage.StateStoreError.InvalidArgument { .. }
+                    | recolo.storage.StateStoreError.RwkvEngine { .. }
+                    | recolo.storage.StateStoreError.Scheduler { .. } => false,
+                    _ => ?
+                }
+                if ok_rec {
+                    s.rwkv_store = .Some(move st_mut)
+                } else {
+                    reconcile_failed = true
+                }
+            } else {
+                s.rwkv_store = .Some(move st_mut)
+            }
+        }
+        if reconcile_failed {
+            fallback_to_fsrs7_if_rwkv(mut s, recolo.ui.notice("RWKV 状态同步失败，已切换至 FSRS-7。", "RWKV state reconciliation failed; fell back to FSRS-7."))?
+        }
+    }
+    s.note_types_loaded = false
+    s.presets_loaded = false
+    s.card_cache = ActiveCardCache {}
+    let _ = recolo.storage.checkpoint_wal_passive(mut s.db)?
+    s.commits_since_checkpoint = 0u64
+    std.json.encode<RpcAnkiImportResult>(RpcAnkiImportResult {
+        note_type_count: rep.note_type_count,
+        preset_count: rep.preset_count,
+        deck_count: rep.deck_count,
+        note_count: rep.note_count,
+        card_count: rep.card_count,
+        notes_imported: rep.note_count,
+        cards_imported: rep.card_count,
+        revlog_count: rep.revlog_count,
+        replayed_events: rep.replayed_events,
+        media_files_imported: rep.media_files_imported,
+        media_files_skipped: rep.media_files_skipped,
+    })
+}
+
+priv fn rpc_handle_anki_export(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails {
+        RpcErr,
+        bsqlite.Error,
+        std.sys.IoError,
+        std.os.Errno,
+        recolo.domain.AnkiCodecError,
+    }
+{
+    let path = rpc_param_req_str(params, "path")?
+    let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
+    let include_scheduling = rpc_param_opt_bool(params, "include_scheduling")? ?? true
+    let include_media = rpc_param_opt_bool(params, "include_media")? ?? true
+    let rep = recolo.storage.export_anki_package(
+        mut s.db,
+        s.vault_dir,
+        path,
+        recolo.storage.AnkiExportOptions { deck_prefix, include_scheduling, include_media },
+        s.tz_offset_s,
+    )?
+    std.json.encode<RpcAnkiExportResult>(RpcAnkiExportResult {
+        path,
+        note_type_count: rep.note_type_count,
+        deck_count: rep.deck_count,
+        note_count: rep.note_count,
+        card_count: rep.card_count,
+        revlog_count: rep.revlog_count,
+        media_files_exported: rep.media_files_exported,
+        package_bytes: rep.package_bytes,
+    })
+}
+
+priv fn rpc_handle_backup_export(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Random }
+    fails { RpcErr, bsqlite.Error, std.sys.IoError, std.os.Errno, std.Malformed, recolo.storage.Error, std.json.Bad }
+{
+    let path = rpc_param_req_str(params, "path")?
+    let rep = recolo.storage.create_full_backup(mut s.db, s.vault_dir, path, vault_model_ref(s))?
+    std.json.encode<RpcBackupResult>(RpcBackupResult {
+        path,
+        cards: rep.cards,
+        events: rep.events,
+        files: rep.files,
+        media_bytes: rep.media_bytes,
+        includes_media: rep.includes_media,
+    })
+}
+
+priv fn rpc_move_if_exists(src: str, dst: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if std.sys.Fs.exists(src)? {
+        std.sys.Fs.rename(src, dst)?
+    }
+}
+
+priv fn rpc_remove_if_exists(path: str)
+    needs { std.sys.Fs }
+{
+    try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove_tree(path)?
+        }
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+}
+
+priv fn rpc_pick_restore_stage_parent(vault_dir: str, source_path: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let src_res = std.sys.Fs.resolve(source_path)?
+    let cand = rpc_parent_dir(vault_dir) ?? "."
+    let cand_opt: Option<str> = try { .Some(std.sys.Fs.resolve(cand)?) } catch { std.sys.IoError { .. } => .None }
+    if cand_opt is .Some(cand_res) && !cand_res.is_empty() && cand_res != src_res && !cand_res.starts_with("${src_res}/") {
+        return cand
+    }
+    let src_parent = rpc_parent_dir(source_path) ?? "/tmp"
+    let sp_opt: Option<str> = try { .Some(std.sys.Fs.resolve(src_parent)?) } catch { std.sys.IoError { .. } => .None }
+    if sp_opt is .Some(sp_res) && !sp_res.is_empty() && sp_res != src_res && !sp_res.starts_with("${src_res}/") {
+        return src_parent
+    }
+    "/tmp"
+}
+
+priv fn rpc_handle_backup_restore(mut srv: RpcServer, params: std.json.Value) -> str
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+    }
+    fails {
+        RpcErr,
+        bsqlite.Error,
+        std.sys.IoError,
+        std.os.Errno,
+        std.Malformed,
+        recolo.storage.Error,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.ui.PlatformError,
+    }
+{
+    let source_path = rpc_param_req_str(params, "path")?
+    if !std.sys.Fs.exists(source_path)? {
+        fail RpcErr { code: "NOT_FOUND", message: "Backup path '${source_path}' does not exist." }
+    }
+    let (tz_offset_s, follow_sys) = match srv.session {
+        .Some(s) => (s.tz_offset_s, s.follow_system_zone),
+        .None => (0i64, true),
+    }
+
+    let allow_refs = !std.sys.Fs.exists(std.path.join(source_path, "backup.json"))?
+    let stage_parent = rpc_pick_restore_stage_parent(srv.vault_dir, source_path)?
+    let nonce = recolo.storage.generate_uuid_v4()?
+    let stage_dest = std.path.join(stage_parent, ".recolo-rpc-restore-${nonce}")
+    let prev_dir = std.path.join(stage_parent, ".recolo-rpc-prev-${nonce}")
+    defer rpc_remove_if_exists(stage_dest)
+
+    // 1. Verify and build restored vault in isolated staging directory BEFORE touching live vault.
+    let rep = recolo.storage.restore_backup(source_path, stage_dest, tz_offset_s, allow_refs)?
+
+    // 2. Cleanly close live session so SQLite releases locks and checkpoints WAL.
+    let old_opt = std.mem.replace(mut srv.session, .None)
+    if move old_opt is .Some(old_s) {
+        old_s.close()
+    }
+
+    // 3. Swap verified files into `srv.vault_dir` with automatic rollback on failure.
+    let entries: [str; 5] = ["recolo.sqlite3", "recolo.sqlite3-wal", "recolo.sqlite3-shm", "media", "rwkv_state"]
+    std.sys.Fs.make_dir_all(prev_dir)?
+    let swapped = try {
+        for name in entries {
+            rpc_move_if_exists(std.path.join(srv.vault_dir, name), std.path.join(prev_dir, name))?
+        }
+        rpc_move_if_exists(std.path.join(stage_dest, "recolo.sqlite3"), std.path.join(srv.vault_dir, "recolo.sqlite3"))?
+        if std.sys.Fs.exists(std.path.join(stage_dest, "media"))? {
+            std.sys.Fs.rename(std.path.join(stage_dest, "media"), std.path.join(srv.vault_dir, "media"))?
+        } else {
+            std.sys.Fs.make_dir_all(std.path.join(srv.vault_dir, "media"))?
+        }
+        let next_s = DesktopSession.open(srv.vault_dir, tz_offset_s, follow_sys, .Blas, .Sync)?
+        errdefer next_s.close()
+        rpc_load_zone_prefs(mut next_s)?
+        let prev_ok = std.mem.replace(mut srv.session, .Some(move next_s))
+        if move prev_ok is .Some(p) { p.close() }
+        true
+    } catch {
+        e => {
+            // Roll back original vault files and reopen so the daemon stays alive.
+            for name in entries {
+                rpc_remove_if_exists(std.path.join(srv.vault_dir, name))
+                let move_ok = try {
+                    rpc_move_if_exists(std.path.join(prev_dir, name), std.path.join(srv.vault_dir, name))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !move_ok { continue }
+            }
+            let reopen_opt: Option<DesktopSession> = try DesktopSession.open(srv.vault_dir, tz_offset_s, follow_sys, .Blas, .Sync)
+            if move reopen_opt is .Some(restored_old) {
+                let prev_rb = std.mem.replace(mut srv.session, .Some(move restored_old))
+                if move prev_rb is .Some(p) { p.close() }
+            }
+            rpc_remove_if_exists(prev_dir)
+            fail e
+        }
+    }
+    if swapped {
+        rpc_remove_if_exists(prev_dir)
+    }
+
+    std.json.encode<RpcBackupResult>(RpcBackupResult {
+        path: srv.vault_dir.clone(),
+        cards: rep.cards,
+        events: rep.events,
+        files: rep.files,
+        media_bytes: rep.media_bytes,
+        includes_media: rep.includes_media,
+    })
+}
+
+// ============================================================================
+// Rich Bilingual Showcase Seeder (`demo.seed` & `--seed-demo`)
+// ============================================================================
+
+priv const DEMO_TYPE_ANSWER_NOTETYPE_UID: str = "01900000-0000-7000-8000-000000000004"
+
+/// Fast sine approximation for phase in `[0, 1)` (smooth, zero external math dep).
+priv fn demo_sin_unit(phase: f64) -> f64 {
+    let p = phase - (phase.to_i64()).to_f64()
+    if p < 0.0 { p = p + 1.0 }
+    // Convert [0, 1) -> [-pi, pi] using Bhaskara-style parabolic sine with cubic refinement.
+    let x = if p < 0.5 { p * 2.0 } else { (p - 0.5) * 2.0 }
+    let s = 4.0 * x * (1.0 - x)
+    let refined = 0.225 * (s * s - s) + s
+    if p < 0.5 { refined } else { -refined }
+}
+
+/// Synthesizes a clean 0.36s 22050Hz 16-bit mono PCM WAV harmonic chime (C5+E5+G5 chord).
+priv fn demo_chime_wav_bytes() -> Vec<u8> {
+    let sample_rate: u32 = 22_050u32
+    let num_samples: u64 = 7_938u64 // ~0.36 seconds
+    let data_bytes: u32 = (num_samples * 2u64).to_u32()
+    let chunk_size: u32 = 36u32 + data_bytes
+
+    let b = std.bytes.Bytes.with_capacity(44u64 + num_samples * 2u64)
+    b.push_str("RIFF")
+    b.push_u32_le(chunk_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)        // PCM fmt chunk size
+    b.push_u16_le(1u16)         // PCM format
+    b.push_u16_le(1u16)         // Mono
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(sample_rate * 2u32) // ByteRate
+    b.push_u16_le(2u16)         // BlockAlign
+    b.push_u16_le(16u16)        // BitsPerSample
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+
+    let sr_f = sample_rate.to_f64()
+    let total_f = num_samples.to_f64()
+    for i in 0u64..num_samples {
+        let t = i.to_f64() / sr_f
+        let progress = i.to_f64() / total_f
+        let attack = if i < 220u64 { i.to_f64() / 220.0 } else { 1.0 }
+        let decay = (1.0 - progress) * (1.0 - progress)
+        let env = attack * decay * 0.26
+        let wave = 0.55 * demo_sin_unit(t * 523.25)
+            + 0.30 * demo_sin_unit(t * 659.25)
+            + 0.15 * demo_sin_unit(t * 783.99)
+        let scaled = wave * env * 32_767.0
+        let sample_i32 = if scaled >= 32_767.0 {
+            32_767i32
+        } else if scaled <= -32_767.0 {
+            -32_767i32
+        } else {
+            scaled.to_i32()
+        }
+        let sample_u16: u16 = if sample_i32 < 0 {
+            (65_536i32 + sample_i32).to_u16()
+        } else {
+            sample_i32.to_u16()
+        }
+        b.push_u16_le(sample_u16)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn demo_ensure_type_answer_note_type(mut db: bsqlite.Database, now_ms: i64) -> str
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, recolo.storage.Error }
+{
+    if recolo.storage.get_note_type_bundle(mut db, DEMO_TYPE_ANSWER_NOTETYPE_UID)? is .Some(_) {
+        return DEMO_TYPE_ANSWER_NOTETYPE_UID
+    }
+    let fields: Vec<recolo.storage.NewNoteTypeField> = [
+        recolo.storage.NewNoteTypeField { ord: 0, name: "Front" },
+        recolo.storage.NewNoteTypeField { ord: 1, name: "Back" },
+        recolo.storage.NewNoteTypeField { ord: 2, name: "Extra" },
+    ]
+    let templates: Vec<recolo.storage.NewNoteTypeTemplate> = [
+        recolo.storage.NewNoteTypeTemplate {
+            ord: 0,
+            name: "Type Answer",
+            qfmt: "{{Front}}<div class=\"recolo-type-prompt\">{{type:Back}}</div>",
+            afmt: "{{Front}}<hr id=answer>{{type:Back}}{{#Extra}}<div class=\"extra\">{{Extra}}</div>{{/Extra}}",
+        },
+    ]
+    let created = recolo.storage.create_note_type(mut db, recolo.storage.NewNoteType {
+        uid: .Some(DEMO_TYPE_ANSWER_NOTETYPE_UID),
+        name: "Basic (type in the answer)",
+        kind: "normal",
+        css: ".jp-term { font-size: 1.85rem; font-weight: 600; letter-spacing: 0.04em; margin: 0 0 0.5rem; }\nruby rt { font-size: 0.52em; opacity: 0.78; }",
+        sort_field_ord: 0,
+        fields,
+        templates,
+        updated_at_ms: now_ms,
+    })?
+    created.note_type.uid
+}
+
+priv struct DemoNoteSeed {
+    deck_uid: str,
+    note_type_uid: str,
+    fields: Vec<str>,
+    tags: Vec<str>,
+    media_refs: Vec<str>,
+    days_ago: i64,
+}
+
+@derive(Copy)
+priv struct DemoReviewEventSeed {
+    card_idx: u64,
+    days_ago: i64,
+    hour_local: i64,
+    minute_offset: i64,
+    rating: recolo.domain.Rating,
+    duration_ms: u32,
+}
+
+/// Seeds a rich bilingual showcase vault (idempotent unless `force == true`).
+pub fn seed_demo_vault(mut s: DesktopSession, force: bool) -> RpcDemoSeedResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails {
+        std.sys.IoError,
+        bsqlite.Error,
+        std.os.Errno,
+        recolo.storage.Error,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.domain.HlcError,
+    }
+{
+    let existing_decks = recolo.storage.list_decks(mut s.db, false)?
+    if !force && !existing_decks.is_empty() {
+        return RpcDemoSeedResult {
+            seeded: false,
+            decks: existing_decks.len(),
+            notes: recolo.storage.count_live_notes(mut s.db)?,
+            cards: recolo.storage.count_live_cards(mut s.db)?,
+            events: recolo.storage.count_effective_events_u64(mut s.db)?,
+        }
+    }
+
+    let now_ms = now_unix_ms()
+    let day_ms: i64 = recolo.domain.MS_PER_DAY
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    let existing_events = recolo.storage.count_effective_events_u64(mut s.db)?
+
+    // Anchor epoch 60 days earlier on a fresh vault so 45-day seeded offsets stay cleanly positive.
+    if existing_events == 0u64 {
+        let today_abs = recolo.domain.study_day_index(now_ms, s.tz_offset_s, meta.day_rollover_hour)
+        let new_epoch = today_abs - 60
+        recolo.storage.set_meta(mut s.db, "epoch_day_utc", "${new_epoch}")?
+        recolo.storage.set_meta(mut s.db, "hlc_last_ms", "0")?
+        recolo.storage.set_meta(mut s.db, "hlc_last_counter", "0")?
+        s.epoch_day = new_epoch
+    }
+
+    // Write real audible WAV chime to `<vault_dir>/media/chime.wav`.
+    let media_dir = std.path.join(s.vault_dir, "media")
+    std.sys.Fs.make_dir_all(media_dir)?
+    std.sys.Fs.write(std.path.join(media_dir, "chime.wav"), demo_chime_wav_bytes())?
+
+    // Create nested showcase decks.
+    let preset_uid = s.default_preset_uid.clone()
+    let d_jp = recolo.storage.ensure_deck_path(mut s.db, "外语::日语", preset_uid, now_ms - 45 * day_ms)?
+    let d_en = recolo.storage.ensure_deck_path(mut s.db, "外语::英语词源", preset_uid, now_ms - 44 * day_ms)?
+    let d_cs = recolo.storage.ensure_deck_path(mut s.db, "计算机::系统架构", preset_uid, now_ms - 43 * day_ms)?
+    let d_math = recolo.storage.ensure_deck_path(mut s.db, "数学::线性代数", preset_uid, now_ms - 42 * day_ms)?
+
+    let nt_basic = recolo.storage.BUILTIN_NOTETYPE_BASIC_UID
+    let nt_cloze = recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID
+    let nt_type = demo_ensure_type_answer_note_type(mut s.db, now_ms - 45 * day_ms)?
+    s.note_types_loaded = false
+
+    let seeds: Vec<DemoNoteSeed> = [
+        // 0: Fresh New - Math Gaussian Integral (KaTeX display + inline)
+        DemoNoteSeed {
+            deck_uid: d_math.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                r#"计算 **高斯积分（Gaussian Integral）** 的解析值：
+
+$$\int_0^\infty e^{-x^2}\,dx = \;?$$"#,
+                r#"$$\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}$$
+
+**极坐标推导要点**：令 $I = \int_0^\infty e^{-x^2}\,dx$，则
+
+$$I^2 = \int_0^{\pi/2}\int_0^\infty e^{-r^2} r\,dr\,d\theta = \frac{\pi}{4} \implies I = \frac{\sqrt{\pi}}{2}$$"#,
+                r#"正态分布归一化系数 $\frac{1}{\sqrt{2\pi}\sigma}$ 直接由此积分导出。"#,
+            ],
+            tags: ["calculus", "katex", "math"],
+            media_refs: Vec.new(),
+            days_ago: 1,
+        },
+        // 1: Fresh New - Japanese Furigana + Type-Answer + Real WAV Audio
+        DemoNoteSeed {
+            deck_uid: d_jp.uid.clone(),
+            note_type_uid: nt_type.clone(),
+            fields: [
+                "<p class=\"jp-term\"><ruby>一期一会<rt>いちごいちえ</rt></ruby></p><p>请输入该成语的平假名读音（Hiragana） [sound:chime.wav]</p>",
+                "いちごいちえ",
+                "<p><strong>词义：</strong>一生仅有一次的相会，源自日本茶道（千利休）。</p><blockquote>茶の湯の交会において、主客ともに誠意を尽くすべきこと。</blockquote>",
+            ],
+            tags: ["jlpt-n1", "idiom", "audio"],
+            media_refs: ["media/chime.wav"],
+            days_ago: 2,
+        },
+        // 2: Fresh New - Systems Architecture SQLite WAL (fenced code + blockquote)
+        DemoNoteSeed {
+            deck_uid: d_cs.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                "SQLite **WAL（Write-Ahead Logging）** 模式相比传统 Rollback Journal 为什么能实现读写并发？",
+                "WAL 将修改顺序追加写入独立的 `-wal` 文件，而不直接覆写主数据库页：\n\n```sql\nPRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;\nPRAGMA wal_checkpoint(PASSIVE);\n```\n\n- **读者**：锁定快照时的 WAL 尾标，不阻塞写者。\n- **写者**：顺序追加新帧，不阻塞正在读取的查询。\n\n> Recolo 采用单写者 + 只读 WAL 读者，统计查询与复习提交零互锁。",
+                "关闭连接时执行 `TRUNCATE` checkpoint 回收 WAL 空间。",
+            ],
+            tags: ["sqlite", "storage", "systems"],
+            media_refs: Vec.new(),
+            days_ago: 3,
+        },
+        // 3: Fresh New - English Etymology Type-Answer
+        DemoNoteSeed {
+            deck_uid: d_en.uid.clone(),
+            note_type_uid: nt_type.clone(),
+            fields: [
+                "<p>Which English word from Latin <em>paene</em> (almost) + <em>umbra</em> (shadow) denotes <strong>the partially shaded outer region of a shadow</strong>?</p>",
+                "penumbra",
+                "<p>Also used in constitutional law and solar eclipses; contrast with <em>umbra</em> (darkest core shadow).</p>",
+            ],
+            tags: ["etymology", "latin", "type-answer"],
+            media_refs: Vec.new(),
+            days_ago: 4,
+        },
+        // 4: Reviewed & Due/Active - Japanese Furigana Cloze (2 cards: c1, c2) + WAV Audio
+        DemoNoteSeed {
+            deck_uid: d_jp.uid.clone(),
+            note_type_uid: nt_cloze.clone(),
+            fields: [
+                "日本語の敬語では、相手の動作を高める{{c1::<ruby>尊敬語<rt>そんけいご</rt></ruby>::敬称}}と、自分の動作を低める{{c2::<ruby>謙譲語<rt>けんじょうご</rt></ruby>::自谦}}を使い分ける。[sound:chime.wav]",
+                "例：「いらっしゃる」（尊敬語）vs「参る・伺う」（謙譲語）。",
+            ],
+            tags: ["jlpt-n2", "keigo", "audio"],
+            media_refs: ["media/chime.wav"],
+            days_ago: 44,
+        },
+        // 5: Reviewed - Japanese Te-Form Table
+        DemoNoteSeed {
+            deck_uid: d_jp.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                "日语五段动词（う段）变形为「**て形**」的音变规则是什么？",
+                "| 词尾 | 音变 | 示例 |\n| :--- | :--- | :--- |\n| う・つ・る | **って** | 買う → 買って |\n| む・ぶ・ぬ | **んで** | 読む → 読んで |\n| く / ぐ | **いて / いで** | 書く → 書いて |\n| す | **して** | 話す → 話して |\n\n> 唯一常见例外：**行く → 行って**（促音变）。",
+                "掌握て形后可直接导出 た形、ている、てください。",
+            ],
+            tags: ["jlpt-n4", "grammar", "table"],
+            media_refs: Vec.new(),
+            days_ago: 43,
+        },
+        // 6: Reviewed - Japanese Komorebi Type-Answer
+        DemoNoteSeed {
+            deck_uid: d_jp.uid.clone(),
+            note_type_uid: nt_type.clone(),
+            fields: [
+                "<p class=\"jp-term\"><ruby>木漏れ日<rt>こもれび</rt></ruby></p><p>Type the romaji for <em>sunlight filtering through leaves</em>:</p>",
+                "komorebi",
+                "<p>木（こ）+ 漏れ（もれ）+ 日（び）— 穿过树叶缝隙洒落的微光。</p>",
+            ],
+            tags: ["vocabulary", "type-answer"],
+            media_refs: Vec.new(),
+            days_ago: 41,
+        },
+        // 7: Reviewed - English Etymology Table + Blockquote + Audio
+        DemoNoteSeed {
+            deck_uid: d_en.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                "拉丁词根 **`spect` / `spic`** (*specere*) 的核心意象是什么？列举 3 个高频派生词。[sound:chime.wav]",
+                "核心意象：**to look / observe**（看、审视）。\n\n| 单词 | 构词拆解 | 释义 |\n| :--- | :--- | :--- |\n| **retrospect** | retro (back) + spect | 回顾、追溯 |\n| **perspicacious** | per (through) + spic | 洞察力敏锐的 |\n| **circumspect** | circum (around) + spect | 慎重的、周全的 |\n\n> *\"To be circumspect is literally to look around before stepping.\"*",
+                "同源词：inspect, prospect, spectacle, conspicuous。",
+            ],
+            tags: ["etymology", "latin", "audio"],
+            media_refs: ["media/chime.wav"],
+            days_ago: 39,
+        },
+        // 8: Reviewed - English Greek Cloze (2 cards: c1, c2)
+        DemoNoteSeed {
+            deck_uid: d_en.uid.clone(),
+            note_type_uid: nt_cloze.clone(),
+            fields: [
+                "From Greek <em>chronos</em> (time): {{c1::anachronism::era mismatch}} places something in the wrong century, while {{c2::synchronic::single-point}} analysis studies a system at one frozen moment.",
+                "Contrast <strong>diachronic</strong> (evolving across time) with <strong>synchronic</strong>.",
+            ],
+            tags: ["etymology", "greek", "cloze"],
+            media_refs: Vec.new(),
+            days_ago: 37,
+        },
+        // 9: Reviewed - CS FSRS-7 vs RWKV Table + ASCII diagram
+        DemoNoteSeed {
+            deck_uid: d_cs.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                "对比 **FSRS-7** 与 **RWKV-Hybrid** 调度器在 Recolo 中的架构权衡。",
+                r#"| 维度 | FSRS-7 | RWKV-Hybrid |
+| :--- | :--- | :--- |
+| 状态表示 | $(S, S_{\text{fast}}, D)$ 标量 | 5 实体循环隐状态 |
+| 单步延迟 | $< 5\,\mu\text{s}$ | $< 1\,\text{ms}$ (CBLAS) |
+| 外部权重 | 内置零依赖 | BYO GGUF v3 校验加载 |
+
+```text
+Review Event Log (SQLite) --> Deterministic Replay --> FSRS-7 / RWKV StateStore
+```"#,
+                "不可变事件日志始终是唯一真相源，随时可无损切换调度引擎。",
+            ],
+            tags: ["srs", "architecture", "fsrs"],
+            media_refs: Vec.new(),
+            days_ago: 35,
+        },
+        // 10: Reviewed - CS HLC Cloze (2 cards: c1, c2)
+        DemoNoteSeed {
+            deck_uid: d_cs.uid.clone(),
+            note_type_uid: nt_cloze.clone(),
+            fields: [
+                "In a Hybrid Logical Clock (HLC), local advancement keeps physical time monotonic via {{c1::max(last.ms, now_ms)::physical clock}} and increments {{c2::hlc_counter::logical counter}} on same-millisecond bursts.",
+                "Deterministic global total order: <code>(hlc_ms, hlc_counter, device_uid, event_uid)</code>.",
+            ],
+            tags: ["distributed", "hlc", "systems"],
+            media_refs: Vec.new(),
+            days_ago: 32,
+        },
+        // 11: Reviewed - CS False Sharing Fenced C Code
+        DemoNoteSeed {
+            deck_uid: d_cs.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                "什么是并发编程中的 **False Sharing**（伪共享）？如何消除？",
+                "当多个 CPU 核心高频修改位于 **同一条 64 B Cache Line** 中的不同变量时，MESI 一致性协议会不断使缓存行失效：\n\n```c\nstruct alignas(64) PaddedCounter {\n    _Atomic uint64_t count;\n};\n```\n\n> 按缓存行（64 B）对齐隔离每核热点计数器，可避免乒乓失效。",
+                "Linux 上可用 `perf c2c` 直接定位跨核 HITM 伪共享热点。",
+            ],
+            tags: ["cpu", "performance", "systems"],
+            media_refs: Vec.new(),
+            days_ago: 28,
+        },
+        // 12: Reviewed - Math SVD KaTeX + Table
+        DemoNoteSeed {
+            deck_uid: d_math.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                r#"实矩阵 $A \in \mathbb{R}^{m \times n}$ 的 **奇异值分解（SVD）** 形式及几何直觉是什么？"#,
+                r#"$$A = U \Sigma V^\top$$
+
+| 因子 | 维度 | 性质 |
+| :--- | :--- | :--- |
+| $U$ | $m \times m$ | 左奇异向量（正交矩阵） |
+| $\Sigma$ | $m \times n$ | 非负奇异值 $\sigma_1 \ge \sigma_2 \ge \dots \ge 0$ |
+| $V^\top$ | $n \times n$ | 右奇异向量（正交矩阵） |
+
+> 几何上等价于：**旋转** ($V^\top$) → **沿轴缩放** ($\Sigma$) → **再旋转** ($U$)。"#,
+                r#"Eckart–Young 定理保证截断前 $k$ 项为最优秩-$k$ 近似。"#,
+            ],
+            tags: ["linear-algebra", "svd", "katex"],
+            media_refs: Vec.new(),
+            days_ago: 25,
+        },
+        // 13: Reviewed - Math Spectral Theorem Cloze (2 cards: c1, c2)
+        DemoNoteSeed {
+            deck_uid: d_math.uid.clone(),
+            note_type_uid: nt_cloze.clone(),
+            fields: [
+                r#"实对称矩阵 $A = A^\top$ 满足谱定理：所有特征值均为{{c1::实数::数域}}，且不同特征空间彼此{{c2::正交::几何性质}}，可正交对角化为 $A = Q\Lambda Q^\top$。"#,
+                r#"若进一步满足所有特征值 $\lambda_i > 0$，则矩阵对称正定。"#,
+            ],
+            tags: ["linear-algebra", "spectral", "katex"],
+            media_refs: Vec.new(),
+            days_ago: 21,
+        },
+        // 14: Reviewed / 1 card suspended - Math Trace & Determinant
+        DemoNoteSeed {
+            deck_uid: d_math.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                r#"写出矩阵 **迹（Trace）** 与 **行列式（Determinant）** 同特征值 $\{\lambda_i\}_{i=1}^n$ 的恒等式。"#,
+                r#"$$\operatorname{tr}(A) = \sum_{i=1}^n \lambda_i, \qquad \det(A) = \prod_{i=1}^n \lambda_i$$
+
+> 循环不变性 $\operatorname{tr}(AB) = \operatorname{tr}(BA)$ 是矩阵微积分的常用利器。"#,
+                "分别对应特征多项式的次高次项系数与常数项。",
+            ],
+            tags: ["linear-algebra", "eigenvalues", "katex"],
+            media_refs: Vec.new(),
+            days_ago: 18,
+        },
+    ]
+
+    let all_card_uids: Vec<str> = Vec.new()
+    for seed in move seeds {
+        let created_ms = now_ms - seed.days_ago * day_ms
+        let outcome = recolo.storage.create_typed_note_with_cards(mut s.db, recolo.storage.NewTypedNote {
+            deck_uid: seed.deck_uid,
+            note_type_uid: seed.note_type_uid,
+            fields: seed.fields,
+            tags: seed.tags,
+            media_refs: seed.media_refs,
+            created_at_ms: created_ms,
+            require_cards: true,
+        })?
+        for c in outcome.cards {
+            all_card_uids.push(c.uid.clone())
+        }
+    }
+    // all_card_uids has 19 cards:
+    // 0..3: fresh New cards (Gaussian Integral, 一期一会 type-answer, SQLite WAL, penumbra type-answer)
+    // 4..17: 14 cards with realistic 45-day FSRS-7 review histories
+    // 18: suspended card (Trace & Determinant) so Maturity donut & Suspended filter show real data
+
+    let review_plan: Vec<DemoReviewEventSeed> = [
+        // Days -44 .. -30 (early study activity)
+        DemoReviewEventSeed { card_idx: 4u64, days_ago: 44, hour_local: 9, minute_offset: 12, rating: .Good, duration_ms: 4200u32 },
+        DemoReviewEventSeed { card_idx: 5u64, days_ago: 44, hour_local: 9, minute_offset: 18, rating: .Again, duration_ms: 6100u32 },
+        DemoReviewEventSeed { card_idx: 5u64, days_ago: 44, hour_local: 9, minute_offset: 25, rating: .Good, duration_ms: 3900u32 },
+        DemoReviewEventSeed { card_idx: 6u64, days_ago: 43, hour_local: 20, minute_offset: 10, rating: .Good, duration_ms: 5100u32 },
+        DemoReviewEventSeed { card_idx: 7u64, days_ago: 41, hour_local: 8, minute_offset: 40, rating: .Easy, duration_ms: 2800u32 },
+        DemoReviewEventSeed { card_idx: 4u64, days_ago: 40, hour_local: 21, minute_offset: 5, rating: .Good, duration_ms: 3600u32 },
+        DemoReviewEventSeed { card_idx: 8u64, days_ago: 39, hour_local: 14, minute_offset: 22, rating: .Hard, duration_ms: 7400u32 },
+        DemoReviewEventSeed { card_idx: 5u64, days_ago: 38, hour_local: 9, minute_offset: 30, rating: .Good, duration_ms: 4100u32 },
+        DemoReviewEventSeed { card_idx: 9u64, days_ago: 37, hour_local: 21, minute_offset: 15, rating: .Good, duration_ms: 4900u32 },
+        DemoReviewEventSeed { card_idx: 10u64, days_ago: 37, hour_local: 21, minute_offset: 20, rating: .Good, duration_ms: 4300u32 },
+        DemoReviewEventSeed { card_idx: 6u64, days_ago: 35, hour_local: 10, minute_offset: 8, rating: .Again, duration_ms: 6800u32 },
+        DemoReviewEventSeed { card_idx: 6u64, days_ago: 35, hour_local: 10, minute_offset: 16, rating: .Good, duration_ms: 3700u32 },
+        DemoReviewEventSeed { card_idx: 11u64, days_ago: 34, hour_local: 15, minute_offset: 40, rating: .Good, duration_ms: 5500u32 },
+        DemoReviewEventSeed { card_idx: 12u64, days_ago: 32, hour_local: 20, minute_offset: 50, rating: .Good, duration_ms: 4800u32 },
+        DemoReviewEventSeed { card_idx: 13u64, days_ago: 31, hour_local: 9, minute_offset: 15, rating: .Easy, duration_ms: 3100u32 },
+        // Days -29 .. -15 (mid-window steady retention)
+        DemoReviewEventSeed { card_idx: 4u64, days_ago: 29, hour_local: 8, minute_offset: 55, rating: .Easy, duration_ms: 2600u32 },
+        DemoReviewEventSeed { card_idx: 8u64, days_ago: 28, hour_local: 19, minute_offset: 30, rating: .Good, duration_ms: 5200u32 },
+        DemoReviewEventSeed { card_idx: 14u64, days_ago: 27, hour_local: 21, minute_offset: 12, rating: .Good, duration_ms: 4700u32 },
+        DemoReviewEventSeed { card_idx: 5u64, days_ago: 26, hour_local: 9, minute_offset: 10, rating: .Good, duration_ms: 3400u32 },
+        DemoReviewEventSeed { card_idx: 15u64, days_ago: 25, hour_local: 14, minute_offset: 5, rating: .Hard, duration_ms: 6900u32 },
+        DemoReviewEventSeed { card_idx: 9u64, days_ago: 24, hour_local: 20, minute_offset: 45, rating: .Good, duration_ms: 3800u32 },
+        DemoReviewEventSeed { card_idx: 7u64, days_ago: 23, hour_local: 8, minute_offset: 20, rating: .Good, duration_ms: 2900u32 },
+        DemoReviewEventSeed { card_idx: 10u64, days_ago: 22, hour_local: 22, minute_offset: 10, rating: .Again, duration_ms: 7200u32 },
+        DemoReviewEventSeed { card_idx: 10u64, days_ago: 22, hour_local: 22, minute_offset: 18, rating: .Good, duration_ms: 4100u32 },
+        DemoReviewEventSeed { card_idx: 16u64, days_ago: 21, hour_local: 10, minute_offset: 33, rating: .Good, duration_ms: 4600u32 },
+        DemoReviewEventSeed { card_idx: 17u64, days_ago: 20, hour_local: 16, minute_offset: 12, rating: .Good, duration_ms: 4900u32 },
+        DemoReviewEventSeed { card_idx: 11u64, days_ago: 19, hour_local: 20, minute_offset: 5, rating: .Easy, duration_ms: 3200u32 },
+        DemoReviewEventSeed { card_idx: 12u64, days_ago: 18, hour_local: 9, minute_offset: 40, rating: .Good, duration_ms: 4400u32 },
+        DemoReviewEventSeed { card_idx: 14u64, days_ago: 17, hour_local: 21, minute_offset: 25, rating: .Hard, duration_ms: 5800u32 },
+        DemoReviewEventSeed { card_idx: 15u64, days_ago: 16, hour_local: 14, minute_offset: 50, rating: .Good, duration_ms: 4300u32 },
+        // Continuous 14-day streak (days -13 .. 0)
+        DemoReviewEventSeed { card_idx: 6u64, days_ago: 13, hour_local: 9, minute_offset: 15, rating: .Good, duration_ms: 3500u32 },
+        DemoReviewEventSeed { card_idx: 8u64, days_ago: 13, hour_local: 9, minute_offset: 22, rating: .Good, duration_ms: 4200u32 },
+        DemoReviewEventSeed { card_idx: 13u64, days_ago: 12, hour_local: 20, minute_offset: 18, rating: .Good, duration_ms: 3100u32 },
+        DemoReviewEventSeed { card_idx: 16u64, days_ago: 12, hour_local: 20, minute_offset: 26, rating: .Hard, duration_ms: 5600u32 },
+        DemoReviewEventSeed { card_idx: 17u64, days_ago: 11, hour_local: 8, minute_offset: 45, rating: .Good, duration_ms: 4000u32 },
+        DemoReviewEventSeed { card_idx: 10u64, days_ago: 10, hour_local: 15, minute_offset: 10, rating: .Good, duration_ms: 3800u32 },
+        DemoReviewEventSeed { card_idx: 4u64, days_ago: 9, hour_local: 21, minute_offset: 30, rating: .Easy, duration_ms: 2500u32 },
+        DemoReviewEventSeed { card_idx: 5u64, days_ago: 8, hour_local: 9, minute_offset: 5, rating: .Good, duration_ms: 3300u32 },
+        DemoReviewEventSeed { card_idx: 14u64, days_ago: 8, hour_local: 9, minute_offset: 14, rating: .Good, duration_ms: 4500u32 },
+        DemoReviewEventSeed { card_idx: 9u64, days_ago: 7, hour_local: 20, minute_offset: 40, rating: .Easy, duration_ms: 2900u32 },
+        DemoReviewEventSeed { card_idx: 15u64, days_ago: 7, hour_local: 20, minute_offset: 48, rating: .Again, duration_ms: 6300u32 },
+        DemoReviewEventSeed { card_idx: 15u64, days_ago: 7, hour_local: 20, minute_offset: 56, rating: .Good, duration_ms: 3900u32 },
+        DemoReviewEventSeed { card_idx: 12u64, days_ago: 6, hour_local: 10, minute_offset: 20, rating: .Good, duration_ms: 4100u32 },
+        DemoReviewEventSeed { card_idx: 11u64, days_ago: 5, hour_local: 14, minute_offset: 35, rating: .Good, duration_ms: 3600u32 },
+        DemoReviewEventSeed { card_idx: 7u64, days_ago: 4, hour_local: 21, minute_offset: 10, rating: .Easy, duration_ms: 2400u32 },
+        DemoReviewEventSeed { card_idx: 16u64, days_ago: 4, hour_local: 21, minute_offset: 18, rating: .Good, duration_ms: 3700u32 },
+        DemoReviewEventSeed { card_idx: 6u64, days_ago: 3, hour_local: 9, minute_offset: 25, rating: .Hard, duration_ms: 5100u32 },
+        DemoReviewEventSeed { card_idx: 17u64, days_ago: 3, hour_local: 9, minute_offset: 34, rating: .Good, duration_ms: 3800u32 },
+        DemoReviewEventSeed { card_idx: 8u64, days_ago: 2, hour_local: 20, minute_offset: 15, rating: .Good, duration_ms: 3400u32 },
+        DemoReviewEventSeed { card_idx: 10u64, days_ago: 2, hour_local: 20, minute_offset: 24, rating: .Hard, duration_ms: 4900u32 },
+        DemoReviewEventSeed { card_idx: 15u64, days_ago: 1, hour_local: 8, minute_offset: 50, rating: .Hard, duration_ms: 4800u32 },
+        DemoReviewEventSeed { card_idx: 14u64, days_ago: 1, hour_local: 21, minute_offset: 5, rating: .Again, duration_ms: 5900u32 },
+        // Today (streak active right now + leaves multiple cards due today + 4 fresh new cards!)
+        DemoReviewEventSeed { card_idx: 13u64, days_ago: 0, hour_local: 9, minute_offset: 10, rating: .Good, duration_ms: 3200u32 },
+        DemoReviewEventSeed { card_idx: 11u64, days_ago: 0, hour_local: 9, minute_offset: 16, rating: .Easy, duration_ms: 2700u32 },
+        DemoReviewEventSeed { card_idx: 16u64, days_ago: 0, hour_local: 9, minute_offset: 24, rating: .Good, duration_ms: 3900u32 },
+    ]
+
+    // Anchor historical timestamps cleanly at the requested local hour on each past day,
+    // clamping day 0 timestamps to <= now_ms - 60s so they never lie in the future.
+    let today_utc_midnight_ms = recolo.domain.floor_div_i64(now_ms + s.tz_offset_s * 1000, day_ms) * day_ms - s.tz_offset_s * 1000
+    for ev in review_plan {
+        if ev.card_idx >= all_card_uids.len() { continue }
+        let target_ms = today_utc_midnight_ms - ev.days_ago * day_ms
+            + ev.hour_local * recolo.domain.MS_PER_HOUR
+            + ev.minute_offset * 60_000
+        let ts = if target_ms > now_ms - 60_000 { now_ms - 60_000 } else { target_ms }
+        let _ = recolo.storage.commit_review(mut s.db, recolo.storage.CommitReviewRequest {
+            card_uid: all_card_uids[ev.card_idx].clone(),
+            rating: ev.rating,
+            duration_ms: ev.duration_ms,
+            reviewed_at_ms: ts,
+            tz_offset_s: s.tz_offset_s,
+            scheduler_kind: "fsrs7",
+        })?
+    }
+
+    // Suspend the final showcase card so the Maturity donut & Browser Suspended filter show real data.
+    if all_card_uids.len() > 18u64 {
+        let susp: Vec<str> = [all_card_uids[18u64].clone()]
+        let _ = recolo.storage.bulk_set_suspended(mut s.db, susp.view_of(), true, now_ms)?
+    }
+
+    // Restore DB clock to wall clock & checkpoint WAL cleanly.
+    recolo.storage.sync_db_clock(mut s.db, s.tz_offset_s)
+    let _ = recolo.storage.checkpoint_wal_passive(mut s.db)?
+    s.commits_since_checkpoint = 0u64
+
+    RpcDemoSeedResult {
+        seeded: true,
+        decks: recolo.storage.list_decks(mut s.db, false)?.len(),
+        notes: recolo.storage.count_live_notes(mut s.db)?,
+        cards: recolo.storage.count_live_cards(mut s.db)?,
+        events: recolo.storage.count_effective_events_u64(mut s.db)?,
+    }
+}
+
+priv fn rpc_handle_demo_seed(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails {
+        RpcErr,
+        std.sys.IoError,
+        bsqlite.Error,
+        std.os.Errno,
+        recolo.storage.Error,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.domain.HlcError,
+    }
+{
+    let force = rpc_param_opt_bool(params, "force")? ?? false
+    let res = seed_demo_vault(mut s, force)?
+    std.json.encode<RpcDemoSeedResult>(res)
+}
+
+// ============================================================================
+// Top-Level Request Dispatcher & Persistent NDJSON Stdio Loop
+// ============================================================================
+
+priv fn rpc_empty_json_object() -> std.json.Value {
+    try { std.json.Value.parse("{}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn rpc_restore_session(mut srv: RpcServer, move s: DesktopSession)
+    needs { std.sys.Fs, recolo.ui.SurfaceHost, recolo.ui.AudioPlayer }
+{
+    let prev = std.mem.replace(mut srv.session, .Some(move s))
+    if move prev is .Some(p) { p.close() }
+}
+
+priv fn rpc_dispatch_method(mut srv: RpcServer, method: str, params: std.json.Value) -> str
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+    }
+    fails { RpcErr }
+{
+    if method == "backup.restore" {
+        return try {
+            rpc_handle_backup_restore(mut srv, params)?
+        } catch {
+            RpcErr { code, message } => fail RpcErr { code, message },
+            recolo.storage.Error.NotFound { entity, uid } => fail RpcErr { code: "NOT_FOUND", message: "Not found: ${entity} '${uid}'." },
+            recolo.storage.Error.InvalidArgument { msg } => fail RpcErr { code: "INVALID_PARAMS", message: msg },
+            recolo.storage.Error.Conflict { msg } => fail RpcErr { code: "CONFLICT", message: msg },
+            recolo.storage.Error.InvalidPath { path } => fail RpcErr { code: "INVALID_PARAMS", message: "Invalid path: ${path}" },
+            recolo.storage.Error.CorruptExport { msg } => fail RpcErr { code: "CODEC_ERROR", message: msg },
+            recolo.storage.Error.StatementWrongOwner | recolo.storage.Error.PoisonedDatabase =>
+                fail RpcErr { code: "DB_ERROR", message: "Vault SQLite error during backup restore." },
+            recolo.sched.Error.InvalidElapsed | recolo.sched.Error.InvalidParameters
+            | recolo.sched.Error.InvalidRetention | recolo.sched.Error.InvalidState
+            | recolo.sched.Error.InvalidInput =>
+                fail RpcErr { code: "INVALID_STATE", message: "Scheduler replay error during backup restore." },
+            bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+            | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+            | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit
+            | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint
+            | bsqlite.Error.Mismatch | bsqlite.Error.Transaction =>
+                fail RpcErr { code: "DB_ERROR", message: "SQLite error during backup restore." },
+            std.sys.IoError { .. } | std.os.Errno { .. } =>
+                fail RpcErr { code: "IO_ERROR", message: "Filesystem I/O error during backup restore." },
+            std.json.Bad { .. } | std.Malformed { .. } =>
+                fail RpcErr { code: "CODEC_ERROR", message: "Malformed data in backup archive." },
+            recolo.ui.PlatformError.Unsupported | recolo.ui.PlatformError.InvalidArgument
+            | recolo.ui.PlatformError.IoFailed | recolo.ui.PlatformError.Internal { .. } =>
+                fail RpcErr { code: "INTERNAL_ERROR", message: "Platform error during backup restore." },
+        }
+    }
+
+    let taken = std.mem.replace(mut srv.session, .None)
+    let .Some(s_owned) = move taken else {
+        fail RpcErr { code: "INTERNAL_ERROR", message: "Vault session is not open." }
+    }
+    let s = move s_owned
+    defer rpc_restore_session(mut srv, move s)
+
+    try {
+        match method {
+            "vault.state" => rpc_handle_vault_state(mut s, params)?,
+            "deck.create" => rpc_handle_deck_create(mut s, params)?,
+            "deck.rename" => rpc_handle_deck_rename(mut s, params)?,
+            "deck.delete" => rpc_handle_deck_delete(mut s, params)?,
+            "deck.set_limits" => rpc_handle_deck_set_limits(mut s, params)?,
+            "review.render" => rpc_handle_review_render(mut s, params)?,
+            "review.commit" => rpc_handle_review_commit(mut s, params)?,
+            "review.undo" => rpc_handle_review_undo(mut s, params)?,
+            "review.bury" => rpc_handle_review_bury(mut s, params)?,
+            "review.suspend" => rpc_handle_review_suspend(mut s, params)?,
+            "browser.query" => rpc_handle_browser_query(mut s, params)?,
+            "browser.card_detail" => rpc_handle_browser_card_detail(mut s, params)?,
+            "browser.bulk" => rpc_handle_browser_bulk(mut s, params)?,
+            "editor.load_note" => rpc_handle_editor_load_note(mut s, params)?,
+            "editor.preview" => rpc_handle_editor_preview(mut s, params)?,
+            "editor.save_note" => rpc_handle_editor_save_note(mut s, params)?,
+            "editor.save_template" => rpc_handle_editor_save_template(mut s, params)?,
+            "editor.delete_note" => rpc_handle_editor_delete_note(mut s, params)?,
+            "stats.report" => rpc_handle_stats_report(mut s, params)?,
+            "settings.update" => rpc_handle_settings_update(mut s, params)?,
+            "scheduler.switch" => rpc_handle_scheduler_switch(mut s, params)?,
+            "scheduler.import_gguf" => rpc_handle_scheduler_import_gguf(mut s, params)?,
+            "scheduler.step_rebuild" => rpc_handle_scheduler_step_rebuild(mut s, params)?,
+            "anki.import" => rpc_handle_anki_import(mut s, params)?,
+            "anki.export" => rpc_handle_anki_export(mut s, params)?,
+            "backup.export" => rpc_handle_backup_export(mut s, params)?,
+            "demo.seed" => rpc_handle_demo_seed(mut s, params)?,
+            _ => fail RpcErr { code: "METHOD_NOT_FOUND", message: "Unknown RPC method '${method}'." },
+        }
+    } catch {
+        RpcErr { code, message } => fail RpcErr { code, message },
+        recolo.storage.Error.NotFound { entity, uid } => fail RpcErr { code: "NOT_FOUND", message: "Not found: ${entity} '${uid}'." },
+        recolo.storage.Error.InvalidArgument { msg } => fail RpcErr { code: "INVALID_PARAMS", message: msg },
+        recolo.storage.Error.Conflict { msg } => fail RpcErr { code: "CONFLICT", message: msg },
+        recolo.storage.Error.InvalidPath { path } => fail RpcErr { code: "INVALID_PARAMS", message: "Invalid path: ${path}" },
+        recolo.storage.Error.CorruptExport { msg } => fail RpcErr { code: "CODEC_ERROR", message: msg },
+        recolo.storage.Error.StatementWrongOwner | recolo.storage.Error.PoisonedDatabase =>
+            fail RpcErr { code: "DB_ERROR", message: "Vault SQLite error." },
+        recolo.sched.Error.InvalidElapsed => fail RpcErr { code: "INVALID_STATE", message: "Invalid elapsed review interval." },
+        recolo.sched.Error.InvalidParameters => fail RpcErr { code: "INVALID_STATE", message: "Invalid FSRS-7 parameters." },
+        recolo.sched.Error.InvalidRetention => fail RpcErr { code: "INVALID_STATE", message: "Desired retention out of valid range." },
+        recolo.sched.Error.InvalidState => fail RpcErr { code: "INVALID_STATE", message: "Invalid scheduler card state." },
+        recolo.sched.Error.InvalidInput => fail RpcErr { code: "INVALID_PARAMS", message: "Invalid scheduler review input." },
+        recolo.domain.AnkiCodecError.UnsupportedLegacyFormat => fail RpcErr { code: "CODEC_ERROR", message: anki_codec_error_reason(.UnsupportedLegacyFormat).en },
+        recolo.domain.AnkiCodecError.MissingCollectionDb => fail RpcErr { code: "CODEC_ERROR", message: anki_codec_error_reason(.MissingCollectionDb).en },
+        recolo.domain.AnkiCodecError.ZipError => fail RpcErr { code: "CODEC_ERROR", message: anki_codec_error_reason(.ZipError).en },
+        recolo.domain.AnkiCodecError.ZstdError => fail RpcErr { code: "CODEC_ERROR", message: anki_codec_error_reason(.ZstdError).en },
+        recolo.domain.AnkiCodecError.ProtoError => fail RpcErr { code: "CODEC_ERROR", message: anki_codec_error_reason(.ProtoError).en },
+        recolo.domain.AnkiCodecError.SizeLimitExceeded => fail RpcErr { code: "CODEC_ERROR", message: anki_codec_error_reason(.SizeLimitExceeded).en },
+        recolo.domain.AnkiCodecError.InvalidMediaEntry => fail RpcErr { code: "CODEC_ERROR", message: anki_codec_error_reason(.InvalidMediaEntry).en },
+        recolo.storage.StateStoreError.Io { .. }
+        | recolo.storage.StateStoreError.CorruptHeader { .. }
+        | recolo.storage.StateStoreError.CorruptPayload { .. }
+        | recolo.storage.StateStoreError.UidHashMismatch { .. }
+        | recolo.storage.StateStoreError.CorruptSlotIndex { .. }
+        | recolo.storage.StateStoreError.CorruptManifest { .. }
+        | recolo.storage.StateStoreError.CorruptUndoRing { .. }
+        | recolo.storage.StateStoreError.IdentityMismatch
+        | recolo.storage.StateStoreError.CheckpointNotFound { .. }
+        | recolo.storage.StateStoreError.CorruptCheckpoint { .. }
+        | recolo.storage.StateStoreError.SlotOutOfRange { .. }
+        | recolo.storage.StateStoreError.InvalidArgument { .. }
+        | recolo.storage.StateStoreError.RwkvEngine { .. }
+        | recolo.storage.StateStoreError.Scheduler { .. } =>
+            fail RpcErr { code: "INVALID_STATE", message: "RWKV state store error." },
+        recolo.domain.HlcError.NegativeCounter | recolo.domain.HlcError.CounterOverflow =>
+            fail RpcErr { code: "INTERNAL_ERROR", message: "Hybrid logical clock error." },
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch | bsqlite.Error.Transaction =>
+            fail RpcErr { code: "DB_ERROR", message: "Vault SQLite error." },
+        std.sys.IoError { .. } | std.os.Errno { .. } =>
+            fail RpcErr { code: "IO_ERROR", message: "Filesystem I/O error." },
+        std.json.Bad { .. } => fail RpcErr { code: "INVALID_PARAMS", message: "Invalid JSON payload." },
+        std.Malformed { .. } => fail RpcErr { code: "CODEC_ERROR", message: "Malformed UTF-8 or encoded data." },
+        recolo.ui.PlatformError.Unsupported | recolo.ui.PlatformError.InvalidArgument
+        | recolo.ui.PlatformError.IoFailed | recolo.ui.PlatformError.Internal { .. } =>
+            fail RpcErr { code: "INTERNAL_ERROR", message: "Platform service error." },
+    }
+}
+
+/// Processes a single JSON-RPC request line and returns a single compact JSON response line.
+pub fn rpc_dispatch_line(mut srv: RpcServer, line: str) -> str
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+    }
+{
+    let root = try { std.json.Value.parse(line)? } catch {
+        std.json.Bad { .. } => return rpc_err_line("null", "PARSE_ERROR", "Malformed JSON request."),
+    }
+    if !root.is_object() {
+        return rpc_err_line("null", "INVALID_REQUEST", "Request must be a JSON object.")
+    }
+    let id_json = match root.get_view("id") {
+        .Some(v) => std.json.Value.encode(v),
+        .None => "null",
+    }
+    let method = match root.get_view("method") {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => return rpc_err_line(id_json, "INVALID_REQUEST", "Request 'method' must be a string."),
+        },
+        .None => return rpc_err_line(id_json, "INVALID_REQUEST", "Request missing 'method' field."),
+    }
+    let params = match try root.get("params") {
+        .Ok(p) => {
+            if p.is_null() {
+                rpc_empty_json_object()
+            } else if p.is_object() {
+                p
+            } else {
+                return rpc_err_line(id_json, "INVALID_PARAMS", "Request 'params' must be a JSON object.")
+            }
+        }
+        .Err(_) => rpc_empty_json_object(),
+    }
+    try {
+        let result_json = rpc_dispatch_method(mut srv, method, params)?
+        rpc_ok_line(id_json, result_json)
+    } catch {
+        RpcErr { code, message } => rpc_err_line(id_json, code, message),
+    }
+}
+
+priv fn rpc_write_line(line: str) -> bool
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    out.push_str(line)
+    out.push_byte(10u8)
+    std.sys.Stdio.write_out_or_broken_pipe(out.view_of())?
+}
+
+priv const RPC_MAX_LINE_BYTES: u64 = 16_777_216u64
+
+priv fn rpc_process_raw_line(mut srv: RpcServer, raw: [u8]) -> bool
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+    }
+    fails { std.sys.IoError }
+{
+    let end = raw.len()
+    if end > 0u64 && raw[end - 1u64] == 13u8 {
+        end = end - 1u64
+    }
+    if end == 0u64 { return true }
+    let line = try { std.text.from_utf8_slice(raw[0u64..end])? } catch {
+        std.Malformed { .. } => {
+            return rpc_write_line(rpc_err_line("null", "PARSE_ERROR", "Request line is not valid UTF-8."))?
+        }
+    }
+    if line.trim().is_empty() { return true }
+    let resp = rpc_dispatch_line(mut srv, line)
+    rpc_write_line(resp)?
+}
+
+/// Runs the newline-delimited JSON-RPC loop on `stdin`/`stdout` until EOF or broken pipe.
+pub fn run_rpc_stdio_loop(mut srv: RpcServer) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+    }
+{
+    let pending = std.bytes.Bytes.with_capacity(4096u64)
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+
+    let ok = try {
+        while true {
+            // Drain all complete newline-terminated lines in `pending`.
+            let start = 0u64
+            let n_pending = pending.len()
+            let i = 0u64
+            while i < n_pending {
+                if pending.view_of()[i] == 10u8 {
+                    if !rpc_process_raw_line(mut srv, pending.view_of()[start..i])? {
+                        return 0u8
+                    }
+                    start = i + 1u64
+                }
+                i = i + 1u64
+            }
+            if start > 0u64 {
+                scratch.clear()
+                if start < n_pending {
+                    scratch.push_bytes(pending.view_of()[start..n_pending])
+                }
+                let tmp = std.mem.replace(mut pending, move scratch)
+                scratch = move tmp
+            }
+
+            if pending.len() > RPC_MAX_LINE_BYTES {
+                pending.clear()
+                if !rpc_write_line(rpc_err_line("null", "INVALID_REQUEST", "Request line exceeds 16 MiB limit."))? {
+                    return 0u8
+                }
+            }
+
+            chunk.clear()
+            let n_read = std.sys.Stdio.read_in(mut chunk)?
+            if n_read == 0u64 {
+                if !pending.is_empty() {
+                    let _ = rpc_process_raw_line(mut srv, pending.view_of())?
+                }
+                break
+            }
+            pending.push_bytes(chunk.view_of())
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("recolo.rpc: stdio I/O error; exiting")
+            false
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+/// CLI entry for `--rpc --vault <dir> [--seed-demo]`.
+pub fn run_rpc_daemon(vault_dir: str, seed_demo: bool) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+    }
+{
+    let srv = try {
+        RpcServer.open(vault_dir, 0, true)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("recolo.rpc: failed to open vault '${vault_dir}'")
+            return 1u8
+        }
+    }
+    defer srv.close()
+
+    if seed_demo {
+        let taken = std.mem.replace(mut srv.session, .None)
+        if move taken is .Some(s_owned) {
+            let s = move s_owned
+            defer rpc_restore_session(mut srv, move s)
+            let _ = try { seed_demo_vault(mut s, false)? } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("recolo.rpc: warning: failed to seed demo vault")
+                    RpcDemoSeedResult { seeded: false, decks: 0u64, notes: 0u64, cards: 0u64, events: 0u64 }
+                }
+            }
+        }
+    }
+    run_rpc_stdio_loop(mut srv)
+}
+
+/// CLI entry for standalone `--seed-demo --vault <dir>`.
+pub fn run_seed_demo_cli(vault_dir: str) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+    }
+{
+    let srv = try {
+        RpcServer.open(vault_dir, 0, true)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("recolo.rpc: failed to open vault '${vault_dir}'")
+            return 1u8
+        }
+    }
+    defer srv.close()
+    let taken = std.mem.replace(mut srv.session, .None)
+    let .Some(s_owned) = move taken else { return 1u8 }
+    let s = move s_owned
+    defer rpc_restore_session(mut srv, move s)
+    try {
+        let res = seed_demo_vault(mut s, false)?
+        std.sys.Stdio.eprintln("recolo.rpc: demo vault ready (seeded=${res.seeded}, decks=${res.decks}, notes=${res.notes}, cards=${res.cards}, events=${res.events})")
+        0u8
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("recolo.rpc: failed to seed demo vault '${vault_dir}'")
+            1u8
+        }
+    }
+}

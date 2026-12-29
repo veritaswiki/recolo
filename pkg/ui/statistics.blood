@@ -51,9 +51,13 @@ pub struct StatisticsState {
     pub scope_query: str = "",
     pub initialized: bool = false,
     pub loaded: bool = false,
+    pub loading: bool = false,
+    pub revision: u64 = 0,
     pub report: recolo.domain.StudyReport = recolo.domain.StudyReport {},
     pub window: StatsWindow = StatsWindow {},
     pub retention: [recolo.domain.FirstAnswers; 6] = [recolo.domain.FirstAnswers {}; 6],
+    pub year_counts: [u64; 365] = [0u64; 365],
+    pub year_active_days: u64 = 0,
     pub selected_bar: Option<u64> = .None,
     pub selected_hour: Option<u64> = .None,
     pub selected_due: Option<u64> = .None,
@@ -116,19 +120,19 @@ priv fn stats_day_index(report: recolo.domain.StudyReport, day: i64) -> Option<u
 }
 
 fn stats_day(report: recolo.domain.StudyReport, day: i64) -> recolo.domain.StudyDay {
-    if stats_day_index(report,day) is .Some(i) { return report.days[i].clone() }
+    if stats_day_index(report, day) is .Some(i) { return report.days[i].clone() }
     recolo.domain.StudyDay { day }
 }
 
 fn answers_on_day(report: recolo.domain.StudyReport, day: i64) -> u64 {
-    if stats_day_index(report,day) is .Some(i) { report.days[i].totals.answers } else { 0u64 }
+    if stats_day_index(report, day) is .Some(i) { report.days[i].totals.answers } else { 0u64 }
 }
 
 pub fn oldest_day(report: recolo.domain.StudyReport) -> i64 {
     let day = report.today
-    if !report.days.is_empty() { day = report.days[report.days.len()-1u64].day }
+    if !report.days.is_empty() { day = report.days[report.days.len() - 1u64].day }
     if !report.additions.is_empty() {
-        let created = report.additions[report.additions.len()-1u64].day
+        let created = report.additions[report.additions.len() - 1u64].day
         if created < day { day = created }
     }
     day
@@ -171,20 +175,30 @@ priv fn rebuild_stats_window(mut p: StatisticsState) {
         w.notes = w.notes + addition.notes
     }
     p.window = move w
+    p.revision = p.revision + 1u64
 }
 
 pub fn set_statistics(mut p: StatisticsState, move report: recolo.domain.StudyReport) {
     p.report = move report
     p.initialized = true
     p.loaded = true
+    p.loading = false
     p.streak = 0u64
     p.best_streak = 0u64
     p.retention = [recolo.domain.FirstAnswers {}; 6]
+    p.year_counts = [0u64; 365]
+    p.year_active_days = 0u64
+    let year_start = p.report.today - 364
     let n = 0u64
     let prior = p.report.today + 1
     let chain = true
     for d in p.report.days {
         let age = p.report.today - d.day
+        if d.day >= year_start && d.day <= p.report.today {
+            let slot = (d.day - year_start).to_u64()
+            p.year_counts[slot] = d.totals.answers
+            if d.totals.answers > 0u64 { p.year_active_days = p.year_active_days + 1u64 }
+        }
         if n > 0u64 && prior - d.day != 1 {
             n = 0u64
             chain = false
@@ -215,4 +229,5 @@ priv fn shift_calendar(mut p: StatisticsState, forward: bool) {
     let count = month_length(end.year, end.month)
     let desired = target - end.day + (if current.day > count { count } else { current.day })
     p.calendar_day = .Some(if desired > p.report.today { p.report.today } else { desired })
+    p.revision = p.revision + 1u64
 }

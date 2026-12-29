@@ -1,0 +1,215 @@
+/* ==========================================================================
+   Recolo Design Tokens — Warm Editorial Paper (Light) & Warm Obsidian (Dark)
+   Zero clichés: organic stone, parchment, ink, and terracotta craft.
+   ========================================================================== */
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg-canvas: #f4f3ef;
+  --bg-sidebar: #eeece7;
+  --bg-surface: #ffffff;
+  --bg-recessed: #ebe9e3;
+  --bg-hover: #e5e2da;
+  --bg-active: #dedad0;
+  --bg-hero: #f7efe7;
+  --bg-glass: rgba(255, 255, 255, 0.88);
+  --bg-popover: #ffffff;
+
+  /* Ink & Typography */
+  --ink: #1d1c1a;
+  --ink-muted: #635f57;
+  --ink-subtle: #8a857b;
+  --ink-inverse: #f4f2ed;
+
+  /* Borders & Hairlines */
+  --border: #dfddd5;
+  --border-strong: #cfccc2;
+  --border-subtle: rgba(29, 28, 26, 0.06);
+  --border-hero: #e7d9cc;
+
+  /* Brand Accent — Terracotta */
+  --accent: #a63d1c;
+  --accent-hover: #8e3316;
+  --accent-soft: #faece6;
+  --accent-border: #e8c4b5;
+  --accent-ring: rgba(166, 61, 28, 0.24);
+  --accent-ink: #ffffff;
+
+  /* Primary High-Contrast Action (Editorial Ink Capsule) */
+  --primary-bg: #1d1c1a;
+  --primary-hover: #32302c;
+  --primary-ink: #ffffff;
+
+  /* Semantic Palette */
+  --ok: #1f7a4c;
+  --ok-soft: #e6f4ec;
+  --ok-border: #b8dfca;
+
+  --warn: #b5651d;
+  --warn-soft: #fbf0e2;
+  --warn-border: #e8cda8;
+
+  --danger: #c43c2d;
+  --danger-soft: #fceae8;
+  --danger-border: #ebbab5;
+
+  --info: #2c6693;
+  --info-soft: #e8f1f8;
+  --info-border: #bdd6ea;
+
+  /* Terracotta Heatmap Ramp (0..4) */
+  --heat-0: #eae7e0;
+  --heat-1: #f2cfc1;
+  --heat-2: #df9b82;
+  --heat-3: #c46645;
+  --heat-4: #9f3c1c;
+
+  /* Deck Identity Dots (Warm Earth & Coastal Slate — zero purple/neon) */
+  --deck-0: #a63d1c;
+  --deck-1: #2c6693;
+  --deck-2: #1f7a4c;
+  --deck-3: #b5651d;
+  --deck-4: #7a5c44;
+  --deck-5: #3a7577;
+
+  /* Specular Sheen, Elevation & Scrims */
+  --surface-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --shadow-xs: 0 1px 2px rgba(29, 28, 26, 0.05);
+  --shadow-sm: 0 1px 2px rgba(29, 28, 26, 0.04), 0 3px 10px -2px rgba(29, 28, 26, 0.05);
+  --shadow-md: 0 1px 3px rgba(29, 28, 26, 0.05), 0 10px 26px -6px rgba(29, 28, 26, 0.09);
+  --shadow-lg: 0 4px 12px rgba(29, 28, 26, 0.08), 0 22px 48px -12px rgba(29, 28, 26, 0.16);
+  --shadow-card:
+    0 1px 2px rgba(29, 28, 26, 0.04),
+    0 8px 24px -6px rgba(29, 28, 26, 0.07),
+    0 20px 44px -18px rgba(29, 28, 26, 0.06);
+  --scrim: rgba(24, 23, 22, 0.28);
+  --selection-bg: rgba(166, 61, 28, 0.17);
+  --scroll-thumb: rgba(99, 95, 87, 0.24);
+  --scroll-thumb-hover: rgba(99, 95, 87, 0.42);
+
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "Segoe UI", system-ui, sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", system-ui, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+
+  /* Spacing & Radii */
+  --r-xs: 6px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 22px;
+  --r-pill: 999px;
+
+  /* Motion */
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 120ms;
+  --dur-base: 190ms;
+  --dur-slow: 280ms;
+
+  /* Shell Geometry */
+  --sidebar-w: 248px;
+  --inspector-w: 340px;
+  --topbar-h: 52px;
+  --mobile-nav-h: 60px;
+
+  /* Z-index layers */
+  --z-sticky: 20;
+  --z-sidebar: 40;
+  --z-popover: 60;
+  --z-drawer: 80;
+  --z-modal: 100;
+  --z-toast: 120;
+  --z-tooltip: 140;
+  --z-drop: 160;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg-canvas: #151514;
+  --bg-sidebar: #1c1c1a;
+  --bg-surface: #242422;
+  --bg-recessed: #2e2d2a;
+  --bg-hover: #353430;
+  --bg-active: #3e3d38;
+  --bg-hero: #211e1c;
+  --bg-glass: rgba(36, 36, 34, 0.94);
+  --bg-popover: #292926;
+
+  /* Ink & Typography */
+  --ink: #f4f2ed;
+  --ink-muted: #a6a197;
+  --ink-subtle: #78736a;
+  --ink-inverse: #151514;
+
+  /* Borders & Hairlines */
+  --border: #353430;
+  --border-strong: #494741;
+  --border-subtle: rgba(255, 255, 255, 0.05);
+  --border-hero: #3b332e;
+
+  /* Brand Accent — Warm Terracotta Ember */
+  --accent: #e67e58;
+  --accent-hover: #f0906c;
+  --accent-soft: #3a251e;
+  --accent-border: #5d382a;
+  --accent-ring: rgba(230, 126, 88, 0.30);
+  --accent-ink: #1a1412;
+
+  /* Primary High-Contrast Action (Warm Ivory Capsule) */
+  --primary-bg: #f4f2ed;
+  --primary-hover: #ffffff;
+  --primary-ink: #151514;
+
+  /* Semantic Palette */
+  --ok: #52c487;
+  --ok-soft: #1c3226;
+  --ok-border: #2c523e;
+
+  --warn: #e69e4a;
+  --warn-soft: #352818;
+  --warn-border: #5c4427;
+
+  --danger: #eb6f62;
+  --danger-soft: #3a201e;
+  --danger-border: #623531;
+
+  --info: #6eabdb;
+  --info-soft: #1e2d3a;
+  --info-border: #314b61;
+
+  /* Terracotta Heatmap Ramp Dark (0..4) */
+  --heat-0: #2c2b28;
+  --heat-1: #4d2d22;
+  --heat-2: #7c412c;
+  --heat-3: #b4593a;
+  --heat-4: #e67e58;
+
+  /* Deck Identity Dots */
+  --deck-0: #e67e58;
+  --deck-1: #6eabdb;
+  --deck-2: #52c487;
+  --deck-3: #e69e4a;
+  --deck-4: #b5947a;
+  --deck-5: #5db2b5;
+
+  /* Specular Top Sheen & Obsidian Elevation */
+  --surface-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.30), 0 4px 12px rgba(0, 0, 0, 0.24), var(--surface-sheen);
+  --shadow-md: 0 2px 6px rgba(0, 0, 0, 0.36), 0 12px 30px -4px rgba(0, 0, 0, 0.44), var(--surface-sheen);
+  --shadow-lg: 0 6px 16px rgba(0, 0, 0, 0.45), 0 26px 56px -12px rgba(0, 0, 0, 0.64), var(--surface-sheen);
+  --shadow-card:
+    0 1px 3px rgba(0, 0, 0, 0.34),
+    0 12px 30px -6px rgba(0, 0, 0, 0.46),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --scrim: rgba(8, 8, 7, 0.64);
+  --selection-bg: rgba(230, 126, 88, 0.28);
+  --scroll-thumb: rgba(166, 161, 151, 0.24);
+  --scroll-thumb-hover: rgba(166, 161, 151, 0.42);
+}

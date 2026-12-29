@@ -1,0 +1,231 @@
+namespace recolo.ui
+
+fn queue_browser_query(mut state: AppState) {
+    state.awaiting_search = false
+    let count = state.pending_commands.len()
+    if count > 0u64 && state.pending_commands[count - 1u64] is .QueryCardBrowser { .. } {
+        state.pending_commands.truncate(count - 1u64)
+    }
+    state.pending_commands.push(.QueryCardBrowser {
+        search_query: state.browser.search_query.clone(),
+        deck_prefix: state.browser.deck_prefix.clone(),
+        tag_filter: state.browser.tag_filter.clone(),
+        state_filter: state.browser.state_filter,
+        offset: state.browser.offset,
+    })
+}
+
+fn browser_move_target(state: AppState) -> str {
+    if state.browser.move_target_deck_uid.is_empty() { return "" }
+    for d in state.decks {
+        if d.uid == state.browser.move_target_deck_uid { return d.full_path.clone() }
+    }
+    ""
+}
+
+priv fn request_browser_page(mut state: AppState, offset: u64) {
+    state.bulk_panel = .Actions
+    state.browser.offset = offset
+    state.browser.rows.clear()
+    state.browser.total_matching = 0u64
+    state.browser.selected_card_uids.clear()
+    state.browser.move_target_deck_uid = ""
+    state.browser_cache_revision = state.browser_cache_revision + 1u64
+    queue_browser_query(mut state)
+}
+
+fn handle_browser_msg(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    // Close the deck picker on browser mutations (not on unrelated app chrome events).
+    if !(msg is .BrowserPickDeck { .. }) {
+        state.browser.deck_picker = .Closed
+        state.deck_picker_query = ""
+    }
+    match move msg {
+        Msg.BrowserToggleFilters => state.browser_more_filters = !state.browser_more_filters,
+        Msg.BrowserClearFilters => {
+            state.browser.search_query = ""
+            state.browser.tag_filter = ""
+            state.browser.deck_prefix = .None
+            state.browser.state_filter = .All
+            request_browser_page(mut state, 0u64)
+        }
+        Msg.BrowserPanel { panel } => state.bulk_panel = panel,
+        Msg.BrowserSearchChanged { value } => {
+            state.browser.search_query = value
+            request_browser_page(mut state, 0u64)
+        }
+        Msg.BrowserDeckPrefixChanged { deck_prefix } => {
+            state.browser.deck_prefix = deck_prefix
+            request_browser_page(mut state, 0u64)
+        }
+        Msg.BrowserTagFilterChanged { value } => {
+            state.browser.tag_filter = value
+            request_browser_page(mut state, 0u64)
+        }
+        Msg.BrowserStateFilterChanged { filter } => {
+            state.browser.state_filter = filter
+            request_browser_page(mut state, 0u64)
+        }
+        Msg.BrowserPickDeck { picker } => {
+            state.browser.deck_picker = picker
+            state.deck_picker_query = ""
+        }
+        Msg.BrowserPreviousPage => {
+            if state.browser.offset >= BROWSER_PAGE_SIZE {
+                request_browser_page(mut state, state.browser.offset - BROWSER_PAGE_SIZE)
+            }
+        }
+        Msg.BrowserNextPage => {
+            if state.browser.offset < state.browser.total_matching
+                && state.browser.total_matching - state.browser.offset > BROWSER_PAGE_SIZE
+            {
+                request_browser_page(mut state, state.browser.offset + BROWSER_PAGE_SIZE)
+            }
+        }
+        Msg.BrowserStepRow { down } => {
+            let n = state.browser.rows.len()
+            if !(state.route is .CardBrowser) || n == 0u64 { return }
+            let cur: Option<u64> = if state.detail_card is .Some(cid) {
+                for i in 0u64..n { if state.browser.rows[i].card_uid == cid { break .Some(i) } } else { .None }
+            } else { .None }
+            let next_idx = match cur {
+                .Some(i) => if down { if i + 1u64 < n { i + 1u64 } else { i } } else { if i > 0u64 { i - 1u64 } else { 0u64 } },
+                .None => if down { 0u64 } else { n - 1u64 },
+            }
+            let uid = state.browser.rows[next_idx].card_uid.clone()
+            on(mut state, .InspectCard { uid, separate: false }, mut cmds)
+        }
+        Msg.BrowserToggleSelectCard { card_uid } => {
+            let present = for row in state.browser.rows {
+                if row.card_uid == card_uid { break true }
+            } else { false }
+            if !present { return }
+            let next: Vec<str> = Vec.with_capacity(state.browser.selected_card_uids.len() + 1u64)
+            let removed = false
+            for uid in state.browser.selected_card_uids {
+                if uid == card_uid { removed = true }
+                else { next.push(uid.clone()) }
+            }
+            if !removed { next.push(card_uid) }
+            state.browser.move_target_deck_uid = ""
+            state.browser.selected_card_uids = next
+            state.browser_cache_revision = state.browser_cache_revision + 1u64
+        }
+        Msg.BrowserSelectAll => {
+            let next: Vec<str> = Vec.with_capacity(state.browser.rows.len())
+            for r in state.browser.rows { next.push(r.card_uid.clone()) }
+            if state.browser.selected_card_uids != next { state.browser.move_target_deck_uid = "" }
+            state.browser.selected_card_uids = next
+            state.browser_cache_revision = state.browser_cache_revision + 1u64
+        }
+        Msg.BrowserClearSelection => {
+            state.bulk_panel = .Actions
+            state.browser.selected_card_uids.clear()
+            state.browser.move_target_deck_uid = ""
+            state.browser_cache_revision = state.browser_cache_revision + 1u64
+        }
+        Msg.BrowserMoveTargetChanged { deck_uid } => {
+            state.browser.move_target_deck_uid = deck_uid
+            state.browser_cache_revision = state.browser_cache_revision + 1u64
+            // Rows do not display move_target_deck_uid; keep cached row list warm.
+            state.browser_rows_skip = state.browser_rows_skip + 1u64
+        }
+        Msg.BrowserBulkTagInputChanged { value } => {
+            state.browser.bulk_tag_input = value
+            state.browser_cache_revision = state.browser_cache_revision + 1u64
+            // Rows do not display bulk_tag_input; skip rebuilding all 50 row widgets per keystroke.
+            state.browser_rows_skip = state.browser_rows_skip + 1u64
+        }
+        Msg.BrowserBulkSuspend { suspended } => {
+            if state.browser.selected_card_uids.is_empty() {
+                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
+            } else {
+                state.pending_commands.push(.BulkSetSuspended {
+                    card_uids: state.browser.selected_card_uids.clone(),
+                    suspended,
+                })
+            }
+        }
+        Msg.BrowserBulkBury { buried } => {
+            if state.browser.selected_card_uids.is_empty() {
+                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
+            } else {
+                state.pending_commands.push(.BulkSetBuried {
+                    card_uids: state.browser.selected_card_uids.clone(),
+                    buried,
+                })
+            }
+        }
+        Msg.InspectorSuspendCard { card_uid, suspended } => {
+            state.pending_commands.push(.BulkSetSuspended {
+                card_uids: [card_uid],
+                suspended,
+            })
+        }
+        Msg.InspectorBuryCard { card_uid, buried } => {
+            state.pending_commands.push(.BulkSetBuried {
+                card_uids: [card_uid],
+                buried,
+            })
+        }
+        Msg.BrowserBulkMoveDeck => {
+            if state.browser.selected_card_uids.is_empty() {
+                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
+            } else if browser_move_target(state).is_empty() {
+                state.status_notice = notice("请先选择目标卡组。", "Choose a destination deck first.")
+            } else {
+                state.pending_commands.push(.BulkMoveCards {
+                    card_uids: state.browser.selected_card_uids.clone(),
+                    target_deck_uid: std.mem.replace(mut state.browser.move_target_deck_uid, ""),
+                })
+                state.browser_cache_revision = state.browser_cache_revision + 1u64
+            }
+        }
+        Msg.BrowserBulkModifyTags { remove } => {
+            if state.browser.selected_card_uids.is_empty() {
+                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
+            } else if state.browser.bulk_tag_input.trim().is_empty() {
+                state.status_notice = notice("请先输入标签，多个标签用英文逗号分隔。", "Enter one or more comma-separated tags first.")
+            } else {
+                state.pending_commands.push(.BulkModifyTags {
+                    card_uids: state.browser.selected_card_uids.clone(),
+                    tags_csv: state.browser.bulk_tag_input.clone(),
+                    remove,
+                })
+            }
+        }
+        Msg.BrowserBulkSoftDelete => {
+            if state.browser.selected_card_uids.is_empty() {
+                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
+            } else {
+                state.browser.confirming_delete = true
+            }
+        }
+        Msg.BrowserCancelDelete => (),
+        Msg.BrowserConfirmDelete => {
+            if state.browser.confirming_delete && !state.browser.selected_card_uids.is_empty() {
+                state.browser.confirming_delete = false
+                let card_uids = std.mem.take(mut state.browser.selected_card_uids)
+                state.browser.move_target_deck_uid = ""
+                state.browser_cache_revision = state.browser_cache_revision + 1u64
+                state.pending_commands.push(.BulkSoftDeleteCards { card_uids })
+            }
+        }
+        Msg.BrowserOpenInEditor { note_uid } => navigate(mut state, .CardEditor, .Some(note_uid)),
+        Msg.BrowserRefresh => {
+            state.browser_cache_revision = state.browser_cache_revision + 1u64
+            queue_browser_query(mut state)
+        }
+        Msg.HistoryPage { older } => {
+            if !(state.route is .CardBrowser) || !state.inspector_open || state.modal_open { return }
+            let .Some(uid) = state.detail_card else { return }
+            if state.card_history.card_uid != uid { return }
+            let at = state.card_history.offset
+            let step = recolo.domain.HISTORY_PAGE_SIZE
+            if (older && !state.card_history.older) || (!older && at < step) { return }
+            let offset = if older { at + step } else { at - step }
+            state.pending_commands.push(.LoadCardHistory { uid: uid.clone(), offset })
+        }
+        _ => (),
+    }
+}

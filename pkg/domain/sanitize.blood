@@ -207,42 +207,12 @@ priv fn san_skip_html_comment(s: str, start: u64) -> u64 {
 /// resolution. Rejects empty strings, `.`, `..`, path separators (`/`, `\`), `:`, NUL/control
 /// bytes, HTML/URL breakout characters, and percent-encoded traversal sequences.
 pub fn sanitize_anki_media_filename(name: str) -> Option<str> {
-    let trimmed = san_trim_ascii_spaces(name)
-    let n = trimmed.len()
-    if n == 0 || n > 255 {
+    let (a, b) = san_trim_spaces_bounds(name, 0, name.len())
+    let trimmed: view str = name[a..b]
+    if !san_is_valid_media_filename_view(trimmed) {
         return .None
     }
-    if trimmed == "." || trimmed.contains("..") {
-        return .None
-    }
-    let i: u64 = 0
-    while i < n {
-        let b = std.text.byte(trimmed, i)
-        // Reject NUL, C0 control bytes, DEL.
-        if b < 32 || b == 127 {
-            return .None
-        }
-        // Reject path separators, colon, query/fragment, quotes, angle brackets, wildcard/pipe.
-        if b == 47 || b == 92 || b == 58 || b == 63 || b == 35 || b == 60 || b == 62 || b == 34 || b == 124 || b == 42 {
-            return .None
-        }
-        // Reject percent-encoded control bytes, `/`, `\`, `:`, `.` to defeat URL-decoding traversal.
-        if b == 37 && i + 2 < n {
-            let h1 = san_hex_digit(std.text.byte(trimmed, i + 1))
-            let h2 = san_hex_digit(std.text.byte(trimmed, i + 2))
-            match (h1, h2) {
-                (.Some(a), .Some(c)) => {
-                    let dec_byte = (a << 4) | c
-                    if dec_byte < 32 || dec_byte == 127 || dec_byte == 47 || dec_byte == 92 || dec_byte == 58 || dec_byte == 46 {
-                        return .None
-                    }
-                }
-                _ => ()
-            }
-        }
-        i = i + 1
-    }
-    .Some(trimmed)
+    .Some(trimmed.to_owned())
 }
 
 priv fn san_vec_contains(xs: [str], needle: str) -> bool {
@@ -585,123 +555,86 @@ priv fn san_css_value_has_forbidden(val: str) -> bool {
 }
 
 priv fn san_is_allowed_inline_css_prop(prop: str) -> bool {
-    prop == "color"
-        || prop == "background-color"
-        || prop == "background"
-        || prop == "font-family"
-        || prop == "font-size"
-        || prop == "font-weight"
-        || prop == "font-style"
-        || prop == "font-variant"
-        || prop == "line-height"
-        || prop == "letter-spacing"
-        || prop == "word-spacing"
-        || prop == "text-align"
-        || prop == "text-decoration"
-        || prop == "text-transform"
-        || prop == "text-indent"
-        || prop == "white-space"
-        || prop == "word-break"
-        || prop == "overflow-wrap"
-        || prop == "vertical-align"
-        || prop == "margin"
-        || prop == "margin-top"
-        || prop == "margin-right"
-        || prop == "margin-bottom"
-        || prop == "margin-left"
-        || prop == "padding"
-        || prop == "padding-top"
-        || prop == "padding-right"
-        || prop == "padding-bottom"
-        || prop == "padding-left"
-        || prop == "border"
-        || prop == "border-top"
-        || prop == "border-right"
-        || prop == "border-bottom"
-        || prop == "border-left"
-        || prop == "border-radius"
-        || prop == "border-collapse"
-        || prop == "border-spacing"
-        || prop == "border-color"
-        || prop == "border-style"
-        || prop == "border-width"
-        || prop == "width"
-        || prop == "max-width"
-        || prop == "min-width"
-        || prop == "height"
-        || prop == "max-height"
-        || prop == "min-height"
-        || prop == "display"
-        || prop == "opacity"
-        || prop == "list-style"
-        || prop == "list-style-type"
-        || prop == "direction"
-        || prop == "unicode-bidi"
-        || prop == "writing-mode"
-        || prop == "ruby-position"
-        || prop == "ruby-align"
-        || prop == "text-combine-upright"
-        || prop == "box-sizing"
-        || prop == "table-layout"
-        || prop == "flex"
-        || prop == "flex-direction"
-        || prop == "justify-content"
-        || prop == "align-items"
-        || prop == "gap"
+    if prop.is_empty() {
+        return false
+    }
+    match std.text.byte(prop, 0) {
+        97 => prop == "align-items",
+        98 => prop == "background-color" || prop == "background" || prop == "border"
+            || prop == "border-top" || prop == "border-right" || prop == "border-bottom"
+            || prop == "border-left" || prop == "border-radius" || prop == "border-collapse"
+            || prop == "border-spacing" || prop == "border-color" || prop == "border-style"
+            || prop == "border-width" || prop == "box-sizing",
+        99 => prop == "color",
+        100 => prop == "display" || prop == "direction",
+        102 => prop == "font-family" || prop == "font-size" || prop == "font-weight"
+            || prop == "font-style" || prop == "font-variant"
+            || prop == "flex" || prop == "flex-direction",
+        103 => prop == "gap",
+        104 => prop == "height",
+        106 => prop == "justify-content",
+        108 => prop == "line-height" || prop == "letter-spacing"
+            || prop == "list-style" || prop == "list-style-type",
+        109 => prop == "margin" || prop == "margin-top" || prop == "margin-right"
+            || prop == "margin-bottom" || prop == "margin-left"
+            || prop == "max-width" || prop == "min-width"
+            || prop == "max-height" || prop == "min-height",
+        111 => prop == "opacity" || prop == "overflow-wrap",
+        112 => prop == "padding" || prop == "padding-top" || prop == "padding-right"
+            || prop == "padding-bottom" || prop == "padding-left",
+        114 => prop == "ruby-position" || prop == "ruby-align",
+        116 => prop == "text-align" || prop == "text-decoration" || prop == "text-transform"
+            || prop == "text-indent" || prop == "text-combine-upright" || prop == "table-layout",
+        117 => prop == "unicode-bidi",
+        118 => prop == "vertical-align",
+        119 => prop == "width" || prop == "white-space" || prop == "word-spacing"
+            || prop == "word-break" || prop == "writing-mode",
+        _ => false,
+    }
 }
 
 /// Sanitizes an HTML `style="..."` attribute value using a strict property whitelist
 /// and blocking `url(`, `expression(`, CSS comments, escapes, and script/network schemes.
 pub fn sanitize_inline_style(raw_style: str) -> str {
     let cleaned = san_strip_css_comments(raw_style)
-    let out = std.text.with_capacity(cleaned.len())
     let n = cleaned.len()
+    let out = std.text.with_capacity(n)
     let i: u64 = 0
     while i < n {
         let start = i
-        while i < n && std.text.byte(cleaned, i) != 59 {
-            i = i + 1
-        }
-        let decl_view: view str = cleaned[start..i]
-        let decl = san_trim_ascii_ws(decl_view.to_owned())
-        if i < n && std.text.byte(cleaned, i) == 59 {
-            i = i + 1
-        }
-        if decl.is_empty() {
+        let semi = std.text.find_byte_in(cleaned, i, n, 59)
+        let decl_end = semi
+        i = if semi < n { semi + 1 } else { n }
+        let (d0, d1) = san_trim_ws_bounds(cleaned, start, decl_end)
+        if d1 <= d0 {
             continue
         }
-        // Find first `:`
-        let colon_pos: Option<u64> = .None
-        let k: u64 = 0
-        while k < decl.len() {
-            if std.text.byte(decl, k) == 58 {
-                colon_pos = .Some(k)
-                break
-            }
-            k = k + 1
+        let cp = std.text.find_byte_in(cleaned, d0, d1, 58)
+        if cp >= d1 {
+            continue
         }
-        match colon_pos {
-            .Some(cp) => {
-                let p_view: view str = decl[0..cp]
-                let v_view: view str = decl[cp + 1..decl.len()]
-                let prop = san_ascii_lowercase(san_trim_ascii_ws(p_view.to_owned()))
-                let val = san_trim_ascii_ws(v_view.to_owned())
-                if !prop.is_empty()
-                    && !val.is_empty()
-                    && !prop.contains("\\")
-                    && !val.contains("\\")
-                    && san_is_allowed_inline_css_prop(prop)
-                    && !san_css_value_has_forbidden(val)
-                {
-                    if !out.is_empty() {
-                        out.push("; ")
-                    }
-                    out.push(prop)
-                    out.push(": ")
-                    out.push(val)
-                }
+        let (p0, p1) = san_trim_ws_bounds(cleaned, d0, cp)
+        let (v0, v1) = san_trim_ws_bounds(cleaned, cp + 1, d1)
+        if p1 <= p0 || v1 <= v0 {
+            continue
+        }
+        if std.text.find_byte_in(cleaned, p0, p1, 92) != p1
+            || std.text.find_byte_in(cleaned, v0, v1, 92) != v1
+        {
+            continue
+        }
+        let p_view: view str = cleaned[p0..p1]
+        let v_view: view str = cleaned[v0..v1]
+        let has_upper = san_has_ascii_upper(p_view)
+        let prop_lower_owned = if has_upper { san_ascii_lowercase(p_view.to_owned()) } else { "" }
+        let prop: view str = if has_upper { prop_lower_owned } else { p_view }
+        if san_is_allowed_inline_css_prop(prop) && !san_css_value_has_forbidden(v_view) {
+            if !out.is_empty() {
+                out.push("; ")
             }
-            .None => ()
+            out.push(prop)
+            out.push(": ")
+            out.push(v_view)
         }
     }
     out
@@ -1260,23 +1193,23 @@ priv fn san_is_void_drop_tag(tag: str) -> bool {
 }
 
 priv fn san_is_container_drop_tag(tag: str) -> bool {
-    tag == "iframe"
-        || tag == "object"
-        || tag == "svg"
-        || tag == "math"
-        || tag == "form"
-        || tag == "button"
-        || tag == "audio"
-        || tag == "video"
-        || tag == "noscript"
-        || tag == "template"
-        || tag == "textarea"
-        || tag == "select"
-        || tag == "applet"
-        || tag == "frame"
-        || tag == "frameset"
-        || tag == "title"
-        || tag == "head"
+    if tag.is_empty() {
+        return false
+    }
+    match std.text.byte(tag, 0) {
+        97 => tag == "audio" || tag == "applet",
+        98 => tag == "button",
+        102 => tag == "form" || tag == "frame" || tag == "frameset",
+        104 => tag == "head",
+        105 => tag == "iframe",
+        109 => tag == "math",
+        110 => tag == "noscript",
+        111 => tag == "object",
+        115 => tag == "svg" || tag == "select",
+        116 => tag == "template" || tag == "textarea" || tag == "title",
+        118 => tag == "video",
+        _ => false,
+    }
 }
 
 priv fn san_is_void_allowed_tag(tag: str) -> bool {
@@ -1284,25 +1217,35 @@ priv fn san_is_void_allowed_tag(tag: str) -> bool {
 }
 
 priv fn san_is_allowed_html_tag(tag: str) -> bool {
-    tag == "div" || tag == "p" || tag == "span" || tag == "br" || tag == "hr"
-        || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6"
-        || tag == "blockquote" || tag == "pre" || tag == "code"
-        || tag == "section" || tag == "article" || tag == "header" || tag == "footer"
-        || tag == "nav" || tag == "main" || tag == "aside" || tag == "figure" || tag == "figcaption"
-        || tag == "center" || tag == "address"
-        || tag == "b" || tag == "strong" || tag == "i" || tag == "em"
-        || tag == "u" || tag == "s" || tag == "del" || tag == "ins" || tag == "strike"
-        || tag == "mark" || tag == "small" || tag == "big" || tag == "sub" || tag == "sup"
-        || tag == "kbd" || tag == "samp" || tag == "var" || tag == "abbr" || tag == "cite"
-        || tag == "q" || tag == "dfn" || tag == "time" || tag == "wbr"
-        || tag == "bdi" || tag == "bdo" || tag == "font" || tag == "tt"
-        || tag == "ul" || tag == "ol" || tag == "li" || tag == "dl" || tag == "dt" || tag == "dd"
-        || tag == "table" || tag == "thead" || tag == "tbody" || tag == "tfoot"
-        || tag == "tr" || tag == "th" || tag == "td" || tag == "caption"
-        || tag == "colgroup" || tag == "col"
-        || tag == "ruby" || tag == "rt" || tag == "rp" || tag == "rb" || tag == "rtc"
-        || tag == "details" || tag == "summary"
-        || tag == "img" || tag == "a"
+    if tag.is_empty() {
+        return false
+    }
+    match std.text.byte(tag, 0) {
+        97 => tag == "a" || tag == "article" || tag == "aside" || tag == "address" || tag == "abbr",
+        98 => tag == "br" || tag == "b" || tag == "blockquote" || tag == "big" || tag == "bdi" || tag == "bdo",
+        99 => tag == "code" || tag == "center" || tag == "cite" || tag == "caption" || tag == "colgroup" || tag == "col",
+        100 => tag == "div" || tag == "del" || tag == "dfn" || tag == "dl" || tag == "dt" || tag == "dd" || tag == "details",
+        101 => tag == "em",
+        102 => tag == "footer" || tag == "figure" || tag == "figcaption" || tag == "font",
+        104 => tag == "hr" || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6" || tag == "header",
+        105 => tag == "img" || tag == "i" || tag == "ins",
+        107 => tag == "kbd",
+        108 => tag == "li",
+        109 => tag == "mark" || tag == "main",
+        110 => tag == "nav",
+        111 => tag == "ol",
+        112 => tag == "p" || tag == "pre",
+        113 => tag == "q",
+        114 => tag == "ruby" || tag == "rt" || tag == "rp" || tag == "rb" || tag == "rtc",
+        115 => tag == "span" || tag == "strong" || tag == "s" || tag == "sub" || tag == "sup"
+            || tag == "small" || tag == "summary" || tag == "section" || tag == "strike" || tag == "samp",
+        116 => tag == "table" || tag == "tr" || tag == "td" || tag == "th"
+            || tag == "tbody" || tag == "thead" || tag == "tfoot" || tag == "time" || tag == "tt",
+        117 => tag == "ul" || tag == "u",
+        118 => tag == "var",
+        119 => tag == "wbr",
+        _ => false,
+    }
 }
 
 priv fn san_is_safe_class_list(val: str) -> str {

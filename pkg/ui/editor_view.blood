@@ -2,19 +2,21 @@ namespace recolo.ui
 
 priv fn format_cloze_ordinals_badge(state: AppState, ords: [u32]) -> str {
     let out = std.text.with_capacity(32)
-    out.push(tr(state, "填空卡片  ", "Cloze cards: "))
+    out.push(tr(state, "填空卡片 ", "Cloze cards: "))
     for i in 0u64..ords.len() {
-        if i > 0u64 {
-            out.push(", ")
-        }
+        if i > 0u64 { out.push(", ") }
         out.push("c")
         std.text.push_u64(mut out, ords[i].to_u64())
     }
     out
 }
 
+priv fn show_cloze_helper(state: AppState) -> bool {
+    state.editor.note_type_kind == "cloze" || state.editor.local_cloze
+}
+
 priv fn draw_editor_fields(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     let page = state.editor.source_page
     if state.editor.field_names.is_empty() {
         draw_source(mut v, state, SourceField { key: "editor-front", label: tr(state, "正面", "Front"), hint: tr(state, "输入问题或填空内容", "Question or cloze text") },
@@ -44,7 +46,9 @@ priv fn draw_editor_fields(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.T
     )
 
     v.row("editor-tools", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        act_btn(mut v, "insert-cloze-btn", tr(state, "+ 填空", "+ Cloze"), .Secondary, th, .EditorInsertCloze { field_index: 0u64 })
+        if show_cloze_helper(state) {
+            act_btn(mut v, "insert-cloze-btn", tr(state, "+ 填空", "+ Cloze"), .Secondary, th, .EditorInsertCloze { field_index: 0u64 })
+        }
         v.spacer("editor-tools-push", .Fill, .Fill)
         act_btn(
             mut v,
@@ -57,17 +61,17 @@ priv fn draw_editor_fields(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.T
     }
 
     if !state.editor.cloze_ordinals_preview.is_empty() {
-        fill_text(mut v, "cloze-cards", format_cloze_ordinals_badge(state, state.editor.cloze_ordinals_preview.view_of()), 12.0, ui.FACE_MEDIUM, t.accent, .Left)
+        fill_text(mut v, "cloze-cards", format_cloze_ordinals_badge(state, state.editor.cloze_ordinals_preview.view_of()), 12.0, ui.FACE_MEDIUM, p.accent, .Left)
     }
     if state.editor.show_template_editor {
-        ui.kit.divider_h(mut v, "template-rule", th)
+        divider_h(mut v, "template-rule", th)
         draw_source(mut v, state, SourceField { key: "editor-qfmt", label: tr(state, "正面模板", "Front template"), hint: tr(state, "Mustache，例如 {{Front}}", "Mustache, e.g. {{Front}}") },
             state.editor.qfmt, .Question, page, th)
         draw_source(mut v, state, SourceField { key: "editor-afmt", label: tr(state, "背面模板", "Back template"), hint: tr(state, "Mustache，例如 {{FrontSide}}<hr/>{{Back}}", "Mustache, e.g. {{FrontSide}}<hr/>{{Back}}") },
             state.editor.afmt, .Answer, page, th)
         draw_source(mut v, state, SourceField { key: "editor-css", label: tr(state, "卡片 CSS", "Card CSS"), hint: tr(state, "样式限定在 .recolo-note-scope 内", "Styles scoped to .recolo-note-scope") },
             state.editor.css, .Css, page, th)
-        fill_text(mut v, "template-scope", tr(state, "修改将应用到所有使用此模板的卡片。", "Changes apply to every card using this template."), 12.0, ui.FACE_REGULAR, t.muted, .Left)
+        fill_text(mut v, "template-scope", tr(state, "修改将应用到所有使用此模板的卡片。", "Changes apply to every card using this template."), 12.0, ui.FACE_REGULAR, p.muted, .Left)
         v.row("template-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             act_btn(mut v, "save-template-btn", tr(state, "保存模板", "Save template"), .Secondary, th, .SaveNoteTypeTemplate)
             if state.editor.template_dirty {
@@ -78,20 +82,27 @@ priv fn draw_editor_fields(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.T
 }
 
 priv fn draw_picker(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
+    let p = palette(th)
     let decks = state.editor_picker is .Deck
     v.row("picker-header", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        fill_text(mut v, "title", if decks { tr(state, "选择卡组", "Choose deck") } else { tr(state, "选择笔记类型", "Choose note type") }, 16.0, ui.FACE_SEMIBOLD, pal(th).text, .Left)
+        fill_text(mut v, "title", if decks { tr(state, "选择卡组", "Choose deck") } else { tr(state, "选择笔记类型", "Choose note type") }, 16.0, ui.FACE_SEMIBOLD, p.text, .Left)
         act_btn(mut v, "close", tr(state, "取消", "Cancel"), .Ghost, th, .EditorPick { picker: .Closed })
     }
     if decks {
+        if state.decks.len() > 6u64 {
+            let spec = field_spec(mut v, "picker-search", th, 34.0)
+            v.field("picker-search", tr(state, "搜索卡组…", "Find a deck…"), state.deck_picker_query, spec, |move val| Msg.DeckPickerQueryChanged { value: move val })
+        }
+        divider_h(mut v, "picker-rule", th)
         if state.decks.is_empty() {
             act_btn(mut v, "create", tr(state, "先创建卡组", "Create a deck first"), .Secondary, th, .Navigate { route: .DeckOverview })
         }
-        for i in 0u64..state.decks.len() {
-            let d = state.decks[i]
-            row_action(mut v, "deck-${i}", d.full_path.clone(), d.uid == state.editor.deck_uid, th, .EditorSelectDeck { deck_uid: d.uid.clone() })
-        }
+        let active_uid: Option<str> = if state.editor.deck_uid.is_empty() { .None } else { .Some(state.editor.deck_uid.clone()) }
+        deck_picker_rows(mut v, state, state.deck_picker_query, active_uid, false, 0.0, th, |d| {
+            Msg.EditorSelectDeck { deck_uid: d.uid.clone() }
+        })
     } else {
+        divider_h(mut v, "picker-rule", th)
         for i in 0u64..state.note_types.len() {
             let nt = state.note_types[i]
             row_action(mut v, "type-${i}", note_type_copy(state, nt.name, nt.local_basic || nt.local_cloze), nt.uid == state.editor.note_type_uid, th, .EditorSelectNoteType { note_type_uid: nt.uid.clone() })
@@ -104,7 +115,7 @@ priv fn draw_editor_form(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
         draw_picker(mut v, state, th)
         return
     }
-    let t = pal(th)
+    let p = palette(th)
     let name = editor_deck_full_path(state)
     let w = page_width(mut v, state)
     let pane = if center_width(mut v, state) < 828.0 { w - 26.0 } else { (w - 14.0) / 2.0 - 34.0 }
@@ -112,48 +123,59 @@ priv fn draw_editor_form(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
     let (original, _, _) = editor_note_type_name(state)
     let kind = note_type_copy(state, original, (state.editor.local_basic || state.editor.local_cloze) && !state.editor.imported)
     v.row("choices", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        v.col("deck", ui.Box { gap: 3.0 }) { mut v =>
+        v.col("deck", ui.Box { gap: 4.0 }) { mut v =>
             field_caption(mut v, "label", tr(state, "卡组", "Deck"), th)
-            row_action(mut v, "select", if name.is_empty() { tr(state, "选择卡组", "Choose a deck") } else { deck_title(name,budget-16.0,8.5) }, true, th, .EditorPick { picker: .Deck }, budget)
+            let deck_lbl = if name.is_empty() { tr(state, "选择卡组", "Choose a deck") } else { deck_title(name) }
+            select_trigger(mut v, "select", deck_lbl, budget, th, .EditorPick { picker: .Deck })
             v.describe_click_label(tr(state, "更换卡组，当前为 ${name}", "Change deck. ${name}"))
         }
         if !state.note_types.is_empty() {
-            v.col("type", ui.Box { gap: 3.0 }) { mut v =>
+            v.col("type", ui.Box { gap: 4.0 }) { mut v =>
                 field_caption(mut v, "label", tr(state, "笔记类型", "Note type"), th)
-                row_action(mut v, "select", kind.clone(), true, th, .EditorPick { picker: .NoteType }, budget)
+                select_trigger(mut v, "select", kind.clone(), budget, th, .EditorPick { picker: .NoteType })
                 v.describe_click_label(tr(state, "更改笔记类型，当前为 ${kind}", "Change note type. ${kind}"))
             }
         }
     }
     if state.editor.editing_note_uid is .Some(_) && state.editor.note_type_uid.is_empty() {
-        fill_text(mut v, "type-help", tr(state, "选择笔记类型后即可编辑对应的模板。", "Choose a note type before editing its template."), 12.0, ui.FACE_REGULAR, t.muted, .Left)
+        fill_text(mut v, "type-help", tr(state, "选择笔记类型后即可编辑对应的模板。", "Choose a note type before editing its template."), 12.0, ui.FACE_REGULAR, p.muted, .Left)
     }
-    ui.kit.divider_h(mut v, "choice-rule", th)
+    divider_h(mut v, "choice-rule", th)
     draw_editor_fields(mut v, state, th)
 }
 
 priv fn draw_preview(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     let box = panel(mut v, th, 10.0, 14.0)
     box.h = .Fill
     v.col("preview-pane", box) { mut v =>
         v.row("preview-head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            fill_text(mut v, "preview-label", tr(state, "实时预览", "Live preview"), 15.0, ui.FACE_SEMIBOLD, t.text, .Left)
+            fill_text(mut v, "preview-label", tr(state, "实时预览", "Live preview"), 15.0, ui.FACE_SEMIBOLD, p.text, .Left)
+            if state.editor.cloze_ordinals_preview.len() > 1u64 {
+                let current_ord = active_editor_cloze_ord(state)
+                let limit = if state.editor.cloze_ordinals_preview.len() > 5u64 { 5u64 } else { state.editor.cloze_ordinals_preview.len() }
+                v.row("cloze-switch", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    for i in 0u64..limit {
+                        let ord = state.editor.cloze_ordinals_preview[i]
+                        pill_button(mut v, "ord-${ord}", "c${ord}", ord == current_ord, th, .EditorSelectClozeOrd { ordinal: ord })
+                    }
+                }
+            }
             act_btn(mut v, "side", if state.editor_front_only { tr(state, "查看答案", "Show answer") } else { tr(state, "查看问题", "Show question") }, .Secondary, th, .EditorToggleSide)
         }
-        ui.kit.divider_h(mut v, "preview-rule", th)
+        divider_h(mut v, "preview-rule", th)
         document_view(mut v, "editor-surface", state, th)
         let message = document_hint(state)
         if !message.is_empty() {
-            fill_text(mut v, "preview-status", message, 12.0, ui.FACE_MEDIUM, t.muted, .Center)
+            fill_text(mut v, "preview-status", message, 12.0, ui.FACE_MEDIUM, p.muted, .Center)
         } else if !editor_has_any_content(state.editor) {
-            fill_text(mut v, "help", tr(state, "输入问题即可预览，支持 Markdown、填空和 LaTeX 公式。", "Write a question to see it here. Markdown, cloze and LaTeX are supported."), 13.0, ui.FACE_REGULAR, t.muted, .Center)
+            fill_text(mut v, "help", tr(state, "输入问题即可预览，支持 Markdown、填空和 LaTeX 公式。", "Write a question to see it here. Markdown, cloze and LaTeX are supported."), 13.0, ui.FACE_REGULAR, p.muted, .Center)
         }
     }
 }
 
 priv fn draw_card_editor(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     let small = center_width(mut v, state) < 828.0
     let narrow = center_width(mut v, state) < 608.0
     let dirty = state.editor.dirty || state.editor.template_dirty
@@ -161,11 +183,17 @@ priv fn draw_card_editor(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
     let save_key = shortcut(state, "S")
     v.row("editor-header", ui.Box { gap: if small { 6.0 } else { 10.0 }, align: .Center }) { mut v =>
         let title = if editing { tr(state, "编辑笔记", "Edit note") } else { tr(state, "新建笔记", "New note") }
-        fill_text(mut v, "title", title, if narrow { 17.0 } else { 22.0 }, ui.FACE_SEMIBOLD, t.text, .Left)
+        fill_text(mut v, "title", title, if narrow { 17.0 } else { 20.5 }, ui.FACE_SEMIBOLD, p.text, .Left)
         v.describe_heading()
-        if dirty && !narrow {
-            let label = if state.editor.template_dirty && !state.editor.dirty { tr(state, "模板未保存", "Unsaved template") } else { tr(state, "未保存", "Unsaved changes") }
-            badge(mut v, "dirty", label, .Warn, th)
+        if dirty {
+            if narrow {
+                let dot = v.style(ui.Style { bg: .Some(p.warn), radius: 4.0, corners: .Circle })
+                v.rect("dirty-dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+                v.decorative()
+            } else {
+                let label = if state.editor.template_dirty && !state.editor.dirty { tr(state, "模板未保存", "Unsaved template") } else { tr(state, "未保存", "Unsaved changes") }
+                badge(mut v, "dirty", label, .Warn, th)
+            }
         }
         if state.editor.confirming_reset {
             act_btn(mut v, "cancel-reset", tr(state, "继续编辑", "Keep editing"), .Ghost, th, .CancelEditorReset)
@@ -177,7 +205,11 @@ priv fn draw_card_editor(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
             if dirty || editing {
                 act_btn(mut v, "new-card-btn", if dirty { tr(state, "重置…", "Reset…") } else { tr(state, "+ 新建笔记", "+ New note") }, .Ghost, th, .NewEditorCard)
             }
-            act_btn(mut v, "save-card-btn", if narrow { tr(state, "保存", "Save") } else { tr(state, "保存笔记   ${save_key}", "Save note   ${save_key}") }, .Primary, th, .SaveEditorCard)
+            if narrow {
+                act_btn(mut v, "save-card-btn", tr(state, "保存", "Save"), .Primary, th, .SaveEditorCard)
+            } else {
+                key_action_btn(mut v, "save-card-btn", tr(state, "保存笔记", "Save note"), save_key, .Primary, th, .SaveEditorCard)
+            }
         }
     }
     v.row("editor-columns", ui.Box { gap: 14.0, h: .Fill }) { mut v =>

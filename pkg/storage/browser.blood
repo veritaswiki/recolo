@@ -109,7 +109,7 @@ priv fn resolve_template_name(bundle_opt: Option<NoteTypeBundle>, ordinal: i64) 
 priv fn build_browser_where_clause(
     filter: CardBrowserFilter,
     search_terms: [str],
-    has_tag_filter: bool,
+    tag_norm: str,
 ) -> (str, Vec<bsqlite.OwnedVal>) {
     let where_sql = std.text.with_capacity(384)
     where_sql.push("c.deleted_at_ms IS NULL AND n.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL")
@@ -141,9 +141,10 @@ priv fn build_browser_where_clause(
             params.push(bsqlite.OwnedVal.Int(filter.current_day))
         }
         .Due => {
-            where_sql.push(" AND c.suspended = 0 AND (c.buried_until_day < 0 OR c.buried_until_day < ?) AND c.state != 0 AND c.due_at_ms <= ?")
-            params.push(bsqlite.OwnedVal.Int(filter.current_day))
+            let bury_cut: i64 = if filter.current_day < 0 { 0 } else { filter.current_day }
+            where_sql.push(" AND c.suspended = 0 AND c.state IN (1, 2, 3) AND c.due_at_ms <= ? AND c.buried_until_day < ?")
             params.push(bsqlite.OwnedVal.Int(filter.now_ms))
+            params.push(bsqlite.OwnedVal.Int(bury_cut))
         }
     }
 
@@ -152,11 +153,97 @@ priv fn build_browser_where_clause(
         params.push(bsqlite.OwnedVal.text(term))
     }
 
-    if has_tag_filter {
+    if !tag_norm.is_empty() {
         where_sql.push(" AND n.tags_json != '[]'")
+        // Sound SQL prefilter: every real note indexes normalized tags into `n.search_norm`
+        // via `compute_note_fields_search_norm`. Guard with `n.search_norm = ''` for legacy/raw
+        // rows and skip if `tag_norm` has braces that could interact with cloze stripping.
+        if !tag_norm.contains("{") && !tag_norm.contains("}") {
+            where_sql.push(" AND (n.search_norm = '' OR INSTR(n.search_norm, ?) > 0)")
+            params.push(bsqlite.OwnedVal.text(tag_norm))
+        }
     }
 
     (where_sql, params)
+}
+
+priv struct RawBrowserRow {
+    card_uid: str,
+    note_uid: str,
+    deck_uid: str,
+    ordinal: i64,
+    state: i64,
+    due_at_ms: i64,
+    due_day: i64,
+    review_count: i64,
+    lapses: i64,
+    suspended: bool,
+    buried_until_day: i64,
+    deck_full_path: str,
+    note_kind: str,
+    front_md: str,
+    tags_json: str,
+    note_type_uid: Option<str>,
+    fields_json: str,
+}
+
+priv fn project_raw_browser_row(
+    raw: RawBrowserRow,
+    nt_map: Map<str, NoteTypeBundle>,
+) -> CardBrowserRow {
+    let nt_uid = match raw.note_type_uid {
+        .Some(u) => if u.is_empty() {
+            if raw.note_kind == "cloze" { BUILTIN_NOTETYPE_CLOZE_UID } else { BUILTIN_NOTETYPE_BASIC_UID }
+        } else {
+            u.clone()
+        },
+        .None => if raw.note_kind == "cloze" { BUILTIN_NOTETYPE_CLOZE_UID } else { BUILTIN_NOTETYPE_BASIC_UID },
+    }
+    let tags: Vec<str> = try { decode_str_list_json(raw.tags_json)? } catch {
+        std.json.Bad { .. } => Vec.new(),
+    }
+    let field_vals: Vec<str> = try { decode_str_list_json(raw.fields_json)? } catch {
+        std.json.Bad { .. } => Vec.new(),
+    }
+
+    let bundle_opt = nt_map.lookup(nt_uid)
+    let (note_type_name, sort_idx) = match bundle_opt {
+        .Some(b) => (
+            b.note_type.name.clone(),
+            if b.note_type.sort_field_ord < 0 { 0u64 } else { b.note_type.sort_field_ord.to_u64() },
+        ),
+        .None => (if raw.note_kind == "cloze" { "Cloze" } else { "Basic" }, 0u64),
+    }
+    let raw_sort_field = if sort_idx < field_vals.len() {
+        field_vals[sort_idx].clone()
+    } else if !field_vals.is_empty() {
+        field_vals[0].clone()
+    } else {
+        raw.front_md.clone()
+    }
+    let plain = recolo.domain.strip_html_to_plain_text(raw_sort_field)
+    let sort_field_preview = browser_truncate_preview(plain, 120u64)
+    let template_name = resolve_template_name(bundle_opt, raw.ordinal)
+
+    CardBrowserRow {
+        card_uid: raw.card_uid.clone(),
+        note_uid: raw.note_uid.clone(),
+        deck_uid: raw.deck_uid.clone(),
+        deck_full_path: raw.deck_full_path.clone(),
+        note_type_uid: nt_uid,
+        note_type_name,
+        template_name,
+        ordinal: raw.ordinal,
+        sort_field_preview,
+        tags,
+        state: raw.state,
+        due_at_ms: raw.due_at_ms,
+        due_day: raw.due_day,
+        review_count: raw.review_count,
+        lapses: raw.lapses,
+        suspended: raw.suspended,
+        buried_until_day: raw.buried_until_day,
+    }
 }
 
 priv fn project_browser_row(
@@ -239,7 +326,7 @@ pub fn query_card_browser_with_total(
         .None => "",
     }
     let has_tag_filter = !tag_norm.is_empty()
-    let (where_sql, base_params) = build_browser_where_clause(filter, terms.view_of(), has_tag_filter)
+    let (where_sql, base_params) = build_browser_where_clause(filter, terms.view_of(), tag_norm)
 
     // Fast path when no tag filter is active: push COUNT(*) and LIMIT/OFFSET completely into SQL.
     if !has_tag_filter {
@@ -305,8 +392,10 @@ pub fn query_card_browser_with_total(
         return CardBrowserPage { rows: out, total_matching }
     }
 
-    // Tag-filtered path: all other filters are pushed into SQL; check pre-normalized tag once per
-    // candidate and decode `fields_json` / strip HTML ONLY for rows inside `[offset .. offset + limit]`.
+    // Tag-filtered path (single-pass streaming): SQL prefilters candidates via `n.search_norm`
+    // before sorting, `st.step` inspects ONLY `n.tags_json` (memoized) on skipped rows, and
+    // wide columns (`front_md`, `fields_json`, etc.) are extracted ONLY for the `<= limit` rows
+    // inside `[offset .. offset + limit]` — zero 2nd SQL query and O(limit) memory.
     let sql = std.text.with_capacity(where_sql.len() + 384u64)
     sql.push(
         r#"SELECT
@@ -324,32 +413,65 @@ pub fn query_card_browser_with_total(
     sql.push(where_sql)
     sql.push(" ORDER BY d.full_path ASC, n.created_at_ms ASC, c.ordinal ASC, c.uid ASC")
 
-    let rows = db.query_params(sql, base_params.view_of())?
-    if rows.is_empty() {
-        return CardBrowserPage { rows: Vec.new(), total_matching: 0u64 }
-    }
-
     let tag_prefix = "${tag_norm}::"
-    let matched_indices: Vec<(u64, Vec<str>)> = Vec.new()
+    let tag_match_cache: Map<str, bool> = Map.new()
+    let raw_page: Vec<RawBrowserRow> = Vec.with_capacity(if filter.limit > 0u64 { filter.limit } else { 64u64 })
     let total_matching: u64 = 0u64
-    let i: u64 = 0u64
-    while i < rows.len() {
-        let tags_json = cell_str(rows, i, 14u64)
-        let tags: Vec<str> = try { decode_str_list_json(tags_json)? } catch {
-            std.json.Bad { .. } => Vec.new(),
+
+    let st = db.prepare(sql)?
+    let scan_res: Result<(), bsqlite.Error> = try {
+        for pi in 0u64..base_params.len() {
+            st.bind((pi + 1u64).to_u32(), base_params[pi].clone())?
         }
-        if browser_matches_tag_norm(tags.view_of(), tag_norm, tag_prefix) {
-            total_matching = total_matching + 1u64
-            if total_matching > filter.offset
-                && (filter.limit == 0u64 || matched_indices.len() < filter.limit)
-            {
-                matched_indices.push((i, move tags))
+        while true {
+            match st.step(mut db)? {
+                .Done => break,
+                .Row => {
+                    let tags_json = st.column(14)?.as_str() ?? "[]"
+                    let matched = match tag_match_cache.lookup(tags_json) {
+                        .Some(m) => m,
+                        .None => {
+                            let tags: Vec<str> = try { decode_str_list_json(tags_json)? } catch {
+                                std.json.Bad { .. } => Vec.new(),
+                            }
+                            let m = browser_matches_tag_norm(tags.view_of(), tag_norm, tag_prefix)
+                            tag_match_cache.insert(tags_json.clone(), m)
+                            m
+                        }
+                    }
+                    if matched {
+                        total_matching = total_matching + 1u64
+                        if total_matching > filter.offset
+                            && (filter.limit == 0u64 || raw_page.len() < filter.limit)
+                        {
+                            raw_page.push(RawBrowserRow {
+                                card_uid: st.column(0)?.as_str() ?? "",
+                                note_uid: st.column(1)?.as_str() ?? "",
+                                deck_uid: st.column(2)?.as_str() ?? "",
+                                ordinal: st.column(3)?.as_i64() ?? 0,
+                                state: st.column(4)?.as_i64() ?? 0,
+                                due_at_ms: st.column(5)?.as_i64() ?? 0,
+                                due_day: st.column(6)?.as_i64() ?? 0,
+                                review_count: st.column(7)?.as_i64() ?? 0,
+                                lapses: st.column(8)?.as_i64() ?? 0,
+                                suspended: (st.column(9)?.as_i64() ?? 0) != 0,
+                                buried_until_day: st.column(10)?.as_i64() ?? -1,
+                                deck_full_path: st.column(11)?.as_str() ?? "",
+                                note_kind: st.column(12)?.as_str() ?? "basic",
+                                front_md: st.column(13)?.as_str() ?? "",
+                                tags_json,
+                                note_type_uid: st.column(15)?.as_str(),
+                                fields_json: st.column(16)?.as_str() ?? "[]",
+                            })
+                        }
+                    }
+                }
             }
         }
-        i = i + 1u64
     }
+    finish_prepared_stmt_bsqlite(move st, mut db, scan_res)?
 
-    if matched_indices.is_empty() {
+    if raw_page.is_empty() {
         return CardBrowserPage { rows: Vec.new(), total_matching }
     }
 
@@ -359,9 +481,9 @@ pub fn query_card_browser_with_total(
         nt_map.insert(b.note_type.uid.clone(), b.clone())
     }
 
-    let out: Vec<CardBrowserRow> = Vec.with_capacity(matched_indices.len())
-    for (row_idx, tags) in matched_indices {
-        out.push(project_browser_row(rows, row_idx, tags.clone(), nt_map))
+    let out: Vec<CardBrowserRow> = Vec.with_capacity(raw_page.len())
+    for raw in raw_page {
+        out.push(project_raw_browser_row(raw, nt_map))
     }
     CardBrowserPage { rows: out, total_matching }
 }

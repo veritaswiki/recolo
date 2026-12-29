@@ -1,0 +1,294 @@
+namespace recolo.app
+
+fn anki_codec_error_reason(err: recolo.domain.AnkiCodecError) -> recolo.ui.Notice {
+    match err {
+        recolo.domain.AnkiCodecError.UnsupportedLegacyFormat => recolo.ui.notice("旧版 Anki 格式不受支持，请使用 Anki 23.10 或更新版重新导出 .anki21b", "legacy Anki .anki2/.anki21 format is unsupported; re-export from Anki 23.10+ (.anki21b)"),
+        recolo.domain.AnkiCodecError.MissingCollectionDb => recolo.ui.notice("卡包中缺少 collection.anki21b", "package is missing collection.anki21b"),
+        recolo.domain.AnkiCodecError.ZipError => recolo.ui.notice("ZIP 压缩包损坏或无效", "corrupt or invalid ZIP archive"),
+        recolo.domain.AnkiCodecError.ZstdError => recolo.ui.notice("Zstd 压缩或解压失败", "Zstd decompression/compression failed"),
+        recolo.domain.AnkiCodecError.ProtoError => recolo.ui.notice("Anki 元数据格式不正确", "malformed Anki protobuf metadata"),
+        recolo.domain.AnkiCodecError.SizeLimitExceeded => recolo.ui.notice("卡包或条目超过安全大小限制", "package or entry exceeded safety size limit"),
+        recolo.domain.AnkiCodecError.InvalidMediaEntry => recolo.ui.notice("媒体文件名无效或不安全", "invalid or unsafe media entry name"),
+    }
+}
+
+fn apply_anki_export_result(
+    mut s: DesktopSession,
+    report: Option<recolo.storage.AnkiExportReport>,
+    error_notice: Option<recolo.ui.Notice>,
+) {
+    if report is .Some(rep) {
+        let summary = recolo.ui.notice("已导出 Anki 卡包，共 ${rep.deck_count} 个卡组、${rep.note_count} 条笔记、${rep.card_count} 张卡片和 ${rep.media_files_exported} 个媒体文件（${rep.package_bytes} 字节）。", "Exported Anki package: ${rep.deck_count} deck(s), ${rep.note_count} note(s), ${rep.card_count} card(s), ${rep.media_files_exported} media (${rep.package_bytes} bytes).")
+        s.ui.last_anki_status = summary.clone()
+        s.ui.status_notice = summary
+    } else if error_notice is .Some(msg) {
+        s.ui.last_anki_status = msg.clone()
+        s.ui.status_notice = msg.clone()
+    }
+}
+
+fn handle_import_anki_package(mut s: DesktopSession)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, blas.Blas, recolo.ui.SurfaceHost, recolo.ui.FileDialog }
+    fails {
+        bsqlite.Error,
+        std.os.Errno,
+        recolo.storage.Error,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.ui.PlatformError,
+    }
+{
+    if s.ui.archive is .Saving {
+        s.ui.status_notice = recolo.ui.notice("请等媒体备份完成后再导入 Anki 卡包。", "Wait for the media backup to finish before importing an Anki package.")
+        return
+    }
+    let picked = recolo.ui.FileDialog.pick_anki_package(.Some(s.vault_dir.clone()))?
+    let .Some(pkg_path) = picked else { return }
+
+    let import_res: Option<recolo.storage.AnkiImportReport> = try {
+        .Some(recolo.storage.import_anki_package(
+            mut s.db,
+            s.vault_dir,
+            pkg_path,
+            s.tz_offset_s,
+            s.follow_system_zone,
+        )?)
+    } catch {
+        recolo.domain.AnkiCodecError.UnsupportedLegacyFormat => {
+            let msg = anki_rejected(.UnsupportedLegacyFormat)
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        recolo.domain.AnkiCodecError.MissingCollectionDb => {
+            let msg = anki_rejected(.MissingCollectionDb)
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        recolo.domain.AnkiCodecError.ZipError => {
+            let msg = anki_rejected(.ZipError)
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        recolo.domain.AnkiCodecError.ZstdError => {
+            let msg = anki_rejected(.ZstdError)
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        recolo.domain.AnkiCodecError.ProtoError => {
+            let msg = anki_rejected(.ProtoError)
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        recolo.domain.AnkiCodecError.SizeLimitExceeded => {
+            let msg = anki_rejected(.SizeLimitExceeded)
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        recolo.domain.AnkiCodecError.InvalidMediaEntry => {
+            let msg = anki_rejected(.InvalidMediaEntry)
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        recolo.storage.Error.InvalidPath { path } => {
+            let msg = recolo.ui.notice("Anki 导入失败，媒体路径无效「${path}」", "Anki import rejected: invalid media path '${path}'")
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        bsqlite.Error.Unsupported => {
+            let msg = recolo.ui.notice("Anki 导入失败，暂不支持 collection.anki21b 的 SQLite 结构或排序规则。", "Anki import failed: unsupported SQLite schema or collation in collection.anki21b")
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Truncated => {
+            let msg = recolo.ui.notice("Anki 导入失败，卡包里的 SQLite 数据库损坏或无效。", "Anki import failed: corrupt or invalid SQLite database in package")
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        bsqlite.Error.Sql { .. }
+        | bsqlite.Error.Io
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => {
+            let msg = recolo.ui.notice("Anki 导入失败，读取卡包时 SQLite 出错。", "Anki import failed: SQLite error while reading package")
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        std.sys.IoError { .. } => {
+            let msg = recolo.ui.notice("无法读取 Anki 卡包。", "Anki import IO error: could not read package")
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        _ => ?
+    }
+    if import_res is .Some(rep) {
+        let summary = recolo.ui.notice("已从 Anki 导入 ${rep.deck_count} 个卡组、${rep.note_count} 条笔记、${rep.card_count} 张卡片、${rep.revlog_count} 条复习记录和 ${rep.media_files_imported} 个媒体文件。", "Imported Anki package: ${rep.deck_count} deck(s), ${rep.note_count} note(s), ${rep.card_count} card(s), ${rep.revlog_count} review(s), ${rep.media_files_imported} media.")
+        if s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+            let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+            let reconcile_failed = false
+            if move taken_store is .Some(st) {
+                let st_mut = move st
+                if s.rwkv_model is .Some(m) {
+                    let ok_reconcile = try {
+                        let _ = recolo.storage.reconcile_state_store_with_db_tz(
+                            mut s.db,
+                            mut st_mut,
+                            m,
+                            s.rwkv_backend,
+                            s.tz_offset_s,
+                        )?
+                        true
+                    } catch {
+                        recolo.storage.StateStoreError.Io { .. }
+                        | recolo.storage.StateStoreError.CorruptHeader { .. }
+                        | recolo.storage.StateStoreError.CorruptPayload { .. }
+                        | recolo.storage.StateStoreError.UidHashMismatch { .. }
+                        | recolo.storage.StateStoreError.CorruptSlotIndex { .. }
+                        | recolo.storage.StateStoreError.CorruptManifest { .. }
+                        | recolo.storage.StateStoreError.CorruptUndoRing { .. }
+                        | recolo.storage.StateStoreError.IdentityMismatch
+                        | recolo.storage.StateStoreError.CheckpointNotFound { .. }
+                        | recolo.storage.StateStoreError.CorruptCheckpoint { .. }
+                        | recolo.storage.StateStoreError.SlotOutOfRange { .. }
+                        | recolo.storage.StateStoreError.InvalidArgument { .. }
+                        | recolo.storage.StateStoreError.RwkvEngine { .. }
+                        | recolo.storage.StateStoreError.Scheduler { .. } => false,
+                        _ => ?
+                    }
+                    if ok_reconcile {
+                        s.rwkv_store = .Some(move st_mut)
+                    } else {
+                        reconcile_failed = true
+                    }
+                } else {
+                    s.rwkv_store = .Some(move st_mut)
+                }
+            }
+            if reconcile_failed {
+                let msg = recolo.ui.notice("${summary.zh} RWKV 状态同步失败，已切换至 FSRS-7。", "${summary.en} (RWKV state reconciliation failed; fell back to FSRS-7.)")
+                fallback_to_fsrs7_if_rwkv(mut s, msg.clone())?
+                s.ui.last_anki_status = msg
+            } else {
+                s.ui.last_anki_status = summary.clone()
+                s.ui.status_notice = summary
+            }
+        } else {
+            s.ui.last_anki_status = summary.clone()
+            s.ui.status_notice = summary
+        }
+        s.note_types_loaded = false
+        s.presets_loaded = false
+        s.card_cache = ActiveCardCache {}
+        let _ = recolo.storage.checkpoint_wal_passive(mut s.db)?
+        s.commits_since_checkpoint = 0u64
+        refresh_ui_domains(mut s, RefreshMask.all(), false)?
+    }
+}
+
+fn handle_export_anki_package(mut s: DesktopSession, include_scheduling: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, recolo.ui.FileDialog }
+    fails { bsqlite.Error, std.os.Errno, recolo.ui.PlatformError }
+{
+    let picked = recolo.ui.FileDialog.pick_save_anki_package(
+        .Some(s.vault_dir.clone()),
+        "recolo-export.apkg",
+    )?
+    let .Some(dest_path) = picked else { return }
+
+    let deck_prefix: Option<str> = match s.ui.selected_deck_uid {
+        .Some(uid) => match recolo.storage.get_deck(mut s.db, uid)? {
+            .Some(d) => .Some(d.full_path),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let opts = recolo.storage.AnkiExportOptions {
+        deck_prefix,
+        include_scheduling,
+        include_media: true,
+    }
+    if s.async_workers_attached {
+        let notice = recolo.ui.notice("正在后台导出 Anki 卡包，你可以继续学习。", "Exporting Anki package in the background. You can keep studying.")
+        s.ui.last_anki_status = notice.clone()
+        s.ui.status_notice = notice
+        let db_path = std.path.join(s.vault_dir, "recolo.sqlite3")
+        s.pending_bg_jobs.push(BgJob.ExportAnki {
+            db_path,
+            vault_dir: s.vault_dir.clone(),
+            dest_path,
+            options: opts,
+            tz_offset_s: s.tz_offset_s,
+            generation: s.bg_generation,
+        })
+        return
+    }
+    let export_res: Option<recolo.storage.AnkiExportReport> = try {
+        .Some(recolo.storage.export_anki_package(
+            mut s.db,
+            s.vault_dir,
+            dest_path,
+            opts,
+            s.tz_offset_s,
+        )?)
+    } catch {
+        recolo.domain.AnkiCodecError.UnsupportedLegacyFormat
+        | recolo.domain.AnkiCodecError.MissingCollectionDb
+        | recolo.domain.AnkiCodecError.ZipError
+        | recolo.domain.AnkiCodecError.ZstdError
+        | recolo.domain.AnkiCodecError.ProtoError
+        | recolo.domain.AnkiCodecError.SizeLimitExceeded
+        | recolo.domain.AnkiCodecError.InvalidMediaEntry => {
+            apply_anki_export_result(mut s, .None, .Some(recolo.ui.notice("Anki 导出失败，卡包编码出错。", "Anki export failed: codec error")))
+            .None
+        }
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => {
+            apply_anki_export_result(mut s, .None, .Some(recolo.ui.notice("Anki 导出失败，生成卡包时 SQLite 出错。", "Anki export failed: SQLite error while building package")))
+            .None
+        }
+        std.sys.IoError { .. } => {
+            apply_anki_export_result(mut s, .None, .Some(recolo.ui.notice("无法写入 Anki 卡包。", "Anki export IO error: could not write package")))
+            .None
+        }
+        _ => ?
+    }
+    if export_res is .Some(rep) {
+        apply_anki_export_result(mut s, .Some(rep), .None)
+    }
+}

@@ -86,8 +86,6 @@ priv fn edit_source(mut editor: EditorDraft, source: EditorSource, move action: 
         }
         .PasteLines { value } => {
             if value.is_empty() { return false }
-            // Preserve the clipboard block exactly. Append to existing
-            // drafts without overwriting an earlier line or doubling an EOL.
             let at_start = lines[lines.len() - 1u64].start == old.len()
             let row = if at_start { lines.len() - 1u64 } else { lines.len() }
             let first = (row / SOURCE_PAGE) * SOURCE_PAGE
@@ -128,12 +126,12 @@ priv fn edit_source(mut editor: EditorDraft, source: EditorSource, move action: 
 }
 
 priv fn source_button(mut v: ui.View<Msg>, key: str, label: str, th: ui.tokens.Theme, move msg: Msg) {
-    let t = pal(th)
+    let p = palette(th)
     let style = v.style(ui.Style {
-        font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
+        font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center),
         bg: .Some(ui.Color.clear()), text_align: .Some(.Center),
-        color: .Some(t.accent), hover_bg: .Some(t.accent.with_alpha(0.09)),
-        pressed_bg: .Some(t.accent.with_alpha(0.16)), pad: ui.Insets.xy(7.0, 3.0),
+        color: .Some(p.accent), hover_bg: .Some(p.accent_soft),
+        pressed_bg: .Some(p.accent_soft), pad: ui.Insets.xy(7.0, 2.0),
         corners: .Rounded, radius: 6.0, focus_for: v.scope_id().child(key),
     })
     v.button_box(key, label, .Hug, .Fixed { pt: 24.0 }, style, move msg)
@@ -145,19 +143,27 @@ priv struct SourceField {
     hint: str,
 }
 
+priv fn is_code_source(source: EditorSource) -> bool {
+    source is .Question || source is .Answer || source is .Css
+}
+
 priv fn draw_source(
     mut v: ui.View<Msg>, state: AppState, move field: SourceField, value: str, source: EditorSource,
     page: Option<SourcePage>, th: ui.tokens.Theme,
 ) {
+    let p = palette(th)
+    let code = is_code_source(source)
+    let face: u8 = if code { ui.FACE_MONO } else { ui.FACE_REGULAR }
+    let pt: f32 = if code { 12.5 } else { 13.5 }
     let SourceField { key, label, hint } = move field
     let lines = source_lines(value)
     let first = match page {
-        .Some(p) => if p.source == source && p.first < lines.len() { p.first } else { 0u64 },
+        .Some(pg) => if pg.source == source && pg.first < lines.len() { pg.first } else { 0u64 },
         .None => 0u64,
     }
     let end = if first + SOURCE_PAGE < lines.len() { first + SOURCE_PAGE } else { lines.len() }
     v.row("${key}-label", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
-        fill_text(mut v, "name", label.clone(), 12.0, ui.FACE_MEDIUM, pal(th).muted, .Left)
+        fill_text(mut v, "name", label.clone(), 12.0, ui.FACE_MEDIUM, p.muted, .Left)
         if lines.len() > SOURCE_PAGE {
             if first >= SOURCE_PAGE {
                 source_button(mut v, "prev", "‹", th, .EditorLine { source, action: .Page { first: first - SOURCE_PAGE } })
@@ -179,13 +185,16 @@ priv fn draw_source(
         let span: view str = value[lines[i].start..lines[i].end]
         let row = i
         if row == 0u64 {
-            let spec = field_spec(mut v, key, th, 38.0)
+            let spec = field_spec_font(mut v, key, th, 38.0, face, pt)
             v.field(key, hint, span.to_owned(), spec, |move val| Msg.EditorLine {
                 source, action: .Update { row, value: move val },
             })
         } else {
-            v.row("${key}-line-${row}", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
-                let spec = field_spec(mut v, "text", th, 34.0)
+            v.row("${key}-line-${row}", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                if code {
+                    cell_text(mut v, "ln", digits2(row + 1u64), 20.0, 11.0, ui.FACE_MONO, p.subtle, .Right)
+                }
+                let spec = field_spec_font(mut v, "text", th, 34.0, face, pt)
                 v.field("text", tr(state, "${label} · 第 ${row + 1u64} 行", "${label} · line ${row + 1u64}"), span.to_owned(), spec, |move val| Msg.EditorLine {
                     source, action: .Update { row, value: move val },
                 })

@@ -508,4 +508,39 @@ test "render_v5 linear-time defense against pathological unclosed Mustache, cloz
     assert valid_math_card.front_html.contains("data-latex=\"x^2\"")
 }
 
+test "render_v5 render_card_html and extract_cloze_ordinals stay linear on unclosed delimiters" {
+    let bad_dollars = repeat_str("$$x", 5_000u64)
+    let out_dollars = render_safe_html(bad_dollars)
+    assert !out_dollars.contains("recolo-math-display")
+
+    let bad_ticks = repeat_str("`a ", 5_001u64)
+    bad_ticks.push(r#"$x$"#)
+    let out_ticks = render_safe_html(bad_ticks)
+    assert out_ticks.contains("<code>a")
+    assert out_ticks.contains("`a")
+    assert out_ticks.contains("data-latex=\"x\"")
+
+    let bad_cloze_md = repeat_str("{{c1::x", 5_000u64)
+    assert extract_cloze_ordinals(bad_cloze_md).is_empty()
+    assert render_safe_html(bad_cloze_md).contains("{{c1::x")
+
+    // Empty $$$$ followed by real display math still renders the real display math.
+    let empty_then_disp = render_safe_html("$$$$ $$x^2$$")
+    assert empty_then_disp.contains("data-latex=\"x^2\"")
+    let empty_then_disp_anki = render_note_card(
+        "{{Front}}",
+        "{{Front}}",
+        "",
+        [TemplateField { name: "Front", value: "$$$$ $$x^2$$" }],
+        [],
+        "Math",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert empty_then_disp_anki.front_html.contains("data-latex=\"x^2\"")
+}
+
+
 

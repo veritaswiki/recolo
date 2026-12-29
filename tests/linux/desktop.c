@@ -5,6 +5,7 @@
 #include <gst/gst.h>
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -87,10 +88,67 @@ static void render_tests(const char *dir) {
     puts("PASS  readable fallback when math components are unavailable");
 #else
     assert(formula->warnings == 0 && formula->height > 56);
-    puts("PASS  local image, Chinese layout, offline TeX and invalid formula fallback");
+    /* Warm persistent MathJax worker should render 10 distinct uncached equations rapidly. */
+    gint64 eq_t0 = g_get_monotonic_time();
+    for (int k = 1; k <= 10; ++k) {
+        char latex[64];
+        g_snprintf(latex, sizeof latex, "\\sum_{i=1}^{%d} i^2 = \\frac{%d(%d+1)(2\\cdot%d+1)}{6}", k, k, k, k);
+        GdkPixbuf *eq = rl_formula(latex, true, false, 480);
+        assert(eq != NULL && gdk_pixbuf_get_width(eq) > 10);
+        g_object_unref(eq);
+    }
+    double eq_ms = (g_get_monotonic_time() - eq_t0) / 1000.0;
+    assert(eq_ms < 1500.0);
+    printf("PASS  local image, Chinese layout, offline TeX (10 warm eqs in %.1f ms = %.2f ms/eq) and invalid formula fallback\n",
+           eq_ms, eq_ms / 10.0);
 #endif
     release_pixels(formula);
+
+    /* Nested vault media path works consistently with rl_open_media. */
+    RlPixels *nested = rl_render(dir, "<img src='recolo-asset://media/中文/检查.png' />", 310, false);
+    assert(!nested->warnings && nested->height >= 80 && nested->width == 310);
+    release_pixels(nested);
+
+    /* Dark-mode monochrome text must have zero subpixel green/magenta color fringing. */
+    RlPixels *dark_zh = rl_render(dir, "<p>第 2 题 · 月球绕地球一周需要多久？</p>", 520, true);
+    assert(!dark_zh->warnings && dark_zh->height > 20);
+    size_t dark_opaque = 0;
+    for (size_t i = 0; i < (size_t)dark_zh->width * dark_zh->height; ++i) {
+        const unsigned char *p = dark_zh->rgba + 4 * i;
+        if (p[3] > 20) {
+            dark_opaque++;
+            int drg = abs((int)p[0] - (int)p[1]);
+            int dgb = abs((int)p[1] - (int)p[2]);
+            assert(drg <= 12 && dgb <= 12);
+        }
+    }
+    assert(dark_opaque > 100);
+    release_pixels(dark_zh);
+
+    /* Rich structured HTML blocks (headings, cloze pills, type-diff, code, quote, list, table, hint, ruby, mark, hr). */
+    const char *rich_html =
+        "<h2>Recolo Rich Card</h2>"
+        "<p>Cloze <span class='recolo-cloze recolo-cloze-active'>[hint]</span> and "
+        "<span class='recolo-cloze recolo-cloze-reveal'>mitochondria</span> with "
+        "<mark>highlight</mark>, <code>inline()</code>, and <ruby>漢字<rt>かんじ</rt></ruby>.</p>"
+        "<hr id='answer'>"
+        "<div class='recolo-type-diff'><span class='typeGood'>Pari</span><span class='typeBad'>x</span><br>"
+        "<span class='typeGood'>Pari</span><span class='typeMissed'>s</span></div>"
+        "<blockquote>A refined editorial blockquote with terracotta bar.</blockquote>"
+        "<pre>fn main() {\n    println!(\"hello\");\n}</pre>"
+        "<ol><li>First ordered item</li><li>Second item</li></ol>"
+        "<ul><li>Bullet item</li></ul>"
+        "<table><thead><tr><th>Term</th><th>Meaning</th></tr></thead>"
+        "<tbody><tr><td>FSRS</td><td>Free Spaced Repetition Scheduler</td></tr></tbody></table>"
+        "<details class='recolo-hint'><summary>Show Hint</summary><div class='recolo-hint-body'>Warm hint card.</div></details>";
+    for (int dark = 0; dark <= 1; ++dark) {
+        RlPixels *rich = rl_render(dir, rich_html, 720, dark != 0);
+        assert(!rich->warnings && rich->width == 720 && rich->height > 400);
+        release_pixels(rich);
+    }
+    puts("PASS  nested media image, zero dark-mode color fringing, and rich editorial block rendering");
     rl_formula_clear();
+    rl_card_clear_cache();
 }
 
 static void worker_tests(const char *dir) {

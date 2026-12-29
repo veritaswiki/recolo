@@ -584,6 +584,16 @@ pub struct AppState {
     pub archive_note: Notice = Notice {},
     pub archive_path: str = "",
     pub restored_path: str = "",
+    pub editor_preview_rev: u64 = 0,
+    pub editor_cloze_ord: u32 = 0,
+    pub browser_rows_skip: u64 = 0,
+    pub deck_picker_query: str = "",
+    pub palette_cache_query: str = "",
+    pub palette_cache_sig: u64 = 0,
+    pub palette_cache_rows: Vec<PaletteEntry> = Vec.new(),
+    pub visible_decks_rev: u64 = 0,
+    pub visible_decks_len: u64 = 0,
+    pub visible_decks_cache: Vec<u64> = Vec.new(),
 }
 
 /// Pure UI message enum driving all interactive controls and shortcuts.
@@ -625,11 +635,17 @@ pub enum Msg {
     EditorSelectDeck { deck_uid: str },
     EditorTogglePreview,
     EditorToggleSide,
+    EditorPreviewReady { revision: u64 },
+    EditorSelectClozeOrd { ordinal: u32 },
+    DeckPickerQueryChanged { value: str },
     RequestPasteLines { source: EditorSource },
     EditorLine { source: EditorSource, action: SourceAction },
     BrowserClearFilters,
     BrowserToggleFilters,
     BrowserPanel { panel: BulkPanel },
+    BrowserStepRow { down: bool },
+    InspectorSuspendCard { card_uid: str, suspended: bool },
+    InspectorBuryCard { card_uid: str, buried: bool },
     EditLimits { deck_uid: str },
     DailyNewChanged { value: str },
     DailyReviewChanged { value: str },
@@ -790,27 +806,46 @@ priv fn deck_has_collapsed_ancestor(
     false
 }
 
-/// Preserve the original row order. Build the parent index only if needed.
+/// Preserve the original row order. Zero-map fast path when no deck is collapsed.
 fn visible_deck_indices(decks: [DeckListItem]) -> Vec<u64> {
+    let has_collapsed = for d in decks {
+        if d.collapsed { break true }
+    } else { false }
+    let out: Vec<u64> = Vec.with_capacity(decks.len())
+    if !has_collapsed {
+        for i in 0u64..decks.len() { out.push(i) }
+        return out
+    }
     let collapsed_paths: Map<str, bool> = Map.new()
-    let has_collapsed = false
-    for d in decks {
-        if d.collapsed {
-            has_collapsed = true
-            if !d.full_path.is_empty() { collapsed_paths.insert(d.full_path.clone(), true) }
+    let by_uid: Map<str, u64> = Map.new()
+    for i in 0u64..decks.len() {
+        let d = decks[i]
+        by_uid.insert(d.uid.clone(), i)
+        if d.collapsed && !d.full_path.is_empty() {
+            collapsed_paths.insert(d.full_path.clone(), true)
         }
     }
-    let by_uid: Map<str, u64> = Map.new()
-    if has_collapsed {
-        for i in 0u64..decks.len() { by_uid.insert(decks[i].uid.clone(), i) }
-    }
-    let out: Vec<u64> = Vec.with_capacity(decks.len())
     for i in 0u64..decks.len() {
-        if !has_collapsed || !deck_has_collapsed_ancestor(decks, by_uid, collapsed_paths, decks[i]) {
+        if !deck_has_collapsed_ancestor(decks, by_uid, collapsed_paths, decks[i]) {
             out.push(i)
         }
     }
     out
+}
+
+fn sync_visible_decks_cache(mut state: AppState) {
+    state.visible_decks_cache = visible_deck_indices(state.decks.view_of())
+    state.visible_decks_rev = state.deck_cache_revision
+    state.visible_decks_len = state.decks.len()
+}
+
+fn cached_visible_decks(state: AppState) -> Vec<u64> {
+    if state.visible_decks_rev == state.deck_cache_revision
+        && state.visible_decks_len == state.decks.len()
+        && (!state.visible_decks_cache.is_empty() || state.decks.is_empty()) {
+        return state.visible_decks_cache.clone()
+    }
+    visible_deck_indices(state.decks.view_of())
 }
 
 /// Owning projection for callers that need the rows past the current frame.

@@ -1,0 +1,420 @@
+namespace recolo.ui
+
+priv fn selected_deck_prefix(state: AppState) -> Option<str> {
+    match state.selected_deck_uid {
+        .Some(uid) => {
+            for d in state.decks {
+                if d.uid == uid { return .Some(d.full_path.clone()) }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+fn request_note_results(mut state: AppState, offset: u64) {
+    state.awaiting_search = false
+    state.search_offset = offset
+    state.more_notes = false
+    state.search_hits.clear()
+    let count = state.pending_commands.len()
+    if count > 0u64 && state.pending_commands[count - 1u64] is .RunSearch { .. } {
+        state.pending_commands.truncate(count - 1u64)
+    }
+    state.pending_commands.push(.RunSearch {
+        query: state.search_query.clone(), deck_prefix: selected_deck_prefix(state),
+    })
+}
+
+priv fn parse_daily_limit(text: str) -> Option<i64> {
+    let value = text.trim()
+    if value.is_empty() { return .None }
+    for i in 0u64..value.len() {
+        let digit = std.text.byte(value, i)
+        if digit < 48u8 || digit > 57u8 { return .None }
+    }
+    let n = try { std.num.parse_i64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n > 999_999 { .None } else { .Some(n) }
+}
+
+/// Called for an explicit selection and after storage resolves a newly
+/// created path. The latter may refer to a leaf not yet in the UI snapshot.
+pub fn select_scope(mut state: AppState, deck_uid: Option<str>) -> bool {
+    if state.selected_deck_uid != deck_uid {
+        if limits_changed(state) {
+            state.status_notice = notice("请先保存或取消限额更改，再切换卡组。", "Save or cancel the daily limits before choosing another deck.")
+            return false
+        }
+        state.limits = .None
+        state.search_offset = 0u64
+        state.search_hits.clear()
+        state.more_notes = false
+    }
+    state.awaiting_search = false
+    state.selected_deck_uid = deck_uid.clone()
+    // A new, untouched draft follows the deck selection. Never silently move an edit.
+    if state.editor.editing_note_uid is .None && !state.editor.dirty && !state.editor.template_dirty {
+        state.editor.deck_uid = match deck_uid {
+            .Some(uid) => uid.clone(),
+            .None => if !state.decks.is_empty() { state.decks[0u64].uid.clone() } else { "" },
+        }
+        state.editor.preview_html = ""
+    }
+    state.deck_cache_revision = state.deck_cache_revision + 1u64
+    sync_visible_decks_cache(mut state)
+    true
+}
+
+fn navigate(mut state: AppState, route: AppRoute, edit_note: Option<str>, remember: bool = true) {
+    if remember { remember_route(mut state, route) }
+    state.sidebar_sheet = false
+    if route != .ReviewSession { state.focus_mode = false }
+    let was_modal = state.modal_open
+    state.awaiting_search = false
+    if state.route is .CardBrowser && !(route is .CardBrowser) { state.browser.move_target_deck_uid = "" }
+    state.route = route
+    state.statistics.pick_scope = false
+    state.browser.deck_picker = .Closed
+    state.editor_picker = .Closed
+    state.deck_picker_query = ""
+    state.editor_preview_only = false
+    state.modal_open = false
+    state.text_input_focused = false
+    state.pending_commands.push(.AudioStop)
+    if was_modal {
+        state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false })
+    }
+    if route is .ReviewSession {
+        discard_faces(mut state)
+        state.card_revealed = false
+        state.pending_commands.push(.StartReview)
+    } else if route is .CardEditor {
+        if edit_note is .Some(uid) {
+            if !state.editor.dirty && !state.editor.template_dirty {
+                discard_faces(mut state)
+                state.pending_commands.push(.LoadNoteForEditor { note_uid: uid.clone() })
+                return
+            }
+            if state.editor.editing_note_uid != edit_note {
+                state.status_notice = notice("打开其他笔记前，请先保存或重置当前草稿。", "Save or reset this draft before opening another note.")
+            }
+        }
+        if state.editor.preview_html.is_empty() {
+            update_editor_preview(mut state)
+        }
+        queue_surface_render(mut state)
+    }
+    if route is .Statistics {
+        if !state.statistics.initialized { state.statistics.scope = state.selected_deck_uid.clone() }
+        state.statistics.loading = true
+        state.pending_commands.push(.LoadStatistics)
+    }
+    if route is .DeckOverview || route is .SettingsAndStats {
+        state.pending_commands.push(.RefreshVault)
+    }
+    if route is .CardBrowser {
+        queue_browser_query(mut state)
+    }
+}
+
+fn handle_workspace_msg(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        Msg.OpenStatistics { uid } => {
+            if uid is .Some(id) {
+                let found = for d in state.decks { if d.uid == id { break true } } else { false }
+                if !found { return }
+            }
+            state.statistics.initialized = true
+            state.statistics.scope = move uid
+            state.statistics.tab = .Overview
+            state.statistics.selected_due = .None
+            state.statistics.selected_bucket = .None
+            state.statistics.loading = true
+            navigate(mut state, .Statistics, .None)
+        }
+        Msg.SetLanguage { chinese } => {
+            if state.chinese == chinese { return }
+            state.chinese = chinese
+            state.deck_cache_revision = state.deck_cache_revision + 1u64
+            state.browser_cache_revision = state.browser_cache_revision + 1u64
+            state.statistics.revision = state.statistics.revision + 1u64
+            if !state.linux_desktop && (state.route is .ReviewSession || state.route is .CardEditor) {
+                queue_surface_render(mut state)
+            }
+        }
+        Msg.ToggleReducedMotion => {
+            state.reduce_motion = !state.reduce_motion
+            if !state.linux_desktop && (state.route is .ReviewSession || state.route is .CardEditor) {
+                queue_surface_render(mut state)
+            }
+        }
+        Msg.GridMode { grid } => state.deck_grid = grid,
+        Msg.History { forward } => change_history(mut state, forward),
+        Msg.ToggleFocusMode => {
+            if state.route is .ReviewSession && !state.modal_open { state.focus_mode = !state.focus_mode }
+        }
+        Msg.ToggleSidebar { sheet } => {
+            if state.focus_mode {
+                state.focus_mode = false
+                state.sidebar_open = true
+            }
+            if sheet {
+                state.sidebar_sheet = true
+                state.modal_open = true
+                state.pending_commands.push(.SetSurfaceModalBlocked { blocked: true })
+            } else { state.sidebar_open = !state.sidebar_open }
+        }
+        Msg.ToggleInspector { separate } => {
+            if state.focus_mode {
+                state.focus_mode = false
+                state.inspector_open = true
+                state.detached = state.detached || separate
+            } else if state.detached || (state.inspector_open && !separate) {
+                state.detached = false
+                state.inspector_open = false
+            } else {
+                state.detached = separate
+                state.inspector_open = true
+                if state.route is .CardBrowser && state.detail_card is .Some(uid) {
+                    state.pending_commands.push(.LoadCardHistory { uid: uid.clone(), offset: 0u64 })
+                }
+            }
+            if state.route is .DeckOverview { state.deck_cache_revision = state.deck_cache_revision + 1u64 }
+            if state.route is .CardBrowser { state.browser_cache_revision = state.browser_cache_revision + 1u64 }
+        }
+        Msg.DetachInspector { separate } => {
+            state.inspector_open = true
+            state.detached = separate
+        }
+        Msg.InspectReview { separate } => {
+            if state.route is .ReviewSession && state.current_card is .Some(card) {
+                state.follow_review = true
+                state.detail_deck = .Some(card.deck_uid.clone())
+                state.detail_card = .None
+                state.inspector_open = true
+                state.detached = state.detached || separate
+                state.focus_mode = false
+                if answering_in_field(state) { cmds.focus(review_focus_key(state)) }
+            }
+        }
+        Msg.InspectDeck { uid, separate } => {
+            state.follow_review = false
+            state.detail_deck = .Some(uid)
+            state.detail_card = .None
+            state.inspector_open = true
+            state.detached = state.detached || separate
+            state.deck_cache_revision = state.deck_cache_revision + 1u64
+        }
+        Msg.InspectCard { uid, separate } => {
+            if state.route is .CardBrowser {
+                state.pending_commands.push(.LoadCardHistory { uid: uid.clone(), offset: 0u64 })
+            }
+            state.follow_review = false
+            state.detail_card = .Some(uid)
+            state.detail_deck = .None
+            state.inspector_open = true
+            state.detached = state.detached || separate
+            state.browser_cache_revision = state.browser_cache_revision + 1u64
+        }
+        Msg.InspectorBack => {
+            let had_card = state.detail_card is .Some(_)
+            state.last_inspected = inspected_deck(state)
+            state.follow_review = false
+            state.detail_deck = .None
+            state.detail_card = .None
+            state.deck_cache_revision = state.deck_cache_revision + 1u64
+            if had_card || state.route is .CardBrowser {
+                state.browser_cache_revision = state.browser_cache_revision + 1u64
+            }
+        }
+        Msg.JumpDeck { uid } => {
+            let found = for d in state.decks { if d.uid == uid { break true } } else { false }
+            if !found { return }
+            if !(state.route is .DeckOverview) || state.modal_open { navigate(mut state, .DeckOverview, .None) }
+            on(mut state, .SelectDeck { deck_uid: .Some(uid) }, mut cmds)
+        }
+        Msg.PaletteChanged { query } => {
+            state.palette_query = query
+            state.palette_cursor = 0u64
+            refresh_palette_cache(mut state)
+        }
+        Msg.PaletteMove { down } => move_palette(mut state, down),
+        Msg.PaletteRun { index } => {
+            if !state.modal_open || state.confirming_quit || state.sidebar_sheet { return }
+            let rows = palette_rows_cached(state)
+            if index < rows.len() {
+                let action = rows[index].action.clone()
+                on(mut state, .SetModalOpen { open: false }, mut cmds)
+                on(mut state, move action, mut cmds)
+            }
+        }
+        Msg.RequestQuit => {
+            if has_unsaved_work(state) || state.archive is .Saving || state.archive is .Restoring {
+                if !state.confirming_quit {
+                    state.confirming_quit = true
+                    state.modal_open = true
+                    state.pending_commands.push(.AudioStop)
+                    state.pending_commands.push(.SetSurfaceModalBlocked { blocked: true })
+                }
+            } else {
+                cmds.quit()
+            }
+        }
+        Msg.ConfirmQuit => {
+            if state.confirming_quit { cmds.quit() }
+        }
+        Msg.ToggleCreateDeck => {
+            state.creating_deck = !state.creating_deck
+            if state.creating_deck { cmds.focus(new_deck_field(false)) }
+        }
+        Msg.StartNewNote => {
+            if state.editor.dirty || state.editor.template_dirty {
+                navigate(mut state, .CardEditor, .None)
+                state.status_notice = notice("请先保存或放弃这份草稿，再创建新笔记。", "Finish this draft or discard it before starting another note.")
+            } else if state.decks.is_empty() {
+                navigate(mut state, .DeckOverview, .None)
+                cmds.focus(new_deck_field(true))
+            } else {
+                if state.modal_open { state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false }) }
+                state.modal_open = false
+                state.text_input_focused = false
+                state.pending_commands.push(.AudioStop)
+                remember_route(mut state, .CardEditor)
+                state.route = .CardEditor
+                state.focus_mode = false
+                state.sidebar_sheet = false
+                state.awaiting_search = false
+                state.editor_picker = .Closed
+                state.deck_picker_query = ""
+                state.editor_preview_only = false
+                reset_editor(mut state)
+                let pane = ui.key("recolo-root").child("shell").child("body").child("content").child("editor-columns").child("editor-pane")
+                cmds.focus(pane.child("editor-front"))
+            }
+        }
+        Msg.OpenSearchHit { note_uid } => {
+            let found = for hit in state.search_hits {
+                if hit.note_uid == note_uid { break true }
+            } else { false }
+            if found { navigate(mut state, .CardEditor, .Some(note_uid)) }
+        }
+        Msg.DeckPickerQueryChanged { value } => {
+            state.deck_picker_query = value
+        }
+        Msg.EditLimits { deck_uid } => {
+            for d in state.decks {
+                if d.uid == deck_uid {
+                    state.limits = .Some(LimitDraft {
+                        deck_uid: d.uid.clone(),
+                        new_count: "${d.daily_new_limit}",
+                        review_count: "${d.daily_review_limit}",
+                    })
+                    if !(state.route is .DeckOverview) { navigate(mut state, .DeckOverview, .None) }
+                    break
+                }
+            }
+        }
+        Msg.DailyNewChanged { value } => {
+            if std.mem.replace(mut state.limits, .None) is .Some(draft) {
+                draft.new_count = value
+                draft.error = ""
+                state.limits = .Some(move draft)
+            }
+        }
+        Msg.DailyReviewChanged { value } => {
+            if std.mem.replace(mut state.limits, .None) is .Some(draft) {
+                draft.review_count = value
+                draft.error = ""
+                state.limits = .Some(move draft)
+            }
+        }
+        Msg.CancelLimits => state.limits = .None,
+        Msg.SaveLimits => {
+            if std.mem.replace(mut state.limits, .None) is .Some(draft) {
+                match (parse_daily_limit(draft.new_count), parse_daily_limit(draft.review_count)) {
+                    (.Some(daily_new), .Some(daily_review)) => {
+                        state.pending_commands.push(.SetLimits {
+                            deck_uid: draft.deck_uid.clone(), daily_new, daily_review,
+                        })
+                    }
+                    _ => draft.error = "Enter whole numbers from 0 to 999,999.",
+                }
+                state.limits = .Some(move draft)
+            }
+        }
+        Msg.Navigate { route } => navigate(mut state, route, .None),
+        Msg.ToggleTheme => {
+            state.theme = match state.theme {
+                ThemeMode.Light => ThemeMode.Dark,
+                ThemeMode.Dark => ThemeMode.Light,
+            }
+            state.deck_cache_revision = state.deck_cache_revision + 1u64
+            state.browser_cache_revision = state.browser_cache_revision + 1u64
+            state.statistics.revision = state.statistics.revision + 1u64
+            if state.route is .ReviewSession || state.route is .CardEditor {
+                queue_surface_render(mut state)
+            }
+        }
+        Msg.SetModalOpen { open } => {
+            if !open { state.confirming_quit = false }
+            state.sidebar_sheet = false
+            state.palette_query = ""
+            state.palette_cursor = 0u64
+            state.modal_open = open
+            if open {
+                refresh_palette_cache(mut state)
+                cmds.focus(palette_field_id())
+                state.text_input_focused = false
+                state.pending_commands.push(.AudioStop)
+            } else if state.route is .ReviewSession {
+                cmds.focus(review_focus_key(state))
+            }
+            state.pending_commands.push(.SetSurfaceModalBlocked { blocked: open })
+        }
+        Msg.SetTextInputFocused { focused } => state.text_input_focused = focused,
+        Msg.SearchChanged { value } => {
+            state.search_query = value
+            request_note_results(mut state, 0u64)
+        }
+        Msg.SearchPage { next } => {
+            let offset = state.search_offset
+            if next && state.more_notes {
+                request_note_results(mut state, offset + NOTE_SEARCH_PAGE_SIZE)
+            } else if !next && offset >= NOTE_SEARCH_PAGE_SIZE {
+                request_note_results(mut state, offset - NOTE_SEARCH_PAGE_SIZE)
+            }
+        }
+        Msg.SelectDeck { deck_uid } => {
+            if select_scope(mut state, deck_uid) {
+                state.pending_commands.push(.SelectDeck { deck_uid })
+            }
+        }
+        Msg.ToggleDeckCollapse { deck_uid } => {
+            let toggled: Option<bool> = for i in 0u64..state.decks.len() {
+                if state.decks[i].uid == deck_uid {
+                    let next = !state.decks[i].collapsed
+                    state.decks[i].collapsed = next
+                    break .Some(next)
+                }
+            } else { .None }
+            if toggled is .Some(new_collapsed) {
+                state.deck_cache_revision = state.deck_cache_revision + 1u64
+                sync_visible_decks_cache(mut state)
+                state.pending_commands.push(.ToggleDeckCollapse {
+                    deck_uid, collapsed: new_collapsed,
+                })
+            }
+        }
+        Msg.NewDeckNameChanged { value } => state.new_deck_name = value,
+        Msg.CreateDeck => {
+            if limits_changed(state) {
+                state.status_notice = notice("请先保存或取消限额更改，再创建卡组。", "Save or cancel the daily limits before creating a deck.")
+            } else if state.new_deck_name.trim().is_empty() {
+                state.status_notice = notice("请输入卡组名称。", "Enter a deck name.")
+            } else {
+                state.pending_commands.push(.CreateDeck { name: state.new_deck_name.clone() })
+            }
+        }
+        _ => (),
+    }
+}

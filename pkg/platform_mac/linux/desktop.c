@@ -162,6 +162,7 @@ static gpointer compose(gpointer data) {
     }
     g_mutex_unlock(&gate);
     rl_formula_clear();
+    rl_card_clear_cache();
     return NULL;
 }
 
@@ -187,9 +188,15 @@ static void submit_locked(void) {
 
 void rl_place(uint64_t handle, float width, const char *vault) {
     unsigned w = (unsigned)CLAMP(floorf(width), 1, 4096);
+    uint64_t old_window = 0;
+    uint64_t old_textures[2] = {0, 0};
     g_mutex_lock(&gate);
     if (source.window != handle || source.width != w || g_strcmp0(source.vault, vault)) {
-        if (source.window != handle) memset(faces, 0, sizeof faces);
+        if (source.window != handle) {
+            old_window = source.window;
+            for (unsigned i = 0; i < 2; i++) old_textures[i] = faces[i].texture;
+            memset(faces, 0, sizeof faces);
+        }
         if (source.vault && g_strcmp0(source.vault, vault)) {
             g_clear_pointer(&source.html, g_free);
             g_clear_pointer(&source.alternate, g_free);
@@ -202,6 +209,11 @@ void rl_place(uint64_t handle, float width, const char *vault) {
         submit_locked();
     }
     g_mutex_unlock(&gate);
+    if (old_window && blood_linux_image_release) {
+        for (unsigned i = 0; i < 2; i++) {
+            if (old_textures[i]) blood_linux_image_release(old_window, old_textures[i]);
+        }
+    }
 }
 
 int32_t rl_document(uint64_t revision, const uint8_t *body, size_t n, bool night) {
@@ -254,9 +266,9 @@ void recolo_mac_surface_prepare(uint64_t revision, const uint8_t *body, size_t n
     g_mutex_unlock(&gate);
 }
 
-static void upload(unsigned side, RlPixels *p) {
-    uint64_t id = p->rgba ? blood_linux_image(source.window, faces[side].texture, p->rgba,
-                                    (uint64_t)p->width * p->height * 4, p->width, p->height) : 0;
+static void upload(uint64_t win, unsigned side, RlPixels *p) {
+    uint64_t id = (win && p->rgba) ? blood_linux_image(win, faces[side].texture, p->rgba,
+                                     (uint64_t)p->width * p->height * 4, p->width, p->height) : 0;
     faces[side].valid = false;
     if (id) faces[side] = (Face){id, p->width, p->height, p->warnings, true};
     pixels_free(p);
@@ -267,13 +279,15 @@ int32_t recolo_mac_surface_take_frame(uint64_t *meta, size_t n) {
     g_mutex_lock(&gate);
     RlPixels *p = finished[0], *other = finished[1];
     finished[0] = finished[1] = NULL;
-    bool changed = p || other || swapped;
+    uint64_t rev = source.revision;
+    uint64_t win = source.window;
+    bool did_change = p || other || swapped;
     swapped = false;
     g_mutex_unlock(&gate);
-    if (!changed) return 0;
-    if (p) upload(0, p);
-    if (other) upload(1, other);
-    meta[0] = source.revision;
+    if (!did_change) return 0;
+    if (p) upload(win, 0, p);
+    if (other) upload(win, 1, other);
+    meta[0] = rev;
     for (unsigned i = 0; i < (n >= 9 ? 2u : 1u); i++) {
         const Face *f = &faces[i];
         meta[i*4+1] = f->valid ? f->width : 0;
@@ -374,9 +388,13 @@ int32_t rl_play(const char *vault, const uint8_t *path, size_t length, float rat
     g_object_set(input, "location", anchored, NULL);
     g_free(anchored);
     gst_object_unref(input);
-    if (source.window && blood_linux_post_event) {
+    uint64_t wake_win = 0;
+    g_mutex_lock(&gate);
+    wake_win = source.window;
+    g_mutex_unlock(&gate);
+    if (wake_win && blood_linux_post_event) {
         GstBus *bus = gst_element_get_bus(player);
-        gst_bus_set_sync_handler(bus, audio_wake, (gpointer)(uintptr_t)source.window, NULL);
+        gst_bus_set_sync_handler(bus, audio_wake, (gpointer)(uintptr_t)wake_win, NULL);
         gst_object_unref(bus);
     }
     // Do not play a normal-speed prefix then restart at time zero on the next
@@ -457,6 +475,7 @@ int32_t recolo_mac_surface_choose(uint32_t purpose, const char *start, const cha
         g_free(name);
     }
     g_object_unref(dlg);
+    while (gtk_events_pending()) gtk_main_iteration_do(FALSE);
     return result;
 }
 #endif

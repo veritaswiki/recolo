@@ -1026,8 +1026,12 @@ test "rwkv non-finite state, overflowed activations, and batch length mismatch f
             },
             five_state: RwkvFiveState.fresh(),
         })
+        let empty_ents: Vec<RwkvEntityState> = Vec.new()
         let len_mismatch_simd = try {
-            let _ = rwkv_step_query_candidates_simd(model, feats_two, one_cand.view_of())?
+            let _ = rwkv_step_query_candidates_simd(
+                model, feats_two, one_cand.view_of(),
+                empty_ents.view_of(), empty_ents.view_of(), empty_ents.view_of(), empty_ents.view_of(),
+            )?
             false
         } catch {
             err => err == RwkvError.InvalidStateLength,
@@ -1035,7 +1039,10 @@ test "rwkv non-finite state, overflowed activations, and batch length mismatch f
         assert len_mismatch_simd
 
         let len_mismatch_blas = try {
-            let _ = rwkv_step_query_candidates(model, .Blas, feats_two, one_cand.view_of())?
+            let _ = rwkv_step_query_candidates(
+                model, .Blas, feats_two, one_cand.view_of(),
+                empty_ents.view_of(), empty_ents.view_of(), empty_ents.view_of(), empty_ents.view_of(),
+            )?
             false
         } catch {
             err => err == RwkvError.InvalidStateLength,
@@ -1043,4 +1050,136 @@ test "rwkv non-finite state, overflowed activations, and batch length mismatch f
         assert len_mismatch_blas
     }
 }
+
+test "rwkv_step_preview_batch and deduplicated shared InstantJobSnapshot match single-step exact parity" {
+    provide { blas.Ref } {
+        let weights = gen_synthetic_weights(0x5245434Fu32)
+        let gguf_bytes = build_synthetic_gguf(weights, .None, .None)
+        let loaded = load_rwkv_gguf_strict(gguf_bytes, gguf_bytes.len())?
+        let model = loaded.model
+
+        // Advance one committed step so all 5 entity states are initialized & non-zero.
+        let s1 = rwkv_sentinel_s1_features()?
+        let st = RwkvFiveState.fresh()
+        let _ = rwkv_step(model, .SimdF32x4, s1, mut st, false)?
+        let before = RwkvFiveState.clone_state(st)
+
+        // Build 4 counterfactual feature rows (Again..Easy).
+        let ratings: [recolo.domain.Rating; 4] = [.Again, .Hard, .Good, .Easy]
+        let ctx = RwkvFeatureContext {
+            elapsed_days_cumulative: 1.5,
+            elapsed_seconds_cumulative: 129_600.0,
+            day_offset: 3,
+            day_offset_diff: 1,
+            first_review_day: .Some(1),
+            diff_new_cards: 2,
+            diff_reviews: 5,
+            cum_new_cards_today: 1,
+            cum_reviews_today: 4,
+            note_id_is_nan: false,
+            deck_id_is_nan: false,
+            preset_id_is_nan: false,
+        }
+        let feats: Vec<[f32; 92]> = Vec.with_capacity(4u64)
+        for r in ratings {
+            feats.push(build_rwkv_features(
+                ReviewInput {
+                    card_uid: "card-p",
+                    note_uid: "note-p",
+                    deck_uid: "deck-p",
+                    preset_uid: "preset-p",
+                    state_before: .Review,
+                    elapsed: .Subsequent { seconds: 86_400.0f32, days: 1.0f32 },
+                    mode: .CounterfactualPreview { rating: r, duration: .EstimatedMs { ms: 4_000u32 } },
+                },
+                ctx,
+            )?)
+        }
+
+        let batch_simd = rwkv_step_preview_batch(model, .SimdF32x4, feats.view_of(), st)?
+        let batch_blas = rwkv_step_preview_batch(model, .Blas, feats.view_of(), st)?
+        assert RwkvFiveState.equals_bitwise(before, st)
+        assert batch_simd.len() == 4u64 && batch_blas.len() == 4u64
+
+        for i in 0u64..4u64 {
+            let st_single = RwkvFiveState.clone_state(st)
+            let single = rwkv_step(model, .SimdF32x4, feats[i], mut st_single, true)?
+            for j in 0u64..128u64 {
+                assert std.f32.abs(batch_simd[i].out_w[j] - single.out_w[j]) < 1e-5f32
+                assert std.f32.abs(batch_simd[i].out_ahead_logits[j] - single.out_ahead_logits[j]) < 1e-4f32
+                assert std.f32.abs(batch_blas[i].out_w[j] - single.out_w[j]) < 1e-5f32
+                assert std.f32.abs(batch_blas[i].out_ahead_logits[j] - single.out_ahead_logits[j]) < 1e-4f32
+            }
+            for j in 0u64..4u64 {
+                assert std.f32.abs(batch_simd[i].out_p[j] - single.out_p[j]) < 1e-5f32
+                assert std.f32.abs(batch_blas[i].out_p[j] - single.out_p[j]) < 1e-5f32
+            }
+        }
+
+        // Verify deduplicated shared state tables produce bit-identical InstantQuery scores.
+        let full_cands: Vec<InstantCandidate> = Vec.with_capacity(2u64)
+        let dedup_cands: Vec<InstantCandidate> = Vec.with_capacity(2u64)
+        for k in 0u64..2u64 {
+            let cid = "card-s-${k}"
+            full_cands.push(InstantCandidate {
+                card_uid: cid.clone(),
+                note_uid: "note-p",
+                deck_uid: "deck-p",
+                preset_uid: "preset-p",
+                state_before: .Review,
+                elapsed: .Subsequent { seconds: (3600u64 * (k + 1u64)).to_f32(), days: (k + 1u64).to_f32() / 24.0f32 },
+                feature_ctx: ctx.clone(),
+                five_state: RwkvFiveState.clone_state(st),
+            })
+            dedup_cands.push(InstantCandidate {
+                card_uid: cid,
+                note_uid: "note-p",
+                deck_uid: "deck-p",
+                preset_uid: "preset-p",
+                state_before: .Review,
+                elapsed: .Subsequent { seconds: (3600u64 * (k + 1u64)).to_f32(), days: (k + 1u64).to_f32() / 24.0f32 },
+                feature_ctx: ctx.clone(),
+                five_state: RwkvFiveState {
+                    card: RwkvEntityState.clone_state(st.card),
+                    deck: RwkvEntityState.empty_placeholder(RWKV_MOD_DECK),
+                    note: RwkvEntityState.empty_placeholder(RWKV_MOD_NOTE),
+                    preset: RwkvEntityState.empty_placeholder(RWKV_MOD_PRESET),
+                    user: RwkvEntityState.empty_placeholder(RWKV_MOD_USER),
+                },
+                shared_deck_idx: .Some(0u64),
+                shared_note_idx: .Some(0u64),
+                shared_preset_idx: .Some(0u64),
+            })
+        }
+        let ep = QueueEpoch { session_generation: 1u64, state_revision: 1u64, pool_digest: [0u8; 32] }
+        let full_job = InstantJobSnapshot {
+            epoch: ep,
+            model_identity: model.identity.clone(),
+            candidates: full_cands,
+        }
+        let dedup_job = InstantJobSnapshot {
+            epoch: ep,
+            model_identity: model.identity.clone(),
+            candidates: dedup_cands,
+            shared_decks: [RwkvEntityState.clone_state(st.deck)],
+            shared_notes: [RwkvEntityState.clone_state(st.note)],
+            shared_presets: [RwkvEntityState.clone_state(st.preset)],
+            shared_user: [RwkvEntityState.clone_state(st.user)],
+        }
+        let flag1 = std.sync.Atomic<bool>.new(false)
+        let flag2 = std.sync.Atomic<bool>.new(false)
+        let out_full = run_instant_rerank_simd(model, full_job, flag1)?
+        let out_dedup = run_instant_rerank_simd(model, dedup_job, flag2)?
+        match (out_full, out_dedup) {
+            (.Completed { result: r1 }, .Completed { result: r2 }) => {
+                assert r1.scores.len() == 2u64 && r2.scores.len() == 2u64
+                for i in 0u64..2u64 {
+                    assert r1.scores[i].p_imm.to_bits() == r2.scores[i].p_imm.to_bits()
+                }
+            }
+            _ => assert false,
+        }
+    }
+}
+
 

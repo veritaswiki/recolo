@@ -127,3 +127,71 @@ pub fn local_offset_at(ms: i64) -> Option<i64> needs { std.sys.Clock } {
     let seconds = try { std.sys.Clock.zone_offset(stamp)? } catch { std.sys.IoError { .. } => return .None }
     if seconds < -86_400 || seconds > 86_400 { .None } else { .Some(seconds) }
 }
+
+/// DST-exact UTC-day span timezone cache shared across bulk scans (`statistics.blood`, `anki_io.blood`).
+/// For any 24h UTC day whose start and end timestamps share the same local offset (363/365 days/yr),
+/// caches the constant offset in O(1) with a 1-slot hot-day fast path; on DST transition days where
+/// start != end, falls back to exact millisecond `local_offset_at(ms)` so DST boundaries stay exact.
+pub struct TzCache {
+    priv has_hot: bool = false,
+    priv hot_day: i64 = 0,
+    priv hot_off: i64 = 0,
+    priv day_offsets: Map<i64, Option<i64>>,
+}
+
+pub fn TzCache.new() -> TzCache {
+    TzCache {
+        has_hot: false,
+        hot_day: 0,
+        hot_off: 0,
+        day_offsets: Map.new(),
+    }
+}
+
+priv fn utc_day_floor_ms(ms: i64) -> i64 {
+    let d = ms / 86_400_000
+    let rem = ms % 86_400_000
+    if rem < 0 { d - 1 } else { d }
+}
+
+pub fn TzCache.offset_at(mut cache: TzCache, ms: i64, fallback_s: i64) -> i64 needs { std.sys.Clock } {
+    if ms < -9_223_372_036_854 || ms > 9_223_372_036_854 {
+        return fallback_s
+    }
+    let day = utc_day_floor_ms(ms)
+    if cache.has_hot && cache.hot_day == day {
+        return cache.hot_off
+    }
+    match cache.day_offsets.lookup(day) {
+        .Some(.Some(off)) => {
+            cache.has_hot = true
+            cache.hot_day = day
+            cache.hot_off = off
+            off
+        }
+        .Some(.None) => local_offset_at(ms) ?? fallback_s,
+        .None => {
+            let start_ms = day * 86_400_000
+            let end_ms = start_ms + 86_399_999
+            let off_start = local_offset_at(start_ms)
+            let off_end = local_offset_at(end_ms)
+            match (off_start, off_end) {
+                (.Some(s), .Some(e)) => if s == e {
+                    cache.day_offsets.insert(day, .Some(s))
+                    cache.has_hot = true
+                    cache.hot_day = day
+                    cache.hot_off = s
+                    s
+                } else {
+                    cache.day_offsets.insert(day, .None)
+                    local_offset_at(ms) ?? fallback_s
+                },
+                _ => {
+                    cache.day_offsets.insert(day, .None)
+                    local_offset_at(ms) ?? fallback_s
+                }
+            }
+        }
+    }
+}
+

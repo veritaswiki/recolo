@@ -1,0 +1,440 @@
+namespace recolo.ui
+
+fn ensure_editor_field_slots(mut editor: EditorDraft, min_len: u64) {
+    while editor.field_values.len() < min_len {
+        let idx = editor.field_values.len()
+        let seed = if idx == 0u64 { editor.front_md.clone() }
+            else if idx == 1u64 { editor.back_md.clone() }
+            else if idx == 2u64 { editor.extra_md.clone() }
+            else { "" }
+        editor.field_values.push(seed)
+    }
+}
+
+fn sync_legacy_fields_from_values(mut editor: EditorDraft) {
+    editor.front_md = if editor.field_values.len() > 0u64 { editor.field_values[0u64].clone() } else { "" }
+    editor.back_md = if editor.field_values.len() > 1u64 { editor.field_values[1u64].clone() } else { "" }
+    editor.extra_md = if editor.field_values.len() > 2u64 { editor.field_values[2u64].clone() } else { "" }
+}
+
+priv fn build_editor_template_fields(editor: EditorDraft) -> Vec<recolo.domain.TemplateField> {
+    let fields: Vec<recolo.domain.TemplateField> = Vec.new()
+    if !editor.field_names.is_empty() {
+        for i in 0u64..editor.field_names.len() {
+            let val = if i < editor.field_values.len() { editor.field_values[i].clone() }
+                else if i == 0u64 { editor.front_md.clone() }
+                else if i == 1u64 { editor.back_md.clone() }
+                else if i == 2u64 { editor.extra_md.clone() }
+                else { "" }
+            fields.push(recolo.domain.TemplateField {
+                name: editor.field_names[i].clone(),
+                value: val,
+            })
+        }
+    } else {
+        fields.push(recolo.domain.TemplateField { name: "Front", value: editor.front_md.clone() })
+        fields.push(recolo.domain.TemplateField { name: "Back", value: editor.back_md.clone() })
+        fields.push(recolo.domain.TemplateField { name: "Extra", value: editor.extra_md.clone() })
+    }
+    fields
+}
+
+fn editor_note_type_name(state: AppState) -> (str, str, u32) {
+    for nt in state.note_types {
+        if nt.uid == state.editor.note_type_uid {
+            return (nt.name.clone(), nt.template_name.clone(), nt.template_ord)
+        }
+    }
+    if state.editor.note_type_kind == "cloze" { ("Cloze", "Cloze", 0u32) }
+    else { ("Basic", "Card 1", 0u32) }
+}
+
+fn editor_deck_full_path(state: AppState) -> str {
+    let target = if !state.editor.deck_uid.is_empty() {
+        state.editor.deck_uid.clone()
+    } else {
+        match state.selected_deck_uid {
+            .Some(uid) => uid.clone(),
+            .None => "",
+        }
+    }
+    for d in state.decks {
+        if d.uid == target { return d.full_path.clone() }
+    }
+    ""
+}
+
+fn editor_has_any_content(editor: EditorDraft) -> bool {
+    if !editor.front_md.trim().is_empty() { return true }
+    for v in editor.field_values {
+        if !v.trim().is_empty() { return true }
+    }
+    false
+}
+
+pub fn EditorDraft.fields_for_save(editor: EditorDraft) -> Vec<str> {
+    if !editor.field_names.is_empty() {
+        let out: Vec<str> = Vec.with_capacity(editor.field_names.len())
+        for i in 0u64..editor.field_names.len() {
+            if i < editor.field_values.len() { out.push(editor.field_values[i].clone()) }
+            else if i == 0u64 { out.push(editor.front_md.clone()) }
+            else if i == 1u64 { out.push(editor.back_md.clone()) }
+            else if i == 2u64 { out.push(editor.extra_md.clone()) }
+            else { out.push("") }
+        }
+        return out
+    }
+    [editor.front_md.clone(), editor.back_md.clone(), editor.extra_md.clone()]
+}
+
+priv fn active_editor_cloze_ord(state: AppState) -> u32 {
+    let ords = state.editor.cloze_ordinals_preview
+    if ords.is_empty() { return 1u32 }
+    if state.editor_cloze_ord > 0u32 {
+        for o in ords {
+            if o == state.editor_cloze_ord { return o }
+        }
+    }
+    ords[0u64]
+}
+
+fn update_editor_preview(mut state: AppState) {
+    let fields = build_editor_template_fields(state.editor)
+    let templates: Vec<(u32, str)> = Vec.new()
+    if !state.editor.qfmt.is_empty() {
+        templates.push((0u32, state.editor.qfmt.clone()))
+    }
+    if state.editor.note_type_kind == "cloze" {
+        state.editor.cloze_ordinals_preview = recolo.domain.compute_note_card_ordinals(
+            "cloze", fields.view_of(), templates.view_of(),
+        )
+    } else {
+        state.editor.cloze_ordinals_preview = Vec.new()
+        state.editor_cloze_ord = 0u32
+    }
+
+    if state.editor.qfmt.is_empty() {
+        let combined = if state.editor_front_only {
+            state.editor.front_md.clone()
+        } else if state.editor.extra_md.is_empty() {
+            "${state.editor.front_md}\n\n---\n\n${state.editor.back_md}"
+        } else {
+            "${state.editor.front_md}\n\n---\n\n${state.editor.back_md}\n\n${state.editor.extra_md}"
+        }
+        state.editor.preview_html = recolo.domain.render_safe_html(combined)
+        return
+    }
+
+    let (nt_name, tmpl_name, _) = editor_note_type_name(state)
+    let deck_path = editor_deck_full_path(state)
+    let tags = split_csv_list(state.editor.tags_csv)
+    let cloze_ord = if state.editor.note_type_kind == "cloze" { active_editor_cloze_ord(state) } else { 0u32 }
+    let rendered = recolo.domain.render_note_card(
+        state.editor.qfmt, state.editor.afmt, state.editor.css,
+        fields.view_of(), tags.view_of(), deck_path, nt_name, tmpl_name,
+        cloze_ord, .None, state.editor.local_basic && !state.editor.imported,
+    )
+    if state.editor_front_only || state.editor.afmt.is_empty() {
+        state.editor.preview_html = rendered.front_html
+    } else if state.editor.afmt.contains("{{FrontSide}}") {
+        state.editor.preview_html = rendered.back_html
+    } else {
+        state.editor.preview_html = "${rendered.front_html}<hr class=\"recolo-preview-sep\"/>${rendered.back_html}"
+    }
+}
+
+/// Update `preview_html` synchronously (preserving tests/badges), and debounce
+/// expensive native `RenderSurface` IPC while rapidly typing in the editor.
+priv fn schedule_editor_surface(mut state: AppState, mut cmds: ui.Cmds<Msg>, immediate: bool) {
+    let prev = state.editor.preview_html.clone()
+    update_editor_preview(mut state)
+    let changed = state.editor.preview_html != prev
+    if immediate || !editor_has_any_content(state.editor) {
+        state.editor_preview_rev = state.editor_preview_rev + 1u64
+        queue_surface_render(mut state)
+        return
+    }
+    if !changed { return }
+    state.editor_preview_rev = state.editor_preview_rev + 1u64
+    cmds.after(std.time.millis(90), .EditorPreviewReady { revision: state.editor_preview_rev })
+}
+
+priv fn revert_editor_template(mut state: AppState) {
+    for nt in state.note_types {
+        if nt.uid == state.editor.note_type_uid {
+            state.editor.qfmt = nt.qfmt.clone()
+            state.editor.afmt = nt.afmt.clone()
+            state.editor.css = nt.css.clone()
+            state.editor.template_dirty = false
+            return
+        }
+    }
+}
+
+fn reset_editor(mut state: AppState) {
+    let deck_uid = match state.selected_deck_uid {
+        .Some(uid) => uid.clone(),
+        .None => if !state.decks.is_empty() { state.decks[0u64].uid.clone() } else { "" },
+    }
+    let keep_nt_uid = state.editor.note_type_uid.clone()
+    let keep_nt_kind = state.editor.note_type_kind.clone()
+    let keep_names = state.editor.field_names.clone()
+    if state.editor.template_dirty { revert_editor_template(mut state) }
+    let keep_qfmt = state.editor.qfmt.clone()
+    let keep_afmt = state.editor.afmt.clone()
+    let keep_css = state.editor.css.clone()
+    let empty_vals: Vec<str> = Vec.with_capacity(keep_names.len())
+    for _ in 0u64..keep_names.len() { empty_vals.push("") }
+    state.editor_cloze_ord = 0u32
+    state.editor = EditorDraft {
+        deck_uid,
+        local_basic: state.editor.local_basic,
+        local_cloze: state.editor.local_cloze,
+        note_type_uid: keep_nt_uid,
+        note_type_kind: keep_nt_kind,
+        field_names: keep_names,
+        field_values: empty_vals,
+        qfmt: keep_qfmt,
+        afmt: keep_afmt,
+        css: keep_css,
+    }
+    update_editor_preview(mut state)
+    queue_surface_render(mut state)
+}
+
+/// Deliver the result of the user's paste button. No polling, and no
+/// clipboard text retained outside the selected draft and its preview.
+pub fn finish_paste_lines(mut state: AppState, move value: Option<str>) {
+    let .Some(source) = std.mem.replace(mut state.pending_paste, .None) else { return }
+    if !(state.route is .CardEditor) || state.modal_open { return }
+    let .Some(text) = move value else {
+        state.status_notice = notice("剪贴板里没有文本，请复制后重试。", "No text available to paste. Copy the lines and try again.")
+        return
+    }
+    if text.is_empty() || std.text.find_byte_in(text, 0u64, text.len(), 0u8) < text.len() {
+        state.status_notice = notice("请粘贴不含空字符的纯文本。", "Paste plain text without NUL characters.")
+        return
+    }
+    if edit_source(mut state.editor, source, .PasteLines { value: move text }) {
+        state.editor_preview_rev = state.editor_preview_rev + 1u64
+        update_editor_preview(mut state)
+        queue_surface_render(mut state)
+    }
+}
+
+priv fn set_editor_field(mut state: AppState, index: u64, move value: str, mut cmds: ui.Cmds<Msg>, immediate: bool) {
+    ensure_editor_field_slots(mut state.editor, index + 1u64)
+    state.editor.field_values[index] = move value
+    sync_legacy_fields_from_values(mut state.editor)
+    state.editor.dirty = true
+    schedule_editor_surface(mut state, mut cmds, immediate)
+}
+
+priv fn queue_save_template(mut state: AppState) {
+    if state.editor.note_type_uid.is_empty() {
+        state.status_notice = notice("请先选择笔记类型，再保存模板。", "Select a note type before saving its template.")
+    } else if state.editor.qfmt.trim().is_empty() {
+        state.status_notice = notice("正面模板不能为空。", "The front template cannot be empty.")
+    } else {
+        let (_, _, tmpl_ord) = editor_note_type_name(state)
+        state.pending_commands.push(.SaveNoteTypeTemplate {
+            note_type_uid: state.editor.note_type_uid.clone(),
+            template_ord: tmpl_ord,
+            qfmt: state.editor.qfmt.clone(),
+            afmt: state.editor.afmt.clone(),
+            css: state.editor.css.clone(),
+        })
+    }
+}
+
+fn handle_editor_msg(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        Msg.EditorPick { picker } => {
+            state.editor_picker = picker
+            state.deck_picker_query = ""
+        }
+        Msg.RequestPasteLines { source } => {
+            if state.route is .CardEditor && !state.modal_open { state.pending_paste = .Some(source) }
+        }
+        Msg.EditorLine { source, action } => {
+            if edit_source(mut state.editor, source, move action) {
+                schedule_editor_surface(mut state, mut cmds, false)
+            }
+        }
+        Msg.EditorSelectDeck { deck_uid } => {
+            let found = for d in state.decks { if d.uid == deck_uid { break true } } else { false }
+            if !found { return }
+            state.editor_picker = .Closed
+            state.deck_picker_query = ""
+            if state.editor.deck_uid != deck_uid {
+                state.editor.deck_uid = deck_uid
+                state.editor.dirty = true
+                schedule_editor_surface(mut state, mut cmds, true)
+            }
+        }
+        Msg.EditorTogglePreview => {
+            state.editor_preview_only = !state.editor_preview_only
+            if state.editor_preview_only { queue_surface_render(mut state) }
+        }
+        Msg.EditorToggleSide => {
+            state.editor_front_only = !state.editor_front_only
+            schedule_editor_surface(mut state, mut cmds, true)
+        }
+        Msg.EditorSelectClozeOrd { ordinal } => {
+            state.editor_cloze_ord = ordinal
+            schedule_editor_surface(mut state, mut cmds, true)
+        }
+        Msg.EditorFrontChanged { value } => set_editor_field(mut state, 0u64, move value, mut cmds, true),
+        Msg.EditorBackChanged { value } => set_editor_field(mut state, 1u64, move value, mut cmds, true),
+        Msg.EditorExtraChanged { value } => set_editor_field(mut state, 2u64, move value, mut cmds, true),
+        Msg.EditorFieldChanged { index, value } => set_editor_field(mut state, index, move value, mut cmds, false),
+        Msg.EditorTagsChanged { value } => {
+            state.editor.tags_csv = value
+            state.editor.dirty = true
+            if !state.editor.qfmt.is_empty() {
+                schedule_editor_surface(mut state, mut cmds, false)
+            }
+        }
+        Msg.EditorSelectNoteType { note_type_uid } => {
+            state.editor_picker = .Closed
+            state.deck_picker_query = ""
+            let found_nt: Option<NoteTypeOption> = for nt in state.note_types {
+                if nt.uid == note_type_uid { break .Some(nt.clone()) }
+            } else { .None }
+            match found_nt {
+                .Some(nt) => {
+                    let prev_vals = state.editor.fields_for_save()
+                    if state.editor.template_dirty {
+                        state.status_notice = notice("切换笔记类型前，请先保存或还原模板。", "Save or reset the template before changing note types.")
+                        return
+                    }
+                    for i in 0u64..prev_vals.len() {
+                        if i >= nt.field_names.len() && !prev_vals[i].is_empty() {
+                            state.status_notice = notice("目标笔记类型的字段较少，请先清空多出的字段。", "Clear the extra fields before switching to a smaller note type.")
+                            return
+                        }
+                    }
+                    state.editor.source_page = .None
+                    state.editor.local_basic = nt.local_basic
+                    state.editor.local_cloze = nt.local_cloze
+                    state.editor.note_type_uid = nt.uid.clone()
+                    state.editor.note_type_kind = nt.kind.clone()
+                    state.editor.field_names = nt.field_names.clone()
+                    let new_vals: Vec<str> = Vec.with_capacity(nt.field_names.len())
+                    for i in 0u64..nt.field_names.len() {
+                        if i < prev_vals.len() { new_vals.push(prev_vals[i].clone()) }
+                        else { new_vals.push("") }
+                    }
+                    state.editor.field_values = new_vals
+                    sync_legacy_fields_from_values(mut state.editor)
+                    state.editor.qfmt = nt.qfmt.clone()
+                    state.editor.afmt = nt.afmt.clone()
+                    state.editor.css = nt.css.clone()
+                    state.editor.dirty = true
+                    state.editor_cloze_ord = 0u32
+                    schedule_editor_surface(mut state, mut cmds, true)
+                }
+                .None => {
+                    state.status_notice = notice("无法识别所选的笔记类型。", "Unknown note type selected.")
+                }
+            }
+        }
+        Msg.EditorInsertCloze { field_index } => {
+            ensure_editor_field_slots(mut state.editor, field_index + 1u64)
+            let fields_now = build_editor_template_fields(state.editor)
+            let existing_ords = recolo.domain.compute_note_card_ordinals("cloze", fields_now.view_of(), [])
+            let next_ord: u32 = if existing_ords.is_empty() { 1u32 }
+                else { existing_ords[existing_ords.len() - 1u64] + 1u32 }
+            if next_ord > recolo.domain.MAX_CLOZE_ORDINAL {
+                next_ord = 1u32
+                for ord in existing_ords {
+                    if ord != next_ord { break }
+                    next_ord = next_ord + 1u32
+                }
+                if next_ord > recolo.domain.MAX_CLOZE_ORDINAL {
+                    state.status_notice = notice("填空编号已用完，请新建笔记。", "No free cloze number. Create a new note.")
+                    return
+                }
+            }
+            let cur = state.editor.field_values[field_index].clone()
+            let snippet = "{{c${next_ord}::...}}"
+            let updated = if cur.is_empty() || cur.ends_with(" ") || cur.ends_with("\n") {
+                "${cur}${snippet}"
+            } else {
+                "${cur} ${snippet}"
+            }
+            state.editor.field_values[field_index] = updated
+            sync_legacy_fields_from_values(mut state.editor)
+            state.editor.dirty = true
+            schedule_editor_surface(mut state, mut cmds, true)
+        }
+        Msg.EditorToggleTemplateEditor => {
+            if state.editor.note_type_uid.is_empty() {
+                state.status_notice = notice("请先选择笔记类型，再编辑共享模板。", "Select a note type before editing its shared template.")
+            } else {
+                state.editor.show_template_editor = !state.editor.show_template_editor
+            }
+        }
+        Msg.RevertNoteTypeTemplate => {
+            revert_editor_template(mut state)
+            schedule_editor_surface(mut state, mut cmds, true)
+        }
+        Msg.EditorTemplateQfmtChanged { value } => {
+            state.editor.qfmt = value
+            state.editor.template_dirty = true
+            schedule_editor_surface(mut state, mut cmds, false)
+        }
+        Msg.EditorTemplateAfmtChanged { value } => {
+            state.editor.afmt = value
+            state.editor.template_dirty = true
+            schedule_editor_surface(mut state, mut cmds, false)
+        }
+        Msg.EditorTemplateCssChanged { value } => {
+            state.editor.css = value
+            state.editor.template_dirty = true
+            schedule_editor_surface(mut state, mut cmds, false)
+        }
+        Msg.SaveNoteTypeTemplate => queue_save_template(mut state),
+        Msg.SaveEditorCard => {
+            // Smart Cmd+S: if only the shared template was modified, save the template cleanly.
+            if !state.editor.dirty && state.editor.template_dirty {
+                queue_save_template(mut state)
+                return
+            }
+            let target_deck = if !state.editor.deck_uid.is_empty() {
+                state.editor.deck_uid.clone()
+            } else {
+                match state.selected_deck_uid {
+                    .Some(uid) => uid.clone(),
+                    .None => if !state.decks.is_empty() { state.decks[0u64].uid.clone() } else { "" },
+                }
+            }
+            if !target_deck.is_empty() && editor_has_any_content(state.editor) {
+                for cmd in state.pending_commands {
+                    if cmd is .SaveTypedNote { .. } { return }
+                }
+                state.pending_commands.push(.SaveTypedNote {
+                    editing_note_uid: state.editor.editing_note_uid.clone(),
+                    deck_uid: target_deck,
+                    note_type_uid: state.editor.note_type_uid.clone(),
+                    field_values: state.editor.fields_for_save(),
+                    tags_csv: state.editor.tags_csv.clone(),
+                })
+            } else {
+                state.status_notice = notice("请选择卡组并输入正面内容后再保存。", "Select a deck and enter front text before saving.")
+            }
+        }
+        Msg.NewEditorCard => {
+            if state.editor.dirty || state.editor.template_dirty {
+                state.editor.confirming_reset = true
+            } else {
+                reset_editor(mut state)
+            }
+        }
+        Msg.CancelEditorReset => (),
+        Msg.ConfirmEditorReset => {
+            if state.editor.confirming_reset { reset_editor(mut state) }
+        }
+        _ => (),
+    }
+}

@@ -7,16 +7,21 @@ priv fn active_surface_html(state: AppState) -> str {
     match state.route {
         AppRoute.ReviewSession => match state.current_card {
             .Some(card) => if state.card_revealed { card.back_html.clone() } else { card.front_html.clone() },
-            .None => "<p>No cards due in the current queue.</p>",
+            .None => if state.chinese { "<p>当前队列中没有到期卡片。</p>" } else { "<p>No cards due in the current queue.</p>" },
         },
         AppRoute.CardEditor => if editor_has_any_content(state.editor) { state.editor.preview_html.clone() } else { "" },
         _ => "",
     }
 }
 
-priv fn queue_surface_render(mut state: AppState) {
+fn queue_surface_render(mut state: AppState) {
     let html = active_surface_html(state)
     state.surface_doc_rev = state.surface_doc_rev + 1u64
+    // Coalesce consecutive RenderSurface intents within the same frame.
+    let n = state.pending_commands.len()
+    if n > 0u64 && state.pending_commands[n - 1u64] is .RenderSurface { .. } {
+        state.pending_commands.truncate(n - 1u64)
+    }
     state.pending_commands.push(.RenderSurface {
         doc_rev: state.surface_doc_rev,
         html,
@@ -24,431 +29,19 @@ priv fn queue_surface_render(mut state: AppState) {
     })
 }
 
-priv fn split_csv_list(raw: str) -> Vec<str> {
+fn split_csv_list(raw: str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
-    if raw.is_empty() {
-        return out
-    }
+    if raw.is_empty() { return out }
     let parts = std.text.split(raw, ",")
     for part in parts {
         let trimmed = part.trim()
-        if !trimmed.is_empty() {
-            out.push(trimmed.clone())
-        }
+        if !trimmed.is_empty() { out.push(trimmed.clone()) }
     }
     out
 }
 
-priv fn ensure_editor_field_slots(mut editor: EditorDraft, min_len: u64) {
-    while editor.field_values.len() < min_len {
-        let idx = editor.field_values.len()
-        let seed = if idx == 0u64 {
-            editor.front_md.clone()
-        } else if idx == 1u64 {
-            editor.back_md.clone()
-        } else if idx == 2u64 {
-            editor.extra_md.clone()
-        } else {
-            ""
-        }
-        editor.field_values.push(seed)
-    }
-}
-
-priv fn sync_legacy_fields_from_values(mut editor: EditorDraft) {
-    editor.front_md = if editor.field_values.len() > 0u64 {
-        editor.field_values[0u64].clone()
-    } else {
-        ""
-    }
-    editor.back_md = if editor.field_values.len() > 1u64 {
-        editor.field_values[1u64].clone()
-    } else {
-        ""
-    }
-    editor.extra_md = if editor.field_values.len() > 2u64 {
-        editor.field_values[2u64].clone()
-    } else {
-        ""
-    }
-}
-
-priv fn build_editor_template_fields(editor: EditorDraft) -> Vec<recolo.domain.TemplateField> {
-    let fields: Vec<recolo.domain.TemplateField> = Vec.new()
-    if !editor.field_names.is_empty() {
-        for i in 0u64..editor.field_names.len() {
-            let val = if i < editor.field_values.len() {
-                editor.field_values[i].clone()
-            } else if i == 0u64 {
-                editor.front_md.clone()
-            } else if i == 1u64 {
-                editor.back_md.clone()
-            } else if i == 2u64 {
-                editor.extra_md.clone()
-            } else {
-                ""
-            }
-            fields.push(recolo.domain.TemplateField {
-                name: editor.field_names[i].clone(),
-                value: val,
-            })
-        }
-    } else {
-        fields.push(recolo.domain.TemplateField { name: "Front", value: editor.front_md.clone() })
-        fields.push(recolo.domain.TemplateField { name: "Back", value: editor.back_md.clone() })
-        fields.push(recolo.domain.TemplateField { name: "Extra", value: editor.extra_md.clone() })
-    }
-    fields
-}
-
-priv fn editor_note_type_name(state: AppState) -> (str, str, u32) {
-    for nt in state.note_types {
-        if nt.uid == state.editor.note_type_uid {
-            return (nt.name.clone(), nt.template_name.clone(), nt.template_ord)
-        }
-    }
-    if state.editor.note_type_kind == "cloze" {
-        ("Cloze", "Cloze", 0u32)
-    } else {
-        ("Basic", "Card 1", 0u32)
-    }
-}
-
-priv fn editor_deck_full_path(state: AppState) -> str {
-    let target = if !state.editor.deck_uid.is_empty() {
-        state.editor.deck_uid.clone()
-    } else {
-        match state.selected_deck_uid {
-            .Some(uid) => uid.clone(),
-            .None => "",
-        }
-    }
-    for d in state.decks {
-        if d.uid == target {
-            return d.full_path.clone()
-        }
-    }
-    ""
-}
-
-priv fn update_editor_preview(mut state: AppState) {
-    let fields = build_editor_template_fields(state.editor)
-    let templates: Vec<(u32, str)> = Vec.new()
-    if !state.editor.qfmt.is_empty() {
-        templates.push((0u32, state.editor.qfmt.clone()))
-    }
-
-    if state.editor.note_type_kind == "cloze" {
-        state.editor.cloze_ordinals_preview = recolo.domain.compute_note_card_ordinals(
-            "cloze",
-            fields.view_of(),
-            templates.view_of(),
-        )
-    } else {
-        state.editor.cloze_ordinals_preview = Vec.new()
-    }
-
-    if state.editor.qfmt.is_empty() {
-        // Default Markdown/Cloze draft (keeps Wave 4 render_safe_html behavior intact).
-        let combined = if state.editor_front_only {
-            state.editor.front_md.clone()
-        } else if state.editor.extra_md.is_empty() {
-            "${state.editor.front_md}\n\n---\n\n${state.editor.back_md}"
-        } else {
-            "${state.editor.front_md}\n\n---\n\n${state.editor.back_md}\n\n${state.editor.extra_md}"
-        }
-        state.editor.preview_html = recolo.domain.render_safe_html(combined)
-        return
-    }
-
-    // Typed Mustache/Cloze note preview via `recolo.domain.render_note_card`.
-    let (nt_name, tmpl_name, _) = editor_note_type_name(state)
-    let deck_path = editor_deck_full_path(state)
-    let tags = split_csv_list(state.editor.tags_csv)
-    let cloze_ord = if state.editor.note_type_kind == "cloze" {
-        if !state.editor.cloze_ordinals_preview.is_empty() {
-            state.editor.cloze_ordinals_preview[0u64]
-        } else {
-            1u32
-        }
-    } else {
-        0u32
-    }
-    let rendered = recolo.domain.render_note_card(
-        state.editor.qfmt,
-        state.editor.afmt,
-        state.editor.css,
-        fields.view_of(),
-        tags.view_of(),
-        deck_path,
-        nt_name,
-        tmpl_name,
-        cloze_ord,
-        .None,
-        state.editor.local_basic && !state.editor.imported,
-    )
-    if state.editor_front_only || state.editor.afmt.is_empty() {
-        state.editor.preview_html = rendered.front_html
-    } else if state.editor.afmt.contains("{{FrontSide}}") {
-        state.editor.preview_html = rendered.back_html
-    } else {
-        state.editor.preview_html = "${rendered.front_html}<hr class=\"recolo-preview-sep\"/>${rendered.back_html}"
-    }
-}
-
-priv fn selected_deck_prefix(state: AppState) -> Option<str> {
-    match state.selected_deck_uid {
-        .Some(uid) => {
-            for d in state.decks {
-                if d.uid == uid {
-                    return .Some(d.full_path.clone())
-                }
-            }
-            .None
-        }
-        .None => .None,
-    }
-}
-
-priv fn request_note_results(mut state: AppState, offset: u64) {
-    state.awaiting_search = false
-    state.search_offset = offset
-    state.more_notes = false
-    state.search_hits.clear()
-    let count = state.pending_commands.len()
-    if count > 0u64 && state.pending_commands[count - 1u64] is .RunSearch { .. } {
-        state.pending_commands.truncate(count - 1u64)
-    }
-    state.pending_commands.push(.RunSearch {
-        query: state.search_query.clone(), deck_prefix: selected_deck_prefix(state),
-    })
-}
-
-priv fn queue_browser_query(mut state: AppState) {
-    state.awaiting_search = false
-    // Coalesce consecutive filter edits from the same frame without crossing a write.
-    let count = state.pending_commands.len()
-    if count > 0u64 && state.pending_commands[count - 1u64] is .QueryCardBrowser { .. } {
-        state.pending_commands.truncate(count - 1u64)
-    }
-    state.pending_commands.push(.QueryCardBrowser {
-        search_query: state.browser.search_query.clone(),
-        deck_prefix: state.browser.deck_prefix.clone(),
-        tag_filter: state.browser.tag_filter.clone(),
-        state_filter: state.browser.state_filter,
-        offset: state.browser.offset,
-    })
-}
-
-// Keep the action and its label bound to the same live deck.
-priv fn browser_move_target(state: AppState) -> str {
-    if state.browser.move_target_deck_uid.is_empty() { return "" }
-    for d in state.decks {
-        if d.uid == state.browser.move_target_deck_uid { return d.full_path.clone() }
-    }
-    ""
-}
-
-priv fn request_browser_page(mut state: AppState, offset: u64) {
-    state.bulk_panel = .Actions
-    state.browser.offset = offset
-    // Do not allow a Select All in this frame to capture the previous page.
-    state.browser.rows.clear()
-    state.browser.total_matching = 0u64
-    state.browser.selected_card_uids.clear()
-    state.browser.move_target_deck_uid = ""
-    state.browser_cache_revision = state.browser_cache_revision + 1u64
-    queue_browser_query(mut state)
-}
-
-priv fn editor_has_any_content(editor: EditorDraft) -> bool {
-    if !editor.front_md.trim().is_empty() {
-        return true
-    }
-    for v in editor.field_values {
-        if !v.trim().is_empty() {
-            return true
-        }
-    }
-    false
-}
-
-pub fn EditorDraft.fields_for_save(editor: EditorDraft) -> Vec<str> {
-    if !editor.field_names.is_empty() {
-        let out: Vec<str> = Vec.with_capacity(editor.field_names.len())
-        for i in 0u64..editor.field_names.len() {
-            if i < editor.field_values.len() {
-                out.push(editor.field_values[i].clone())
-            } else if i == 0u64 {
-                out.push(editor.front_md.clone())
-            } else if i == 1u64 {
-                out.push(editor.back_md.clone())
-            } else if i == 2u64 {
-                out.push(editor.extra_md.clone())
-            } else {
-                out.push("")
-            }
-        }
-        return out
-    }
-    [editor.front_md.clone(), editor.back_md.clone(), editor.extra_md.clone()]
-}
-
-fn navigate(mut state: AppState, route: AppRoute, edit_note: Option<str>, remember: bool = true) {
-    if remember { remember_route(mut state, route) }
-    state.sidebar_sheet = false
-    if route != .ReviewSession { state.focus_mode = false }
-    let was_modal = state.modal_open
-    state.awaiting_search = false
-    if state.route is .CardBrowser && !(route is .CardBrowser) { state.browser.move_target_deck_uid = "" }
-    state.route = route
-    state.statistics.pick_scope = false
-    state.editor_picker = .Closed
-    state.editor_preview_only = false
-    state.modal_open = false
-    state.text_input_focused = false
-    state.pending_commands.push(.AudioStop)
-    if was_modal {
-        state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false })
-    }
-    if route is .ReviewSession {
-        discard_faces(mut state)
-        // Re-enter on the question. StartReview refreshes eligibility and renders
-        // the current card, so do not also enqueue an old document here.
-        state.card_revealed = false
-        // The session clears a typed draft only when the card identity changes.
-        state.pending_commands.push(.StartReview)
-    } else if route is .CardEditor {
-        if edit_note is .Some(uid) {
-            if !state.editor.dirty && !state.editor.template_dirty {
-                discard_faces(mut state)
-                state.pending_commands.push(.LoadNoteForEditor { note_uid: uid.clone() })
-                return
-            }
-            if state.editor.editing_note_uid != edit_note {
-                state.status_notice = notice("打开其他笔记前，请先保存或重置当前草稿。", "Save or reset this draft before opening another note.")
-            }
-        }
-        if state.editor.preview_html.is_empty() {
-            update_editor_preview(mut state)
-        }
-        queue_surface_render(mut state)
-    }
-    if route is .Statistics {
-        if !state.statistics.initialized { state.statistics.scope = state.selected_deck_uid.clone() }
-        state.pending_commands.push(.LoadStatistics)
-    }
-    if route is .DeckOverview || route is .SettingsAndStats {
-        state.pending_commands.push(.RefreshVault)
-    }
-    if route is .CardBrowser {
-        queue_browser_query(mut state)
-    }
-}
-
-priv fn revert_editor_template(mut state: AppState) {
-    for nt in state.note_types {
-        if nt.uid == state.editor.note_type_uid {
-            state.editor.qfmt = nt.qfmt.clone()
-            state.editor.afmt = nt.afmt.clone()
-            state.editor.css = nt.css.clone()
-            state.editor.template_dirty = false
-            return
-        }
-    }
-}
-
-priv fn reset_editor(mut state: AppState) {
-    let deck_uid = match state.selected_deck_uid {
-        .Some(uid) => uid.clone(),
-        .None => if !state.decks.is_empty() { state.decks[0u64].uid.clone() } else { "" },
-    }
-    let keep_nt_uid = state.editor.note_type_uid.clone()
-    let keep_nt_kind = state.editor.note_type_kind.clone()
-    let keep_names = state.editor.field_names.clone()
-    if state.editor.template_dirty { revert_editor_template(mut state) }
-    let keep_qfmt = state.editor.qfmt.clone()
-    let keep_afmt = state.editor.afmt.clone()
-    let keep_css = state.editor.css.clone()
-    let empty_vals: Vec<str> = Vec.with_capacity(keep_names.len())
-    for _ in 0u64..keep_names.len() {
-        empty_vals.push("")
-    }
-    state.editor = EditorDraft {
-        deck_uid,
-        local_basic: state.editor.local_basic,
-        local_cloze: state.editor.local_cloze,
-        note_type_uid: keep_nt_uid,
-        note_type_kind: keep_nt_kind,
-        field_names: keep_names,
-        field_values: empty_vals,
-        qfmt: keep_qfmt,
-        afmt: keep_afmt,
-        css: keep_css,
-    }
-    update_editor_preview(mut state)
-    queue_surface_render(mut state)
-}
-
-/// Deliver the result of the user's paste button. No polling, and no
-/// clipboard text retained outside the selected draft and its preview.
-pub fn finish_paste_lines(mut state: AppState, move value: Option<str>) {
-    let .Some(source) = std.mem.replace(mut state.pending_paste, .None) else { return }
-    if !(state.route is .CardEditor) || state.modal_open { return }
-    let .Some(text) = move value else {
-        state.status_notice = notice("剪贴板里没有文本，请复制后重试。", "No text available to paste. Copy the lines and try again.")
-        return
-    }
-    if text.is_empty() || std.text.find_byte_in(text, 0u64, text.len(), 0u8) < text.len() {
-        state.status_notice = notice("请粘贴不含空字符的纯文本。", "Paste plain text without NUL characters.")
-        return
-    }
-    if edit_source(mut state.editor, source, .PasteLines { value: move text }) {
-        update_editor_preview(mut state)
-        queue_surface_render(mut state)
-    }
-}
-
-priv fn parse_daily_limit(text: str) -> Option<i64> {
-    let value = text.trim()
-    if value.is_empty() { return .None }
-    for i in 0u64..value.len() {
-        let digit = std.text.byte(value, i)
-        if digit < 48u8 || digit > 57u8 { return .None }
-    }
-    let n = try { std.num.parse_i64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-    if n > 999_999 { .None } else { .Some(n) }
-}
-
-/// Called for an explicit selection and after storage resolves a newly
-/// created path. The latter may refer to a leaf not yet in the UI snapshot.
-pub fn select_scope(mut state: AppState, deck_uid: Option<str>) -> bool {
-    if state.selected_deck_uid != deck_uid {
-        if limits_changed(state) {
-            state.status_notice = notice("请先保存或取消限额更改，再切换卡组。", "Save or cancel the daily limits before choosing another deck.")
-            return false
-        }
-        state.limits = .None
-        state.search_offset = 0u64
-        state.search_hits.clear()
-        state.more_notes = false
-    }
-    state.awaiting_search = false
-    state.selected_deck_uid = deck_uid.clone()
-    // A new, untouched draft follows the deck selection. Never silently move an edit.
-    if state.editor.editing_note_uid is .None && !state.editor.dirty && !state.editor.template_dirty {
-        state.editor.deck_uid = match deck_uid {
-            .Some(uid) => uid.clone(),
-            .None => if !state.decks.is_empty() { state.decks[0u64].uid.clone() } else { "" },
-        }
-        state.editor.preview_html = ""
-    }
-    state.deck_cache_revision = state.deck_cache_revision + 1u64
-    true
-}
-
-/// Pure Elm state reducer (RFC v2 §5.1). Updates pure state and queues typed `Command`
-/// intents for the desktop session controller to execute against storage/sched/platform.
+/// Pure Elm state reducer (RFC v2 §5.1). Delegates to focused domain action
+/// modules while enforcing global modal, debounce, and double-submit invariants.
 pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     // A wake for compute or the local clock must not dismiss a confirmation.
     if msg is .BackgroundTick { return }
@@ -457,16 +50,24 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         if !target.is_none() { cmds.focus(target) }
         return
     }
-    // Content selected for inspection is independent of bulk operations.
-    if msg is .InspectDeck { .. } || msg is .InspectCard { .. } || msg is .InspectReview { .. }
-        || msg is .InspectorBack || msg is .CloseInspector || msg is .ToggleInspector { .. } {
-        state.browser_cache_revision = state.browser_cache_revision + 1u64
-        state.deck_cache_revision = state.deck_cache_revision + 1u64
+    if msg is .EditorPreviewReady { revision } {
+        if revision == state.editor_preview_rev && state.route is .CardEditor {
+            queue_surface_render(mut state)
+        }
+        return
     }
     // Closing a tool window must not cancel a confirmation in the main one.
     if msg is .CloseInspector {
+        let had_card = state.detail_card is .Some(_)
+        let had_deck = state.detail_deck is .Some(_)
         state.inspector_open = false
         state.detached = false
+        if had_card || state.route is .CardBrowser {
+            state.browser_cache_revision = state.browser_cache_revision + 1u64
+        }
+        if had_deck || state.route is .DeckOverview {
+            state.deck_cache_revision = state.deck_cache_revision + 1u64
+        }
         return
     }
     if msg is .ResizePane { left, kind, distance } {
@@ -495,14 +96,10 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         state.modal_open = false
         state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false })
     }
-    if !(msg is .ConfirmEditorReset) {
-        state.editor.confirming_reset = false
-    }
+    if !(msg is .ConfirmEditorReset) { state.editor.confirming_reset = false }
     // A confirmation is valid only for the exact selection the user saw.
-    if !(msg is .BrowserConfirmDelete) {
-        state.browser.confirming_delete = false
-    }
-    state.browser.deck_picker = .Closed
+    if !(msg is .BrowserConfirmDelete) { state.browser.confirming_delete = false }
+    // Only single review mutation per frame.
     if msg is .Rate { .. } || msg is .BuryCurrentCard || msg is .SuspendCurrentCard || msg is .Undo {
         for cmd in state.pending_commands {
             if cmd is .CommitRating { .. } || cmd is .BuryCard { .. } || cmd is .SuspendCard { .. } || cmd is .UndoLastReview {
@@ -510,903 +107,79 @@ pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
     }
-    match move msg {
-        Msg.BackgroundTick | Msg.SearchReady { .. } => (),
-        Msg.OpenStatistics { uid } => {
-            if uid is .Some(id) {
-                let found = for d in state.decks { if d.uid == id { break true } } else { false }
-                if !found { return }
-            }
-            state.statistics.initialized = true
-            state.statistics.scope = move uid
-            state.statistics.tab = .Overview
-            state.statistics.selected_due = .None
-            state.statistics.selected_bucket = .None
-            navigate(mut state, .Statistics, .None)
-        }
-        Msg.Stats { action } => {
-            if state.route is .Statistics && !state.modal_open { update_stats(mut state, move action) }
-        }
-        Msg.SoftwareUpdate { request } => {
-            if state.linux_desktop || !(state.update_request is .None) { return }
-            let ready = state.updates is .Daily || state.updates is .Manual
-            let valid = match request {
-                .None => false,
-                .EnableDaily => state.updates is .Manual,
-                .DisableDaily => state.updates is .Daily,
-                .Check => ready,
-                .Restart => state.updates is .Restart,
-            }
-            if !valid { return }
-            if (request is .Check || request is .Restart) && update_blocked(state) {
-                state.status_notice = update_blocked_notice()
-                return
-            }
-            state.update_request = request
-        }
-        Msg.SetLanguage { chinese } => {
-            if state.chinese == chinese { return }
-            state.chinese = chinese
-            state.deck_cache_revision = state.deck_cache_revision + 1u64
-            state.browser_cache_revision = state.browser_cache_revision + 1u64
-            if !state.linux_desktop && (state.route is .ReviewSession || state.route is .CardEditor) {
-                queue_surface_render(mut state)
+
+    match msg {
+        Msg.BackgroundTick | Msg.SearchReady { .. } | Msg.CloseInspector | Msg.FocusReview
+        | Msg.ResizePane { .. } | Msg.EditorPreviewReady { .. } => (),
+
+        Msg.Stats { .. } => {
+            if state.route is .Statistics && !state.modal_open {
+                if move msg is .Stats { action } { update_stats(mut state, move action) }
             }
         }
-        Msg.ToggleReducedMotion => {
-            state.reduce_motion = !state.reduce_motion
-            if !state.linux_desktop && (state.route is .ReviewSession || state.route is .CardEditor) {
-                queue_surface_render(mut state)
-            }
-        }
-        Msg.GridMode { grid } => state.deck_grid = grid,
-        Msg.History { forward } => change_history(mut state, forward),
-        Msg.ToggleFocusMode => {
-            if state.route is .ReviewSession && !state.modal_open { state.focus_mode = !state.focus_mode }
-        }
-        Msg.ToggleSidebar { sheet } => {
-            if state.focus_mode {
-                state.focus_mode = false
-                state.sidebar_open = true
-            }
-            if sheet {
-                state.sidebar_sheet = true
-                state.modal_open = true
-                state.pending_commands.push(.SetSurfaceModalBlocked { blocked: true })
-            } else { state.sidebar_open = !state.sidebar_open }
-        }
-        Msg.ResizePane { .. } => (),
-        Msg.ToggleInspector { separate } => {
-            if state.focus_mode {
-                state.focus_mode = false
-                state.inspector_open = true
-                state.detached = state.detached || separate
-            } else if state.detached || (state.inspector_open && !separate) {
-                state.detached = false
-                state.inspector_open = false
-            } else {
-                state.detached = separate
-                state.inspector_open = true
-                if state.route is .CardBrowser && state.detail_card is .Some(uid) {
-                    state.pending_commands.push(.LoadCardHistory { uid: uid.clone(), offset: 0u64 })
-                }
-            }
-        }
-        Msg.DetachInspector { separate } => {
-            state.inspector_open = true
-            state.detached = separate
-        }
-        Msg.CloseInspector | Msg.FocusReview => (),
-        Msg.InspectReview { separate } => {
-            if state.route is .ReviewSession && state.current_card is .Some(card) {
-                state.follow_review = true
-                state.detail_deck = .Some(card.deck_uid.clone())
-                state.detail_card = .None
-                state.inspector_open = true
-                state.detached = state.detached || separate
-                state.focus_mode = false
-                if answering_in_field(state) { cmds.focus(review_focus_key(state)) }
-            }
-        }
-        Msg.InspectDeck { uid, separate } => {
-            state.follow_review = false
-            state.detail_deck = .Some(uid)
-            state.detail_card = .None
-            state.inspector_open = true
-            state.detached = state.detached || separate
-        }
-        Msg.HistoryPage { older } => {
-            if !(state.route is .CardBrowser) || !state.inspector_open || state.modal_open { return }
-            let .Some(uid) = state.detail_card else { return }
-            if state.card_history.card_uid != uid { return }
-            let at = state.card_history.offset
-            let step = recolo.domain.HISTORY_PAGE_SIZE
-            if (older && !state.card_history.older) || (!older && at < step) { return }
-            let offset = if older { at + step } else { at - step }
-            state.pending_commands.push(.LoadCardHistory { uid: uid.clone(), offset })
-        }
-        Msg.InspectCard { uid, separate } => {
-            if state.route is .CardBrowser {
-                state.pending_commands.push(.LoadCardHistory { uid: uid.clone(), offset: 0u64 })
-            }
-            state.follow_review = false
-            state.detail_card = .Some(uid)
-            state.detail_deck = .None
-            state.inspector_open = true
-            state.detached = state.detached || separate
-        }
-        Msg.InspectorBack => {
-            state.last_inspected = inspected_deck(state)
-            state.follow_review = false
-            state.detail_deck = .None
-            state.detail_card = .None
-        }
-        Msg.JumpDeck { uid } => {
-            let found = for d in state.decks { if d.uid == uid { break true } } else { false }
-            if !found { return }
-            if !(state.route is .DeckOverview) || state.modal_open { navigate(mut state, .DeckOverview, .None) }
-            on(mut state, .SelectDeck { deck_uid: .Some(uid) }, mut cmds)
-        }
-        Msg.PaletteChanged { query } => {
-            state.palette_query = query
-            state.palette_cursor = 0u64
-        }
-        Msg.PaletteMove { down } => move_palette(mut state, down),
-        Msg.PaletteRun { index } => {
-            if !state.modal_open || state.confirming_quit || state.sidebar_sheet { return }
-            let rows = palette_rows(state)
-            if index < rows.len() {
-                let action = rows[index].action.clone()
-                on(mut state, .SetModalOpen { open: false }, mut cmds)
-                on(mut state, move action, mut cmds)
-            }
-        }
-        Msg.RequestQuit => {
-            if has_unsaved_work(state) || state.archive is .Saving || state.archive is .Restoring {
-                if !state.confirming_quit {
-                    state.confirming_quit = true
-                    state.modal_open = true
-                    state.pending_commands.push(.AudioStop)
-                    state.pending_commands.push(.SetSurfaceModalBlocked { blocked: true })
-                }
-            } else {
-                cmds.quit()
-            }
-        }
-        Msg.ConfirmQuit => {
-            if state.confirming_quit { cmds.quit() }
-        }
-        Msg.SettingsTab { page } => {
-            state.settings_page = page
-            if !(state.route is .SettingsAndStats) { navigate(mut state, .SettingsAndStats, .None) }
-        }
-        Msg.ToggleCreateDeck => {
-            state.creating_deck = !state.creating_deck
-            if state.creating_deck { cmds.focus(new_deck_field(false)) }
-        }
-        Msg.StartNewNote => {
-            if state.editor.dirty || state.editor.template_dirty {
-                navigate(mut state, .CardEditor, .None)
-                state.status_notice = notice("请先保存或放弃这份草稿，再创建新笔记。", "Finish this draft or discard it before starting another note.")
-            } else if state.decks.is_empty() {
-                navigate(mut state, .DeckOverview, .None)
-                cmds.focus(new_deck_field(true))
-            } else {
-                if state.modal_open { state.pending_commands.push(.SetSurfaceModalBlocked { blocked: false }) }
-                state.modal_open = false
-                state.text_input_focused = false
-                state.pending_commands.push(.AudioStop)
-                remember_route(mut state, .CardEditor)
-                state.route = .CardEditor
-                state.focus_mode = false
-                state.sidebar_sheet = false
-                state.awaiting_search = false
-                state.editor_picker = .Closed
-                state.editor_preview_only = false
-                reset_editor(mut state)
-                let pane = ui.key("recolo-root").child("shell").child("body").child("content").child("editor-columns").child("editor-pane")
-                cmds.focus(pane.child("editor-front"))
-            }
-        }
-        Msg.OpenSearchHit { note_uid } => {
-            let found = for hit in state.search_hits {
-                if hit.note_uid == note_uid { break true }
-            } else { false }
-            if found { navigate(mut state, .CardEditor, .Some(note_uid)) }
-        }
-        Msg.EditorPick { picker } => state.editor_picker = picker,
-        Msg.RequestPasteLines { source } => {
-            if state.route is .CardEditor && !state.modal_open { state.pending_paste = .Some(source) }
-        }
-        Msg.EditorLine { source, action } => {
-            if edit_source(mut state.editor, source, move action) {
-                update_editor_preview(mut state)
-                queue_surface_render(mut state)
-            }
-        }
-        Msg.EditorSelectDeck { deck_uid } => {
-            let found = for d in state.decks {
-                if d.uid == deck_uid { break true }
-            } else { false }
-            if !found { return }
-            state.editor_picker = .Closed
-            if state.editor.deck_uid != deck_uid {
-                state.editor.deck_uid = deck_uid
-                state.editor.dirty = true
-                update_editor_preview(mut state)
-                queue_surface_render(mut state)
-            }
-        }
-        Msg.EditorTogglePreview => {
-            state.editor_preview_only = !state.editor_preview_only
-            if state.editor_preview_only { queue_surface_render(mut state) }
-        }
-        Msg.EditorToggleSide => {
-            state.editor_front_only = !state.editor_front_only
-            update_editor_preview(mut state)
-            queue_surface_render(mut state)
-        }
-        Msg.BrowserToggleFilters => state.browser_more_filters = !state.browser_more_filters,
-        Msg.BrowserClearFilters => {
-            state.browser.search_query = ""
-            state.browser.tag_filter = ""
-            state.browser.deck_prefix = .None
-            state.browser.state_filter = .All
-            request_browser_page(mut state, 0u64)
-        }
-        Msg.BrowserPanel { panel } => state.bulk_panel = panel,
-        Msg.EditLimits { deck_uid } => {
-            for d in state.decks {
-                if d.uid == deck_uid {
-                    state.limits = .Some(LimitDraft {
-                        deck_uid: d.uid.clone(),
-                        new_count: "${d.daily_new_limit}",
-                        review_count: "${d.daily_review_limit}",
-                    })
-                    break
-                }
-            }
-        }
-        Msg.DailyNewChanged { value } => {
-            if std.mem.replace(mut state.limits, .None) is .Some(draft) {
-                draft.new_count = value
-                draft.error = ""
-                state.limits = .Some(move draft)
-            }
-        }
-        Msg.DailyReviewChanged { value } => {
-            if std.mem.replace(mut state.limits, .None) is .Some(draft) {
-                draft.review_count = value
-                draft.error = ""
-                state.limits = .Some(move draft)
-            }
-        }
-        Msg.CancelLimits => state.limits = .None,
-        Msg.SaveLimits => {
-            if std.mem.replace(mut state.limits, .None) is .Some(draft) {
-                match (parse_daily_limit(draft.new_count), parse_daily_limit(draft.review_count)) {
-                    (.Some(daily_new), .Some(daily_review)) => {
-                        state.pending_commands.push(.SetLimits {
-                            deck_uid: draft.deck_uid.clone(), daily_new, daily_review,
-                        })
-                    }
-                    _ => draft.error = "Enter whole numbers from 0 to 999,999.",
-                }
-                state.limits = .Some(move draft)
-            }
-        }
-        Msg.Navigate { route } => {
-            navigate(mut state, route, .None)
-        }
-        Msg.ToggleTheme => {
-            state.theme = match state.theme {
-                ThemeMode.Light => ThemeMode.Dark,
-                ThemeMode.Dark => ThemeMode.Light,
-            }
-            state.deck_cache_revision = state.deck_cache_revision + 1u64
-            state.browser_cache_revision = state.browser_cache_revision + 1u64
-            if state.route is .ReviewSession || state.route is .CardEditor {
-                queue_surface_render(mut state)
-            }
-        }
-        Msg.SetModalOpen { open } => {
-            if !open { state.confirming_quit = false }
-            state.sidebar_sheet = false
-            state.palette_query = ""
-            state.palette_cursor = 0u64
-            state.modal_open = open
-            if open { cmds.focus(palette_field_id()) }
-            else if state.route is .ReviewSession { cmds.focus(review_focus_key(state)) }
-            if open {
-                state.text_input_focused = false
-                state.pending_commands.push(.AudioStop)
-            }
-            state.pending_commands.push(.SetSurfaceModalBlocked { blocked: open })
-        }
-        Msg.SetTextInputFocused { focused } => {
-            state.text_input_focused = focused
-        }
-        Msg.SearchChanged { value } => {
-            state.search_query = value
-            request_note_results(mut state, 0u64)
-        }
-        Msg.SearchPage { next } => {
-            let offset = state.search_offset
-            if next && state.more_notes {
-                request_note_results(mut state, offset + NOTE_SEARCH_PAGE_SIZE)
-            } else if !next && offset >= NOTE_SEARCH_PAGE_SIZE {
-                request_note_results(mut state, offset - NOTE_SEARCH_PAGE_SIZE)
-            }
-        }
-        Msg.SelectDeck { deck_uid } => {
-            if select_scope(mut state, deck_uid) {
-                state.pending_commands.push(.SelectDeck { deck_uid })
-            }
-        }
-        Msg.ToggleDeckCollapse { deck_uid } => {
-            let toggled: Option<bool> = for i in 0u64..state.decks.len() {
-                if state.decks[i].uid == deck_uid {
-                    let next = !state.decks[i].collapsed
-                    state.decks[i].collapsed = next
-                    break .Some(next)
-                }
-            } else {
-                .None
-            }
-            if toggled is .Some(new_collapsed) {
-                state.deck_cache_revision = state.deck_cache_revision + 1u64
-                state.pending_commands.push(.ToggleDeckCollapse {
-                    deck_uid,
-                    collapsed: new_collapsed,
-                })
-            }
-        }
-        Msg.NewDeckNameChanged { value } => {
-            state.new_deck_name = value
-        }
-        Msg.CreateDeck => {
-            if limits_changed(state) {
-                state.status_notice = notice("请先保存或取消限额更改，再创建卡组。", "Save or cancel the daily limits before creating a deck.")
-            } else if state.new_deck_name.trim().is_empty() {
-                state.status_notice = notice("请输入卡组名称。", "Enter a deck name.")
-            } else {
-                state.pending_commands.push(.CreateDeck { name: state.new_deck_name.clone() })
-            }
-        }
-        Msg.StartReview => {
-            navigate(mut state, .ReviewSession, .None)
-        }
-        Msg.ToggleCard => {
-            if state.route is .ReviewSession && !state.modal_open && state.current_card is .Some(_) {
-                state.card_revealed = !state.card_revealed
-                state.text_input_focused = false
-                cmds.focus(review_focus_key(state))
-                state.pending_commands.push(.AudioStop)
-                let prior = state.surface_doc_rev
-                queue_surface_render(mut state)
-                swap_review_faces(mut state, prior)
-            }
-        }
-        Msg.Rate { rating } => {
-            if !state.card_revealed || state.modal_open || !(state.route is .ReviewSession) { return }
-            match state.current_card {
-                .Some(card) => {
-                    discard_faces(mut state)
-                    state.card_revealed = false
-                    state.typed_answer = ""
-                    state.pending_commands.push(.AudioStop)
-                    state.pending_commands.push(.CommitRating {
-                        card_uid: card.card_uid.clone(),
-                        rating,
-                    })
-                }
-                .None => (),
-            }
-        }
-        Msg.SuspendCurrentCard => {
-            match state.current_card {
-                .Some(card) => {
-                    discard_faces(mut state)
-                    state.card_revealed = false
-                    state.typed_answer = ""
-                    state.pending_commands.push(.AudioStop)
-                    state.pending_commands.push(.SuspendCard {
-                        card_uid: card.card_uid.clone(),
-                    })
-                    state.status_notice = notice("已暂停这张卡片。", "Suspended card.")
-                }
-                .None => (),
-            }
-        }
-        Msg.BuryCurrentCard => {
-            match state.current_card {
-                .Some(card) => {
-                    discard_faces(mut state)
-                    state.card_revealed = false
-                    state.typed_answer = ""
-                    state.pending_commands.push(.AudioStop)
-                    state.pending_commands.push(.BuryCard {
-                        card_uid: card.card_uid.clone(),
-                    })
-                    state.status_notice = notice("已搁置这张卡片，下个学习日再出现。", "Buried card until tomorrow.")
-                }
-                .None => (),
-            }
-        }
-        Msg.EditCurrentCard => {
-            match state.current_card {
-                .Some(card) => {
-                    let uid = card.note_uid.clone()
-                    navigate(mut state, .CardEditor, .Some(uid))
-                }
-                .None => (),
-            }
-        }
-        Msg.TypedAnswerChanged { value } => {
-            state.typed_answer = value
-        }
-        Msg.StopAudio => {
-            state.pending_commands.push(.AudioStop)
-            if answering_in_field(state) { cmds.focus(review_focus_key(state)) }
-        }
-        Msg.ChangeAudioRate => {
-            if state.modal_open || !(state.route is .ReviewSession) { return }
-            state.audio_rate = if state.audio_rate == 1.0f32 { 1.5f32 } else { 1.0f32 }
-            // Change the next replay while idle. While playing, restart the
-            // same local sample at the requested rate without overlapping it.
-            if state.playing { on(mut state, .ReplayAudio, mut cmds) }
-            else if answering_in_field(state) { cmds.focus(review_focus_key(state)) }
-        }
-        Msg.ReplayAudio => {
-            if state.modal_open || !(state.route is .ReviewSession) { return }
-            if answering_in_field(state) { cmds.focus(review_focus_key(state)) }
-            match state.current_card {
-                .Some(card) => match card.audio_rel_path {
-                    .Some(rel_path) => {
-                        state.pending_commands.push(.AudioPlay {
-                            rel_path: rel_path.clone(),
-                            rate: state.audio_rate,
-                        })
-                    }
-                    .None => {
-                        state.status_notice = notice("这张卡片没有音频附件。", "Current card has no audio attachment.")
-                    }
-                },
-                .None => (),
-            }
-        }
-        Msg.Undo => {
-            if !state.modal_open {
-                if state.route is .ReviewSession { cmds.focus(review_focus_key(state)) }
-                state.pending_commands.push(.AudioStop)
-                state.pending_commands.push(.UndoLastReview)
-            }
-        }
-        Msg.EditorFrontChanged { value } => {
-            state.editor.front_md = value.clone()
-            ensure_editor_field_slots(mut state.editor, 1u64)
-            state.editor.field_values[0u64] = value
-            state.editor.dirty = true
-            update_editor_preview(mut state)
-            queue_surface_render(mut state)
-        }
-        Msg.EditorBackChanged { value } => {
-            state.editor.back_md = value.clone()
-            ensure_editor_field_slots(mut state.editor, 2u64)
-            state.editor.field_values[1u64] = value
-            state.editor.dirty = true
-            update_editor_preview(mut state)
-            queue_surface_render(mut state)
-        }
-        Msg.EditorExtraChanged { value } => {
-            state.editor.extra_md = value.clone()
-            ensure_editor_field_slots(mut state.editor, 3u64)
-            state.editor.field_values[2u64] = value
-            state.editor.dirty = true
-            update_editor_preview(mut state)
-            queue_surface_render(mut state)
-        }
-        Msg.EditorTagsChanged { value } => {
-            state.editor.tags_csv = value
-            state.editor.dirty = true
-            if !state.editor.qfmt.is_empty() {
-                update_editor_preview(mut state)
-                queue_surface_render(mut state)
-            }
-        }
-        Msg.EditorSelectNoteType { note_type_uid } => {
-            state.editor_picker = .Closed
-            let found_nt: Option<NoteTypeOption> = .None
-            for nt in state.note_types {
-                if nt.uid == note_type_uid {
-                    found_nt = .Some(nt.clone())
-                    break
-                }
-            }
-            match found_nt {
-                .Some(nt) => {
-                    let prev_vals = state.editor.fields_for_save()
-                    if state.editor.template_dirty {
-                        state.status_notice = notice("切换笔记类型前，请先保存或还原模板。", "Save or reset the template before changing note types.")
-                        return
-                    }
-                    // A type with fewer fields cannot represent non-empty trailing values.
-                    for i in 0u64..prev_vals.len() {
-                        if i >= nt.field_names.len() && !prev_vals[i].is_empty() {
-                            state.status_notice = notice("目标笔记类型的字段较少，请先清空多出的字段。", "Clear the extra fields before switching to a smaller note type.")
-                            return
-                        }
-                    }
-                    state.editor.source_page = .None
-                    state.editor.local_basic = nt.local_basic
-                    state.editor.local_cloze = nt.local_cloze
-                    state.editor.note_type_uid = nt.uid.clone()
-                    state.editor.note_type_kind = nt.kind.clone()
-                    state.editor.field_names = nt.field_names.clone()
-                    let new_vals: Vec<str> = Vec.with_capacity(nt.field_names.len())
-                    for i in 0u64..nt.field_names.len() {
-                        if i < prev_vals.len() {
-                            new_vals.push(prev_vals[i].clone())
-                        } else {
-                            new_vals.push("")
-                        }
-                    }
-                    state.editor.field_values = new_vals
-                    sync_legacy_fields_from_values(mut state.editor)
-                    state.editor.qfmt = nt.qfmt.clone()
-                    state.editor.afmt = nt.afmt.clone()
-                    state.editor.css = nt.css.clone()
-                    state.editor.dirty = true
-                    update_editor_preview(mut state)
-                    queue_surface_render(mut state)
-                }
-                .None => {
-                    state.status_notice = notice("无法识别所选的笔记类型。", "Unknown note type selected.")
-                }
-            }
-        }
-        Msg.EditorFieldChanged { index, value } => {
-            ensure_editor_field_slots(mut state.editor, index + 1u64)
-            state.editor.field_values[index] = value
-            sync_legacy_fields_from_values(mut state.editor)
-            state.editor.dirty = true
-            update_editor_preview(mut state)
-            queue_surface_render(mut state)
-        }
-        Msg.EditorInsertCloze { field_index } => {
-            ensure_editor_field_slots(mut state.editor, field_index + 1u64)
-            let fields_now = build_editor_template_fields(state.editor)
-            let existing_ords = recolo.domain.compute_note_card_ordinals("cloze", fields_now.view_of(), [])
-            let next_ord: u32 = if existing_ords.is_empty() {
-                1u32
-            } else {
-                existing_ords[existing_ords.len() - 1u64] + 1u32
-            }
-            if next_ord > recolo.domain.MAX_CLOZE_ORDINAL {
-                next_ord = 1u32
-                for ord in existing_ords {
-                    if ord != next_ord { break }
-                    next_ord = next_ord + 1u32
-                }
-                if next_ord > recolo.domain.MAX_CLOZE_ORDINAL {
-                    state.status_notice = notice("填空编号已用完，请新建笔记。", "No free cloze number. Create a new note.")
-                    return
-                }
-            }
-            let cur = state.editor.field_values[field_index].clone()
-            let snippet = "{{c${next_ord}::...}}"
-            let updated = if cur.is_empty() || cur.ends_with(" ") || cur.ends_with("\n") {
-                "${cur}${snippet}"
-            } else {
-                "${cur} ${snippet}"
-            }
-            state.editor.field_values[field_index] = updated
-            sync_legacy_fields_from_values(mut state.editor)
-            state.editor.dirty = true
-            update_editor_preview(mut state)
-            queue_surface_render(mut state)
-        }
-        Msg.EditorToggleTemplateEditor => {
-            if state.editor.note_type_uid.is_empty() {
-                state.status_notice = notice("请先选择笔记类型，再编辑共享模板。", "Select a note type before editing its shared template.")
-            } else {
-                state.editor.show_template_editor = !state.editor.show_template_editor
-            }
-        }
-        Msg.RevertNoteTypeTemplate => {
-            revert_editor_template(mut state)
-            update_editor_preview(mut state)
-            queue_surface_render(mut state)
-        }
-        Msg.EditorTemplateQfmtChanged { value } => {
-            state.editor.qfmt = value
-            state.editor.template_dirty = true
-            update_editor_preview(mut state)
-            queue_surface_render(mut state)
-        }
-        Msg.EditorTemplateAfmtChanged { value } => {
-            state.editor.afmt = value
-            state.editor.template_dirty = true
-            update_editor_preview(mut state)
-            queue_surface_render(mut state)
-        }
-        Msg.EditorTemplateCssChanged { value } => {
-            state.editor.css = value
-            state.editor.template_dirty = true
-            update_editor_preview(mut state)
-            queue_surface_render(mut state)
-        }
-        Msg.SaveNoteTypeTemplate => {
-            if state.editor.note_type_uid.is_empty() {
-                state.status_notice = notice("请先选择笔记类型，再保存模板。", "Select a note type before saving its template.")
-            } else if state.editor.qfmt.trim().is_empty() {
-                state.status_notice = notice("正面模板不能为空。", "The front template cannot be empty.")
-            } else {
-                let (_, _, tmpl_ord) = editor_note_type_name(state)
-                state.pending_commands.push(.SaveNoteTypeTemplate {
-                    note_type_uid: state.editor.note_type_uid.clone(),
-                    template_ord: tmpl_ord,
-                    qfmt: state.editor.qfmt.clone(),
-                    afmt: state.editor.afmt.clone(),
-                    css: state.editor.css.clone(),
-                })
-            }
-        }
-        Msg.SaveEditorCard => {
-            let target_deck = if !state.editor.deck_uid.is_empty() {
-                state.editor.deck_uid.clone()
-            } else {
-                match state.selected_deck_uid {
-                    .Some(uid) => uid.clone(),
-                    .None => if !state.decks.is_empty() { state.decks[0u64].uid.clone() } else { "" },
-                }
-            }
-            if !target_deck.is_empty() && editor_has_any_content(state.editor) {
-                // The session acknowledges a save only after its transaction commits.
-                for cmd in state.pending_commands {
-                    if cmd is .SaveTypedNote { .. } {
-                        return
-                    }
-                }
-                state.pending_commands.push(.SaveTypedNote {
-                    editing_note_uid: state.editor.editing_note_uid.clone(),
-                    deck_uid: target_deck,
-                    note_type_uid: state.editor.note_type_uid.clone(),
-                    field_values: state.editor.fields_for_save(),
-                    tags_csv: state.editor.tags_csv.clone(),
-                })
-            } else {
-                state.status_notice = notice("请选择卡组并输入正面内容后再保存。", "Select a deck and enter front text before saving.")
-            }
-        }
-        Msg.NewEditorCard => {
-            if state.editor.dirty || state.editor.template_dirty {
-                state.editor.confirming_reset = true
-            } else {
-                reset_editor(mut state)
-            }
-        }
-        Msg.CancelEditorReset => (),
-        Msg.ConfirmEditorReset => {
-            if state.editor.confirming_reset { reset_editor(mut state) }
-        }
-        Msg.BrowserSearchChanged { value } => {
-            state.browser.search_query = value
-            request_browser_page(mut state, 0u64)
-        }
-        Msg.BrowserDeckPrefixChanged { deck_prefix } => {
-            state.browser.deck_prefix = deck_prefix
-            request_browser_page(mut state, 0u64)
-        }
-        Msg.BrowserTagFilterChanged { value } => {
-            state.browser.tag_filter = value
-            request_browser_page(mut state, 0u64)
-        }
-        Msg.BrowserStateFilterChanged { filter } => {
-            state.browser.state_filter = filter
-            request_browser_page(mut state, 0u64)
-        }
-        Msg.BrowserPickDeck { picker } => {
-            state.browser.deck_picker = picker
-        }
-        Msg.BrowserPreviousPage => {
-            if state.browser.offset >= BROWSER_PAGE_SIZE {
-                request_browser_page(mut state, state.browser.offset - BROWSER_PAGE_SIZE)
-            }
-        }
-        Msg.BrowserNextPage => {
-            if state.browser.offset < state.browser.total_matching
-                && state.browser.total_matching - state.browser.offset > BROWSER_PAGE_SIZE
-            {
-                request_browser_page(mut state, state.browser.offset + BROWSER_PAGE_SIZE)
-            }
-        }
-        Msg.BrowserToggleSelectCard { card_uid } => {
-            let present = for row in state.browser.rows {
-                if row.card_uid == card_uid { break true }
-            } else { false }
-            if !present { return }
-            let next: Vec<str> = Vec.with_capacity(state.browser.selected_card_uids.len() + 1u64)
-            let removed = false
-            for uid in state.browser.selected_card_uids {
-                if uid == card_uid {
-                    removed = true
-                } else {
-                    next.push(uid.clone())
-                }
-            }
-            if !removed {
-                next.push(card_uid)
-            }
-            state.browser.move_target_deck_uid = ""
-            state.browser.selected_card_uids = next
-            state.browser_cache_revision = state.browser_cache_revision + 1u64
-        }
-        Msg.BrowserSelectAll => {
-            let next: Vec<str> = Vec.with_capacity(state.browser.rows.len())
-            for r in state.browser.rows {
-                next.push(r.card_uid.clone())
-            }
-            if state.browser.selected_card_uids != next { state.browser.move_target_deck_uid = "" }
-            state.browser.selected_card_uids = next
-            state.browser_cache_revision = state.browser_cache_revision + 1u64
-        }
-        Msg.BrowserClearSelection => {
-            state.bulk_panel = .Actions
-            state.browser.selected_card_uids.clear()
-            state.browser.move_target_deck_uid = ""
-            state.browser_cache_revision = state.browser_cache_revision + 1u64
-        }
-        Msg.BrowserMoveTargetChanged { deck_uid } => {
-            state.browser.move_target_deck_uid = deck_uid
-            state.browser_cache_revision = state.browser_cache_revision + 1u64
-        }
-        Msg.BrowserBulkTagInputChanged { value } => {
-            state.browser.bulk_tag_input = value
-            state.browser_cache_revision = state.browser_cache_revision + 1u64
-        }
-        Msg.BrowserBulkSuspend { suspended } => {
-            if state.browser.selected_card_uids.is_empty() {
-                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
-            } else {
-                state.pending_commands.push(.BulkSetSuspended {
-                    card_uids: state.browser.selected_card_uids.clone(),
-                    suspended,
-                })
-            }
-        }
-        Msg.BrowserBulkBury { buried } => {
-            if state.browser.selected_card_uids.is_empty() {
-                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
-            } else {
-                state.pending_commands.push(.BulkSetBuried {
-                    card_uids: state.browser.selected_card_uids.clone(),
-                    buried,
-                })
-            }
-        }
-        Msg.BrowserBulkMoveDeck => {
-            if state.browser.selected_card_uids.is_empty() {
-                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
-            } else if browser_move_target(state).is_empty() {
-                state.status_notice = notice("请先选择目标卡组。", "Choose a destination deck first.")
-            } else {
-                state.pending_commands.push(.BulkMoveCards {
-                    card_uids: state.browser.selected_card_uids.clone(),
-                    target_deck_uid: std.mem.replace(mut state.browser.move_target_deck_uid, ""),
-                })
-                state.browser_cache_revision = state.browser_cache_revision + 1u64
-            }
-        }
-        Msg.BrowserBulkModifyTags { remove } => {
-            if state.browser.selected_card_uids.is_empty() {
-                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
-            } else if state.browser.bulk_tag_input.trim().is_empty() {
-                state.status_notice = notice("请先输入标签，多个标签用英文逗号分隔。", "Enter one or more comma-separated tags first.")
-            } else {
-                state.pending_commands.push(.BulkModifyTags {
-                    card_uids: state.browser.selected_card_uids.clone(),
-                    tags_csv: state.browser.bulk_tag_input.clone(),
-                    remove,
-                })
-            }
-        }
-        Msg.BrowserBulkSoftDelete => {
-            if state.browser.selected_card_uids.is_empty() {
-                state.status_notice = notice("请至少选择一张卡片。", "Select at least one card first.")
-            } else {
-                state.browser.confirming_delete = true
-            }
-        }
-        Msg.BrowserCancelDelete => (),
-        Msg.BrowserConfirmDelete => {
-            if state.browser.confirming_delete && !state.browser.selected_card_uids.is_empty() {
-                state.browser.confirming_delete = false
-                let card_uids = std.mem.take(mut state.browser.selected_card_uids)
-                state.browser.move_target_deck_uid = ""
-                state.browser_cache_revision = state.browser_cache_revision + 1u64
-                state.pending_commands.push(.BulkSoftDeleteCards { card_uids })
-            }
-        }
-        Msg.BrowserOpenInEditor { note_uid } => {
-            navigate(mut state, .CardEditor, .Some(note_uid))
-        }
-        Msg.BrowserRefresh => {
-            state.browser_cache_revision = state.browser_cache_revision + 1u64
-            queue_browser_query(mut state)
-        }
-        Msg.SwitchFsrs => {
-            state.scheduler = .Fsrs7
-            state.rebuild_want_instant = false
-            state.rebuild_done = 0u64
-            state.rebuild_total = 0u64
-            state.pending_commands.push(.SwitchToFsrs7)
-        }
-        Msg.SwitchRwkvCurve => {
-            // P1-9: preserve want_instant = false so rebuild lands on .RwkvCurve.
-            state.rebuild_want_instant = false
-            state.scheduler = .RebuildingFallback
-            state.rebuild_done = 0u64
-            state.pending_commands.push(.SwitchToRwkv { want_instant: false })
-        }
-        Msg.SwitchRwkvHybrid => {
-            // P1-9: preserve want_instant = true so rebuild lands on .RwkvHybrid.
-            state.rebuild_want_instant = true
-            state.scheduler = .RebuildingFallback
-            state.rebuild_done = 0u64
-            state.pending_commands.push(.SwitchToRwkv { want_instant: true })
-        }
-        Msg.StepRebuild { amount } => {
-            let step = if amount == 0u64 { 1u64 } else { amount }
-            state.pending_commands.push(.StepRwkvRebuild { max_events: step })
-        }
-        Msg.ApplyRebuildProgress { done, total } => {
-            state.rebuild_total = total
-            state.rebuild_done = if done < total { done } else { total }
-            if state.scheduler is .RebuildingFallback && total > 0u64 && state.rebuild_done >= total {
-                state.scheduler = if state.rebuild_want_instant {
-                    SchedulerBadge.RwkvHybrid
-                } else {
-                    SchedulerBadge.RwkvCurve
-                }
-            }
-        }
-        Msg.SyncScheduler { badge, want_instant, done, total } => {
-            state.scheduler = badge
-            state.rebuild_want_instant = want_instant
-            state.rebuild_done = done
-            state.rebuild_total = total
-        }
-        Msg.ImportModel => {
-            state.pending_commands.push(.ImportGgufModel)
-        }
-        Msg.Vault { action } => {
-            if state.archive is .Saving || state.archive is .Restoring {
-                state.status_notice = notice("正在备份或恢复，请等待当前操作完成。", "A backup or restore is already running.")
-            } else if (action == .OpenRestored || action == .OpenExisting)
-                && has_unsaved_work(state) {
-                state.status_notice = notice("切换学习库前，请先保存或放弃更改。", "Save or discard your changes before switching vaults.")
-            } else {
-                state.pending_commands.push(.Vault { action })
-            }
-        }
-        Msg.ExportVault => {
-            state.pending_commands.push(.ExportVault)
-        }
-        Msg.ImportAnkiPackage => {
-            if state.archive is .Saving {
-                state.status_notice = notice("请等备份完成后再导入媒体。", "Wait for the backup to finish before importing media.")
-            } else {
-                state.pending_commands.push(.ImportAnkiPackage)
-            }
-        }
-        Msg.ExportAnkiPackage { include_scheduling } => {
-            state.pending_commands.push(.ExportAnkiPackage { include_scheduling })
-        }
-        Msg.DismissNotice => {
-            state.status_notice = Notice {}
+
+        // Workspace, navigation, palette, inspector, home search & deck limits
+        Msg.OpenStatistics { .. } | Msg.SetLanguage { .. } | Msg.ToggleReducedMotion
+        | Msg.GridMode { .. } | Msg.History { .. } | Msg.ToggleFocusMode
+        | Msg.ToggleSidebar { .. } | Msg.ToggleInspector { .. } | Msg.DetachInspector { .. }
+        | Msg.InspectReview { .. } | Msg.InspectDeck { .. } | Msg.InspectCard { .. }
+        | Msg.InspectorBack | Msg.JumpDeck { .. } | Msg.PaletteChanged { .. }
+        | Msg.PaletteMove { .. } | Msg.PaletteRun { .. } | Msg.RequestQuit | Msg.ConfirmQuit
+        | Msg.ToggleCreateDeck | Msg.StartNewNote | Msg.OpenSearchHit { .. }
+        | Msg.EditLimits { .. } | Msg.DailyNewChanged { .. } | Msg.DailyReviewChanged { .. }
+        | Msg.SaveLimits | Msg.CancelLimits | Msg.Navigate { .. } | Msg.ToggleTheme
+        | Msg.SetModalOpen { .. } | Msg.SetTextInputFocused { .. } | Msg.SearchChanged { .. }
+        | Msg.SearchPage { .. } | Msg.SelectDeck { .. } | Msg.ToggleDeckCollapse { .. }
+        | Msg.NewDeckNameChanged { .. } | Msg.CreateDeck | Msg.DeckPickerQueryChanged { .. } => {
+            handle_workspace_msg(mut state, move msg, mut cmds)
+        }
+
+        // Active review & audio controls
+        Msg.StartReview | Msg.ToggleCard | Msg.Rate { .. } | Msg.SuspendCurrentCard
+        | Msg.BuryCurrentCard | Msg.EditCurrentCard | Msg.TypedAnswerChanged { .. }
+        | Msg.ReplayAudio | Msg.StopAudio | Msg.ChangeAudioRate | Msg.Undo => {
+            handle_review_msg(mut state, move msg, mut cmds)
+        }
+
+        // Card editor & template editor
+        Msg.EditorPick { .. } | Msg.EditorSelectDeck { .. } | Msg.EditorTogglePreview
+        | Msg.EditorToggleSide | Msg.EditorSelectClozeOrd { .. } | Msg.RequestPasteLines { .. }
+        | Msg.EditorLine { .. } | Msg.EditorFrontChanged { .. } | Msg.EditorBackChanged { .. }
+        | Msg.EditorExtraChanged { .. } | Msg.EditorTagsChanged { .. }
+        | Msg.EditorSelectNoteType { .. } | Msg.EditorFieldChanged { .. }
+        | Msg.EditorInsertCloze { .. } | Msg.EditorToggleTemplateEditor
+        | Msg.RevertNoteTypeTemplate | Msg.EditorTemplateQfmtChanged { .. }
+        | Msg.EditorTemplateAfmtChanged { .. } | Msg.EditorTemplateCssChanged { .. }
+        | Msg.SaveNoteTypeTemplate | Msg.SaveEditorCard | Msg.NewEditorCard
+        | Msg.CancelEditorReset | Msg.ConfirmEditorReset => {
+            handle_editor_msg(mut state, move msg, mut cmds)
+        }
+
+        // Card browser, bulk actions & card history
+        Msg.BrowserToggleFilters | Msg.BrowserClearFilters | Msg.BrowserPanel { .. }
+        | Msg.BrowserSearchChanged { .. } | Msg.BrowserDeckPrefixChanged { .. }
+        | Msg.BrowserTagFilterChanged { .. } | Msg.BrowserStateFilterChanged { .. }
+        | Msg.BrowserPickDeck { .. } | Msg.BrowserPreviousPage | Msg.BrowserNextPage
+        | Msg.BrowserToggleSelectCard { .. } | Msg.BrowserSelectAll | Msg.BrowserClearSelection
+        | Msg.BrowserMoveTargetChanged { .. } | Msg.BrowserBulkTagInputChanged { .. }
+        | Msg.BrowserBulkSuspend { .. } | Msg.BrowserBulkBury { .. } | Msg.BrowserBulkMoveDeck
+        | Msg.BrowserBulkModifyTags { .. } | Msg.BrowserBulkSoftDelete
+        | Msg.BrowserConfirmDelete | Msg.BrowserCancelDelete | Msg.BrowserOpenInEditor { .. }
+        | Msg.BrowserRefresh | Msg.BrowserStepRow { .. } | Msg.HistoryPage { .. }
+        | Msg.InspectorSuspendCard { .. } | Msg.InspectorBuryCard { .. } => {
+            handle_browser_msg(mut state, move msg, mut cmds)
+        }
+
+        // Settings, scheduler, archive & updates
+        Msg.SettingsTab { .. } | Msg.SoftwareUpdate { .. } | Msg.SwitchFsrs
+        | Msg.SwitchRwkvCurve | Msg.SwitchRwkvHybrid | Msg.StepRebuild { .. }
+        | Msg.ApplyRebuildProgress { .. } | Msg.SyncScheduler { .. } | Msg.ImportModel
+        | Msg.Vault { .. } | Msg.ExportVault | Msg.ImportAnkiPackage
+        | Msg.ExportAnkiPackage { .. } | Msg.DismissNotice => {
+            handle_settings_msg(mut state, move msg, mut cmds)
         }
     }
+
     // Big vaults can take longer to filter than a single keystroke. Leave
     // the fields interactive and wait briefly for a burst of edits to end.
     if typing {

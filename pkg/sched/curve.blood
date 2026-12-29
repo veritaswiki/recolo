@@ -464,9 +464,18 @@ priv fn fsrs_fallback_preview(
     CurvePreviewSet { rows: out, engine: .Fsrs7Fallback }
 }
 
-/// Computes the four Curve previews with `skip=true` and `is_query=0`.
-/// It never mutates the supplied state because every step receives a deep snapshot.
+/// Computes the four Curve previews with `skip=true` and `is_query=0` in a single 4-row batched
+/// read-only pass (zero 278 KB `RwkvFiveState` clones; immutable `states` enforced by the type system).
 /// Any invalid RWKV number returns a complete FSRS-7 preview set instead of partial rows.
+priv fn review_target_from_input(base_input: ReviewInput) -> ReviewTarget {
+    ReviewTarget {
+        card_uid: base_input.card_uid.clone(),
+        note_uid: base_input.note_uid.clone(),
+        deck_uid: base_input.deck_uid.clone(),
+        preset_uid: base_input.preset_uid.clone(),
+    }
+}
+
 pub fn rwkv_counterfactual_preview(
     model: RwkvModel,
     backend: RwkvBackend,
@@ -481,7 +490,7 @@ pub fn rwkv_counterfactual_preview(
     prev_fsrs: Option<Fsrs7State>,
 ) -> CurvePreviewSet needs { blas.Blas } fails { Error } {
     let ratings: [recolo.domain.Rating; 4] = [.Again, .Hard, .Good, .Easy]
-    let rows: Vec<CurvePreviewRow> = Vec.with_capacity(4)
+    let feats: Vec<[f32; 92]> = Vec.with_capacity(4u64)
     for rating in ratings {
         let input = ReviewInput {
             card_uid: base_input.card_uid.clone(),
@@ -495,30 +504,40 @@ pub fn rwkv_counterfactual_preview(
                 duration: DurationPolicy.EstimatedMs { ms: estimated_ms },
             },
         }
-        let features = try { build_rwkv_features(input, ctx)? } catch {
-            _ => return fsrs_fallback_preview(fsrs_model, prev_fsrs, ReviewTarget {
-                card_uid: base_input.card_uid.clone(), note_uid: base_input.note_uid.clone(),
-                deck_uid: base_input.deck_uid.clone(), preset_uid: base_input.preset_uid.clone(),
-            }, base_input.state_before, base_input.elapsed, estimated_ms, target_retention)?,
+        let f = try { build_rwkv_features(input, ctx)? } catch {
+            _ => return fsrs_fallback_preview(
+                fsrs_model, prev_fsrs, review_target_from_input(base_input),
+                base_input.state_before, base_input.elapsed, estimated_ms, target_retention,
+            )?,
         }
-        let before = RwkvFiveState.clone_state(states)
-        let out = try { rwkv_step(model, backend, features, mut before, true)? } catch {
-            _ => return fsrs_fallback_preview(fsrs_model, prev_fsrs, ReviewTarget {
-                card_uid: base_input.card_uid.clone(), note_uid: base_input.note_uid.clone(),
-                deck_uid: base_input.deck_uid.clone(), preset_uid: base_input.preset_uid.clone(),
-            }, base_input.state_before, base_input.elapsed, estimated_ms, target_retention)?,
-        }
+        feats.push(f)
+    }
+    let outs = try { rwkv_step_preview_batch(model, backend, feats.view_of(), states)? } catch {
+        _ => return fsrs_fallback_preview(
+            fsrs_model, prev_fsrs, review_target_from_input(base_input),
+            base_input.state_before, base_input.elapsed, estimated_ms, target_retention,
+        )?,
+    }
+    if outs.len() != 4u64 {
+        return fsrs_fallback_preview(
+            fsrs_model, prev_fsrs, review_target_from_input(base_input),
+            base_input.state_before, base_input.elapsed, estimated_ms, target_retention,
+        )?
+    }
+    let rows: Vec<CurvePreviewRow> = Vec.with_capacity(4u64)
+    for i in 0u64..4u64 {
+        let out = outs[i]
         let solved = rwkv_solve_curve(out.out_w, out.out_ahead_logits, target_retention, min_interval_s, max_interval_s)
         let seconds = match solved {
             .ExactCrossing { interval_seconds, .. } => interval_seconds,
             .ClampedMin { interval_seconds } => interval_seconds,
             .ClampedMax { interval_seconds } => interval_seconds,
-            .InvalidNumerical => return fsrs_fallback_preview(fsrs_model, prev_fsrs, ReviewTarget {
-                card_uid: base_input.card_uid.clone(), note_uid: base_input.note_uid.clone(),
-                deck_uid: base_input.deck_uid.clone(), preset_uid: base_input.preset_uid.clone(),
-            }, base_input.state_before, base_input.elapsed, estimated_ms, target_retention)?,
+            .InvalidNumerical => return fsrs_fallback_preview(
+                fsrs_model, prev_fsrs, review_target_from_input(base_input),
+                base_input.state_before, base_input.elapsed, estimated_ms, target_retention,
+            )?,
         }
-        rows.push(CurvePreviewRow { rating, interval_seconds: seconds, is_estimated: true, engine: .RwkvCurve })
+        rows.push(CurvePreviewRow { rating: ratings[i], interval_seconds: seconds, is_estimated: true, engine: .RwkvCurve })
     }
     CurvePreviewSet { rows, engine: .RwkvCurve }
 }

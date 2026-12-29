@@ -13,7 +13,7 @@ pub struct QueueCard {
     pub last_again_at_ms: Option<i64>,
 }
 
-priv fn clone_queue_card(item: QueueCard) -> QueueCard {
+pub fn clone_queue_card(item: QueueCard) -> QueueCard {
     QueueCard {
         card_uid: item.card_uid.clone(),
         note_uid: item.note_uid.clone(),

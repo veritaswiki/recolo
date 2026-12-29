@@ -142,7 +142,10 @@ fn switch_open_vault(mut s: DesktopSession, dir: str) -> bool
         s.ui.status_notice = recolo.ui.notice("该学习库已打开。", "This vault is already open.")
         return false
     }
-    let next = try { DesktopSession.open(dir, s.tz_offset_s, s.follow_system_zone)? } catch {
+    let startup_mode: RwkvStartupMode = if s.async_workers_attached { .Deferred } else { .Sync }
+    let next = try {
+        DesktopSession.open(dir, s.tz_offset_s, s.follow_system_zone, s.rwkv_backend, startup_mode)?
+    } catch {
         _ => {
             recolo.ui.SurfaceHost.set_vault_root(s.vault_dir)?
             recolo.ui.AudioPlayer.set_vault_root(s.vault_dir)?
@@ -155,6 +158,21 @@ fn switch_open_vault(mut s: DesktopSession, dir: str) -> bool
     // Other existing vaults keep the preferences read at open time.
     if s.ui.archive is .Restored && s.ui.restored_path == dir {
         recolo.ui.apply_preferences(mut next.ui, recolo.ui.preferences(s.ui))
+    }
+    next.async_workers_attached = s.async_workers_attached
+    next.bg_in_flight = s.bg_in_flight
+    next.bg_generation = s.bg_generation + 1u64
+    next.bg_stats_generation = s.bg_stats_generation + 1u64
+    let pending = std.mem.take(mut next.pending_bg_jobs)
+    for i in 0u64..pending.len() {
+        if pending[i] is .LoadGguf { path: p, vault_dir: vd, startup: st, .. } {
+            next.pending_bg_jobs.push(BgJob.LoadGguf {
+                path: p.clone(),
+                vault_dir: vd.clone(),
+                startup: st,
+                generation: next.bg_generation,
+            })
+        }
     }
     next.hybrid.generation = s.hybrid.generation + 1u64
     next.ui.search_revision = s.ui.search_revision + 1u64

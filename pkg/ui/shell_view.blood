@@ -11,7 +11,7 @@ priv fn page_width(mut v: ui.View<Msg>, state: AppState) -> f32 {
 }
 
 priv fn draw_nav(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, layout: Columns, actual_left: f32) {
-    let t = pal(th)
+    let p = palette(th)
     let w = layout.center
     let small = w < 708.0
     let separate = v.width() < 812.0
@@ -21,41 +21,58 @@ priv fn draw_nav(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, layout: 
     if below { v.spacer("above-nav", .Fill, .Fixed { pt: 36.0 }) }
     let safe = if below { 0.0 } else { inset }
     let usable = w - safe
-    let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets { left: 9.0 + safe, right: 12.0, top: 0.0, bottom: 0.0 } })
-    v.row("nav", ui.Box { h: .Fixed { pt: if short_window(mut v) { 43.0 } else { 51.0 } }, gap: 3.0, align: .Center, style: bar }) { mut v =>
+    let nav_bg = if focus { p.bg } else { p.surface }
+    let bar = v.style(ui.Style { bg: .Some(nav_bg), pad: ui.Insets { left: 9.0 + safe, right: 12.0, top: 0.0, bottom: 0.0 } })
+    // Reserve 1pt for bottom hairline when not in focus mode so total nav band stays 51pt / 43pt.
+    let bar_h: f32 = if short_window(mut v) { if focus { 43.0 } else { 42.0 } } else { if focus { 51.0 } else { 50.0 } }
+    v.row("nav", ui.Box { h: .Fixed { pt: bar_h }, gap: 3.0, align: .Center, style: bar }) { mut v =>
         if layout.left < 1.0 && !focus {
             icon_button(mut v, "expand", "left", tr(s, "显示侧栏", "Show sidebar"), false, th, .ToggleSidebar { sheet: w < 744.0 })
         } else if !focus && !s.linux_desktop && layout.left < s.mac_leading + 42.0 {
             icon_button(mut v, "collapse", "left", tr(s, "收起侧栏", "Hide sidebar"), false, th, .ToggleSidebar { sheet: false })
         }
-        if !focus && layout.left == 0.0 {
+        if focus {
+            // Serene distraction-free header: quiet deck title only.
+            v.spacer("inset", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+            let scope = study_scope(s)
+            let crumb = match s.current_card {
+                .Some(card) => deck_title(card.deck_full_path, usable - 160.0, 8.5),
+                .None => deck_title(scope.title, usable - 160.0, 8.5),
+            }
+            label_text(mut v, "title", crumb, 13.5, ui.FACE_MEDIUM, p.muted)
+            v.describe_heading()
+        } else if layout.left == 0.0 {
             // All targets are below or beyond the native traffic lights.
             if usable >= 660.0 || (s.chinese && usable >= 450.0) {
-                nav_tab(mut v, "nav-decks", route_name(s,.DeckOverview), s.route is .DeckOverview, th, .Navigate { route: .DeckOverview })
-                nav_tab(mut v, "nav-review", route_name(s,.ReviewSession), s.route is .ReviewSession, th, .Navigate { route: .ReviewSession })
-                nav_tab(mut v, "nav-browser", route_name(s,.CardBrowser), s.route is .CardBrowser, th, .Navigate { route: .CardBrowser })
-                nav_tab(mut v, "nav-editor", route_name(s,.CardEditor), s.route is .CardEditor, th, .Navigate { route: .CardEditor })
-                nav_tab(mut v, "nav-stats", route_name(s,.Statistics), s.route is .Statistics, th, .Navigate { route: .Statistics })
-                nav_tab(mut v, "nav-settings", route_name(s,.SettingsAndStats), s.route is .SettingsAndStats, th, .Navigate { route: .SettingsAndStats })
+                nav_tab(mut v, "nav-decks", route_name(s, .DeckOverview), s.route is .DeckOverview, th, .Navigate { route: .DeckOverview })
+                nav_tab(mut v, "nav-review", route_name(s, .ReviewSession), s.route is .ReviewSession, th, .Navigate { route: .ReviewSession })
+                nav_tab(mut v, "nav-browser", route_name(s, .CardBrowser), s.route is .CardBrowser, th, .Navigate { route: .CardBrowser })
+                nav_tab(mut v, "nav-editor", route_name(s, .CardEditor), s.route is .CardEditor, th, .Navigate { route: .CardEditor })
+                nav_tab(mut v, "nav-stats", route_name(s, .Statistics), s.route is .Statistics, th, .Navigate { route: .Statistics })
+                nav_tab(mut v, "nav-settings", route_name(s, .SettingsAndStats), s.route is .SettingsAndStats, th, .Navigate { route: .SettingsAndStats })
             } else {
-                icon_button(mut v, "nav-decks", "deck", route_name(s,.DeckOverview), s.route is .DeckOverview, th, .Navigate { route: .DeckOverview })
-                icon_button(mut v, "nav-review", "review", route_name(s,.ReviewSession), s.route is .ReviewSession, th, .Navigate { route: .ReviewSession })
-                icon_button(mut v, "nav-browser", "browse", route_name(s,.CardBrowser), s.route is .CardBrowser, th, .Navigate { route: .CardBrowser })
-                icon_button(mut v, "nav-editor", "edit", route_name(s,.CardEditor), s.route is .CardEditor, th, .Navigate { route: .CardEditor })
-                icon_button(mut v, "nav-stats", "chart", route_name(s,.Statistics), s.route is .Statistics, th, .Navigate { route: .Statistics })
-                icon_button(mut v, "nav-settings", "settings", route_name(s,.SettingsAndStats), s.route is .SettingsAndStats, th, .Navigate { route: .SettingsAndStats })
+                icon_button(mut v, "nav-decks", "deck", route_name(s, .DeckOverview), s.route is .DeckOverview, th, .Navigate { route: .DeckOverview })
+                icon_button(mut v, "nav-review", "review", route_name(s, .ReviewSession), s.route is .ReviewSession, th, .Navigate { route: .ReviewSession })
+                icon_button(mut v, "nav-browser", "browse", route_name(s, .CardBrowser), s.route is .CardBrowser, th, .Navigate { route: .CardBrowser })
+                icon_button(mut v, "nav-editor", "edit", route_name(s, .CardEditor), s.route is .CardEditor, th, .Navigate { route: .CardEditor })
+                icon_button(mut v, "nav-stats", "chart", route_name(s, .Statistics), s.route is .Statistics, th, .Navigate { route: .Statistics })
+                icon_button(mut v, "nav-settings", "settings", route_name(s, .SettingsAndStats), s.route is .SettingsAndStats, th, .Navigate { route: .SettingsAndStats })
             }
         } else {
             v.spacer("inset", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
-            symbol(mut v, "page-icon", page_icon(s.route), 18.5, t.accent)
+            symbol(mut v, "page-icon", page_icon(s.route), 17.5, p.accent)
             v.decorative()
             v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
-            label_text(mut v, "title", route_name(s,s.route), 15.0, ui.FACE_SEMIBOLD, t.text)
+            label_text(mut v, "title", route_name(s, s.route), 15.0, ui.FACE_SEMIBOLD, p.text)
             v.describe_heading()
         }
         v.spacer("nav-push", .Fill, .Fixed { pt: 1.0 })
         if s.route is .ReviewSession {
-            icon_button(mut v, "focus", "focus", if focus { tr(s, "退出专注", "Leave focus mode") } else { tr(s, "专注复习", "Focus mode") }, focus, th, .ToggleFocusMode)
+            if focus && usable >= 440.0 {
+                key_action_btn(mut v, "focus", tr(s, "退出专注", "Exit focus"), "Esc", .Secondary, th, .ToggleFocusMode)
+            } else {
+                icon_button(mut v, "focus", "focus", if focus { tr(s, "退出专注", "Leave focus mode") } else { tr(s, "专注复习", "Focus mode") }, focus, th, .ToggleFocusMode)
+            }
         }
         if !focus {
             if (s.archive is .Saving || s.archive is .Restoring) && w >= 805.0 {
@@ -72,26 +89,44 @@ priv fn draw_nav(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, layout: 
         }
         icon_button(mut v, "cmd-palette-btn", "search", tr(s, "搜索命令或卡组", "Open commands"), s.modal_open, th, .SetModalOpen { open: !s.modal_open })
     }
+    if !focus { divider_h(mut v, "nav-rule", th) }
 }
 
 priv fn draw_notice(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     let message = notice_text(state, state.status_notice)
-    let st = v.style(ui.Style { bg: .Some(t.accent.with_alpha(0.09)), pad: ui.Insets.xy(16.0, 4.0) })
-    v.row("notice-bar", ui.Box { gap: 8.0, align: .Center, style: st }) { mut v =>
+    let tone = notice_tone(state.status_notice)
+    let bg = match tone {
+        .Danger => p.danger_soft,
+        .Warn => p.warn_soft,
+        .Ok => p.ok_soft,
+        _ => p.accent_soft,
+    }
+    let dot_ink = match tone {
+        .Danger => p.danger,
+        .Warn => p.warn,
+        .Ok => p.ok,
+        _ => p.accent,
+    }
+    let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(16.0, 4.0) })
+    v.row("notice-bar", ui.Box { gap: 9.0, align: .Center, style: st }) { mut v =>
+        let dot_st = v.style(ui.Style { bg: .Some(dot_ink), radius: 3.5, corners: .Circle })
+        v.rect("tone-dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+        v.decorative()
         // Keep the full error readable, but never let a long path displace the review dock.
-        let limit = center_width(mut v, state) - 146.0
+        let limit = center_width(mut v, state) - 164.0
         if short_line(message, limit, 8.0) != message {
             v.scroll("message", ui.Box { h: .Fixed { pt: 34.0 } }) { mut v =>
-                fill_text(mut v, "notice-text", message, 13.0, ui.FACE_MEDIUM, t.text, .Left)
+                fill_text(mut v, "notice-text", message, 13.0, ui.FACE_MEDIUM, p.text, .Left)
                 v.describe_live_polite()
             }
         } else {
-            fill_text(mut v, "notice-text", message, 13.0, ui.FACE_MEDIUM, t.text, .Left)
+            fill_text(mut v, "notice-text", message, 13.0, ui.FACE_MEDIUM, p.text, .Left)
             v.describe_live_polite()
         }
         act_btn(mut v, "notice-dismiss", tr(state, "关闭", "Dismiss"), .Ghost, th, .DismissNotice)
     }
+    divider_h(mut v, "notice-rule", th)
 }
 
 fn sidebar_action(s: AppState, width: f32) -> Msg {
@@ -109,6 +144,7 @@ priv fn bind_keys(mut v: ui.View<Msg>, state: AppState) {
     v.key(.Char { ch: 93u32 }, cmd, .History { forward: true })
     v.key(.Char { ch: 98u32 }, cmd, sidebar_action(state, v.width()))
     v.key(.Char { ch: 105u32 }, cmd, .ToggleInspector { separate })
+    v.key(.Char { ch: 44u32 }, cmd, .Navigate { route: .SettingsAndStats })
     if state.route is .ReviewSession {
         v.key(.Char { ch: 102u32 }, ui.Mods { shift: true, cmd: true }, .ToggleFocusMode)
         if state.focus_mode { v.key(.Escape, ui.Mods {}, .ToggleFocusMode) }
@@ -131,14 +167,21 @@ priv fn bind_keys(mut v: ui.View<Msg>, state: AppState) {
         } else if state.editor_preview_only {
             v.key(.Escape, ui.Mods {}, .EditorTogglePreview)
         }
-    } else if state.route is .DeckOverview && state.limits is .Some(_) {
-        v.key(.Escape, ui.Mods {}, .CancelLimits)
-        v.key(.Char { ch: 115u32 }, cmd, .SaveLimits)
+    } else if state.route is .DeckOverview {
+        if state.limits is .Some(_) {
+            v.key(.Escape, ui.Mods {}, .CancelLimits)
+            v.key(.Char { ch: 115u32 }, cmd, .SaveLimits)
+        } else if state.creating_deck {
+            v.key(.Escape, ui.Mods {}, .ToggleCreateDeck)
+        }
     } else if state.route is .CardBrowser {
         if !(state.browser.deck_picker is .Closed) {
             v.key(.Escape, ui.Mods {}, .BrowserPickDeck { picker: .Closed })
         } else if state.browser.confirming_delete {
             v.key(.Escape, ui.Mods {}, .BrowserCancelDelete)
+        } else if !state.text_input_focused {
+            v.key(.Up, ui.Mods {}, .BrowserStepRow { down: false })
+            v.key(.Down, ui.Mods {}, .BrowserStepRow { down: true })
         }
     }
     if answering_in_field(state) {
@@ -178,11 +221,13 @@ priv fn draw_quit(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
 
 pub fn draw(state: AppState, mut v: ui.View<Msg>) {
     let th = kit_theme_mode(state)
+    let p = palette(th)
     bind_keys(mut v, state)
     let layout = columns(state, v.width())
     let tight = short_window(mut v)
     let gutter = page_gutter(layout.center, state.route)
-    let canvas = v.style(ui.Style { bg: .Some(pal(th).surface) })
+    // Paint outer shell & page body with warm canvas `p.bg` so elevated `p.surface` cards pop.
+    let canvas = v.style(ui.Style { bg: .Some(p.bg) })
     let rail_time = motion.Token {
         enter: motion.Spring { duration: 0.217, bounce: 0.0 },
         exit: motion.Spring { duration: 0.167, bounce: 0.0 },
@@ -190,9 +235,11 @@ pub fn draw(state: AppState, mut v: ui.View<Msg>) {
     let snap = state.reduce_motion || state.resizing
     let left = if snap { layout.left } else { v.spring("left-pane", layout.left, rail_time) }
     let right = if snap { layout.right } else { v.spring("study-pane", layout.right, motion.SETTLE) }
+    let left_target = if layout.left > 0.5 { layout.left } else { state.sidebar_width }
+    let right_target = if layout.right > 0.5 { layout.right } else { state.inspector_width }
     v.stack("recolo-root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.row("shell", ui.Box { h: .Fill, style: canvas }) { mut v =>
-            if left > 0.5 { draw_rail(mut v, state, th, left) }
+            if left > 0.5 { draw_rail(mut v, state, th, left, left_target) }
             v.col("body", ui.Box { h: .Fill, style: canvas }) { mut v =>
                 draw_nav(mut v, state, th, layout, left)
                 let showing_result = state.route is .SettingsAndStats && state.settings_page is .Vault
@@ -214,12 +261,12 @@ pub fn draw(state: AppState, mut v: ui.View<Msg>) {
                     .CardEditor => v.col("content", page, |mut v| draw_card_editor(mut v, state, th)),
                 }
             }
-            if right > 0.5 { draw_inspector(mut v, state, th, right) }
+            if right > 0.5 { draw_inspector(mut v, state, th, right, right_target) }
         }
         if state.confirming_quit { draw_quit(mut v, state, th) }
         else if state.modal_open && state.sidebar_sheet {
             ui.kit.drawer(mut v, "routes", true, "", th, ui.kit.DrawerSpec { edge: .Left, size: 252.0 },
-                .SetModalOpen { open: false }, |mut v| rail_body(mut v, state, th, 212.0, true))
+                .SetModalOpen { open: false }, |mut v| rail_body(mut v, state, th, 212.0, 212.0, true))
         } else if state.modal_open { draw_palette(mut v, state, th) }
     }
     v.describe_locale(if state.chinese { "zh-Hans" } else { "en" })

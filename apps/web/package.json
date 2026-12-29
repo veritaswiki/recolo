@@ -1,0 +1,16 @@
+{
+  "name": "recolo-web",
+  "version": "0.6.0-web",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency Node.js 22 HTTP + SSE gateway bridging browsers to Recolo's native Blood --rpc core.",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "demo": "node server.mjs --demo",
+    "check": "node --check rpc-bridge.mjs && node --check server.mjs"
+  },
+  "dependencies": {}
+}

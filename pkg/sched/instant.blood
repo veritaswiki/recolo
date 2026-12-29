@@ -70,6 +70,12 @@ pub struct InstantCandidate {
     pub elapsed: ElapsedKind,
     pub feature_ctx: RwkvFeatureContext,
     pub five_state: RwkvFiveState,
+    /// Optional index into `InstantJobSnapshot.shared_decks` (avoids 48× 69 KB deck clones).
+    pub shared_deck_idx: Option<u64> = .None,
+    /// Optional index into `InstantJobSnapshot.shared_notes` (avoids sibling-card 34 KB note clones).
+    pub shared_note_idx: Option<u64> = .None,
+    /// Optional index into `InstantJobSnapshot.shared_presets` (avoids 48× 52 KB preset clones).
+    pub shared_preset_idx: Option<u64> = .None,
 }
 
 /// Completely self-contained, immutable work package for background `RWKV-Instant` scoring.
@@ -77,6 +83,14 @@ pub struct InstantJobSnapshot {
     pub epoch: QueueEpoch,
     pub model_identity: ModelIdentity,
     pub candidates: Vec<InstantCandidate>,
+    /// Deduplicated immutable deck states referenced by `InstantCandidate.shared_deck_idx`.
+    pub shared_decks: Vec<RwkvEntityState> = Vec.new(),
+    /// Deduplicated immutable note states referenced by `InstantCandidate.shared_note_idx`.
+    pub shared_notes: Vec<RwkvEntityState> = Vec.new(),
+    /// Deduplicated immutable preset states referenced by `InstantCandidate.shared_preset_idx`.
+    pub shared_presets: Vec<RwkvEntityState> = Vec.new(),
+    /// Deduplicated singleton user state shared across all candidates when present (0 or 1 entry).
+    pub shared_user: Vec<RwkvEntityState> = Vec.new(),
 }
 
 /// Completed background `RWKV-Instant` scoring output tagged with its capture `QueueEpoch`.
@@ -116,27 +130,10 @@ priv fn instant_hash_u64_le(mut h: std.crypto.Sha256, v: u64) {
     h.update(b)
 }
 
-priv fn instant_clone_queue_card(item: QueueCard) -> QueueCard {
-    QueueCard {
-        card_uid: item.card_uid.clone(),
-        note_uid: item.note_uid.clone(),
-        state: item.state,
-        due_at_ms: item.due_at_ms,
-        suspended: item.suspended,
-        buried_until_day: item.buried_until_day,
-        overdue_severity: item.overdue_severity,
-        retention_now: item.retention_now,
-        last_again_at_ms: match item.last_again_at_ms {
-            .Some(v) => .Some(v),
-            .None => .None,
-        },
-    }
-}
-
 priv fn instant_clone_cards(cards: [QueueCard]) -> Vec<QueueCard> {
     let out: Vec<QueueCard> = Vec.with_capacity(cards.len())
     for i in 0u64..cards.len() {
-        out.push(instant_clone_queue_card(cards[i]))
+        out.push(clone_queue_card(cards[i]))
     }
     out
 }
@@ -393,13 +390,22 @@ pub fn score_instant_candidate(
     InstantCardScore.from_p_imm(cand.card_uid, out.p_imm)
 }
 
-/// Evaluates up to 48 candidate cards with `SimdF32x4` register-tiled GEMM chunks under
-/// cooperative `Atomic<bool>` cancellation. Checks `cancel.load(.Acquire)` before and after
-/// every chunk so cancelled background work aborts immediately without wasting compute.
-pub fn run_instant_rerank_simd(
+priv fn build_chunk_instant_features(
+    cands: [InstantCandidate],
+    start: u64,
+    end: u64,
+) -> Vec<[f32; 92]> fails { InstantError } {
+    let feats: Vec<[f32; 92]> = Vec.with_capacity(end - start)
+    for i in start..end {
+        feats.push(build_instant_query_features(cands[i])?)
+    }
+    feats
+}
+
+priv fn run_instant_rerank_simd_with(
     model: RwkvModel,
     job: InstantJobSnapshot,
-    cancel: std.sync.Atomic<bool>,
+    is_cancelled: || -> bool,
 ) -> InstantBatchOutcome fails { InstantError } {
     let total = job.candidates.len()
     if total > RWKV_INSTANT_MAX_POOL_SIZE {
@@ -412,7 +418,7 @@ pub fn run_instant_rerank_simd(
     let evaluated: u64 = 0u64
     let start: u64 = 0u64
     while start < total {
-        if cancel.load(.Acquire) {
+        if is_cancelled() {
             return InstantBatchOutcome.Cancelled {
                 epoch: job.epoch,
                 evaluated_count: evaluated,
@@ -424,12 +430,17 @@ pub fn run_instant_rerank_simd(
             total
         }
         let chunk_len = end - start
-        let feats: Vec<[f32; 92]> = Vec.with_capacity(chunk_len)
-        for i in start..end {
-            feats.push(build_instant_query_features(job.candidates[i])?)
-        }
+        let feats = build_chunk_instant_features(job.candidates.view_of(), start, end)?
         let outs = try {
-            rwkv_step_query_candidates_simd(model, feats.view_of(), job.candidates[start..end])?
+            rwkv_step_query_candidates_simd(
+                model,
+                feats.view_of(),
+                job.candidates[start..end],
+                job.shared_decks.view_of(),
+                job.shared_notes.view_of(),
+                job.shared_presets.view_of(),
+                job.shared_user.view_of(),
+            )?
         } catch {
             e => fail InstantError.Engine { err: e }
         }
@@ -437,7 +448,7 @@ pub fn run_instant_rerank_simd(
             scores.push(InstantCardScore.from_p_imm(job.candidates[start + j].card_uid, outs[j].p_imm))
         }
         evaluated = evaluated + chunk_len
-        if cancel.load(.Acquire) {
+        if is_cancelled() {
             return InstantBatchOutcome.Cancelled {
                 epoch: job.epoch,
                 evaluated_count: evaluated,
@@ -452,6 +463,17 @@ pub fn run_instant_rerank_simd(
             evaluated_count: evaluated,
         },
     }
+}
+
+/// Evaluates up to 48 candidate cards with `SimdF32x4` register-tiled GEMM chunks under
+/// cooperative `Atomic<bool>` cancellation. Checks `cancel.load(.Acquire)` before and after
+/// every chunk so cancelled background work aborts immediately without wasting compute.
+pub fn run_instant_rerank_simd(
+    model: RwkvModel,
+    job: InstantJobSnapshot,
+    cancel: std.sync.Atomic<bool>,
+) -> InstantBatchOutcome fails { InstantError } {
+    run_instant_rerank_simd_with(model, job, || -> bool { cancel.load(.Acquire) })?
 }
 
 /// Shared-handle variant of `run_instant_rerank_simd` for background worker threads holding
@@ -461,57 +483,9 @@ pub fn run_instant_rerank_simd_shared(
     job: InstantJobSnapshot,
     cancel: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> InstantBatchOutcome fails { InstantError } {
-    let total = job.candidates.len()
-    if total > RWKV_INSTANT_MAX_POOL_SIZE {
-        fail InstantError.PoolTooLarge {
-            max: RWKV_INSTANT_MAX_POOL_SIZE,
-            actual: total,
-        }
-    }
-    let scores: Vec<InstantCardScore> = Vec.with_capacity(total)
-    let evaluated: u64 = 0u64
-    let start: u64 = 0u64
-    while start < total {
-        if std.sync.Shared.with(cancel, |flag| flag.load(.Acquire)) {
-            return InstantBatchOutcome.Cancelled {
-                epoch: job.epoch,
-                evaluated_count: evaluated,
-            }
-        }
-        let end = if start + INSTANT_RERANK_CHUNK_SIZE < total {
-            start + INSTANT_RERANK_CHUNK_SIZE
-        } else {
-            total
-        }
-        let chunk_len = end - start
-        let feats: Vec<[f32; 92]> = Vec.with_capacity(chunk_len)
-        for i in start..end {
-            feats.push(build_instant_query_features(job.candidates[i])?)
-        }
-        let outs = try {
-            rwkv_step_query_candidates_simd(model, feats.view_of(), job.candidates[start..end])?
-        } catch {
-            e => fail InstantError.Engine { err: e }
-        }
-        for j in 0u64..chunk_len {
-            scores.push(InstantCardScore.from_p_imm(job.candidates[start + j].card_uid, outs[j].p_imm))
-        }
-        evaluated = evaluated + chunk_len
-        if std.sync.Shared.with(cancel, |flag| flag.load(.Acquire)) {
-            return InstantBatchOutcome.Cancelled {
-                epoch: job.epoch,
-                evaluated_count: evaluated,
-            }
-        }
-        start = end
-    }
-    InstantBatchOutcome.Completed {
-        result: InstantRerankResult {
-            epoch: job.epoch,
-            scores,
-            evaluated_count: evaluated,
-        },
-    }
+    run_instant_rerank_simd_with(model, job, || -> bool {
+        std.sync.Shared.with(cancel, |flag| flag.load(.Acquire))
+    })?
 }
 
 /// Evaluates up to 48 candidate cards on the selected compute backend under `Atomic<bool>` cancellation.
@@ -521,6 +495,9 @@ pub fn run_instant_rerank(
     job: InstantJobSnapshot,
     cancel: std.sync.Atomic<bool>,
 ) -> InstantBatchOutcome needs { blas.Blas } fails { InstantError } {
+    if backend == .SimdF32x4 {
+        return run_instant_rerank_simd(model, job, cancel)?
+    }
     let total = job.candidates.len()
     if total > RWKV_INSTANT_MAX_POOL_SIZE {
         fail InstantError.PoolTooLarge {
@@ -544,12 +521,18 @@ pub fn run_instant_rerank(
             total
         }
         let chunk_len = end - start
-        let feats: Vec<[f32; 92]> = Vec.with_capacity(chunk_len)
-        for i in start..end {
-            feats.push(build_instant_query_features(job.candidates[i])?)
-        }
+        let feats = build_chunk_instant_features(job.candidates.view_of(), start, end)?
         let outs = try {
-            rwkv_step_query_candidates(model, backend, feats.view_of(), job.candidates[start..end])?
+            rwkv_step_query_candidates(
+                model,
+                backend,
+                feats.view_of(),
+                job.candidates[start..end],
+                job.shared_decks.view_of(),
+                job.shared_notes.view_of(),
+                job.shared_presets.view_of(),
+                job.shared_user.view_of(),
+            )?
         } catch {
             e => fail InstantError.Engine { err: e }
         }
@@ -652,9 +635,9 @@ pub fn build_ordered_base_queue(
             continue
         }
         if is_card_again_blocked(item, policy, history) {
-            blocked.push(instant_clone_queue_card(item))
+            blocked.push(clone_queue_card(item))
         } else {
-            unblocked.push(instant_clone_queue_card(item))
+            unblocked.push(clone_queue_card(item))
         }
     }
     // When every candidate is cooling down, the non-streak fallback
@@ -671,10 +654,10 @@ pub fn build_ordered_base_queue(
     }
     let out: Vec<QueueCard> = Vec.with_capacity(unblocked.len() + blocked.len())
     for i in 0u64..unblocked.len() {
-        out.push(instant_clone_queue_card(unblocked[i]))
+        out.push(clone_queue_card(unblocked[i]))
     }
     for i in 0u64..blocked.len() {
-        out.push(instant_clone_queue_card(blocked[i]))
+        out.push(clone_queue_card(blocked[i]))
     }
     out
 }
@@ -693,9 +676,9 @@ pub fn build_session_queue(
         && (reviews_since_new >= policy.interleave_reviews || base.len() == 0u64)
     if want_new {
         let out: Vec<QueueCard> = Vec.with_capacity(base.len() + 1u64)
-        out.push(instant_clone_queue_card(snapshot.new_cards[0]))
+        out.push(clone_queue_card(snapshot.new_cards[0]))
         for i in 0u64..base.len() {
-            out.push(instant_clone_queue_card(base[i]))
+            out.push(clone_queue_card(base[i]))
         }
         return out
     }
@@ -709,7 +692,7 @@ priv struct ScoredTailCard {
 
 priv fn clone_scored_tail_card(s: ScoredTailCard) -> ScoredTailCard {
     ScoredTailCard {
-        card: instant_clone_queue_card(s.card),
+        card: clone_queue_card(s.card),
         score: s.score,
     }
 }
@@ -798,7 +781,7 @@ pub fn apply_instant_rerank(
         let bucket = classify_queue_bucket(item, policy)
         let blocked = is_card_again_blocked(item, policy, history)
         let entry = ScoredTailCard {
-            card: instant_clone_queue_card(item),
+            card: clone_queue_card(item),
             score: sc,
         }
         if !blocked {
@@ -823,27 +806,27 @@ pub fn apply_instant_rerank(
         s_ub0.len() + s_ub13.len() + s_b0.len() + s_b13.len(),
     )
     for i in 0u64..s_ub0.len() {
-        ordered_reranked.push(instant_clone_queue_card(s_ub0[i].card))
+        ordered_reranked.push(clone_queue_card(s_ub0[i].card))
     }
     for i in 0u64..s_ub13.len() {
-        ordered_reranked.push(instant_clone_queue_card(s_ub13[i].card))
+        ordered_reranked.push(clone_queue_card(s_ub13[i].card))
     }
     for i in 0u64..s_b0.len() {
-        ordered_reranked.push(instant_clone_queue_card(s_b0[i].card))
+        ordered_reranked.push(clone_queue_card(s_b0[i].card))
     }
     for i in 0u64..s_b13.len() {
-        ordered_reranked.push(instant_clone_queue_card(s_b13[i].card))
+        ordered_reranked.push(clone_queue_card(s_b13[i].card))
     }
 
     let out: Vec<QueueCard> = Vec.with_capacity(queue.len())
     // Invariant: `queue[0]` (`current_card`) is unconditionally pinned.
-    out.push(instant_clone_queue_card(queue[0]))
+    out.push(clone_queue_card(queue[0]))
     let cursor: u64 = 0u64
     for i in 1u64..queue.len() {
         if is_fixed_new[i - 1u64] {
-            out.push(instant_clone_queue_card(queue[i]))
+            out.push(clone_queue_card(queue[i]))
         } else {
-            out.push(instant_clone_queue_card(ordered_reranked[cursor]))
+            out.push(clone_queue_card(ordered_reranked[cursor]))
             cursor = cursor + 1u64
         }
     }

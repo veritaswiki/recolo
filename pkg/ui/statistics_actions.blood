@@ -48,49 +48,74 @@ pub fn update_stats(mut s: AppState, move action: StatsAction) {
             s.statistics.selected_due = .None
             s.statistics.selected_bucket = .None
             s.statistics.loaded = false
+            s.statistics.loading = true
+            s.statistics.revision = s.statistics.revision + 1u64
             s.pending_commands.push(.LoadStatistics)
         }
-        .Refresh => s.pending_commands.push(.LoadStatistics),
-        .Tab { tab } => s.statistics.tab = tab,
+        .Refresh => {
+            s.statistics.loading = true
+            s.pending_commands.push(.LoadStatistics)
+        }
+        .Tab { tab } => {
+            s.statistics.tab = tab
+            s.statistics.revision = s.statistics.revision + 1u64
+        }
         .Period { period } => {
             if period == s.statistics.period { return }
             s.statistics.period = period
             rebuild_stats_window(mut s.statistics)
         }
-        .Metric { metric } => s.statistics.metric = metric,
+        .Metric { metric } => {
+            s.statistics.metric = metric
+            s.statistics.revision = s.statistics.revision + 1u64
+        }
         .Memory { metric } => {
             s.statistics.memory = metric
             s.statistics.selected_bucket = .None
+            s.statistics.revision = s.statistics.revision + 1u64
         }
         .Bar { index } => {
             if index < s.statistics.window.bars.len() {
                 s.statistics.selected_bar = toggle_index(s.statistics.selected_bar, index)
+                s.statistics.revision = s.statistics.revision + 1u64
             }
         }
         .Day { day } => {
             if day <= s.statistics.report.today && day + s.statistics.report.epoch_day >= -719_162 {
                 s.statistics.calendar_day = .Some(day)
+                s.statistics.revision = s.statistics.revision + 1u64
             }
         }
         .Month { forward } => shift_calendar(mut s.statistics, forward),
-        .Today => s.statistics.calendar_day = .None,
+        .Today => {
+            s.statistics.calendar_day = .None
+            s.statistics.revision = s.statistics.revision + 1u64
+        }
         .Hour { index } => {
-            if index < 24u64 { s.statistics.selected_hour = toggle_index(s.statistics.selected_hour, index) }
+            if index < 24u64 {
+                s.statistics.selected_hour = toggle_index(s.statistics.selected_hour, index)
+                s.statistics.revision = s.statistics.revision + 1u64
+            }
         }
         .Horizon { days } => {
             if days == 14u64 || days == 30u64 || days == 90u64 {
                 s.statistics.forecast = days
                 s.statistics.selected_due = .None
+                s.statistics.revision = s.statistics.revision + 1u64
             }
         }
         .Due { index } => {
             if index < s.statistics.forecast && index < 30u64 {
                 s.statistics.selected_due = toggle_index(s.statistics.selected_due, index)
+                s.statistics.revision = s.statistics.revision + 1u64
             }
         }
         .Bucket { index } => {
             let limit = if s.statistics.memory is .Intervals || s.statistics.memory is .Stability { 8u64 } else { 10u64 }
-            if index < limit { s.statistics.selected_bucket = toggle_index(s.statistics.selected_bucket, index) }
+            if index < limit {
+                s.statistics.selected_bucket = toggle_index(s.statistics.selected_bucket, index)
+                s.statistics.revision = s.statistics.revision + 1u64
+            }
         }
     }
 }

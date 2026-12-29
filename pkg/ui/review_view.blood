@@ -30,45 +30,99 @@ priv fn undo_hint(s: AppState) -> str {
 
 priv fn ranking_status(state: AppState, card: ReviewCardView) -> str {
     let status = match state.hybrid {
-        .Pending => tr(state, "Hybrid   ·   正在为后续卡片排序…", "Hybrid   ·   Ranking next cards…"),
-        .Fallback => tr(state, "Hybrid 暂不可用，已采用基础顺序", "Hybrid unavailable   ·   Using baseline order"),
-        .Ranked { count } => tr(state, "Hybrid   ·   已为 ${count} 张卡片排序", "Hybrid   ·   ${count} ranked"),
+        .Pending => tr(state, "Hybrid · 正在为后续卡片排序…", "Hybrid · Ranking next cards…"),
+        .Fallback => tr(state, "Hybrid 暂不可用，已采用基础顺序", "Hybrid unavailable · Using baseline order"),
+        .Ranked { count } => tr(state, "Hybrid · 已为 ${count} 张卡片排序", "Hybrid · ${count} ranked"),
         .Idle => engine_name(state),
     }
     if state.hybrid is .Ranked { .. } && card.instant_p_imm is .Some(p) {
-        return tr(state, "${status}   ·   即时回忆率 ${(p * 100.0f32 + 0.5f32).to_u64()}%", "${status}   ·   Immediate recall ${(p * 100.0f32 + 0.5f32).to_u64()}%")
+        return tr(state, "${status} · 即时回忆率 ${(p * 100.0f32 + 0.5f32).to_u64()}%", "${status} · Immediate recall ${(p * 100.0f32 + 0.5f32).to_u64()}%")
     }
     if card.curve_retention_now is .Some(r) {
-        return tr(state, "${status}   ·   回忆率 ${(r * 100.0f32 + 0.5f32).to_u64()}%", "${status}   ·   Recall ${(r * 100.0f32 + 0.5f32).to_u64()}%")
+        return tr(state, "${status} · 回忆率 ${(r * 100.0f32 + 0.5f32).to_u64()}%", "${status} · Recall ${(r * 100.0f32 + 0.5f32).to_u64()}%")
     }
     status
 }
 
+/// Find the common UTF-8 prefix byte length so mismatches are highlighted clearly.
+priv fn common_prefix_bytes(a: str, b: str) -> u64 {
+    let pos = 0u64
+    while pos < a.len() && pos < b.len() {
+        let ca = std.text.decode_char(a, pos)
+        let cb = std.text.decode_char(b, pos)
+        if ca.c != cb.c { break }
+        pos = pos + ca.len
+    }
+    pos
+}
+
 priv fn draw_answer_input(mut v: ui.View<Msg>, state: AppState, card: ReviewCardView, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     if !state.card_revealed {
         let spec = field_spec(mut v, "type-answer-input", th, 36.0)
         v.field("type-answer-input", tr(state, "输入答案，按回车核对", "Type your answer, then press Enter"), state.typed_answer, spec, |move val| Msg.TypedAnswerChanged { value: move val })
         return
     }
     let expected = match card.type_answer_expected { .Some(e) => e.clone(), .None => "" }
-    let exact = state.typed_answer.trim() == expected.trim()
-    // Keep long comparisons scrollable so the dock never moves off screen.
-    v.row("type-answer-bar", ui.Box { gap: 10.0, align: .Center, h: .Fixed { pt: 36.0 } }) { mut v =>
+    let typed_t = state.typed_answer.trim()
+    let expect_t = expected.trim()
+    let exact = typed_t == expect_t
+    let bar_st = v.style(ui.Style {
+        bg: .Some(if exact { p.ok_soft } else { p.warn_soft }),
+        border_w: 1.0,
+        border: .Some(if exact { p.ok.with_alpha(0.28) } else { p.warn.with_alpha(0.32) }),
+        radius: 9.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0),
+    })
+    // Keep exact 36pt height so surface-card & card-actions rects never shift on reveal.
+    v.row("type-answer-bar", ui.Box { gap: 10.0, align: .Center, h: .Fixed { pt: 36.0 }, style: bar_st }) { mut v =>
         badge(mut v, "type-answer-verdict", if exact { tr(state, "完全一致", "Exact match") } else { tr(state, "有差异", "Differs") }, if exact { .Ok } else { .Warn }, th)
         v.scroll("comparison", ui.Box { h: .Fill }) { mut v =>
-            fill_text(mut v, "type-answer-result", tr(state, "你的回答「${state.typed_answer}」    ·    参考答案「${expected}」", "You wrote “${state.typed_answer}”    ·    Expected “${expected}”"), 13.0, ui.FACE_REGULAR, t.text, .Left)
+            if exact {
+                v.row("exact-row", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center }) { mut v =>
+                    fill_text(mut v, "type-answer-result", tr(state, "你的回答「${state.typed_answer}」与参考答案一致", "Matched “${expected}”"), 13.0, ui.FACE_MEDIUM, p.ok, .Left)
+                }
+            } else {
+                let prefix_len = common_prefix_bytes(typed_t, expect_t)
+                let matched: view str = typed_t[0u64..prefix_len]
+                let extra_typed: view str = typed_t[prefix_len..typed_t.len()]
+                let miss_expect: view str = expect_t[prefix_len..expect_t.len()]
+                v.row("diff-row", ui.Box { h: .Fixed { pt: 34.0 }, gap: 6.0, align: .Center }) { mut v =>
+                    label_text(mut v, "yours-lbl", tr(state, "你的回答", "Yours"), 11.5, ui.FACE_MEDIUM, p.muted)
+                    if !matched.is_empty() {
+                        label_text(mut v, "match", matched.to_owned(), 13.0, ui.FACE_MONO, p.ok)
+                    }
+                    if !extra_typed.is_empty() {
+                        label_text(mut v, "mismatch", extra_typed.to_owned(), 13.0, ui.FACE_MONO, p.danger)
+                    }
+                    if typed_t.is_empty() {
+                        label_text(mut v, "blank", tr(state, "（空）", "(empty)"), 12.5, ui.FACE_REGULAR, p.muted)
+                    }
+                    label_text(mut v, "sep", "→", 12.0, ui.FACE_MEDIUM, p.muted)
+                    label_text(mut v, "exp-lbl", tr(state, "参考", "Expected"), 11.5, ui.FACE_MEDIUM, p.muted)
+                    if !matched.is_empty() {
+                        label_text(mut v, "exp-match", matched.to_owned(), 13.0, ui.FACE_MONO, p.ok)
+                    }
+                    if !miss_expect.is_empty() {
+                        fill_text(mut v, "type-answer-result", miss_expect.to_owned(), 13.0, ui.FACE_MONO, p.text, .Left)
+                    } else {
+                        fill_text(mut v, "type-answer-result", "", 13.0, ui.FACE_MONO, p.text, .Left)
+                    }
+                }
+            }
         }
     }
 }
 
 priv fn draw_empty_review(mut v: ui.View<Msg>, state: AppState, scope: StudyScope, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     let empty = scope.total == 0u64
     let limited = !empty && scope.backlog > 0u64 && scope.due + scope.fresh == 0u64
     let small = small_page(mut v, state)
     let first_run = state.decks.is_empty()
-    let headline = if first_run { tr(state, "还没有卡组", "No decks yet") } else if empty { tr(state, "这个卡组还没有卡片", "No cards in this selection") } else if limited { tr(state, "已达到今日限额", "Daily limit reached") } else { tr(state, "今天的复习完成了", "You’re all caught up") }
+    let headline = if first_run { tr(state, "还没有卡组", "No decks yet") }
+        else if empty { tr(state, "这个卡组还没有卡片", "No cards in this selection") }
+        else if limited { tr(state, "已达到今日限额", "Daily limit reached") }
+        else { tr(state, "今天的复习完成了", "You’re all caught up") }
     let detail = if first_run {
         tr(state, "创建卡组，或从 Anki 导入卡片，开始学习。", "Create a deck or import cards to begin.")
     } else if empty {
@@ -80,16 +134,23 @@ priv fn draw_empty_review(mut v: ui.View<Msg>, state: AppState, scope: StudyScop
     } else {
         tr(state, "今天已答 ${scope.done} 张。下张卡片到期后再来吧。", "${scope.done} answered today. Check back when your next card is due.")
     }
-    let box = panel(mut v, th, 12.0, if small { 12.0 } else { 24.0 })
+    let box = panel(mut v, th, 12.0, if small { 14.0 } else { 28.0 })
     box.h = .Fill
     box.justify = .Center
     box.align = .Center
     v.col("queue-empty", box) { mut v =>
-        symbol(mut v, "symbol", if limited { "clock" } else if empty { "square.stack" } else { "checkmark.circle.fill" }, 38.0, t.accent)
-        v.decorative()
-        fill_text(mut v, "queue-empty-title", headline, 21.0, ui.FACE_SEMIBOLD, t.text, .Center)
+        let badge_st = v.style(ui.Style {
+            bg: .Some(if !empty && !limited { p.ok_soft } else { p.accent_soft }),
+            radius: 28.0, corners: .Circle,
+        })
+        v.row("icon-ring", ui.Box { w: .Fixed { pt: 56.0 }, h: .Fixed { pt: 56.0 }, align: .Center, justify: .Center, style: badge_st }) { mut v =>
+            symbol(mut v, "symbol", if limited { "clock" } else if empty { "square.stack" } else { "checkmark.circle.fill" }, 28.0,
+                if !empty && !limited { p.ok } else { p.accent })
+            v.decorative()
+        }
+        fill_text(mut v, "queue-empty-title", headline, 21.0, ui.FACE_SEMIBOLD, p.text, .Center)
         v.describe_heading()
-        fill_text(mut v, "queue-empty-detail", detail, 13.5, ui.FACE_REGULAR, t.muted, .Center)
+        fill_text(mut v, "queue-empty-detail", detail, 13.5, ui.FACE_REGULAR, p.muted, .Center)
         v.row("queue-empty-actions", ui.Box { gap: 8.0, align: .Center, justify: .Center }) { mut v =>
             act_btn(mut v, "back-decks-btn", if first_run { tr(state, "创建卡组", "Create deck") } else if limited { tr(state, "查看限额", "View limits") } else { tr(state, "选择卡组", "Choose deck") }, .Primary, th, .Navigate { route: .DeckOverview })
             if first_run {
@@ -107,70 +168,91 @@ priv fn draw_empty_review(mut v: ui.View<Msg>, state: AppState, scope: StudyScop
 }
 
 priv fn rating_choices(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
-    let defaults: [recolo.domain.Rating;4] = [.Again,.Hard,.Good,.Easy]
+    let defaults: [recolo.domain.Rating; 4] = [.Again, .Hard, .Good, .Easy]
     for i in 0u64..4u64 {
         let preview = state.previews.len() == 4u64
         let rating = if preview { state.previews[i].rating } else { defaults[i] }
         let interval = if preview {
             let pv = state.previews[i]
-            let value = interval_copy(state,pv.interval_label)
+            let value = interval_copy(state, pv.interval_label)
             if pv.is_estimated && !value.starts_with("<") { "≈ ${value}" } else { value }
         } else { "" }
-        dock_button(mut v,"rate-${rating.to_i64()}",rating,rating_copy(state,rating),interval,th)
+        dock_button(mut v, "rate-${rating.to_i64()}", rating, rating_copy(state, rating), interval, th)
     }
 }
 
 priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     let small = small_page(mut v, state)
     let tight = short_window(mut v)
     let scope = study_scope(state)
     let width = page_width(mut v, state)
+    let focus = state.focus_mode
     let .Some(card) = state.current_card else {
-        fill_text(mut v, "heading", deck_title(scope.title,width,11.0), 20.0, ui.FACE_SEMIBOLD, t.text, .Left)
+        if !focus {
+            fill_text(mut v, "heading", deck_title(scope.title, width, 11.0), 20.0, ui.FACE_SEMIBOLD, p.text, .Left)
+        }
         draw_empty_review(mut v, state, scope, th)
         return
     }
-    v.row("review-header", ui.Box { gap: 9.0, align: .Center }) { mut v =>
-        let separate = v.width() < 812.0
-        icon_button(mut v, "stack", "card", tr(state, "查看当前卡组的学习进度", "Inspect current deck progress"),
-            state.follow_review && state.inspector_open, th, .InspectReview { separate })
-        fill_text(mut v, "deck", deck_title(card.deck_full_path, width - (if small { 126.0 } else { 423.0 }), if small { 10.0 } else { 11.5 }), if small { 16.0 } else { 19.0 }, ui.FACE_SEMIBOLD, t.text, .Left)
-        v.describe_heading()
-        if !small {
-            label_text(mut v, "counts", tr(state, "已答 ${scope.done}   ·   待复习 ${scope.due + scope.ahead}   ·   新卡 ${scope.fresh}", "${scope.done} answered   ·   ${scope.due + scope.ahead} reviews   ·   ${scope.fresh} new"), 13.0, ui.FACE_MEDIUM, t.muted)
+    let ready_now = scope.due + scope.ahead + scope.fresh
+    let session_total = scope.done + ready_now
+    if !focus {
+        let has_sidebar = columns(state, v.width()).left > 0.5
+        v.row("review-header", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+            let separate = v.width() < 812.0
+            icon_button(mut v, "stack", "card", tr(state, "查看当前卡组的学习进度", "Inspect current deck progress"),
+                state.follow_review && state.inspector_open, th, .InspectReview { separate })
+            let reserve: f32 = if small { 126.0 } else if has_sidebar { 336.0 } else { 423.0 }
+            fill_text(mut v, "deck", deck_title(card.deck_full_path, width - reserve, if small { 10.0 } else { 11.5 }), if small { 16.0 } else { 18.5 }, ui.FACE_SEMIBOLD, p.text, .Left)
+            v.describe_heading()
+            if !small {
+                v.row("counts", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    label_text(mut v, "done", tr(state, "已答 ${scope.done}", "${scope.done} done"), 12.5, ui.FACE_MEDIUM, p.ok)
+                    label_text(mut v, "due", tr(state, "待复习 ${scope.due + scope.ahead}", "${scope.due + scope.ahead} due"), 12.5, ui.FACE_MEDIUM, if scope.due + scope.ahead > 0u64 { p.warn } else { p.muted })
+                    label_text(mut v, "new", tr(state, "新卡 ${scope.fresh}", "${scope.fresh} new"), 12.5, ui.FACE_MEDIUM, if scope.fresh > 0u64 { p.info } else { p.muted })
+                }
+            }
+            if !has_sidebar {
+                act_btn(mut v, "change", tr(state, "卡组", "Decks"), .Secondary, th, .Navigate { route: .DeckOverview })
+            }
         }
-        act_btn(mut v, "change", tr(state, "卡组", "Decks"), .Secondary, th, .Navigate { route: .DeckOverview })
     }
-    let box = panel(mut v, th, if tight { 8.0 } else { 12.0 }, if tight { 12.0 } else { 18.0 })
+    let card_pad: f32 = if tight { 12.0 } else { 18.0 }
+    let box = panel(mut v, th, if tight { 8.0 } else { 11.0 }, card_pad)
     box.h = .Fill
     v.col("surface-card", box) { mut v =>
+        if session_total > 0u64 && !tight {
+            let ratio = scope.done.to_f32() / session_total.to_f32()
+            progress_track(mut v, "session-progress", ratio, width - 2.0 * card_pad, 3.0, p.accent, th)
+        }
         v.row("side", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            label_text(mut v, "side-label", if state.card_revealed { tr(state, "答案", "ANSWER") } else { tr(state, "问题", "QUESTION") }, 11.5, ui.FACE_SEMIBOLD, t.accent)
+            label_text(mut v, "side-label", if state.card_revealed { tr(state, "答案", "ANSWER") } else { tr(state, "问题", "QUESTION") }, 11.0, ui.FACE_SEMIBOLD, p.accent)
             badge(mut v, "state-badge", card_status(state, card.state_label), card_state_tone(card.state_label), th)
             if card.suspended { badge(mut v, "suspended", tr(state, "已暂停", "Suspended"), .Danger, th) }
             if card.buried { badge(mut v, "buried", tr(state, "已搁置", "Buried"), .Neutral, th) }
-            if small {
-                fill_text(mut v, "counts", tr(state, "已答 ${scope.done}  ·  待学 ${scope.due + scope.ahead + scope.fresh}", "${scope.done} answered  ·  ${scope.due + scope.ahead + scope.fresh} ready"), 12.0, ui.FACE_MEDIUM, t.muted, .Right)
+            if small || focus {
+                fill_text(mut v, "counts", tr(state, "已答 ${scope.done} · 待学 ${ready_now}", "${scope.done} done · ${ready_now} left"), 12.0, ui.FACE_MEDIUM, p.muted, .Right)
             } else {
-                fill_text(mut v, "type", short_line(template_pair(state, card.note_type_name, card.template_name, card.builtin), width - 284.0, 7.5), 12.0, ui.FACE_MEDIUM, t.muted, .Right)
+                fill_text(mut v, "type", short_line(template_pair(state, card.note_type_name, card.template_name, card.builtin), width - 284.0, 7.5), 12.0, ui.FACE_MEDIUM, p.muted, .Right)
             }
         }
         // Never expose the raw fields. They can contain answers, even on the front.
         document_view(mut v, "card-surface", state, th)
         if card.has_type_answer { draw_answer_input(mut v, state, card, th) }
-        ui.kit.divider_h(mut v, "card-rule", th)
+        divider_h(mut v, "card-rule", th)
         let hints = !small && review_hotkeys_enabled(state)
-        v.row("tools", ui.Box { gap: if small { 2.0 } else { 6.0 }, align: .Center }) { mut v =>
+        v.row("tools", ui.Box { gap: if small { 2.0 } else { 5.0 }, align: .Center }) { mut v =>
             if state.card_revealed {
                 act_btn(mut v, "hide", tr(state, "隐藏答案", "Hide"), .Ghost, th, .ToggleCard)
             }
             if card.audio_rel_path is .Some(_) {
                 if state.playing {
                     act_btn(mut v, "stop", tr(state, "停止", "Stop"), .Secondary, th, .StopAudio)
+                } else if hints {
+                    key_action_btn(mut v, "replay", tr(state, "重播", "Replay"), "R", .Secondary, th, .ReplayAudio)
                 } else {
-                    let replay = if hints { tr(state, "重播   R", "Replay   R") } else { tr(state, "重播", "Replay") }
-                    act_btn(mut v, "replay", replay, .Secondary, th, .ReplayAudio)
+                    act_btn(mut v, "replay", tr(state, "重播", "Replay"), .Secondary, th, .ReplayAudio)
                 }
                 let fast = state.audio_rate > 1.0f32
                 act_btn(mut v, "audio-rate", if fast { "1.5×" } else { "1×" }, .Ghost, th, .ChangeAudioRate)
@@ -178,48 +260,68 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
             }
             v.spacer("push", .Fill, .Fixed { pt: 1.0 })
             if state.undo_available {
-                act_btn(mut v, "undo", if small { tr(state, "撤销", "Undo") } else { undo_hint(state) }, .Ghost, th, .Undo)
+                if small {
+                    act_btn(mut v, "undo", tr(state, "撤销", "Undo"), .Ghost, th, .Undo)
+                } else if review_hotkeys_enabled(state) {
+                    key_action_btn(mut v, "undo", tr(state, "撤销", "Undo"), shortcut(state, "Z"), .Ghost, th, .Undo)
+                } else {
+                    act_btn(mut v, "undo", tr(state, "撤销上次评分", "Undo last rating"), .Ghost, th, .Undo)
+                }
                 v.describe_click_label(tr(state, "撤销上次评分", "Undo last rating"))
             }
             act_btn(mut v, "edit", tr(state, "编辑", "Edit"), .Ghost, th, .EditCurrentCard)
-            act_btn(mut v, "bury", if hints { tr(state, "搁置   −", "Bury   −") } else { tr(state, "搁置", "Bury") }, .Ghost, th, .BuryCurrentCard)
-            act_btn(mut v, "suspend", if hints { tr(state, "暂停   @", "Suspend   @") } else { tr(state, "暂停", "Suspend") }, .Ghost, th, .SuspendCurrentCard)
+            if !small {
+                let sep = v.style(ui.Style { bg: .Some(p.border) })
+                v.rect("tools-sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: sep })
+                v.decorative()
+            }
+            if hints {
+                key_action_btn(mut v, "bury", tr(state, "搁置", "Bury"), "−", .Ghost, th, .BuryCurrentCard)
+                key_action_btn(mut v, "suspend", tr(state, "暂停", "Suspend"), "@", .Ghost, th, .SuspendCurrentCard)
+            } else {
+                act_btn(mut v, "bury", tr(state, "搁置", "Bury"), .Ghost, th, .BuryCurrentCard)
+                act_btn(mut v, "suspend", tr(state, "暂停", "Suspend"), .Ghost, th, .SuspendCurrentCard)
+            }
         }
         v.row("card-actions", ui.Box { h: .Fixed { pt: 46.0 }, gap: if small { 6.0 } else { 10.0 }, align: .Center, justify: .Center }) { mut v =>
             if state.card_revealed {
                 rating_choices(mut v, state, th)
             } else {
                 let st = action_style(mut v, "flip-btn", .Primary, th, true)
-                let label = if card.has_type_answer { tr(state,"核对答案","Check answer") } else { tr(state,"显示答案","Show answer") }
-                let key = if card.has_type_answer { tr(state,"回车","Enter") } else { tr(state,"空格","Space") }
-                v.row("flip-btn", ui.Box { w: .Fixed { pt: if small { 232.0 } else { 288.0 } }, h: .Fill,
-                    style: st, gap: 10.0, justify: .Center, align: .Center }) { mut v =>
-                    label_text(mut v, "label", label, 14.0, ui.FACE_SEMIBOLD, t.surface)
-                    keycap(mut v,key,t.surface)
+                let label = if card.has_type_answer { tr(state, "核对答案", "Check answer") } else { tr(state, "显示答案", "Show answer") }
+                let key = if card.has_type_answer { tr(state, "回车", "Enter") } else { tr(state, "空格", "Space") }
+                v.row("flip-btn", ui.Box {
+                    w: .Fixed { pt: if small { 232.0 } else { 296.0 } }, h: .Fill,
+                    style: st, gap: 10.0, justify: .Center, align: .Center,
+                }) { mut v =>
+                    label_text(mut v, "label", label, 14.0, ui.FACE_SEMIBOLD, p.primary_ink)
+                    keycap(mut v, key, p.primary_ink)
                 }
                 v.on_click(.ToggleCard)
                 v.describe_click_label("${label}  ${key}")
             }
         }
     }
-    v.row("review-footer", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        let ink = if state.hybrid is .Fallback { tone_color(th, .Orange) } else { t.muted }
-        fill_text(mut v, "review-telemetry", ranking_status(state, card), 12.0, ui.FACE_MEDIUM, ink, .Left)
-        let message = document_hint(state)
-        if !message.is_empty() {
-            label_text(mut v, "preview-status", message, 12.0, ui.FACE_MEDIUM, t.muted)
-        } else if !small {
-            let estimated = for item in state.previews {
-                if item.is_estimated { break true }
-            } else { false }
-            let hint = if answering_in_field(state) {
-                tr(state, "空格和数字会输入到答案中。", "Spaces and numbers go into your answer.")
-            } else if !state.card_revealed {
-                tr(state, "先试着回忆，再查看答案。", "Recall the answer before revealing it.")
-            } else if estimated {
-                tr(state, "按 1–4 评分   ·   ≈ 表示预计间隔", "1–4 to rate   ·   ≈ estimated interval")
-            } else { tr(state, "按 1–4 为这次回忆评分。", "Press 1–4 to rate your recall.") }
-            label_text(mut v, "hint", hint, 12.0, ui.FACE_REGULAR, t.muted)
+    if !focus {
+        v.row("review-footer", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let ink = if state.hybrid is .Fallback { p.warn } else { p.muted }
+            fill_text(mut v, "review-telemetry", ranking_status(state, card), 12.0, ui.FACE_MEDIUM, ink, .Left)
+            let message = document_hint(state)
+            if !message.is_empty() {
+                label_text(mut v, "preview-status", message, 12.0, ui.FACE_MEDIUM, p.muted)
+            } else if !small {
+                let estimated = for item in state.previews {
+                    if item.is_estimated { break true }
+                } else { false }
+                let hint = if answering_in_field(state) {
+                    tr(state, "空格和数字会输入到答案中。", "Spaces and numbers go into your answer.")
+                } else if !state.card_revealed {
+                    tr(state, "先试着回忆，再查看答案。", "Recall the answer before revealing it.")
+                } else if estimated {
+                    tr(state, "按 1–4 评分 · ≈ 表示预计间隔", "1–4 to rate · ≈ estimated interval")
+                } else { tr(state, "按 1–4 为这次回忆评分。", "Press 1–4 to rate your recall.") }
+                label_text(mut v, "hint", hint, 12.0, ui.FACE_REGULAR, p.muted)
+            }
         }
     }
 }

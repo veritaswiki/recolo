@@ -1193,3 +1193,208 @@ test "statistics and card history reflect scope, measured time, repeat visits, r
         assert recolo.storage.count_effective_events(mut s.db)? == 0
     }
 }
+
+test "Route-aware refresh skips review queue off ReviewSession and caches note types and presets" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, ui.desktop.Host.Memory, recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive, AudioPlayer.Memory, FileDialog.TestRoundtrip,
+    } {
+        let s = DesktopSession.open("/mem-route-aware-refresh", 0)?
+        defer s.close()
+        assert s.note_types_loaded
+        assert s.presets_loaded
+        assert s.ui.note_types.len() >= 3u64
+        s.dispatch(.NewDeckNameChanged { value: "Biology" })?
+        s.dispatch(.CreateDeck)?
+        let deck_uid = s.ui.decks[0u64].uid.clone()
+        let _ = recolo.storage.create_typed_note_with_cards(mut s.db, recolo.storage.NewTypedNote {
+            deck_uid,
+            note_type_uid: recolo.storage.BUILTIN_NOTETYPE_BASIC_UID,
+            fields: ["Cell", "Basic unit of life", ""],
+            created_at_ms: now_unix_ms(),
+        })?
+
+        // Browser bulk mutations mark review queue stale without projecting it off ReviewSession.
+        s.dispatch(.Navigate { route: .CardBrowser })?
+        assert s.ui.browser.total_matching == 1u64
+        s.dispatch(.BrowserSelectAll)?
+        s.dispatch(.BrowserBulkSuspend { suspended: true })?
+        assert s.queue_stale
+        assert s.ui.current_card is .None
+        s.dispatch(.BrowserSelectAll)?
+        s.dispatch(.BrowserBulkSuspend { suspended: false })?
+        assert s.queue_stale
+
+        // Entering ReviewSession lazily hydrates the queue, card, previews, and ActiveCardCache.
+        s.dispatch(.StartReview)?
+        assert !s.queue_stale
+        let .Some(card) = s.ui.current_card else { assert false; return }
+        assert s.card_cache.card_uid == card.card_uid
+        assert s.ui.previews.len() == 4u64
+    }
+}
+
+test "RenderSurface fast path reuses cached HTML and audio on flip and re-renders only for typed answers" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, ui.desktop.Host.Memory, recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive, AudioPlayer.Memory, FileDialog.TestRoundtrip,
+    } {
+        let s = DesktopSession.open("/mem-fast-flip-cache", 0)?
+        defer s.close()
+        s.dispatch(.NewDeckNameChanged { value: "FastFlip" })?
+        s.dispatch(.CreateDeck)?
+        let deck_uid = s.ui.decks[0u64].uid.clone()
+        let created = recolo.storage.create_typed_note_with_cards(mut s.db, recolo.storage.NewTypedNote {
+            deck_uid: deck_uid.clone(),
+            note_type_uid: recolo.storage.BUILTIN_NOTETYPE_BASIC_UID,
+            fields: ["Front Q [sound:f.wav]", "Cached Back A [sound:b.wav]", ""],
+            created_at_ms: now_unix_ms(),
+        })?
+        s.dispatch(.StartReview)?
+        let .Some(front_view) = s.ui.current_card else { assert false; return }
+        assert front_view.audio_rel_path == .Some("media/f.wav")
+        assert s.card_cache.front_audio == .Some("media/f.wav")
+        assert s.card_cache.back_audio == .Some("media/b.wav")
+
+        // Mutate the note row directly in SQLite behind the session to prove ordinary flip skips SQL re-render.
+        let _ = s.db.exec("UPDATE notes SET back_md = 'Bypassed DB text', fields_json = '[\"Front Q\",\"Bypassed DB text\",\"\"]' WHERE uid = '${created.note.uid}'")?
+        s.dispatch(.ToggleCard)?
+        assert s.ui.card_revealed
+        let .Some(back_view) = s.ui.current_card else { assert false; return }
+        assert back_view.audio_rel_path == .Some("media/b.wav")
+        assert back_view.back_html.contains("Cached Back A")
+        assert !back_view.back_html.contains("Bypassed DB text")
+
+        s.dispatch(.ToggleCard)?
+        assert !s.ui.card_revealed
+        let .Some(front_again) = s.ui.current_card else { assert false; return }
+        assert front_again.audio_rel_path == .Some("media/f.wav")
+
+        // Typed-answer card MUST re-render when revealed with a user-typed string.
+        let ts = now_unix_ms()
+        let type_nt = recolo.storage.create_note_type(mut s.db, recolo.storage.NewNoteType {
+            name: "TypeBasic",
+            kind: "normal",
+            fields: [
+                recolo.storage.NewNoteTypeField { ord: 0, name: "Front" },
+                recolo.storage.NewNoteTypeField { ord: 1, name: "Back" },
+            ],
+            templates: [
+                recolo.storage.NewNoteTypeTemplate {
+                    ord: 0,
+                    name: "Card 1",
+                    qfmt: "{{Front}}<br>{{type:Back}}",
+                    afmt: "{{FrontSide}}<hr id=answer>{{type:Back}}",
+                },
+            ],
+            updated_at_ms: ts,
+        })?
+        let _ = recolo.storage.create_typed_note_with_cards(mut s.db, recolo.storage.NewTypedNote {
+            deck_uid: deck_uid.clone(),
+            note_type_uid: type_nt.note_type.uid.clone(),
+            fields: ["Spell water", "H2O"],
+            created_at_ms: ts + 1,
+        })?
+        // Bury the first card so the typed card becomes active.
+        s.dispatch(.BuryCurrentCard)?
+        let .Some(typed_front) = s.ui.current_card else { assert false; return }
+        assert typed_front.has_type_answer
+        s.dispatch(.TypedAnswerChanged { value: "H2O" })?
+        s.dispatch(.ToggleCard)?
+        assert s.card_cache.rendered_typed == .Some("H2O")
+        let .Some(typed_back) = s.ui.current_card else { assert false; return }
+        assert typed_back.back_html.contains("recolo-type-diff")
+    }
+}
+
+test "Periodic WAL passive checkpoint fires and resets commit counter at threshold" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, ui.desktop.Host.Memory, recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive, AudioPlayer.Memory, FileDialog.TestRoundtrip,
+    } {
+        let s = DesktopSession.open("/mem-wal-checkpoint", 0)?
+        defer s.close()
+        s.dispatch(.NewDeckNameChanged { value: "WalDeck" })?
+        s.dispatch(.CreateDeck)?
+        let deck_uid = s.ui.decks[0u64].uid.clone()
+        s.commits_since_checkpoint = recolo.storage.WAL_PASSIVE_CHECKPOINT_INTERVAL - 1u64
+        s.dispatch(.EditLimits { deck_uid })?
+        s.dispatch(.DailyNewChanged { value: "15" })?
+        s.dispatch(.SaveLimits)?
+        assert s.commits_since_checkpoint == 0u64
+    }
+}
+
+priv fn drain_bg_worker_once(mut s: DesktopSession)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, blas.Blas, std.tasks.Tasks, recolo.ui.SurfaceHost }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error, recolo.ui.PlatformError }
+{
+    let bg_jobs: std.sync.Channel<BgJob> = std.sync.Channel.new(8u64)
+    let bg_replies: std.sync.Channel<BgReply> = std.sync.Channel.unbounded()
+    defer {
+        std.sync.Channel.release(move bg_jobs)
+        std.sync.Channel.release(move bg_replies)
+    }
+    assert pump_bg(mut s, bg_jobs, bg_replies)?
+    scope {
+        let task = fork { bg_worker(bg_jobs, bg_replies) }
+        std.sync.Channel.close(bg_jobs)
+        std.tasks.Task.join_ok(move task)
+    }
+    assert pump_bg(mut s, bg_jobs, bg_replies)?
+}
+
+test "Background worker handles deferred startup GGUF fallback, async Statistics, and async Anki export" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, ui.desktop.Host.Memory, recolo.platform.mac.SurfaceSys,
+        recolo.platform.mac.SurfaceHostLive, AudioPlayer.Memory, FileDialog.TestRoundtrip,
+        std.tasks.PoolTasks,
+    } {
+        let vault_dir = "/mem-bg-worker-vault"
+        {
+            let seed = DesktopSession.open(vault_dir, 0)?
+            defer seed.close()
+            seed.dispatch(.NewDeckNameChanged { value: "BgDeck" })?
+            seed.dispatch(.CreateDeck)?
+            let deck_uid = seed.ui.decks[0u64].uid.clone()
+            let _ = recolo.storage.create_typed_note_with_cards(mut seed.db, recolo.storage.NewTypedNote {
+                deck_uid,
+                note_type_uid: recolo.storage.BUILTIN_NOTETYPE_BASIC_UID,
+                fields: ["Async Q", "Async A", ""],
+                created_at_ms: now_unix_ms(),
+            })?
+            recolo.storage.set_meta(mut seed.db, "last_rwkv_gguf_path", "/mem-missing-startup.gguf")?
+            recolo.storage.set_meta(mut seed.db, "active_scheduler_json", "{\"kind\":\"rwkv_curve\"}")?
+        }
+
+        // 1. Deferred startup GGUF load returns immediately before touching disk, then falls back cleanly.
+        let s = DesktopSession.open(vault_dir, 0, false, .SimdF32x4, .Deferred)?
+        defer s.close()
+        s.async_workers_attached = true
+        assert s.rwkv_startup_loading
+        assert s.pending_bg_jobs.len() == 1u64
+        drain_bg_worker_once(mut s)?
+        assert !s.rwkv_startup_loading
+        assert s.ui.scheduler == .Fsrs7
+        assert s.ui.status_notice.en.contains("fell back to FSRS-7")
+
+        // 2. Async Statistics runs on a read-only WAL connection off the main thread.
+        s.dispatch(.Navigate { route: .Statistics })?
+        assert !s.pending_bg_jobs.is_empty()
+        drain_bg_worker_once(mut s)?
+        assert s.ui.statistics.loaded
+        assert s.ui.statistics.report.cards.total == 1u64
+
+        // 3. Async Anki export writes the .apkg off the main thread.
+        std.sys.Fs.make_dir_all("/mem-apkg-export")?
+        s.dispatch(.ExportAnkiPackage { include_scheduling: true })?
+        assert !s.pending_bg_jobs.is_empty()
+        drain_bg_worker_once(mut s)?
+        assert std.sys.Fs.exists(TEST_APKG_PATH)?
+        assert s.ui.last_anki_status.en.contains("Exported Anki package:")
+    }
+}

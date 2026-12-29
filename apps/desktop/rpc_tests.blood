@@ -1,0 +1,490 @@
+namespace recolo.app
+
+priv fn rpc_test_call(mut srv: RpcServer, line: str) -> std.json.Value
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+    }
+    fails { std.json.Bad }
+{
+    let raw = rpc_dispatch_line(mut srv, line)
+    assert !raw.contains("\n")
+    std.json.Value.parse(raw)?
+}
+
+priv fn rpc_test_ok_result(mut srv: RpcServer, line: str) -> std.json.Value
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        blas.Blas,
+        recolo.ui.SurfaceHost,
+        recolo.ui.AudioPlayer,
+    }
+    fails { std.json.Bad, std.NotFound }
+{
+    let resp = rpc_test_call(mut srv, line)?
+    assert resp.get("ok")?.as_bool() == .Some(true)
+    resp.get("result")?
+}
+
+test "parse_cli_args supports --rpc and --seed-demo without altering existing modes" {
+    let (m_rpc, v_rpc) = parse_cli_args(["--rpc", "--vault", "/tmp/rpc-v"])
+    assert m_rpc == .Rpc
+    assert v_rpc == .Some("/tmp/rpc-v")
+
+    let (m_both, v_both) = parse_cli_args(["--rpc", "--seed-demo", "--vault", "/tmp/rpc-demo"])
+    assert m_both == .Rpc
+    assert v_both == .Some("/tmp/rpc-demo")
+    assert has_cli_flag(["--rpc", "--seed-demo"], "--seed-demo")
+
+    let (m_both_rev, _) = parse_cli_args(["--seed-demo", "--rpc"])
+    assert m_both_rev == .Rpc
+
+    let (m_seed, v_seed) = parse_cli_args(["--seed-demo", "--vault", "/tmp/seed-only"])
+    assert m_seed == .SeedDemo
+    assert v_seed == .Some("/tmp/seed-only")
+}
+
+test "rpc_format_day_iso and rpc_parse_day_iso round-trip across leap and non-leap dates" {
+    assert rpc_format_day_iso(0, 0) == "1970-01-01"
+    assert rpc_parse_day_iso("1970-01-01") == .Some(0)
+
+    let d_leap = rpc_parse_day_iso("2024-02-29")
+    assert d_leap is .Some(_)
+    if d_leap is .Some(n) {
+        assert rpc_format_day_iso(0, n) == "2024-02-29"
+    }
+
+    let d_2026 = rpc_parse_day_iso("2026-12-29")
+    assert d_2026 is .Some(_)
+    if d_2026 is .Some(n) {
+        assert rpc_format_day_iso(0, n) == "2026-12-29"
+        assert rpc_format_day_iso(n - 60, 60) == "2026-12-29"
+    }
+
+    assert rpc_parse_day_iso("2026-02-29") is .None
+    assert rpc_parse_day_iso("not-a-date") is .None
+}
+
+test "RPC framing handles parse errors, unknown methods, and invalid params cleanly" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        blas.Ref,
+        RpcSurfaceHost,
+        RpcAudioPlayer,
+        RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/mem-rpc-errors", 0, false)?
+        defer srv.close()
+
+        let r1 = rpc_test_call(mut srv, "{broken json")?
+        assert r1.get("ok")?.as_bool() == .Some(false)
+        assert r1.get("error")?.get("code")?.as_str() == .Some("PARSE_ERROR")
+
+        let r2 = rpc_test_call(mut srv, "[1, 2, 3]")?
+        assert r2.get("ok")?.as_bool() == .Some(false)
+        assert r2.get("error")?.get("code")?.as_str() == .Some("INVALID_REQUEST")
+
+        let r3 = rpc_test_call(mut srv, "{\"id\":\"req-9\",\"method\":\"no.such.method\",\"params\":{}}")?
+        assert r3.get("id")?.as_str() == .Some("req-9")
+        assert r3.get("ok")?.as_bool() == .Some(false)
+        assert r3.get("error")?.get("code")?.as_str() == .Some("METHOD_NOT_FOUND")
+
+        let r4 = rpc_test_call(mut srv, "{\"id\":42,\"method\":\"deck.create\",\"params\":{\"name\":\"   \"}}")?
+        assert r4.get("id")?.as_i64() == .Some(42)
+        assert r4.get("ok")?.as_bool() == .Some(false)
+        assert r4.get("error")?.get("code")?.as_str() == .Some("INVALID_PARAMS")
+
+        let r5 = rpc_test_call(mut srv, "{\"id\":43,\"method\":\"editor.load_note\",\"params\":{\"note_uid\":\"missing\"}}")?
+        assert r5.get("ok")?.as_bool() == .Some(false)
+        assert r5.get("error")?.get("code")?.as_str() == .Some("NOT_FOUND")
+
+        // Server remains healthy after errors.
+        let ok_res = rpc_test_ok_result(mut srv, "{\"id\":44,\"method\":\"vault.state\",\"params\":{}}")?
+        assert ok_res.get("vault_path")?.as_str() == .Some("/mem-rpc-errors")
+    }
+}
+
+test "RPC full lifecycle: demo.seed, decks, editor, review, browser, stats, settings, scheduler" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        blas.Ref,
+        RpcSurfaceHost,
+        RpcAudioPlayer,
+        RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/mem-rpc-full", 0, false)?
+        defer srv.close()
+
+        // 1. Seed rich bilingual showcase vault (idempotent second call).
+        let seed1 = rpc_test_ok_result(mut srv, "{\"id\":1,\"method\":\"demo.seed\",\"params\":{}}")?
+        assert seed1.get("seeded")?.as_bool() == .Some(true)
+        assert (seed1.get("decks")?.as_u64() ?? 0u64) >= 4u64
+        assert (seed1.get("notes")?.as_u64() ?? 0u64) == 15u64
+        assert (seed1.get("cards")?.as_u64() ?? 0u64) == 19u64
+        assert (seed1.get("events")?.as_u64() ?? 0u64) >= 50u64
+        assert std.sys.Fs.exists("/mem-rpc-full/media/chime.wav")?
+        let wav = std.sys.Fs.read("/mem-rpc-full/media/chime.wav")?
+        assert wav.len() > 44u64 && wav[0u64] == 82u8 && wav[1u64] == 73u8 && wav[2u64] == 70u8 && wav[3u64] == 70u8
+
+        let seed2 = rpc_test_ok_result(mut srv, "{\"id\":2,\"method\":\"demo.seed\",\"params\":{}}")?
+        assert seed2.get("seeded")?.as_bool() == .Some(false)
+
+        // 2. vault.state hydrates meta, study_day, totals, decks, note_types, and active_card.
+        let st = rpc_test_ok_result(mut srv, "{\"id\":3,\"method\":\"vault.state\",\"params\":{\"include_review\":true}}")?
+        assert st.get("meta")?.get("language")?.as_str() == .Some("zh")
+        assert st.get("meta")?.get("theme")?.as_str() == .Some("light")
+        assert st.get("meta")?.get("active_scheduler")?.as_str() == .Some("fsrs7")
+        assert st.get("can_undo")?.as_bool() == .Some(true)
+        assert (st.get("note_types")?.len()) >= 4u64
+        let active = st.get("active_card")?
+        assert active.is_object()
+        let active_uid = active.get("card_uid")?.as_str() ?? ""
+        assert !active_uid.is_empty()
+        assert active.get("intervals")?.len() == 4u64
+
+        // 3. Review commit + undo + bury + suspend.
+        let events_before = st.get("totals")?.get("events")?.as_u64() ?? 0u64
+        let after_commit = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":4,\"method\":\"review.commit\",\"params\":{\"card_uid\":\"${active_uid}\",\"rating\":3,\"duration_ms\":3200}}",
+        )?
+        assert (after_commit.get("totals")?.get("events")?.as_u64() ?? 0u64) == events_before + 1u64
+
+        let after_undo = rpc_test_ok_result(mut srv, "{\"id\":5,\"method\":\"review.undo\",\"params\":{}}")?
+        assert after_undo.get("undone_card_uid")?.as_str() == .Some(active_uid.clone())
+        assert (after_undo.get("totals")?.get("events")?.as_u64() ?? 0u64) == events_before
+
+        let _ = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":6,\"method\":\"review.bury\",\"params\":{\"card_uid\":\"${active_uid}\"}}",
+        )?
+        let _ = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":7,\"method\":\"review.suspend\",\"params\":{\"card_uid\":\"${active_uid}\",\"suspended\":true}}",
+        )?
+        let _ = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":8,\"method\":\"review.suspend\",\"params\":{\"card_uid\":\"${active_uid}\",\"suspended\":false}}",
+        )?
+
+        // 4. Deck CRUD: create, nested create, rename, set_limits, delete.
+        let d_root = rpc_test_ok_result(mut srv, "{\"id\":9,\"method\":\"deck.create\",\"params\":{\"name\":\"Archive\"}}")?
+        let d_root_uid = d_root.get("deck_uid")?.as_str() ?? ""
+        let d_child = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":10,\"method\":\"deck.create\",\"params\":{\"name\":\"Sub\",\"parent_path\":\"Archive\"}}",
+        )?
+        assert d_child.get("full_path")?.as_str() == .Some("Archive::Sub")
+
+        let d_ren = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":11,\"method\":\"deck.rename\",\"params\":{\"deck_uid\":\"${d_root_uid}\",\"name\":\"Library\"}}",
+        )?
+        assert d_ren.get("full_path")?.as_str() == .Some("Library")
+
+        let d_lim = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":12,\"method\":\"deck.set_limits\",\"params\":{\"deck_uid\":\"${d_root_uid}\",\"new_limit\":15,\"review_limit\":150}}",
+        )?
+        assert d_lim.get("new_limit")?.as_i64() == .Some(15)
+
+        // 5. Editor: save Cloze note (c1 + c2), load, preview, save_template, delete.
+        let saved = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":13,\"method\":\"editor.save_note\",\"params\":{\"deck_uid\":\"${d_root_uid}\",\"note_type_uid\":\"01900000-0000-7000-8000-000000000003\",\"field_values\":[\"Alpha {{c1::beta}} and {{c2::gamma}}\",\"Extra info\"],\"tags\":[\"rpc\",\"cloze-test\"]}}",
+        )?
+        let note_uid = saved.get("note_uid")?.as_str() ?? ""
+        assert saved.get("card_count")?.as_u64() == .Some(2u64)
+
+        let loaded = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":14,\"method\":\"editor.load_note\",\"params\":{\"note_uid\":\"${note_uid}\"}}",
+        )?
+        assert loaded.get("cloze_ordinals")?.len() == 2u64
+        assert loaded.get("tags")?.len() == 2u64
+
+        let preview = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":15,\"method\":\"editor.preview\",\"params\":{\"note_type_uid\":\"01900000-0000-7000-8000-000000000003\",\"field_values\":[\"Alpha {{c1::beta}} and {{c2::gamma}}\",\"Extra\"],\"cloze_ordinal\":2}}",
+        )?
+        assert preview.get("cloze_ordinals")?.len() == 2u64
+        assert (preview.get("front_html")?.as_str() ?? "").contains("recolo-cloze")
+
+        // 6. Browser query + card_detail + type-answer review.render + bulk ops.
+        let bq_jp = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":16,\"method\":\"browser.query\",\"params\":{\"deck_prefix\":\"外语::日语\",\"query\":\"一期一会\"}}",
+        )?
+        assert (bq_jp.get("total")?.as_u64() ?? 0u64) >= 1u64
+        let jp_card_uid = bq_jp.get("rows")?.at(0u64)?.get("card_uid")?.as_str() ?? ""
+
+        let render_ok = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":17,\"method\":\"review.render\",\"params\":{\"card_uid\":\"${jp_card_uid}\",\"typed_answer\":\"いちごいちえ\"}}",
+        )?
+        assert render_ok.get("exact_match")?.as_bool() == .Some(true)
+        assert (render_ok.get("front_html")?.as_str() ?? "").contains("<ruby>")
+        assert render_ok.get("front_audio")?.len() >= 1u64
+
+        let render_bad = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":18,\"method\":\"review.render\",\"params\":{\"card_uid\":\"${jp_card_uid}\",\"typed_answer\":\"wrong\"}}",
+        )?
+        assert render_bad.get("exact_match")?.as_bool() == .Some(false)
+
+        let bq_rev = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":19,\"method\":\"browser.query\",\"params\":{\"state\":\"review\"}}",
+        )?
+        assert (bq_rev.get("total")?.as_u64() ?? 0u64) >= 1u64
+        let rev_card_uid = bq_rev.get("rows")?.at(0u64)?.get("card_uid")?.as_str() ?? ""
+        let detail = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":20,\"method\":\"browser.card_detail\",\"params\":{\"card_uid\":\"${rev_card_uid}\"}}",
+        )?
+        assert detail.get("history")?.len() >= 1u64
+
+        let bulk_tag = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":21,\"method\":\"browser.bulk\",\"params\":{\"action\":\"add_tag\",\"card_uids\":[\"${jp_card_uid}\"],\"tag\":\"starred\"}}",
+        )?
+        assert bulk_tag.get("affected")?.as_u64() == .Some(1u64)
+
+        let _ = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":22,\"method\":\"editor.delete_note\",\"params\":{\"note_uid\":\"${note_uid}\"}}",
+        )?
+        let _ = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":23,\"method\":\"deck.delete\",\"params\":{\"deck_uid\":\"${d_root_uid}\"}}",
+        )?
+
+        // 7. Statistics report (Overview, Calendar, 365d Heatmap, Performance, Cards).
+        let stats = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":24,\"method\":\"stats.report\",\"params\":{\"period_days\":30}}",
+        )?
+        assert stats.get("loaded")?.as_bool() == .Some(true)
+        assert (stats.get("streak_days")?.as_u64() ?? 0u64) >= 14u64
+        assert (stats.get("today")?.get("reviews")?.as_u64() ?? 0u64) >= 3u64
+        assert stats.get("daily")?.len() == 30u64
+        assert stats.get("forecast")?.len() == 90u64
+        assert stats.get("year_activity")?.len() == 365u64
+        assert stats.get("hours")?.len() == 24u64
+        assert (stats.get("buttons")?.get("good")?.as_u64() ?? 0u64) > 0u64
+        assert (stats.get("maturity")?.get("suspended")?.as_u64() ?? 0u64) >= 1u64
+
+        // 8. Settings update & scheduler guardrails.
+        let upd_meta = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":25,\"method\":\"settings.update\",\"params\":{\"language\":\"en\",\"theme\":\"dark\",\"reduced_motion\":true,\"rollover_hour\":5,\"follow_system_zone\":false,\"tz_offset_s\":28800}}",
+        )?
+        assert upd_meta.get("meta")?.get("language")?.as_str() == .Some("en")
+        assert upd_meta.get("meta")?.get("theme")?.as_str() == .Some("dark")
+        assert upd_meta.get("meta")?.get("reduced_motion")?.as_bool() == .Some(true)
+        assert upd_meta.get("meta")?.get("rollover_hour")?.as_i64() == .Some(5)
+        assert upd_meta.get("meta")?.get("tz_offset_s")?.as_i64() == .Some(28800)
+
+        let rwkv_err = rpc_test_call(mut srv, "{\"id\":26,\"method\":\"scheduler.switch\",\"params\":{\"mode\":\"rwkv\"}}")?
+        assert rwkv_err.get("ok")?.as_bool() == .Some(false)
+        assert rwkv_err.get("error")?.get("code")?.as_str() == .Some("INVALID_STATE")
+
+        std.sys.write_text("/mem-rpc-bad.gguf", "not-a-valid-gguf")?
+        let gguf_err = rpc_test_call(mut srv, "{\"id\":27,\"method\":\"scheduler.import_gguf\",\"params\":{\"path\":\"/mem-rpc-bad.gguf\"}}")?
+        assert gguf_err.get("ok")?.as_bool() == .Some(false)
+        assert gguf_err.get("error")?.get("code")?.as_str() == .Some("MODEL_ERROR")
+    }
+}
+
+test "RPC anki.export/import and backup.export/restore round-trip cleanly" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        blas.Ref,
+        RpcSurfaceHost,
+        RpcAudioPlayer,
+        RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/mem-rpc-io-src", 0, false)?
+        defer srv.close()
+
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":1,\"method\":\"demo.seed\",\"params\":{}}")?
+
+        // Anki export + import into fresh vault.
+        std.sys.Fs.make_dir_all("/mem-rpc-apkg")?
+        let exp = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":2,\"method\":\"anki.export\",\"params\":{\"path\":\"/mem-rpc-apkg/out.apkg\",\"include_scheduling\":true}}",
+        )?
+        assert (exp.get("card_count")?.as_u64() ?? 0u64) == 19u64
+        assert (exp.get("package_bytes")?.as_u64() ?? 0u64) > 0u64
+
+        let srv_imp = RpcServer.open("/mem-rpc-io-imp", 0, false)?
+        defer srv_imp.close()
+        let imp = rpc_test_ok_result(
+            mut srv_imp,
+            "{\"id\":3,\"method\":\"anki.import\",\"params\":{\"path\":\"/mem-rpc-apkg/out.apkg\"}}",
+        )?
+        assert (imp.get("card_count")?.as_u64() ?? 0u64) == 19u64
+
+        // Full backup export -> mutate vault -> restore -> verify restored vault state.
+        std.sys.Fs.make_dir_all("/mem-rpc-bkp")?
+        let bkp = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":4,\"method\":\"backup.export\",\"params\":{\"path\":\"/mem-rpc-bkp/snap1\"}}",
+        )?
+        assert bkp.get("includes_media")?.as_bool() == .Some(true)
+        assert (bkp.get("cards")?.as_u64() ?? 0u64) == 19u64
+
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":5,\"method\":\"deck.create\",\"params\":{\"name\":\"TempExtraDeck\"}}")?
+        let st_mutated = rpc_test_ok_result(mut srv, "{\"id\":6,\"method\":\"vault.state\",\"params\":{\"include_review\":false}}")?
+        let decks_before_restore = st_mutated.get("totals")?.get("decks")?.as_u64() ?? 0u64
+
+        let restored = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":7,\"method\":\"backup.restore\",\"params\":{\"path\":\"/mem-rpc-bkp/snap1\"}}",
+        )?
+        assert (restored.get("cards")?.as_u64() ?? 0u64) == 19u64
+
+        let st_after = rpc_test_ok_result(mut srv, "{\"id\":8,\"method\":\"vault.state\",\"params\":{\"include_review\":false}}")?
+        assert (st_after.get("totals")?.get("decks")?.as_u64() ?? 0u64) < decks_before_restore
+        assert (st_after.get("totals")?.get("cards")?.as_u64() ?? 0u64) == 19u64
+    }
+}
+
+test "run_rpc_stdio_loop processes batched NDJSON over stdin/stdout cleanly" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        blas.Ref,
+        RpcSurfaceHost,
+        RpcAudioPlayer,
+        RpcFileDialog,
+    } {
+        std.sys.Stdio.Capture.feed_text(
+            "\n{\"id\":1,\"method\":\"deck.create\",\"params\":{\"name\":\"StdioDeck\"}}\n{bad}\n{\"id\":\"last\",\"method\":\"vault.state\",\"params\":{\"include_review\":false}}\n",
+        )
+        let code = run_rpc_daemon("/mem-rpc-stdio-vault", false)
+        assert code == 0u8
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.trim().split("\n")
+        assert lines.len() == 3u64
+
+        let r1 = std.json.Value.parse(lines[0u64])?
+        assert r1.get("id")?.as_i64() == .Some(1)
+        assert r1.get("ok")?.as_bool() == .Some(true)
+        assert r1.get("result")?.get("full_path")?.as_str() == .Some("StdioDeck")
+
+        let r2 = std.json.Value.parse(lines[1u64])?
+        assert r2.get("ok")?.as_bool() == .Some(false)
+        assert r2.get("error")?.get("code")?.as_str() == .Some("PARSE_ERROR")
+
+        let r3 = std.json.Value.parse(lines[2u64])?
+        assert r3.get("id")?.as_str() == .Some("last")
+        assert r3.get("ok")?.as_bool() == .Some(true)
+        assert r3.get("result")?.get("totals")?.get("decks")?.as_u64() == .Some(1u64)
+    }
+}
+
+priv fn rpc_test_maturity_sum(stats: std.json.Value) -> u64 fails { std.NotFound } {
+    let m = stats.get("maturity")?
+    (m.get("new_count")?.as_u64() ?? 0u64)
+        + (m.get("learning")?.as_u64() ?? 0u64)
+        + (m.get("young")?.as_u64() ?? 0u64)
+        + (m.get("mature")?.as_u64() ?? 0u64)
+        + (m.get("suspended")?.as_u64() ?? 0u64)
+}
+
+test "RPC QA invariants: buried maturity sum == total_cards, zero raw demo **, clean distinct browser snippets" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        blas.Ref,
+        RpcSurfaceHost,
+        RpcAudioPlayer,
+        RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/mem-rpc-qa", 0, false)?
+        defer srv.close()
+
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":1,\"method\":\"demo.seed\",\"params\":{}}")?
+
+        // 1. Every demo card renders without unparsed literal `**` or `*specere*`,
+        //    and every browser row has clean distinct Front `title` + Back `preview`.
+        let bq = rpc_test_ok_result(mut srv, "{\"id\":2,\"method\":\"browser.query\",\"params\":{\"limit\":50}}")?
+        let rows = bq.get("rows")?
+        assert rows.len() == 19u64
+        let new_uid = ""
+        let rev_uid = ""
+        for i in 0u64..rows.len() {
+            let row = rows.at(i)?
+            let cuid = row.get("card_uid")?.as_str() ?? ""
+            let title = row.get("title")?.as_str() ?? ""
+            let preview = row.get("preview")?.as_str() ?? ""
+            let st_name = row.get("state")?.as_str() ?? ""
+            let suspended = row.get("suspended")?.as_bool() ?? false
+            assert !title.is_empty()
+            assert !preview.is_empty()
+            assert title != preview
+            assert !title.contains("{{c")
+            assert !title.contains("[sound:")
+            assert !title.contains("**")
+            assert !preview.contains("{{c")
+            assert !preview.contains("[sound:")
+            assert !preview.contains("**")
+            if st_name == "new" && !suspended && new_uid.is_empty() { new_uid = cuid.clone() }
+            if st_name == "review" && !suspended && rev_uid.is_empty() { rev_uid = cuid.clone() }
+
+            let detail = rpc_test_ok_result(
+                mut srv,
+                "{\"id\":100,\"method\":\"browser.card_detail\",\"params\":{\"card_uid\":\"${cuid}\"}}",
+            )?
+            let front_html = detail.get("front_html")?.as_str() ?? ""
+            let back_html = detail.get("back_html")?.as_str() ?? ""
+            assert !front_html.contains("**")
+            assert !back_html.contains("**")
+            assert !front_html.contains("*specere*")
+        }
+
+        // 2. Maturity sum == total_cards before AND after burying both a New card and a Review card,
+        //    both globally and scoped to a deck_prefix.
+        let s0 = rpc_test_ok_result(mut srv, "{\"id\":3,\"method\":\"stats.report\",\"params\":{\"period_days\":30}}")?
+        assert rpc_test_maturity_sum(s0)? == (s0.get("total_cards")?.as_u64() ?? 0u64)
+
+        assert !new_uid.is_empty() && !rev_uid.is_empty()
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":4,\"method\":\"review.bury\",\"params\":{\"card_uid\":\"${new_uid}\"}}")?
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":5,\"method\":\"review.bury\",\"params\":{\"card_uid\":\"${rev_uid}\"}}")?
+
+        let s1 = rpc_test_ok_result(mut srv, "{\"id\":6,\"method\":\"stats.report\",\"params\":{\"period_days\":30}}")?
+        assert (s1.get("total_cards")?.as_u64() ?? 0u64) == 19u64
+        assert rpc_test_maturity_sum(s1)? == 19u64
+
+        let s_scoped = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":7,\"method\":\"stats.report\",\"params\":{\"period_days\":30,\"deck_prefix\":\"数学::线性代数\"}}",
+        )?
+        let scoped_total = s_scoped.get("total_cards")?.as_u64() ?? 0u64
+        assert scoped_total > 0u64
+        assert rpc_test_maturity_sum(s_scoped)? == scoped_total
+    }
+}
+
