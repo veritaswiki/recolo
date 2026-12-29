@@ -25,6 +25,7 @@ let lastTagsSig = '';
 /** Local unsaved template draft keyed by `${noteTypeUid}:${templateOrdinal}`. */
 let tplDraft = {
   key: '',
+  revision: '',
   qfmt: '',
   afmt: '',
   css: '',
@@ -32,10 +33,18 @@ let tplDraft = {
 };
 
 export function resetEditorTemplateDraft() {
-  tplDraft = { key: '', qfmt: '', afmt: '', css: '', dirty: false };
+  clearTimeout(previewTimer);
+  tplDraft = { key: '', revision: '', qfmt: '', afmt: '', css: '', dirty: false };
+}
+
+export function markTemplateSaved(draft, revision) {
+  if (draft.key !== tplDraft.key) return;
+  tplDraft.revision = revision;
+  tplDraft.dirty = ['qfmt', 'afmt', 'css'].some((key) => draft[key] !== tplDraft[key]);
 }
 
 export function forceResetEditorInputs() {
+  clearTimeout(previewTimer);
   lastLeftSig = '';
   lastPreviewRenderSig = '';
   lastTagsSig = '';
@@ -61,9 +70,11 @@ function ensureTemplateDraft(nt, ordinal) {
   const templates = Array.isArray(nt.templates) ? nt.templates : [];
   const tpl = templates.find((x) => Number(x.ordinal) === Number(ordinal)) || templates[0] || { qfmt: '', afmt: '' };
   const key = `${nt.uid}:${tpl.ordinal ?? ordinal}`;
-  if (tplDraft.key !== key) {
+  if (!tplDraft.dirty && (tplDraft.key !== key || tplDraft.revision !== nt.revision)) {
+    if (tplDraft.key === key && store.get().editor.tab === 'template') lastLeftSig = '';
     tplDraft = {
       key,
+      revision: nt.revision,
       qfmt: tpl.qfmt || '',
       afmt: tpl.afmt || '',
       css: nt.css || '',
@@ -85,19 +96,17 @@ function schedulePreview(actions) {
   }, 90);
 }
 
-/**
- * Lightweight live Mustache preview fallback when editing unsaved qfmt/afmt in Templates tab.
- */
-function interpolateTemplatePreview(rawTpl, nt, fieldValues, frontRendered = '') {
-  const fields = Array.isArray(nt?.fields) ? nt.fields : [];
-  let out = String(rawTpl || '');
-  out = out.replace(/\{\{FrontSide\}\}/g, frontRendered);
-  fields.forEach((fname, idx) => {
-    const val = String(fieldValues[idx] || '');
-    const escName = fname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    out = out.replace(new RegExp(`\\{\\{(?:#|\\^)?(?:cloze:|type:|hint:)?${escName}\\}\\}`, 'g'), val);
+function confirmDraftChange(shouldConfirm, onConfirm) {
+  const { editor, lang } = store.get();
+  if (editor.saving) return;
+  if (!shouldConfirm) return onConfirm();
+  openConfirmModal({
+    title: pick(lang, '放弃未保存的内容？', 'Discard unsaved content?'),
+    description: pick(lang, '切换后会丢弃模板草稿和新类型中没有的字段。', 'Switching discards template edits and fields absent from the new type.'),
+    confirmLabel: pick(lang, '放弃并切换', 'Discard and switch'),
+    danger: true,
+    onConfirm,
   });
-  return out;
 }
 
 function applyFormatToActiveField(containerEl, kind, actions) {
@@ -177,6 +186,15 @@ function addTagValue(rawTag, actions) {
   schedulePreview(actions);
 }
 
+export function commitPendingTag() {
+  const pending = store.get().editor.pendingTag;
+  if (!pending) return;
+  addTagValue(pending, currentActions);
+  store.set((prev) => ({ editor: { ...prev.editor, pendingTag: '' } }));
+  const input = document.getElementById('editor-tag-input');
+  if (input instanceof HTMLInputElement) input.value = '';
+}
+
 function wireEditorEvents(containerEl) {
   if (wiredContainer === containerEl) return;
   wiredContainer = containerEl;
@@ -196,6 +214,7 @@ function wireEditorEvents(containerEl) {
       store.set((prev) => ({
         editor: { ...prev.editor, deckUid: target.value, dirty: true },
       }));
+      schedulePreview(currentActions);
       return;
     }
 
@@ -205,24 +224,35 @@ function wireEditorEvents(containerEl) {
       const nt = nts.find((n) => n.uid === ntUid);
       const oldVals = store.get().editor.fieldValues || [];
       const nextVals = (nt?.fields || []).map((_, i) => oldVals[i] || '');
-      resetEditorTemplateDraft();
-      store.set((prev) => ({
-        editor: {
-          ...prev.editor,
-          noteTypeUid: ntUid,
-          fieldValues: nextVals,
-          templateOrdinal: 0,
-          clozeOrdinal: 1,
-          dirty: true,
-        },
-      }));
-      currentActions.requestEditorPreview();
+      target.value = store.get().editor.noteTypeUid;
+      if (!nt || target.value === ntUid) return;
+      const losesFields = oldVals.slice(nextVals.length).some((value) => value.length > 0);
+      confirmDraftChange(tplDraft.dirty || losesFields, () => {
+        resetEditorTemplateDraft();
+        store.set((prev) => ({
+          editor: {
+            ...prev.editor,
+            noteTypeUid: ntUid,
+            fieldValues: nextVals,
+            templateOrdinal: nt.templates?.[0]?.ordinal ?? 0,
+            clozeOrdinal: 1,
+            preview: null,
+            dirty: true,
+          },
+        }));
+        currentActions.requestEditorPreview();
+      });
     }
   });
 
   containerEl.addEventListener('input', (ev) => {
     const target = ev.target;
     if (!currentActions) return;
+
+    if (target instanceof HTMLInputElement && target.id === 'editor-tag-input') {
+      store.set((prev) => ({ editor: { ...prev.editor, pendingTag: target.value } }));
+      return;
+    }
 
     if (target instanceof HTMLTextAreaElement && target.hasAttribute('data-field-idx')) {
       autosizeTextarea(target);
@@ -242,12 +272,8 @@ function wireEditorEvents(containerEl) {
       if (which === 'qfmt' || which === 'afmt' || which === 'css') {
         tplDraft[which] = target.value;
         tplDraft.dirty = true;
-        store.set((prev) => ({
-          editor: { ...prev.editor, dirty: true },
-        }));
-        // Trigger immediate live preview re-render
-        lastPreviewRenderSig = '';
-        renderEditorView(containerEl, store.get(), currentActions);
+        store.set((prev) => ({ editor: { ...prev.editor } }));
+        schedulePreview(currentActions);
       }
     }
   });
@@ -259,14 +285,14 @@ function wireEditorEvents(containerEl) {
 
     if (ev.key === 'Enter' || ev.key === ',') {
       ev.preventDefault();
-      addTagValue(target.value, currentActions);
-      target.value = '';
+      commitPendingTag();
     } else if (ev.key === 'Backspace' && target.value === '') {
       const tags = store.get().editor.tags || [];
       if (tags.length > 0) {
         store.set((prev) => ({
           editor: { ...prev.editor, tags: prev.editor.tags.slice(0, -1), dirty: true },
         }));
+        schedulePreview(currentActions);
       }
     }
   });
@@ -281,9 +307,11 @@ function wireEditorEvents(containerEl) {
     if (tabBtn) {
       const tab = tabBtn.getAttribute('data-editor-tab');
       if (tab === 'fields' || tab === 'template') {
+        commitPendingTag();
         store.set((prev) => ({
           editor: { ...prev.editor, tab },
         }));
+        currentActions.requestEditorPreview();
       }
       return;
     }
@@ -304,6 +332,7 @@ function wireEditorEvents(containerEl) {
           dirty: true,
         },
       }));
+      schedulePreview(currentActions);
       return;
     }
 
@@ -331,19 +360,18 @@ function wireEditorEvents(containerEl) {
     const tplOrdBtn = target.closest('[data-tpl-ord]');
     if (tplOrdBtn) {
       const ord = Number(tplOrdBtn.getAttribute('data-tpl-ord')) || 0;
-      store.set((prev) => ({
-        editor: { ...prev.editor, templateOrdinal: ord },
-      }));
-      currentActions.requestEditorPreview();
+      if (ord === state.editor.templateOrdinal) return;
+      confirmDraftChange(tplDraft.dirty, () => {
+        resetEditorTemplateDraft();
+        store.set((prev) => ({
+          editor: { ...prev.editor, templateOrdinal: ord, preview: null },
+        }));
+        currentActions.requestEditorPreview();
+      });
       return;
     }
 
     if (target.closest('#editor-save')) {
-      const tagInp = containerEl.querySelector('#editor-tag-input');
-      if (tagInp instanceof HTMLInputElement && tagInp.value.trim()) {
-        addTagValue(tagInp.value, currentActions);
-        tagInp.value = '';
-      }
       currentActions.saveEditorNote();
       return;
     }
@@ -360,13 +388,13 @@ function wireEditorEvents(containerEl) {
 
     if (target.closest('[data-action="editor-delete-note"]')) {
       const noteUid = state.editor.noteUid;
-      if (!noteUid) return;
+      if (!noteUid || state.editor.saving) return;
       openConfirmModal({
         title: pick(lang, '删除当前笔记？', 'Delete this note?'),
         description: pick(
           lang,
-          '将永久删除该笔记及其生成的所有卡片与复习记录，此操作不可撤销。',
-          'This permanently deletes this note, its generated cards, and review history.'
+          '该笔记及其生成的卡片将从学习库中移除。此操作无法在页面上撤销。',
+          'This removes the note and its cards from your collection. You cannot undo it here.'
         ),
         confirmLabel: t(lang, 'common.delete'),
         danger: true,
@@ -479,15 +507,16 @@ export function renderEditorView(containerEl, state, actions) {
   // 1. Topbar (re-render only when selectors, tab, dirty, saving, or lang change)
   const deckListKey = decks.map((d) => `${d.uid}:${d.full_path}`).join(',');
   const ntListKey = noteTypes.map((n) => `${n.uid}:${n.name}`).join(',');
-  const topbarSig = `${lang}|${ed.noteUid}|${ed.deckUid}|${nt?.uid || ''}|${ed.tab}|${ed.dirty}|${ed.saving}|${tplDraft.dirty}|${deckListKey}|${ntListKey}`;
+  const topbarSig = `${lang}|${ed.noteUid}|${ed.deckUid}|${nt?.uid || ''}|${ed.tab}|${ed.dirty}|${Boolean(ed.pendingTag)}|${ed.saving}|${tplDraft.dirty}|${deckListKey}|${ntListKey}`;
   if (topbarSig !== lastTopbarSig) {
     lastTopbarSig = topbarSig;
     const topbarEl = pageEl.querySelector('[data-editor-topbar]');
-    const isDirty = Boolean(ed.dirty || tplDraft.dirty);
+    const isDirty = Boolean(ed.dirty || ed.pendingTag || tplDraft.dirty);
     if (topbarEl) {
       topbarEl.innerHTML = `
         <div class="editor-topbar-group">
           <select id="editor-deck" class="select select-sm" aria-label="${escapeAttr(t(lang, 'browser.col.deck'))}">
+            ${decks.some((d) => d.uid === ed.deckUid) ? '' : `<option value="" selected disabled>${escapeHtml(pick(lang, '请选择卡组', 'Choose a deck'))}</option>`}
             ${decks.map((d) => `<option value="${escapeAttr(d.uid)}"${d.uid === ed.deckUid ? ' selected' : ''}>${escapeHtml(formatDeckPath(d.full_path))}</option>`).join('')}
           </select>
           <select id="editor-notetype" class="select select-sm" aria-label="${escapeAttr(t(lang, 'inspector.noteType'))}" ${ed.noteUid ? 'disabled' : ''}>
@@ -586,7 +615,7 @@ export function renderEditorView(containerEl, state, actions) {
           </label>
           <div class="editor-tags-box">
             <span data-tags-chips style="display:contents;"></span>
-            <input id="editor-tag-input" class="editor-tag-input" type="text" autocomplete="off" placeholder="${escapeAttr(t(lang, 'editor.tagsPlaceholder'))}">
+            <input id="editor-tag-input" class="editor-tag-input" type="text" autocomplete="off" value="${escapeAttr(ed.pendingTag || '')}" placeholder="${escapeAttr(t(lang, 'editor.tagsPlaceholder'))}">
           </div>
         </div>
       `;
@@ -684,21 +713,10 @@ export function renderEditorView(containerEl, state, actions) {
 
   // 4. Right Pane Live Card Surface
   const hasAnyContent = (ed.fieldValues || []).some((v) => String(v || '').trim().length > 0);
-  let html = '';
-  let css = '';
-
-  if (ed.tab === 'template' && tplDraft.dirty) {
-    const frontSample = interpolateTemplatePreview(tplDraft.qfmt, nt, ed.fieldValues);
-    html = ed.previewSide === 'back'
-      ? interpolateTemplatePreview(tplDraft.afmt, nt, ed.fieldValues, frontSample)
-      : frontSample;
-    css = tplDraft.css;
-  } else if (ed.preview) {
-    html = ed.previewSide === 'back' ? (ed.preview.back_html || '') : (ed.preview.front_html || '');
-    css = ed.tab === 'template' ? tplDraft.css : (ed.preview.css || nt?.css || '');
-  }
-
-  const previewRenderSig = `${hasAnyContent}|${ed.previewSide}|${lang}|${html.length}|${html.slice(0, 80)}|${css.length}`;
+  // Only display the native renderer's result, including for unsaved templates.
+  const html = (ed.previewSide === 'back' ? ed.preview?.back_html : ed.preview?.front_html) || '';
+  const css = ed.preview?.css ?? nt?.css ?? '';
+  const previewRenderSig = JSON.stringify([hasAnyContent, ed.previewSide, lang, html, css]);
   if (previewRenderSig !== lastPreviewRenderSig) {
     lastPreviewRenderSig = previewRenderSig;
     const surfaceEl = pageEl.querySelector('#editor-preview-surface');

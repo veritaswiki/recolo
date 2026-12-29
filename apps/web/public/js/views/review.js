@@ -133,9 +133,9 @@ function wireReviewEvents(containerEl) {
   containerEl.addEventListener('keydown', (ev) => {
     const target = ev.target;
     if (target instanceof HTMLInputElement && target.id === 'type-answer-input') {
-      if (ev.key === 'Enter' && !ev.isComposing) {
+      if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) {
         ev.preventDefault();
-        currentActions?.revealAnswer();
+        if (!ev.repeat) currentActions?.revealAnswer();
       }
     }
   });
@@ -355,7 +355,7 @@ export function renderReviewView(containerEl, state, actions) {
     ? (rev.renderedBack?.back_audio ?? card.back_audio ?? [])
     : (card.front_audio ?? []);
 
-  const surfaceKey = `${card.card_uid}|${revealed ? 'back' : 'front'}|${activeHtml.length}|${activeHtml.slice(0, 64)}|${rev.renderedBack ? '1' : '0'}|${lang}`;
+  const surfaceKey = JSON.stringify([card.card_uid, card.revision, revealed, activeHtml, activeCss, activeAudio, lang]);
   if (surfaceKey !== lastCardSurfaceKey) {
     lastCardSurfaceKey = surfaceKey;
     const surfaceEl = shellEl.querySelector('#review-card-surface');

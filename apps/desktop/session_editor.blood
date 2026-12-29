@@ -54,6 +54,10 @@ fn handle_save_typed_note(
             })?,
         }
     } catch {
+        recolo.storage.Error.NotFound { .. } => {
+            s.ui.status_notice = recolo.ui.notice("未找到卡组、笔记或笔记类型，草稿已保留。", "Deck, note or note type missing. Your draft is intact.")
+            return
+        }
         recolo.storage.Error.InvalidArgument { msg } => {
             s.ui.status_notice = recolo.ui.notice("笔记未保存。${input_reason(msg)}", "Note not saved. ${msg}")
             return

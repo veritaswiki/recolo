@@ -169,7 +169,8 @@ function wireSettingsEvents(containerEl) {
     const lang = store.get().lang;
 
     if (target instanceof HTMLSelectElement && target.id === 'select-rollover-hour') {
-      const hour = Math.max(0, Math.min(23, parseInt(target.value, 10) || 4));
+      const hour = Number(target.value);
+      if (!Number.isInteger(hour) || hour < 0 || hour > 23) return;
       currentActions.updateStudySettings({ rollover_hour: hour });
       return;
     }
@@ -189,8 +190,8 @@ function wireSettingsEvents(containerEl) {
         title: t(lang, 'settings.backupRestore'),
         description: pick(
           lang,
-          `确定从「${file.name}」恢复整个学习库吗？当前未备份的数据将被替换。`,
-          `Restore the entire vault from "${file.name}"? Current vault data will be replaced.`
+          `从「${file.name}」恢复将替换当前学习库的卡片、复习记录和媒体。请先下载备份。`,
+          `Restore "${file.name}"? This replaces cards, review history and media in the current vault. Download a backup first.`
         ),
         confirmLabel: t(lang, 'common.confirm'),
         danger: true,
@@ -237,6 +238,12 @@ export function renderSettingsView(containerEl, state, actions) {
   currentActions = actions;
   wireSettingsEvents(containerEl);
 
+  if (!state.vault && !state.error) {
+    // Do not present editable defaults while the saved settings are loading.
+    containerEl.innerHTML = '<div class="page-container" aria-busy="true"><div class="skeleton" style="height:220px;"></div></div>';
+    return;
+  }
+
   const lang = state.lang;
   const meta = state.vault?.meta || {};
   const decks = state.vault?.decks || [];
@@ -250,11 +257,11 @@ export function renderSettingsView(containerEl, state, actions) {
   const rebuildTotal = Number(meta.rwkv_rebuild_total || 0);
   const rebuildPct = rebuildTotal > 0 ? Math.min(100, Math.round((rebuildDone / rebuildTotal) * 100)) : 0;
 
-  const sig = `${lang}|${state.theme}|${state.reducedMotion}|${compactFocus}|${rolloverHour}|${followTz}|${activeScheduler}|${rwkvStatus}|${rwkvModel}|${rebuildDone}|${rebuildTotal}|${rebuilding}|${decks.length}|${state.vault?.vault_path || ''}`;
+  const defaultDeck = decks.find((d) => d.full_path === state.selectedDeckPath) || decks[0] || null;
+  const sig = `${lang}|${state.theme}|${state.reducedMotion}|${compactFocus}|${rolloverHour}|${followTz}|${activeScheduler}|${rwkvStatus}|${rwkvModel}|${rebuildDone}|${rebuildTotal}|${rebuilding}|${defaultDeck?.full_path}|${defaultDeck?.new_limit}|${defaultDeck?.review_limit}|${state.vault?.vault_path || ''}`;
   if (sig === lastRenderSig && containerEl.querySelector('[data-settings-page="1"]')) return;
   lastRenderSig = sig;
 
-  const defaultDeck = decks.find((d) => d.full_path === state.selectedDeckPath) || decks[0] || null;
   const hourOptions = Array.from({ length: 24 }, (_, h) => {
     const label = `${h < 10 ? '0' : ''}${h}:00`;
     return `<option value="${h}"${h === rolloverHour ? ' selected' : ''}>${label}</option>`;
@@ -420,7 +427,7 @@ export function renderSettingsView(containerEl, state, actions) {
                   <span style="color:var(--accent);">${icon('cpu', 20)}</span>
                   <div>
                     <div style="font-size:13.5px;font-weight:600;color:var(--ink);">${escapeHtml(t(lang, 'settings.uploadGguf'))}</div>
-                    <div style="font-size:12px;color:var(--ink-muted);">${escapeHtml(pick(lang, '拖拽 .gguf 权重文件到此处，或点击选择文件导入', 'Drag & drop a .gguf model file here, or click to select'))}</div>
+                    <div style="font-size:12px;color:var(--ink-muted);">${escapeHtml(pick(lang, '拖入或选择 .gguf 文件。验证通过的模型保存在本机学习库目录，不包含在备份内。', 'Drop or choose a .gguf file. Verified models stay in your local vault folder and are excluded from backups.'))}</div>
                   </div>
                 </div>
                 <button type="button" id="btn-upload-gguf" class="btn btn-secondary btn-sm">
@@ -501,7 +508,7 @@ export function renderSettingsView(containerEl, state, actions) {
                   ${icon('upload', 14)}
                   <span>${escapeHtml(t(lang, 'settings.backupRestore'))}</span>
                 </button>
-                <input id="input-backup-file" type="file" accept=".tar.gz,.tgz,.zip,.recolo,.db,*" hidden>
+                <input id="input-backup-file" type="file" accept=".tar.gz,.tgz,.tar" hidden>
               </div>
             </div>
 

@@ -3,10 +3,14 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import zlib from 'node:zlib';
+import { spawnSync } from 'node:child_process';
+import { packDirectoryToTarGz, prepareUploadedBackupPath } from './backup-archive.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { RpcBridge, RpcError } from './rpc-bridge.mjs';
+import { HttpError, applySecurityHeaders, authority, checkOrigin, isMutatingMethod, isWebMethod } from './gateway-policy.mjs';
+
+export { isMutatingMethod };
 
 export const GATEWAY_VERSION = '0.6.0-web';
 
@@ -20,8 +24,6 @@ const MAX_RPC_BODY_BYTES = 8 * 1024 * 1024; // 8 MiB
 const MAX_APKG_UPLOAD_BYTES = 256 * 1024 * 1024; // 256 MiB
 const MAX_GGUF_UPLOAD_BYTES = 512 * 1024 * 1024; // 512 MiB
 const MAX_BACKUP_UPLOAD_BYTES = 512 * 1024 * 1024; // 512 MiB
-const MAX_BACKUP_EXTRACT_BYTES = 1024 * 1024 * 1024; // 1 GiB
-const MAX_BACKUP_EXTRACT_FILES = 20_000;
 const SSE_PING_INTERVAL_MS = 25_000;
 
 const MIME_TYPES = Object.freeze({
@@ -64,27 +66,6 @@ const ASSET_EXTENSIONS = new Set([
   '.wav', '.mp3', '.m4a', '.ogg', '.opus', '.flac', '.webm', '.mp4',
 ]);
 
-const MUTATING_EXACT_METHODS = new Set([
-  'review.commit',
-  'review.undo',
-  'review.bury',
-  'review.suspend',
-  'browser.bulk',
-  'settings.update',
-  'anki.import',
-  'backup.restore',
-  'demo.seed',
-]);
-
-export function isMutatingMethod(method) {
-  if (typeof method !== 'string') return false;
-  if (MUTATING_EXACT_METHODS.has(method)) return true;
-  if (method.startsWith('deck.')) return true;
-  if (method.startsWith('scheduler.')) return true;
-  if (method.startsWith('editor.save') || method.startsWith('editor.delete')) return true;
-  return false;
-}
-
 function getMimeType(filePath) {
   const ext = path.extname(filePath).toLowerCase();
   return MIME_TYPES[ext] ?? 'application/octet-stream';
@@ -97,11 +78,13 @@ function expandHome(p) {
   return p;
 }
 
-export function detectCoreBinary(repoRoot = REPO_ROOT) {
-  if (process.env.RECOLO_BIN) {
-    return path.resolve(expandHome(process.env.RECOLO_BIN));
+export function detectCoreBinary(repoRoot = REPO_ROOT, env = process.env) {
+  if (env.RECOLO_BIN) {
+    return path.resolve(expandHome(env.RECOLO_BIN));
   }
   const candidates = [
+    path.join(repoRoot, 'build', 'recolo-web-core'),
+    path.join(repoRoot, 'build', 'recolo-linux'),
     path.join(repoRoot, 'build', 'recolo-linux-desktop'),
     path.join(repoRoot, 'build', 'recolo-linux-desktop-dev'),
     path.join(repoRoot, 'build', 'recolo-desktop'),
@@ -119,11 +102,12 @@ export function detectCoreBinary(repoRoot = REPO_ROOT) {
 
 export function parseArgs(argv = process.argv.slice(2), env = process.env) {
   const opts = {
-    vault: env.RECOLO_VAULT || path.join(os.homedir(), '.recolo', 'vault'),
-    port: Number.parseInt(env.RECOLO_PORT || '4173', 10),
+    vault: env.RECOLO_VAULT || '',
+    port: env.RECOLO_PORT || '4173',
     host: env.RECOLO_HOST || '127.0.0.1',
     bin: env.RECOLO_BIN || '',
     demo: env.RECOLO_DEMO === '1' || env.RECOLO_DEMO === 'true',
+    buildIfMissing: false,
     help: false,
   };
 
@@ -131,6 +115,10 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') {
       opts.help = true;
+      continue;
+    }
+    if (arg === '--build-if-missing') {
+      opts.buildIfMissing = true;
       continue;
     }
     if (arg === '--demo') {
@@ -143,8 +131,8 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
     const inlineVal = eqIdx !== -1 ? arg.slice(eqIdx + 1) : null;
 
     const readValue = () => {
-      if (inlineVal !== null) return inlineVal;
-      if (i + 1 >= argv.length) {
+      if (inlineVal !== null && inlineVal.trim()) return inlineVal;
+      if (inlineVal !== null || !argv[i + 1]?.trim() || argv[i + 1].startsWith('--') || argv[i + 1] === '-h') {
         throw new Error(`Missing value for ${flag}`);
       }
       i += 1;
@@ -155,15 +143,9 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
       case '--vault':
         opts.vault = readValue();
         break;
-      case '--port': {
-        const raw = readValue();
-        const parsed = Number.parseInt(raw, 10);
-        if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
-          throw new Error(`Invalid --port value: ${raw}`);
-        }
-        opts.port = parsed;
+      case '--port':
+        opts.port = readValue();
         break;
-      }
       case '--host':
         opts.host = readValue();
         break;
@@ -175,49 +157,16 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
     }
   }
 
-  if (!Number.isInteger(opts.port) || opts.port < 0 || opts.port > 65535) {
+  if (!/^\d+$/.test(opts.port) || Number(opts.port) > 65535) {
     throw new Error(`Invalid port: ${opts.port}`);
   }
 
-  opts.vault = path.resolve(expandHome(opts.vault));
-  opts.bin = opts.bin ? path.resolve(expandHome(opts.bin)) : detectCoreBinary(REPO_ROOT);
+  opts.port = Number(opts.port);
+  if (opts.host === '[::1]') opts.host = '::1';
+  opts.vault = path.resolve(expandHome(opts.vault || path.join(os.homedir(), '.recolo', opts.demo ? 'demo' : 'vault')));
+  if (opts.bin) opts.buildIfMissing = false;
+  opts.bin = opts.bin ? path.resolve(expandHome(opts.bin)) : detectCoreBinary(REPO_ROOT, env);
   return opts;
-}
-
-function isLocalHostname(hostname) {
-  const h = hostname.toLowerCase();
-  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
-}
-
-function checkOrigin(req, serverHost, serverPort) {
-  const origin = req.headers.origin;
-  if (!origin) {
-    return { allowed: true, reflectOrigin: null };
-  }
-  let parsed;
-  try {
-    parsed = new URL(origin);
-  } catch {
-    return { allowed: false, reflectOrigin: null };
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return { allowed: false, reflectOrigin: null };
-  }
-  const reqHostHeader = req.headers.host || `${serverHost}:${serverPort}`;
-  if (parsed.host === reqHostHeader || isLocalHostname(parsed.hostname)) {
-    return { allowed: true, reflectOrigin: origin };
-  }
-  return { allowed: false, reflectOrigin: null };
-}
-
-function applySecurityHeaders(res, reflectOrigin) {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-  if (reflectOrigin) {
-    res.setHeader('Access-Control-Allow-Origin', reflectOrigin);
-    res.setHeader('Vary', 'Origin');
-  }
 }
 
 function sendJson(res, statusCode, payload, extraHeaders = {}) {
@@ -243,14 +192,6 @@ function sendText(res, statusCode, text, extraHeaders = {}) {
     res.setHeader(k, v);
   }
   res.end(body);
-}
-
-class HttpError extends Error {
-  constructor(statusCode, code, message) {
-    super(message);
-    this.statusCode = statusCode;
-    this.code = code;
-  }
 }
 
 async function readJsonBody(req, maxBytes) {
@@ -425,6 +366,7 @@ export async function resolveConfinedFile(rootDir, rawSubpath) {
 
   let realRoot;
   try {
+    if ((await fsp.lstat(resolvedRoot)).isSymbolicLink()) return { status: 403 };
     realRoot = await fsp.realpath(resolvedRoot);
   } catch (err) {
     if (err && err.code === 'ENOENT') return { status: 404 };
@@ -532,7 +474,7 @@ function parseByteRange(rangeHeader, fileSize) {
 
 async function serveFile(req, res, filePath, stat, options = {}) {
   const { cacheControl = 'no-cache', allowRange = false } = options;
-  const mimeType = getMimeType(filePath);
+  const mimeType = res.getHeader('Content-Type') ?? getMimeType(filePath);
   const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
   const lastModified = stat.mtime.toUTCString();
 
@@ -597,406 +539,6 @@ async function serveFile(req, res, filePath, stat, options = {}) {
 }
 
 // ============================================================================
-// Pure-Node POSIX ustar + gzip helpers for native Recolo directory backups
-// ============================================================================
-
-function writeOctal(buf, offset, width, value) {
-  const oct = Math.max(0, Math.floor(value)).toString(8);
-  const digits = width - 1;
-  const padded = oct.length > digits ? '7'.repeat(digits) : oct.padStart(digits, '0');
-  buf.write(padded, offset, digits, 'ascii');
-  buf[offset + digits] = 0;
-}
-
-function buildTarHeader(relPath, size, mtimeSec, typeFlag) {
-  const header = Buffer.alloc(512, 0);
-  const normalized = relPath.replace(/^\/+/, '');
-  const nameBytes = Buffer.from(normalized, 'utf8');
-
-  if (nameBytes.length <= 100) {
-    nameBytes.copy(header, 0);
-  } else {
-    const slashIdx = normalized.lastIndexOf('/');
-    const prefix = slashIdx !== -1 ? normalized.slice(0, slashIdx) : '';
-    const base = slashIdx !== -1 ? normalized.slice(slashIdx + 1) : normalized;
-    const prefixBytes = Buffer.from(prefix, 'utf8');
-    const baseBytes = Buffer.from(base, 'utf8');
-    if (prefixBytes.length > 155 || baseBytes.length > 100) {
-      throw new Error(`Tar path too long for ustar header: ${normalized}`);
-    }
-    baseBytes.copy(header, 0);
-    prefixBytes.copy(header, 345);
-  }
-
-  writeOctal(header, 100, 8, typeFlag === '5' ? 0o755 : 0o644);
-  writeOctal(header, 108, 8, 0);
-  writeOctal(header, 116, 8, 0);
-  writeOctal(header, 124, 12, typeFlag === '5' ? 0 : size);
-  writeOctal(header, 136, 12, mtimeSec);
-
-  // Fill checksum field with spaces before summing.
-  header.fill(0x20, 148, 156);
-  header[156] = typeFlag.charCodeAt(0);
-  header.write('ustar\0', 257, 6, 'ascii');
-  header.write('00', 263, 2, 'ascii');
-
-  let sum = 0;
-  for (let i = 0; i < 512; i++) sum += header[i];
-  const chk = sum.toString(8).padStart(6, '0');
-  header.write(chk, 148, 6, 'ascii');
-  header[154] = 0;
-  header[155] = 0x20;
-  return header;
-}
-
-async function collectDirectoryEntries(rootDir, relPrefix = '', out = []) {
-  const dirPath = relPrefix ? path.join(rootDir, relPrefix) : rootDir;
-  const entries = await fsp.readdir(dirPath, { withFileTypes: true });
-  entries.sort((a, b) => a.name.localeCompare(b.name));
-  for (const entry of entries) {
-    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-    const abs = path.join(rootDir, rel);
-    const lst = await fsp.lstat(abs);
-    if (lst.isDirectory()) {
-      out.push({ type: 'dir', rel: `${rel}/`, abs, size: 0, mtimeSec: Math.floor(lst.mtimeMs / 1000) });
-      await collectDirectoryEntries(rootDir, rel, out);
-    } else if (lst.isFile()) {
-      out.push({ type: 'file', rel, abs, size: lst.size, mtimeSec: Math.floor(lst.mtimeMs / 1000) });
-    }
-  }
-  return out;
-}
-
-async function packDirectoryToTarGz(sourceDir, outFile) {
-  const entries = await collectDirectoryEntries(sourceDir);
-  const gzip = zlib.createGzip({ level: 6 });
-  const sink = fs.createWriteStream(outFile, { flags: 'wx', mode: 0o600 });
-  const done = pipeline(gzip, sink);
-
-  const writeChunk = async (buf) => {
-    if (!gzip.write(buf)) {
-      await new Promise((resolve, reject) => {
-        gzip.once('drain', resolve);
-        gzip.once('error', reject);
-      });
-    }
-  };
-
-  try {
-    for (const entry of entries) {
-      const header = buildTarHeader(
-        entry.rel,
-        entry.size,
-        entry.mtimeSec,
-        entry.type === 'dir' ? '5' : '0',
-      );
-      await writeChunk(header);
-      if (entry.type === 'file') {
-        let written = 0;
-        for await (const chunk of fs.createReadStream(entry.abs)) {
-          written += chunk.length;
-          await writeChunk(chunk);
-        }
-        const rem = written % 512;
-        if (rem !== 0) {
-          await writeChunk(Buffer.alloc(512 - rem, 0));
-        }
-      }
-    }
-    await writeChunk(Buffer.alloc(1024, 0));
-    gzip.end();
-    await done;
-  } catch (err) {
-    gzip.destroy(err);
-    await done.catch(() => {});
-    throw err;
-  }
-}
-
-function isValidTarHeader(block) {
-  if (block.length < 512) return false;
-  let allZero = true;
-  for (let i = 0; i < 512; i++) {
-    if (block[i] !== 0) {
-      allZero = false;
-      break;
-    }
-  }
-  if (allZero) return false;
-  const storedRaw = block.subarray(148, 156).toString('ascii').replace(/\0.*$/, '').trim();
-  if (!/^[0-7]+$/.test(storedRaw)) return false;
-  const stored = Number.parseInt(storedRaw, 8);
-  let computed = 0;
-  for (let i = 0; i < 512; i++) {
-    computed += i >= 148 && i < 156 ? 0x20 : block[i];
-  }
-  return stored === computed;
-}
-
-function parseTarString(buf, start, end) {
-  const slice = buf.subarray(start, end);
-  const nul = slice.indexOf(0);
-  return (nul === -1 ? slice : slice.subarray(0, nul)).toString('utf8');
-}
-
-function parseTarOctal(buf, start, end) {
-  const raw = parseTarString(buf, start, end).trim();
-  if (!raw) return 0;
-  if (!/^[0-7]+$/.test(raw)) {
-    throw new HttpError(400, 'INVALID_BACKUP_ARCHIVE', 'Corrupt octal field in backup tar archive');
-  }
-  return Number.parseInt(raw, 8);
-}
-
-function validateTarRelativePath(rawName) {
-  if (!rawName || rawName.includes('\0') || rawName.includes('\\')) {
-    throw new HttpError(400, 'INVALID_BACKUP_ARCHIVE', 'Unsafe path in backup archive');
-  }
-  const stripped = rawName.replace(/^\.\//, '').replace(/\/+$/, '');
-  if (!stripped || stripped.startsWith('/')) {
-    throw new HttpError(400, 'INVALID_BACKUP_ARCHIVE', 'Absolute or empty path in backup archive');
-  }
-  const parts = stripped.split('/');
-  for (const part of parts) {
-    if (!part || part === '.' || part === '..') {
-      throw new HttpError(400, 'INVALID_BACKUP_ARCHIVE', `Unsafe path component in backup archive: ${rawName}`);
-    }
-    for (let i = 0; i < part.length; i++) {
-      const code = part.charCodeAt(i);
-      if (code < 0x20 || code === 0x7f) {
-        throw new HttpError(400, 'INVALID_BACKUP_ARCHIVE', 'Control character in backup archive path');
-      }
-    }
-  }
-  return parts.join('/');
-}
-
-async function gunzipFileLimited(srcPath, destPath, maxBytes) {
-  const gunzip = zlib.createGunzip();
-  const input = fs.createReadStream(srcPath);
-  const output = fs.createWriteStream(destPath, { flags: 'wx', mode: 0o600 });
-  let total = 0;
-
-  await new Promise((resolve, reject) => {
-    let failed = false;
-    const abort = (err) => {
-      if (failed) return;
-      failed = true;
-      input.destroy();
-      gunzip.destroy();
-      output.destroy();
-      reject(err);
-    };
-
-    input.on('error', abort);
-    gunzip.on('error', () => abort(new HttpError(400, 'INVALID_BACKUP_ARCHIVE', 'Invalid gzip backup archive')));
-    output.on('error', abort);
-
-    gunzip.on('data', (chunk) => {
-      total += chunk.length;
-      if (total > maxBytes) {
-        abort(new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Decompressed backup exceeds safety limit'));
-        return;
-      }
-      if (!output.write(chunk)) {
-        gunzip.pause();
-        output.once('drain', () => {
-          if (!failed) gunzip.resume();
-        });
-      }
-    });
-
-    gunzip.on('end', () => {
-      if (failed) return;
-      output.end(() => {
-        if (!failed) resolve();
-      });
-    });
-
-    input.pipe(gunzip);
-  });
-}
-
-async function extractTarSafe(tarFilePath, destDir) {
-  await fsp.mkdir(destDir, { recursive: true, mode: 0o700 });
-  const resolvedDest = path.resolve(destDir);
-  const destPrefix = resolvedDest + path.sep;
-
-  const fh = await fsp.open(tarFilePath, 'r');
-  try {
-    const stat = await fh.stat();
-    const fileSize = stat.size;
-    let pos = 0;
-    let totalExtracted = 0;
-    let fileCount = 0;
-    let paxNextPath = null;
-    const header = Buffer.alloc(512);
-
-    while (pos + 512 <= fileSize) {
-      const { bytesRead } = await fh.read(header, 0, 512, pos);
-      if (bytesRead < 512) break;
-      pos += 512;
-
-      let allZero = true;
-      for (let i = 0; i < 512; i++) {
-        if (header[i] !== 0) {
-          allZero = false;
-          break;
-        }
-      }
-      if (allZero) break;
-
-      if (!isValidTarHeader(header)) {
-        throw new HttpError(400, 'INVALID_BACKUP_ARCHIVE', 'Corrupt tar header checksum in backup');
-      }
-
-      const typeByte = header[156];
-      const typeFlag = typeByte === 0 ? '0' : String.fromCharCode(typeByte);
-      const entrySize = parseTarOctal(header, 124, 136);
-      const dataBlocks = Math.ceil(entrySize / 512) * 512;
-
-      if (pos + entrySize > fileSize) {
-        throw new HttpError(400, 'INVALID_BACKUP_ARCHIVE', 'Truncated tar entry in backup');
-      }
-
-      // Handle PAX extended header (path override) and GNU LongLink ('L') safely.
-      if (typeFlag === 'x' || typeFlag === 'g' || typeFlag === 'L') {
-        if (typeFlag === 'x' && entrySize <= 65_536) {
-          const paxBuf = Buffer.alloc(entrySize);
-          await fh.read(paxBuf, 0, entrySize, pos);
-          const paxText = paxBuf.toString('utf8');
-          for (const line of paxText.split('\n')) {
-            const sp = line.indexOf(' ');
-            if (sp !== -1 && line.slice(sp + 1).startsWith('path=')) {
-              paxNextPath = line.slice(sp + 6);
-            }
-          }
-        } else if (typeFlag === 'L' && entrySize <= 65_536) {
-          const nameBuf = Buffer.alloc(entrySize);
-          await fh.read(nameBuf, 0, entrySize, pos);
-          const nul = nameBuf.indexOf(0);
-          paxNextPath = (nul === -1 ? nameBuf : nameBuf.subarray(0, nul)).toString('utf8');
-        }
-        pos += dataBlocks;
-        continue;
-      }
-
-      const prefix = parseTarString(header, 345, 500);
-      const rawName = paxNextPath ?? (prefix ? `${prefix}/${parseTarString(header, 0, 100)}` : parseTarString(header, 0, 100));
-      paxNextPath = null;
-
-      if (typeFlag !== '0' && typeFlag !== '5') {
-        throw new HttpError(400, 'INVALID_BACKUP_ARCHIVE', `Unsupported tar entry type '${typeFlag}' (symlinks/special files are forbidden)`);
-      }
-
-      // Ignore root '.' directory entries.
-      if (rawName === '.' || rawName === './') {
-        pos += dataBlocks;
-        continue;
-      }
-
-      const safeRel = validateTarRelativePath(rawName);
-      const targetPath = path.resolve(resolvedDest, safeRel);
-      if (!targetPath.startsWith(destPrefix)) {
-        throw new HttpError(400, 'INVALID_BACKUP_ARCHIVE', 'Backup archive entry escapes extraction directory');
-      }
-
-      fileCount += 1;
-      if (fileCount > MAX_BACKUP_EXTRACT_FILES) {
-        throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Backup archive contains too many entries');
-      }
-
-      if (typeFlag === '5') {
-        await fsp.mkdir(targetPath, { recursive: true, mode: 0o700 });
-      } else {
-        totalExtracted += entrySize;
-        if (totalExtracted > MAX_BACKUP_EXTRACT_BYTES) {
-          throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Extracted backup exceeds safety limit');
-        }
-        await fsp.mkdir(path.dirname(targetPath), { recursive: true, mode: 0o700 });
-        const out = await fsp.open(targetPath, 'wx', 0o600);
-        try {
-          let remaining = entrySize;
-          let readOffset = pos;
-          const copyBuf = Buffer.allocUnsafe(Math.min(65_536, Math.max(1, remaining)));
-          while (remaining > 0) {
-            const toRead = Math.min(copyBuf.length, remaining);
-            const r = await fh.read(copyBuf, 0, toRead, readOffset);
-            if (r.bytesRead <= 0) {
-              throw new HttpError(400, 'INVALID_BACKUP_ARCHIVE', 'Unexpected EOF reading backup tar entry');
-            }
-            await out.write(copyBuf, 0, r.bytesRead);
-            readOffset += r.bytesRead;
-            remaining -= r.bytesRead;
-          }
-        } finally {
-          await out.close();
-        }
-      }
-
-      pos += dataBlocks;
-    }
-  } finally {
-    await fh.close();
-  }
-
-  // If backup.json lives inside a single top-level directory, unwrap it cleanly.
-  const directIndex = path.join(resolvedDest, 'backup.json');
-  try {
-    await fsp.access(directIndex);
-    return resolvedDest;
-  } catch {
-    const entries = await fsp.readdir(resolvedDest, { withFileTypes: true });
-    if (entries.length === 1 && entries[0].isDirectory()) {
-      const nested = path.join(resolvedDest, entries[0].name);
-      try {
-        await fsp.access(path.join(nested, 'backup.json'));
-        return nested;
-      } catch {
-        // Fall through and return resolvedDest.
-      }
-    }
-  }
-  return resolvedDest;
-}
-
-async function prepareUploadedBackupPath(uploadPath, tmpDir) {
-  const fh = await fsp.open(uploadPath, 'r');
-  const probe = Buffer.alloc(512);
-  let bytesRead = 0;
-  try {
-    ({ bytesRead } = await fh.read(probe, 0, 512, 0));
-  } finally {
-    await fh.close();
-  }
-
-  const isGzip = bytesRead >= 2 && probe[0] === 0x1f && probe[1] === 0x8b;
-  if (isGzip) {
-    const tarPath = path.join(tmpDir, 'backup.tar');
-    await gunzipFileLimited(uploadPath, tarPath, MAX_BACKUP_EXTRACT_BYTES);
-    const tarFh = await fsp.open(tarPath, 'r');
-    const tarHead = Buffer.alloc(512);
-    let tarRead = 0;
-    try {
-      ({ bytesRead: tarRead } = await tarFh.read(tarHead, 0, 512, 0));
-    } finally {
-      await tarFh.close();
-    }
-    if (tarRead >= 512 && isValidTarHeader(tarHead)) {
-      return await extractTarSafe(tarPath, path.join(tmpDir, 'extracted'));
-    }
-    return uploadPath;
-  }
-
-  if (bytesRead >= 512 && isValidTarHeader(probe)) {
-    return await extractTarSafe(uploadPath, path.join(tmpDir, 'extracted'));
-  }
-
-  // Non-tar format (e.g. single-file archive handled directly by core).
-  return uploadPath;
-}
-
-// ============================================================================
 // Gateway Server Factory
 // ============================================================================
 
@@ -1011,7 +553,7 @@ export function createGatewayServer(options) {
   const logger = options.logger ?? console;
   const ssePingIntervalMs = options.ssePingIntervalMs ?? SSE_PING_INTERVAL_MS;
 
-  fs.mkdirSync(vaultDir, { recursive: true });
+  fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
 
   const bridge =
     options.bridge ??
@@ -1056,6 +598,12 @@ export function createGatewayServer(options) {
     }
   }
 
+  function notifyChange(req, method) {
+    const client = req.headers['x-recolo-client'];
+    const source = typeof client === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(client) ? client : null;
+    broadcastSse('vault-changed', { method, source, ts: Date.now() });
+  }
+
   function handleSse(req, res) {
     res.statusCode = 200;
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1075,6 +623,9 @@ export function createGatewayServer(options) {
   }
 
   async function handleRpc(req, res) {
+    if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      throw new HttpError(415, 'INVALID_CONTENT_TYPE', 'RPC requests require application/json');
+    }
     const body = await readJsonBody(req, MAX_RPC_BODY_BYTES);
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       throw new HttpError(400, 'INVALID_REQUEST', 'RPC payload must be a JSON object');
@@ -1084,6 +635,9 @@ export function createGatewayServer(options) {
     if (typeof method !== 'string' || method.length === 0 || method.length > 128) {
       throw new HttpError(400, 'INVALID_METHOD', 'Field "method" must be a non-empty string');
     }
+    if (!isWebMethod(method)) {
+      throw new HttpError(403, 'METHOD_NOT_ALLOWED', 'This method is unavailable through the browser RPC endpoint');
+    }
     if (typeof params !== 'object' || Array.isArray(params)) {
       throw new HttpError(400, 'INVALID_PARAMS', 'Field "params" must be a JSON object');
     }
@@ -1091,7 +645,7 @@ export function createGatewayServer(options) {
     try {
       const { result, coreMs } = await bridge.callTimed(method, params);
       if (isMutatingMethod(method)) {
-        broadcastSse('vault-changed', { method, ts: Date.now() });
+        notifyChange(req, method);
       }
       sendJson(res, 200, { ok: true, result }, { 'X-Recolo-Core-Ms': coreMs.toFixed(2) });
     } catch (err) {
@@ -1119,7 +673,7 @@ export function createGatewayServer(options) {
       await streamBodyToFile(req, tmpPath, MAX_APKG_UPLOAD_BYTES);
       const { result, coreMs } = await bridge.callTimed('anki.import', { path: tmpPath });
       await cleanup();
-      broadcastSse('vault-changed', { method: 'anki.import', ts: Date.now() });
+      notifyChange(req, 'anki.import');
       sendJson(res, 200, { ok: true, result }, { 'X-Recolo-Core-Ms': coreMs.toFixed(2) });
     } catch (err) {
       await cleanup();
@@ -1176,36 +730,23 @@ export function createGatewayServer(options) {
   }
 
   async function handleUploadGguf(req, res) {
-    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'recolo-gguf-'));
-    let cleaned = false;
-    const cleanup = async () => {
-      if (cleaned) return;
-      cleaned = true;
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-    };
+    // The core persists this exact path for future launches. Keep successful
+    // imports private and outside media/ so they cannot be served or exported.
+    const modelDir = await fsp.mkdtemp(path.join(vaultDir, '.recolo-model-'));
+    let imported = false;
     try {
       const filename = sanitizeFilename(req.headers['x-filename'], 'model.gguf', ['.gguf']);
-      const tmpPath = path.join(tmpDir, filename);
-      await streamBodyToFile(req, tmpPath, MAX_GGUF_UPLOAD_BYTES);
-      const { result, coreMs } = await bridge.callTimed('scheduler.import_gguf', { path: tmpPath });
-      await cleanup();
-      broadcastSse('vault-changed', { method: 'scheduler.import_gguf', ts: Date.now() });
+      const modelPath = path.join(modelDir, filename);
+      await streamBodyToFile(req, modelPath, MAX_GGUF_UPLOAD_BYTES);
+      const { result, coreMs } = await bridge.callTimed('scheduler.import_gguf', { path: modelPath });
+      imported = true;
+      notifyChange(req, 'scheduler.import_gguf');
       sendJson(res, 200, { ok: true, result }, { 'X-Recolo-Core-Ms': coreMs.toFixed(2) });
     } catch (err) {
-      await cleanup();
-      if (err instanceof RpcError || err?.isRpcError) {
-        const status = err.statusCode === 500 ? 500 : 400;
-        sendJson(
-          res,
-          status,
-          { ok: false, error: { code: err.code, message: err.message } },
-          typeof err.coreMs === 'number' ? { 'X-Recolo-Core-Ms': err.coreMs.toFixed(2) } : {},
-        );
-        return;
-      }
-      throw err;
-    } finally {
-      await cleanup();
+      if (!imported) await fsp.rm(modelDir, { recursive: true, force: true });
+      if (!err?.isRpcError) throw err;
+      sendJson(res, err.statusCode, { ok: false, error: { code: err.code, message: err.message } },
+        { 'X-Recolo-Core-Ms': err.coreMs.toFixed(2) });
     }
   }
 
@@ -1214,48 +755,13 @@ export function createGatewayServer(options) {
     try {
       // Pass a non-existent child path inside tmpDir (required by full_backup.blood).
       const exportTarget = path.join(tmpDir, 'backup');
-      const { result, coreMs } = await bridge.callTimed('backup.export', { path: exportTarget });
-
-      let actualPath = exportTarget;
-      let stat;
-      try {
-        stat = await fsp.stat(actualPath);
-      } catch {
-        if (result && typeof result.path === 'string' && result.path.length > 0) {
-          actualPath = result.path;
-          stat = await fsp.stat(actualPath);
-        } else {
-          throw new HttpError(500, 'BACKUP_MISSING', 'Core did not produce backup output');
-        }
-      }
-
-      let downloadPath = actualPath;
-      let downloadName = `recolo-backup-${new Date().toISOString().slice(0, 10)}.tar.gz`;
-      let contentType = 'application/gzip';
-
-      if (stat.isDirectory()) {
-        downloadPath = path.join(tmpDir, 'recolo-backup.tar.gz');
-        await packDirectoryToTarGz(actualPath, downloadPath);
-      } else {
-        const fh = await fsp.open(actualPath, 'r');
-        const magic = Buffer.alloc(4);
-        try {
-          await fh.read(magic, 0, 4, 0);
-        } finally {
-          await fh.close();
-        }
-        if (magic[0] === 0x50 && magic[1] === 0x4b && magic[2] === 0x03 && magic[3] === 0x04) {
-          downloadName = `recolo-backup-${new Date().toISOString().slice(0, 10)}.zip`;
-          contentType = 'application/zip';
-        } else if (!(magic[0] === 0x1f && magic[1] === 0x8b)) {
-          downloadName = `recolo-backup-${new Date().toISOString().slice(0, 10)}.recolo-backup`;
-          contentType = 'application/octet-stream';
-        }
-      }
-
+      const { coreMs } = await bridge.callTimed('backup.export', { path: exportTarget });
+      const downloadPath = path.join(tmpDir, 'recolo-backup.tar.gz');
+      const downloadName = `recolo-backup-${new Date().toISOString().slice(0, 10)}.tar.gz`;
+      await packDirectoryToTarGz(exportTarget, downloadPath);
       const outStat = await fsp.stat(downloadPath);
       res.statusCode = 200;
-      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Type', 'application/gzip');
       res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
       res.setHeader('Content-Length', outStat.size);
       res.setHeader('Cache-Control', 'no-store');
@@ -1290,14 +796,13 @@ export function createGatewayServer(options) {
       await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     };
     try {
-      const filename = sanitizeFilename(req.headers['x-filename'], 'backup.tar.gz');
-      const uploadPath = path.join(tmpDir, filename);
+      const uploadPath = path.join(tmpDir, 'upload.bin');
       await streamBodyToFile(req, uploadPath, MAX_BACKUP_UPLOAD_BYTES);
 
       const restorePath = await prepareUploadedBackupPath(uploadPath, tmpDir);
       const { result, coreMs } = await bridge.callTimed('backup.restore', { path: restorePath });
       await cleanup();
-      broadcastSse('vault-changed', { method: 'backup.restore', ts: Date.now() });
+      notifyChange(req, 'backup.restore');
       sendJson(res, 200, { ok: true, result }, { 'X-Recolo-Core-Ms': coreMs.toFixed(2) });
     } catch (err) {
       await cleanup();
@@ -1372,24 +877,15 @@ export function createGatewayServer(options) {
 
   async function routeRequest(req, res) {
     const boundPort = server.address()?.port ?? port;
-    const { allowed, reflectOrigin } = checkOrigin(req, host, boundPort);
-    applySecurityHeaders(res, reflectOrigin);
-
-    if (req.method === 'OPTIONS') {
-      if (!allowed) {
-        sendText(res, 403, 'Forbidden origin');
-        return;
-      }
-      res.statusCode = 204;
-      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Filename');
-      res.setHeader('Access-Control-Max-Age', '600');
-      res.end();
+    applySecurityHeaders(res);
+    if (!checkOrigin(req, host, boundPort)) {
+      sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN_ORIGIN', message: 'Host or origin not allowed' } });
       return;
     }
-
-    if (!allowed && req.method !== 'GET' && req.method !== 'HEAD') {
-      sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN_ORIGIN', message: 'Cross-origin request denied' } });
+    if (req.method === 'OPTIONS') {
+      res.statusCode = 204;
+      res.setHeader('Allow', 'GET, HEAD, POST, OPTIONS');
+      res.end();
       return;
     }
 
@@ -1400,7 +896,7 @@ export function createGatewayServer(options) {
 
     let urlObj;
     try {
-      urlObj = new URL(rawUrl, `http://${host}:${boundPort}`);
+      urlObj = new URL(rawUrl, `http://${authority(host, boundPort)}`);
     } catch {
       sendText(res, 400, 'Bad Request');
       return;
@@ -1420,8 +916,15 @@ export function createGatewayServer(options) {
         sendText(res, resolved.status, resolved.status === 403 ? 'Forbidden' : resolved.status === 400 ? 'Bad Request' : 'Not Found');
         return;
       }
+      // Imported attachments are data, never application code. Revalidate
+      // on every load because restore can replace a file at the same URL.
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'");
+      if (!/^(image|audio|video)\//.test(getMimeType(resolved.filePath))) {
+        res.setHeader('Content-Disposition', 'attachment');
+        res.setHeader('Content-Type', 'application/octet-stream');
+      }
       await serveFile(req, res, resolved.filePath, resolved.stat, {
-        cacheControl: 'private, max-age=3600',
+        cacheControl: 'private, no-store',
         allowRange: true,
       });
       return;
@@ -1470,22 +973,23 @@ export function createGatewayServer(options) {
         sendJson(res, 405, { ok: false, error: { code: 'METHOD_NOT_ALLOWED', message: 'Use GET /api/health' } });
         return;
       }
+      const core = bridge.health();
       const payload = {
-        ok: true,
+        ok: core.status === 'running',
         version: GATEWAY_VERSION,
         vault_path: vaultDir,
-        core: bridge.health(),
+        core,
       };
       if (method === 'HEAD') {
         const bodyLen = Buffer.byteLength(JSON.stringify(payload), 'utf8');
-        res.statusCode = 200;
+        res.statusCode = payload.ok ? 200 : 503;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Content-Length', bodyLen);
         res.setHeader('Cache-Control', 'no-store');
         res.end();
         return;
       }
-      sendJson(res, 200, payload);
+      sendJson(res, payload.ok ? 200 : 503, payload);
       return;
     }
 
@@ -1610,12 +1114,11 @@ export function createGatewayServer(options) {
     await bridge.close();
   }
 
-  async function seedDemoIfEmpty() {
-    const state = await bridge.call('vault.state', { include_review: false });
+  async function seedDemoIfEmpty(state) {
     const deckCount = Array.isArray(state?.decks) ? state.decks.length : (state?.totals?.decks ?? 0);
     if (deckCount === 0) {
-      await bridge.call('demo.seed', {});
-      return true;
+      const seeded = await bridge.call('demo.seed', {});
+      return seeded.seeded;
     }
     return false;
   }
@@ -1623,10 +1126,10 @@ export function createGatewayServer(options) {
   async function listen() {
     bridge.start();
 
-    let demoSeeded = false;
-    if (demo) {
-      demoSeeded = await seedDemoIfEmpty();
-    }
+    // A spawned process may immediately fail to open a locked or damaged
+    // vault. Only advertise the gateway after a complete RPC round trip.
+    const state = await bridge.call('vault.state', { include_review: false });
+    const demoSeeded = demo && await seedDemoIfEmpty(state);
 
     await new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -1661,15 +1164,37 @@ function printHelp() {
       'Usage: node apps/web/server.mjs [options]',
       '',
       'Options:',
-      '  --vault <dir>   Vault directory (default: $RECOLO_VAULT or ~/.recolo/vault)',
+      '  --vault <dir>   Vault directory (default: $RECOLO_VAULT or ~/.recolo/vault, ~/.recolo/demo with --demo)',
       '  --port <n>      HTTP listen port (default: $RECOLO_PORT or 4173)',
       '  --host <ip>     HTTP listen host (default: $RECOLO_HOST or 127.0.0.1)',
-      '  --bin <path>    Path to recolo native binary (default: auto-detected build/recolo-linux-desktop)',
-      '  --demo          Seed demo vault via demo.seed on startup if vault has 0 decks',
+      '  --bin <path>    Path to recolo native binary (default: auto-detected build/recolo-web-core or native build)',
+      '  --demo          Seed an empty vault with examples (defaults to a separate demo vault)',
+      '  --build-if-missing  Build the native RPC core if no binary was specified or found',
       '  -h, --help      Show this help message',
       '',
     ].join('\n'),
   );
+}
+
+function buildCore(destination) {
+  const dir = path.dirname(destination);
+  fs.mkdirSync(dir, { recursive: true });
+  const staging = fs.mkdtempSync(path.join(dir, '.recolo-build-'));
+  try {
+    const output = path.join(staging, 'core');
+    console.error('[recolo-web] Building native RPC core...');
+    for (const [command, ...args] of [
+      ['scripts/fetch-locked.sh'],
+      ['blood', '--frozen', 'build', 'recolo.app.main', '--release', '-o', output],
+    ]) {
+      const result = spawnSync(command, args, { cwd: REPO_ROOT, stdio: 'inherit' });
+      if (result.error) throw result.error;
+      if (result.status !== 0) throw new Error(`${command} failed. See the native build prerequisites in README.md.`);
+    }
+    fs.renameSync(output, destination);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
 }
 
 async function main() {
@@ -1687,11 +1212,16 @@ async function main() {
   }
 
   try {
+    if (opts.buildIfMissing && !fs.existsSync(opts.bin)) buildCore(opts.bin);
+    if (!fs.statSync(opts.bin).isFile()) throw new Error('Expected an executable file');
     fs.accessSync(opts.bin, fs.constants.X_OK);
-  } catch {
-    console.error(`[recolo-web] Recolo core binary not found or not executable: ${opts.bin}`);
-    console.error('[recolo-web] Build it with `scripts/build-linux.sh --release` or pass `--bin <path>`.');
+  } catch (err) {
+    console.error(`[recolo-web] Cannot use ${opts.bin}: ${err.message}`);
+    console.error('[recolo-web] Run `scripts/run-web.sh` or pass `--bin <path>`.');
     process.exit(1);
+  }
+  if (!['127.0.0.1', 'localhost', '::1'].includes(opts.host)) {
+    console.warn('[recolo-web] This gateway has no authentication. Anyone who can connect can read and modify the vault.');
   }
 
   const gateway = createGatewayServer({

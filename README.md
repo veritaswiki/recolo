@@ -1,15 +1,27 @@
 # Recolo
 
-Recolo 是一款本地优先的间隔复习桌面应用。打开卡组就能看到今天的学习量。可以直接开始复习，也可以在右侧查看某个卡组的进度、限额和重置时间。
+Recolo 是一款本地优先的间隔复习应用。桌面版和本地 Web 版共用同一个原生核心。打开卡组就能看到今天的学习量，可以直接开始复习，也可以查看卡组进度、限额和重置时间。
 
 **简体中文 / English**　新学习库默认中文。切换语言可前往 **设置 → 外观与语言**，或在命令面板中搜索 `English` 或 `简体中文`。
 
 ![Recolo 中文统计页，今天学习了 39 张卡，近 30 天共作答 534 次](docs/images/statistics-overview.png)
 
-*图为 0.5.4 候选版在 Linux 桌面上运行的合成学习库。当前公开版为 [v0.5.3](https://github.com/veritaswiki/recolo/releases/tag/v0.5.3)，统计页暂仅在候选源码中提供。*
+*图为 0.5.4 候选版在 Linux 桌面上运行的合成学习库。[v0.5.3 安装包](https://github.com/veritaswiki/recolo/releases/tag/v0.5.3)不含下文介绍的源码版统计页和 Web 入口。*
+
+## 在浏览器试用
+
+从仓库根目录运行以下命令。需要 Node.js 22 或更高版本和原生核心。首次构建需要 Blood 0.0.26、Clang，以及 Linux 上的 OpenBLAS 开发库或 macOS 上的 Xcode 命令行工具。
+
+```sh
+scripts/run-web.sh --demo --vault "$(mktemp -d)"
+```
+
+打开终端打印的网址，默认是 <http://127.0.0.1:4173>。这条命令在新目录生成 19 张示例卡，按 `Ctrl+C` 关闭服务。网关没有登录验证，请保留本机监听。桌面与 Web 轮流打开同一个学习库，多个浏览器标签页可以共用一个网关。
 
 ## 开始学习
 
+- [项目进展和验收状态](docs/PROJECT-STATUS.md)　当前源码范围、已通过的回归、发版前仍需实测的项目。
+- [本地 Web 使用指南](docs/WEB.md)　启动、数据目录、编辑与复习、备份恢复和测试命令。
 - [使用指南与快捷键](docs/STUDY-WORKSPACE.md)　建卡、输入答案、撤销、分栏浏览和专注复习。
 - [学习统计与 Anki 对照](docs/STATISTICS.md)　用 `⌘6` 或 `Ctrl 6` 查看进度、日历、首答记住率和预计到期，在浏览页核对单卡历史。
 - [Linux 桌面构建与测试](docs/LINUX.md)　安装依赖，验证原生窗口和离线公式。

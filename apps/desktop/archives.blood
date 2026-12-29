@@ -134,7 +134,8 @@ fn switch_open_vault(mut s: DesktopSession, dir: str) -> bool
         return false
     }
     let path = std.path.join(dir, "recolo.sqlite3")
-    if !std.sys.Fs.exists(path)? || !(std.sys.Fs.stat(path)?.kind is .File) {
+    if !std.sys.Fs.exists(std.path.join(dir, RESTORE_PENDING))?
+        && (!std.sys.Fs.exists(path)? || !(std.sys.Fs.stat(path)?.kind is .File)) {
         s.ui.status_notice = recolo.ui.notice("请选择包含 recolo.sqlite3 的学习库文件夹。", "Choose a vault folder containing recolo.sqlite3.")
         return false
     }

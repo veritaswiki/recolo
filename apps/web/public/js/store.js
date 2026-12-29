@@ -7,7 +7,7 @@ const PREFS_KEY = 'recolo.web.prefs.v1';
 
 const now = new Date();
 
-function createInitialState() {
+export function createInitialState() {
   return {
     ready: false,
     loading: false,
@@ -57,10 +57,12 @@ function createInitialState() {
     },
     editor: {
       noteUid: '',
+      revision: '',
       deckUid: '',
       noteTypeUid: '',
       fieldValues: [],
       tags: [],
+      pendingTag: '',
       templateOrdinal: 0,
       clozeOrdinal: 1,
       previewSide: 'front',

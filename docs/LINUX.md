@@ -34,10 +34,14 @@ echo '95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu-lin
 
 Clang must see `webgpu/webgpu.h` and `webgpu/wgpu.h`, for example under
 `/usr/local/include`. The linker and loader need `libwgpu_native.so`.
-A private prefix also works with a Clang configuration containing `-isystem`,
-`-L` and a run path. Blood may filter environment-only search paths when
-compiling dependencies. Rebuild in a fresh build cache after changing header
-availability. This project does not install a system-wide font override.
+Blood may filter environment-only search paths when compiling dependencies.
+If it reports a header outside the package root, check both the development
+headers and Clang's own resource directory. A private prefix inside the checkout
+can fail this check even with `-isystem`. In an isolated build environment,
+mount the headers under `/usr/local/include` and configure Clang to use the
+matching resources, library search path and run path. Rebuild in a fresh build
+cache after changing header availability. This project does not install a
+system-wide font override.
 
 ```sh
 scripts/fetch-locked.sh

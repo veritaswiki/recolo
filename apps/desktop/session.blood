@@ -8,6 +8,8 @@ const DEFAULT_MAX_INTERVAL_S: f32 = 3_153_600_000.0f32
 /// `SurfaceHost`, `AudioPlayer`, and `FileDialog` (used by both `--gui` and headless smoke).
 pub struct DesktopSession {
     pub vault_dir: str,
+    // GUI sessions own their lock. The RPC server holds it across session swaps.
+    vault_lock: Option<std.sys.Fs.Lock> = .None,
     pub db: bsqlite.Database,
     pub tz_offset_s: i64 = 0,
     follow_system_zone: bool = false,
@@ -257,7 +259,27 @@ pub fn DesktopSession.open(
         recolo.sched.Error,
     }
 {
-    std.sys.Fs.make_dir_all(vault_dir)?
+    let lock = lock_vault(vault_dir)?
+    errdefer lock.release()
+    let session = open_locked_vault(vault_dir, lock, tz_offset_s, follow_system_zone, rwkv_backend, rwkv_startup)?
+    let prev = std.mem.replace(mut session.vault_lock, .Some(move lock))
+    if move prev is .Some(old_lock) { old_lock.release() }
+    session
+}
+
+fn open_locked_vault(
+    vault_dir: str, _lock: std.sys.Fs.Lock, tz_offset_s: i64, follow_system_zone: bool,
+    rwkv_backend: recolo.sched.RwkvBackend, rwkv_startup: RwkvStartupMode,
+) -> DesktopSession
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Random, blas.Blas,
+        recolo.ui.SurfaceHost, recolo.ui.AudioPlayer,
+    }
+    fails {
+        std.sys.IoError, bsqlite.Error, std.os.Errno, recolo.storage.Error,
+        recolo.ui.PlatformError, std.json.Bad, recolo.sched.Error,
+    }
+{
     std.sys.Fs.make_dir_all(std.path.join(vault_dir, "media"))?
 
     // P0-3 & P0-5: explicitly bind vault_root to SurfaceHost and AudioPlayer.
@@ -279,6 +301,7 @@ pub fn DesktopSession.open(
     session.ui.zone_available = local is .Some(_)
     session.ui.vault_path = vault_dir.clone()
     errdefer session.close()
+    load_vault_zone_prefs(mut session)?
     if recolo.storage.get_meta(mut session.db, "display_preferences_v1")? is .Some(raw) {
         session.saved_display = try { std.json.decode<recolo.ui.DisplayPreferences>(raw)? } catch {
             std.json.Bad { .. } => recolo.ui.DisplayPreferences {},
@@ -306,6 +329,40 @@ pub fn DesktopSession.open(
     session
 }
 
+// Desktop and RPC must project the first queue using the same saved study day.
+fn load_vault_zone_prefs(mut s: DesktopSession)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error }
+{
+    if recolo.storage.get_meta(mut s.db, "follow_system_zone")? is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed == "false" || trimmed == "0" {
+            s.follow_system_zone = false
+        } else if trimmed == "true" || trimmed == "1" {
+            s.follow_system_zone = true
+        }
+    }
+    if !s.follow_system_zone {
+        if recolo.storage.get_meta(mut s.db, "tz_offset_s")? is .Some(raw) {
+            let parsed: Option<i64> = try { .Some(std.num.parse_i64(raw.trim())?) } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(tz) && tz >= -86_400 && tz <= 86_400 {
+                s.tz_offset_s = tz
+                s.ui.zone_offset_s = tz
+                recolo.storage.sync_db_clock(mut s.db, tz)
+            }
+        }
+    } else {
+        if recolo.storage.local_offset_at(now_unix_ms()) is .Some(tz) {
+            s.tz_offset_s = tz
+            s.ui.zone_offset_s = tz
+            s.ui.zone_available = true
+            recolo.storage.sync_db_clock(mut s.db, tz)
+        }
+    }
+}
+
 /// Gracefully stops audio, disposes any attached CardSurface, and checkpoints/closes SQLite.
 pub fn DesktopSession.close(move s: DesktopSession)
     needs { std.sys.Fs, recolo.ui.SurfaceHost, recolo.ui.AudioPlayer }
@@ -315,6 +372,7 @@ pub fn DesktopSession.close(move s: DesktopSession)
         recolo.ui.SurfaceHost.dispose()
     }
     recolo.storage.close_vault_db(move s.db)
+    if move s.vault_lock is .Some(lock) { lock.release() }
 }
 
 /// RFC v2 §3.5 exports media references. The media files stay in the vault.

@@ -429,6 +429,10 @@ priv fn run_gui(vault_dir: str) -> u8
     let session = try {
         DesktopSession.open(vault_dir, 0, true, .Blas, .Deferred)?
     } catch {
+        recolo.storage.Error.Conflict { msg } => {
+            std.sys.Stdio.eprintln("recolo.app: ${msg}")
+            return 1u8
+        }
         _ => {
             std.sys.Stdio.eprintln("recolo.app: failed to open vault '$vault_dir'")
             return 1u8

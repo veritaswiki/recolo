@@ -8,6 +8,10 @@
 /recolo
 /recolo-desktop
 
+# Local Python QA environments and bytecode
+__pycache__/
+/.venv-web/
+
 # Native object / library artifacts
 *.o
 *.a

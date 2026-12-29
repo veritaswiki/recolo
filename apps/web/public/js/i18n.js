@@ -56,8 +56,8 @@ export const DICT = {
   'decks.deleteDeck': { zh: '删除卡组', en: 'Delete Deck' },
   'decks.confirmDeleteTitle': { zh: '删除卡组「{name}」？', en: 'Delete deck "{name}"?' },
   'decks.confirmDeleteDesc': {
-    zh: '将永久删除该卡组及其下的所有卡片与复习记录，此操作不可撤销。',
-    en: 'This permanently removes the deck, its cards, and review history. This cannot be undone.',
+    zh: '将移除该卡组、子卡组及其中的卡片。已移到其他卡组的卡片仍会保留。此操作无法在页面上撤销。',
+    en: 'This removes the deck, its subdecks, and their cards. Cards moved elsewhere are kept. You cannot undo this here.',
   },
   'decks.newLimit': { zh: '每日新卡上限', en: 'New cards / day' },
   'decks.reviewLimit': { zh: '每日复习上限', en: 'Reviews / day' },
@@ -125,6 +125,7 @@ export const DICT = {
   'browser.bulkSuspend': { zh: '暂停', en: 'Suspend' },
   'browser.bulkUnsuspend': { zh: '恢复', en: 'Unsuspend' },
   'browser.bulkBury': { zh: '搁置', en: 'Bury' },
+  'browser.bulkUnbury': { zh: '取消搁置', en: 'Unbury' },
   'browser.bulkDelete': { zh: '删除', en: 'Delete' },
   'browser.prev': { zh: '上一页', en: 'Prev' },
   'browser.next': { zh: '下一页', en: 'Next' },
