@@ -1,0 +1,17 @@
+{
+  "name": "Recolo",
+  "short_name": "Recolo",
+  "description": "Calm, local-first spaced repetition powered by FSRS-7 & RWKV.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f3ef",
+  "theme_color": "#a63d1c",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
