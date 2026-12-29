@@ -6,6 +6,7 @@
 
 #include <math.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #import <AppKit/AppKit.h>
@@ -19,13 +20,15 @@
 int32_t recolo_mac_surface_desktop_init(uint32_t tick) { (void)tick; return 2; }
 /* GUI preferences and picker labels are accessed by the desktop event loop.
  * Changing the language does not modify the user's content or templates. */
-static bool g_chinese = true;
-static bool g_reduced_motion = false;
+static _Atomic bool g_chinese = true;
+static _Atomic bool g_reduced_motion = false;
 void recolo_mac_surface_preferences(uint8_t chinese, uint8_t reduced_motion) {
-    g_chinese = chinese != 0;
-    g_reduced_motion = reduced_motion != 0;
+    atomic_store_explicit(&g_chinese, chinese != 0, memory_order_relaxed);
+    atomic_store_explicit(&g_reduced_motion, reduced_motion != 0, memory_order_relaxed);
 }
-uint8_t recolo_mac_surface_chinese(void) { return g_chinese; }
+uint8_t recolo_mac_surface_chinese(void) {
+    return atomic_load_explicit(&g_chinese, memory_order_relaxed) ? 1u : 0u;
+}
 int32_t recolo_mac_surface_take_frame(uint64_t *m, size_t n) { (void)m; (void)n; return 0; }
 int32_t recolo_mac_surface_choose(uint32_t p, const char *s, const char *d, uint8_t *v, size_t n) {
     (void)p; (void)s; (void)d; (void)v; (void)n;
@@ -62,6 +65,7 @@ __attribute__((weak)) uint64_t blood_mac_set_external_texture(
 @interface RecoloAssetScheme : NSObject <WKURLSchemeHandler>
 @property(nonatomic, strong, nullable) NSURL *vaultMediaRoot;
 @property(nonatomic, strong, nullable) NSURL *katexRoot;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSData *> *katexCache;
 @end
 
 @interface RecoloNavigation : NSObject <WKNavigationDelegate>
@@ -113,6 +117,11 @@ static RecoloKeyBridge *g_keys = nil;
 static NSString *g_last_doc = nil;
 static NSURL *g_last_base_url = nil;
 static NSString *g_next_face = nil;
+static BOOL g_placed_valid = NO;
+static NSRect g_placed_frame = {{0.0, 0.0}, {0.0, 0.0}};
+static CGFloat g_placed_radius = -1.0;
+static BOOL g_placed_shown = NO;
+static BOOL g_placed_interactive = NO;
 
 static void recolo_on_main_sync(dispatch_block_t block) {
     if ([NSThread isMainThread]) {
@@ -311,58 +320,80 @@ static NSString *recolo_bundle_css(void) {
         @":root {\n"
         @"  color-scheme: light;\n"
         @"  --rc-bg: #ffffff;\n"
-        @"  --rc-fg: #232220;\n"
-        @"  --rc-muted: #666460;\n"
-        @"  --rc-border: rgba(60, 60, 67, 0.18);\n"
-        @"  --rc-accent: #9f4120;\n"
-        @"  --rc-code-bg: rgba(120, 120, 128, 0.12);\n"
-        @"  --rc-cloze-bg: rgba(0, 122, 255, 0.12);\n"
-        @"  --rc-cloze-fg: #0060df;\n"
-        @"  --rc-cloze-ring: rgba(0, 122, 255, 0.28);\n"
-        @"  --rc-hint-bg: rgba(0, 122, 255, 0.06);\n"
-        @"  --rc-good-bg: rgba(52, 199, 89, 0.16);\n"
-        @"  --rc-good-fg: #1d7a3a;\n"
-        @"  --rc-bad-bg: rgba(255, 59, 48, 0.14);\n"
-        @"  --rc-bad-fg: #c4271d;\n"
-        @"  --rc-missed-bg: rgba(120, 120, 128, 0.16);\n"
-        @"  --rc-missed-fg: #6e6e73;\n"
-        @"  --rc-selection: rgba(0, 122, 255, 0.22);\n"
+        @"  --rc-fg: #1f1e1c;\n"
+        @"  --rc-muted: #65625b;\n"
+        @"  --rc-border: #dfddd6;\n"
+        @"  --rc-surface-tint: #f4f3ef;\n"
+        @"  --rc-code-bg: #f2f0ea;\n"
+        @"  --rc-accent: #a63d1c;\n"
+        @"  --rc-accent-soft: #faece6;\n"
+        @"  --rc-cloze-bg: #e8f1f8;\n"
+        @"  --rc-cloze-fg: #2c6693;\n"
+        @"  --rc-cloze-ring: rgba(44, 102, 147, 0.30);\n"
+        @"  --rc-hint-bg: #f4f3ef;\n"
+        @"  --rc-good-bg: #e6f4ec;\n"
+        @"  --rc-good-fg: #1f7a4c;\n"
+        @"  --rc-good-ring: rgba(31, 122, 76, 0.32);\n"
+        @"  --rc-bad-bg: #fceae8;\n"
+        @"  --rc-bad-fg: #c43c2d;\n"
+        @"  --rc-missed-bg: #f2f0ea;\n"
+        @"  --rc-missed-fg: #65625b;\n"
+        @"  --rc-mark-bg: #fbf0e2;\n"
+        @"  --rc-mark-fg: #b5651d;\n"
+        @"  --rc-selection: rgba(166, 61, 28, 0.18);\n"
+        @"  --rc-scroll-thumb: rgba(101, 98, 91, 0.28);\n"
+        @"  --rc-scroll-thumb-hover: rgba(101, 98, 91, 0.45);\n"
         @"}\n"
         @":root[data-theme='dark'] {\n"
         @"  color-scheme: dark;\n"
         @"  --rc-bg: #272725;\n"
-        @"  --rc-fg: #f7f6f3;\n"
-        @"  --rc-muted: #c4c3bf;\n"
-        @"  --rc-border: rgba(235, 235, 245, 0.16);\n"
-        @"  --rc-accent: #ffae8b;\n"
-        @"  --rc-code-bg: rgba(235, 235, 245, 0.10);\n"
-        @"  --rc-cloze-bg: rgba(10, 132, 255, 0.22);\n"
-        @"  --rc-cloze-fg: #8ec5ff;\n"
-        @"  --rc-cloze-ring: rgba(10, 132, 255, 0.45);\n"
-        @"  --rc-hint-bg: rgba(10, 132, 255, 0.10);\n"
-        @"  --rc-good-bg: rgba(48, 209, 88, 0.20);\n"
-        @"  --rc-good-fg: #6ee58c;\n"
-        @"  --rc-bad-bg: rgba(255, 69, 58, 0.22);\n"
-        @"  --rc-bad-fg: #ff8a80;\n"
-        @"  --rc-missed-bg: rgba(235, 235, 245, 0.14);\n"
-        @"  --rc-missed-fg: #a1a1a6;\n"
-        @"  --rc-selection: rgba(10, 132, 255, 0.35);\n"
+        @"  --rc-fg: #f3f1ec;\n"
+        @"  --rc-muted: #a4a096;\n"
+        @"  --rc-border: #383733;\n"
+        @"  --rc-surface-tint: #1f1f1d;\n"
+        @"  --rc-code-bg: #1e1e1c;\n"
+        @"  --rc-accent: #e07550;\n"
+        @"  --rc-accent-soft: #3b261f;\n"
+        @"  --rc-cloze-bg: #1f2e3b;\n"
+        @"  --rc-cloze-fg: #6aa6d6;\n"
+        @"  --rc-cloze-ring: rgba(106, 166, 214, 0.36);\n"
+        @"  --rc-hint-bg: #1f1f1d;\n"
+        @"  --rc-good-bg: #1d3327;\n"
+        @"  --rc-good-fg: #4fba7f;\n"
+        @"  --rc-good-ring: rgba(79, 186, 127, 0.34);\n"
+        @"  --rc-bad-bg: #3a211f;\n"
+        @"  --rc-bad-fg: #e56b5e;\n"
+        @"  --rc-missed-bg: #32312d;\n"
+        @"  --rc-missed-fg: #a4a096;\n"
+        @"  --rc-mark-bg: #36291a;\n"
+        @"  --rc-mark-fg: #e29a47;\n"
+        @"  --rc-selection: rgba(224, 117, 80, 0.28);\n"
+        @"  --rc-scroll-thumb: rgba(164, 160, 150, 0.26);\n"
+        @"  --rc-scroll-thumb-hover: rgba(164, 160, 150, 0.44);\n"
         @"}\n"
         @"html { -webkit-text-size-adjust: 100%; height: 100%; }\n"
         @"html, body {\n"
         @"  margin: 0; padding: 0; background: var(--rc-bg); color: var(--rc-fg);\n"
-        @"  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Helvetica Neue', sans-serif;\n"
-        @"  font-size: 18px; line-height: 1.7; letter-spacing: -0.003em;\n"
+        @"  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Source Han Sans SC', 'Helvetica Neue', sans-serif;\n"
+        @"  font-size: 18px; line-height: 1.68; letter-spacing: -0.004em;\n"
+        @"  font-kerning: normal; font-variant-numeric: tabular-nums;\n"
         @"  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;\n"
         @"}\n"
+        @":lang(zh-Hans) { letter-spacing: 0.004em; line-height: 1.74; line-break: strict; }\n"
         @"body { min-height: 100%; display: flex; align-items: center; justify-content: center; }\n"
         @"::selection { background: var(--rc-selection); }\n"
-        @"main.recolo-card { width: 100%; max-width: 720px; min-width: 0; margin: auto; padding: clamp(12px, 4vw, 32px); box-sizing: border-box; text-align: center; }\n"
+        @"::-webkit-scrollbar { width: 8px; height: 8px; }\n"
+        @"::-webkit-scrollbar-track { background: transparent; }\n"
+        @"::-webkit-scrollbar-thumb { background: var(--rc-scroll-thumb); border-radius: 999px; border: 2px solid transparent; background-clip: content-box; }\n"
+        @"::-webkit-scrollbar-thumb:hover { background: var(--rc-scroll-thumb-hover); border: 2px solid transparent; background-clip: content-box; }\n"
+        @"main.recolo-card { width: 100%; max-width: 660px; min-width: 0; margin: auto; padding: clamp(14px, 4vw, 32px); box-sizing: border-box; text-align: center; }\n"
+        @"@keyframes rcReveal { from { opacity: 0.86; transform: translateY(2px); } to { opacity: 1; transform: translateY(0); } }\n"
+        @":root:not([data-motion='reduced']) main.recolo-card.rc-enter { animation: rcReveal 140ms cubic-bezier(0.22, 1, 0.36, 1) both; }\n"
         @".recolo-note-scope { color: var(--rc-fg); overflow-wrap: anywhere; word-break: normal; }\n"
         @".recolo-note-scope > :first-child { margin-top: 0; }\n"
         @".recolo-note-scope > :last-child { margin-bottom: 0; }\n"
         @".recolo-hint {\n"
-        @"  margin: 14px 0; padding: 10px 14px; border-radius: 10px;\n"
+        @"  margin: 14px 0; padding: 11px 15px; border-radius: 10px; text-align: left;\n"
         @"  background: var(--rc-hint-bg); border: 1px solid var(--rc-border);\n"
         @"  color: var(--rc-muted); font-size: 0.94em;\n"
         @"}\n"
@@ -372,62 +403,91 @@ static NSString *recolo_bundle_css(void) {
         @"  list-style: none; outline: none; user-select: none; -webkit-user-select: none;\n"
         @"}\n"
         @".recolo-hint > summary::-webkit-details-marker { display: none; }\n"
-        @".recolo-hint > summary::before { content: '\\25B8'; display: inline-block; width: 1.1em; transition: transform 0.12s ease; }\n"
+        @".recolo-hint > summary::before { content: '\\25B8'; display: inline-block; width: 1.1em; transition: transform 0.14s ease; }\n"
         @".recolo-hint[open] > summary::before { transform: rotate(90deg); }\n"
-        @".recolo-hint[open] > summary { margin-bottom: 6px; }\n"
+        @".recolo-hint[open] > summary { margin-bottom: 8px; }\n"
+        @".recolo-hint-body { text-align: left; }\n"
+        @".recolo-type-diff {\n"
+        @"  display: inline-block; max-width: 100%; box-sizing: border-box;\n"
+        @"  margin: 12px auto; padding: 10px 16px; border-radius: 10px;\n"
+        @"  background: var(--rc-surface-tint); border: 1px solid var(--rc-border);\n"
+        @"  font-family: 'SF Mono', ui-monospace, Menlo, monospace; font-size: 0.92em;\n"
+        @"  line-height: 1.75; letter-spacing: 0; text-align: left; overflow-x: auto;\n"
+        @"}\n"
         @".typeGood, .typeBad, .typeMissed {\n"
-        @"  display: inline-block; padding: 1px 6px; margin: 0 1px; border-radius: 6px;\n"
-        @"  font-family: 'SF Mono', ui-monospace, Menlo, monospace; font-size: 0.92em; font-weight: 500;\n"
-        @"  line-height: 1.5; letter-spacing: 0;\n"
+        @"  display: inline; padding: 2px 4px; border-radius: 4px;\n"
+        @"  font-family: 'SF Mono', ui-monospace, Menlo, monospace; font-weight: 500;\n"
+        @"  box-decoration-break: clone; -webkit-box-decoration-break: clone;\n"
         @"}\n"
         @".typeGood { background: var(--rc-good-bg); color: var(--rc-good-fg); }\n"
         @".typeBad { background: var(--rc-bad-bg); color: var(--rc-bad-fg); text-decoration: line-through; text-decoration-thickness: 1.5px; }\n"
         @".typeMissed { background: var(--rc-missed-bg); color: var(--rc-missed-fg); }\n"
-        @"code#typeans { display: block; margin: 10px 0; padding: 8px 12px; text-align: center; }\n"
-        @"h1, h2, h3, h4 { color: var(--rc-fg); margin: 0 0 12px 0; line-height: 1.25; font-weight: 650; letter-spacing: -0.015em; }\n"
-        @"h1 { font-size: 1.7em; } h2 { font-size: 1.4em; } h3 { font-size: 1.15em; } h4 { font-size: 1em; }\n"
-        @"p { margin: 0 0 14px 0; }\n"
-        @"a { color: var(--rc-accent); text-decoration: none; }\n"
+        @"h1, h2, h3, h4, h5, h6 { color: var(--rc-fg); margin: 1.15em 0 10px 0; line-height: 1.26; font-weight: 650; letter-spacing: -0.015em; }\n"
+        @"h1 { font-size: 1.62em; } h2 { font-size: 1.36em; } h3 { font-size: 1.16em; } h4 { font-size: 1.02em; } h5 { font-size: 0.94em; color: var(--rc-muted); } h6 { font-size: 0.86em; color: var(--rc-muted); text-transform: uppercase; letter-spacing: 0.04em; }\n"
+        @"p { margin: 0 0 12px 0; }\n"
+        @"a { color: var(--rc-accent); text-decoration: underline; text-decoration-color: rgba(166, 61, 28, 0.35); text-underline-offset: 2px; }\n"
+        @":root[data-theme='dark'] a { text-decoration-color: rgba(224, 117, 80, 0.42); }\n"
         @"strong, b { font-weight: 650; }\n"
-        @"ul, ol { margin: 0 0 14px 0; padding-left: 1.5em; }\n"
-        @"li { margin: 2px 0; }\n"
-        @"table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: 12px 0; font-size: 0.95em; }\n"
-        @"th, td { border: 1px solid var(--rc-border); padding: 6px 12px; }\n"
-        @"th { background: var(--rc-code-bg); font-weight: 600; }\n"
+        @"mark { background: var(--rc-mark-bg); color: var(--rc-mark-fg); padding: 1px 5px; border-radius: 4px; }\n"
+        @"ruby { ruby-align: center; } rt { font-size: 0.56em; color: var(--rc-muted); font-weight: 500; line-height: 1; }\n"
+        @"sup, sub { font-size: 0.75em; line-height: 0; position: relative; vertical-align: baseline; }\n"
+        @"sup { top: -0.45em; } sub { bottom: -0.25em; }\n"
+        @"ul, ol { margin: 0 0 14px 0; padding-left: 1.5em; text-align: left; }\n"
+        @"li { margin: 4px 0; }\n"
+        @"li::marker { color: var(--rc-muted); }\n"
+        @"ul > li::marker { color: var(--rc-accent); }\n"
+        @"dl { margin: 0 0 14px 0; text-align: left; }\n"
+        @"dt { font-weight: 650; color: var(--rc-fg); margin-top: 8px; }\n"
+        @"dd { margin: 2px 0 6px 1.25em; color: var(--rc-muted); }\n"
+        @"figure { margin: 14px auto; text-align: center; }\n"
+        @"figcaption { margin-top: 6px; font-size: 0.85em; color: var(--rc-muted); }\n"
+        @"table { width: max-content; max-width: 100%; margin: 14px auto; border-collapse: separate; border-spacing: 0; border: 1px solid var(--rc-border); border-radius: 8px; overflow: hidden; font-size: 0.92em; text-align: left; }\n"
+        @"th, td { border-bottom: 1px solid var(--rc-border); border-right: 1px solid var(--rc-border); padding: 7px 12px; }\n"
+        @"tr:last-child > th, tr:last-child > td { border-bottom: none; }\n"
+        @"th:last-child, td:last-child { border-right: none; }\n"
+        @"th { background: var(--rc-code-bg); font-weight: 600; color: var(--rc-fg); }\n"
+        @"tbody tr:nth-child(even) { background: var(--rc-surface-tint); }\n"
         @"code, pre, kbd { font-family: 'SF Mono', ui-monospace, Menlo, monospace; background: var(--rc-code-bg); border-radius: 6px; }\n"
-        @"code, kbd { padding: 2px 6px; font-size: 0.88em; letter-spacing: 0; }\n"
-        @"pre { padding: 14px 16px; overflow-x: auto; border: 1px solid var(--rc-border); font-size: 0.86em; line-height: 1.55; margin: 0 0 14px 0; }\n"
-        @"pre code { padding: 0; background: transparent; font-size: inherit; }\n"
-        @"blockquote { margin: 14px 0; padding: 4px 16px; border-left: 3px solid var(--rc-accent); color: var(--rc-muted); }\n"
+        @"code { padding: 1.5px 6px; font-size: 0.86em; letter-spacing: 0; border: 1px solid var(--rc-border); }\n"
+        @"kbd { padding: 1px 6px; font-size: 0.82em; letter-spacing: 0; border: 1px solid var(--rc-border); box-shadow: inset 0 -1px 0 var(--rc-border); }\n"
+        @"pre { padding: 13px 16px; overflow-x: auto; border: 1px solid var(--rc-border); border-radius: 10px; font-size: 0.85em; line-height: 1.56; margin: 12px 0 14px 0; text-align: left; tab-size: 4; }\n"
+        @"pre code { padding: 0; background: transparent; border: none; font-size: inherit; }\n"
+        @"blockquote { margin: 14px 0; padding: 10px 16px; border-left: 3.5px solid var(--rc-accent); border-radius: 0 8px 8px 0; background: var(--rc-surface-tint); color: var(--rc-muted); text-align: left; }\n"
+        @"blockquote > :first-child { margin-top: 0; } blockquote > :last-child { margin-bottom: 0; }\n"
         @".recolo-cloze, .recolo-cloze-active, .recolo-cloze-reveal, .cloze {\n"
-        @"  display: inline-block; padding: 0 8px; margin: 0 1px; border-radius: 999px;\n"
+        @"  display: inline-block; padding: 0 9px; margin: 0 2px; border-radius: 999px;\n"
         @"  background: var(--rc-cloze-bg); color: var(--rc-cloze-fg);\n"
-        @"  box-shadow: inset 0 0 0 1px var(--rc-cloze-ring); font-weight: 600; line-height: 1.55;\n"
+        @"  box-shadow: inset 0 0 0 1px var(--rc-cloze-ring); font-weight: 600; line-height: 1.52;\n"
         @"}\n"
-        @".recolo-cloze-reveal { box-shadow: inset 0 0 0 1px var(--rc-good-fg); background: var(--rc-good-bg); color: var(--rc-good-fg); }\n"
+        @".recolo-cloze-reveal { box-shadow: inset 0 0 0 1px var(--rc-good-ring); background: var(--rc-good-bg); color: var(--rc-good-fg); }\n"
         @".recolo-math-inline, .recolo-math-display, .math-inline, .math-display {\n"
         @"  font-family: 'STIX Two Math', 'Cambria Math', 'Times New Roman', serif;\n"
         @"  color: var(--rc-fg);\n"
         @"}\n"
         @".recolo-math-display, .math-display, .katex-display {\n"
-        @"  display: block; text-align: center; margin: 1.1em 0; font-size: 1.1em;\n"
+        @"  display: block; text-align: center; margin: 1em 0; font-size: 1.08em;\n"
         @"  overflow-x: auto; overflow-y: hidden; padding: 2px 0;\n"
         @"}\n"
         @".katex { font-size: 1.06em; text-rendering: auto; }\n"
         @".katex-display > .katex { font-size: 1.12em; }\n"
-        @"img, video { max-width: 100%; height: auto; border-radius: 10px; }\n"
-        @"hr, hr.recolo-preview-sep { border: none; border-top: 1px solid var(--rc-border); margin: 22px 0; }\n"
+        @"img, video { display: block; max-width: 100%; max-height: 62vh; width: auto; height: auto; margin: 14px auto; object-fit: contain; border-radius: 10px; border: 1px solid var(--rc-border); }\n"
+        @"hr, hr.recolo-preview-sep { border: none; height: 1px; margin: 20px auto; width: 88%; background: linear-gradient(90deg, transparent, rgba(31, 30, 28, 0.16) 14%, rgba(31, 30, 28, 0.16) 86%, transparent); }\n"
+        @":root[data-theme='dark'] hr, :root[data-theme='dark'] hr.recolo-preview-sep { background: linear-gradient(90deg, transparent, rgba(243, 241, 236, 0.20) 14%, rgba(243, 241, 236, 0.20) 86%, transparent); }\n"
+        @"hr#answer { height: 1.5px; margin: 22px auto; }\n"
         @".katex-display { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }\n"
         @".recolo-math-display > .katex-display, .math-display > .katex-display { margin: 0; }\n"
         @":focus-visible { outline: 2px solid var(--rc-accent); outline-offset: 3px; }\n"
         @"@media (max-height: 240px) {\n"
-        @"  main.recolo-card { padding: 6px 12px; } html, body { font-size: 16px; line-height: 1.5; }\n"
-        @"  p { margin-bottom: 6px; } hr, hr.recolo-preview-sep { margin: 8px 0; }\n"
+        @"  main.recolo-card { padding: 6px 12px; } html, body { font-size: 16px; line-height: 1.48; }\n"
+        @"  p { margin-bottom: 6px; } hr, hr#answer, hr.recolo-preview-sep { margin: 8px auto; }\n"
         @"  .recolo-math-display, .math-display { margin: 6px 0; padding: 0; }\n"
         @"  .katex-display { padding: 2px 0; }\n"
         @"}\n"
         @":root[data-motion='reduced'] .recolo-hint > summary::before { transition: none; }\n"
-        @"@media (prefers-reduced-motion: reduce) { .recolo-hint > summary::before { transition: none; } }\n";
+        @"@media (prefers-reduced-motion: reduce) {\n"
+        @"  .recolo-hint > summary::before { transition: none; }\n"
+        @"  main.recolo-card.rc-enter { animation: none; }\n"
+        @"}\n";
 }
 
 static NSString *recolo_bundle_math_js(void) {
@@ -437,11 +497,18 @@ static NSString *recolo_bundle_math_js(void) {
         @"    if(!el) return;\n"
         @"    var t = el.textContent || '';\n"
         @"    t = t.replace(/\\\\frac\\{([^}]+)\\}\\{([^}]+)\\}/g, '($1)/($2)');\n"
+        @"    t = t.replace(/\\\\sqrt\\{([^}]+)\\}/g, '\\u221a($1)');\n"
         @"    t = t.replace(/\\\\times/g, '\\u00d7').replace(/\\\\cdot/g, '\\u00b7').replace(/\\\\pm/g, '\\u00b1');\n"
-        @"    t = t.replace(/\\\\le/g, '\\u2264').replace(/\\\\ge/g, '\\u2265').replace(/\\\\ne/g, '\\u2260');\n"
+        @"    t = t.replace(/\\\\leq?/g, '\\u2264').replace(/\\\\geq?/g, '\\u2265').replace(/\\\\neq?/g, '\\u2260');\n"
+        @"    t = t.replace(/\\\\approx/g, '\\u2248').replace(/\\\\equiv/g, '\\u2261');\n"
+        @"    t = t.replace(/\\\\sum/g, '\\u2211').replace(/\\\\prod/g, '\\u220f').replace(/\\\\int/g, '\\u222b');\n"
         @"    t = t.replace(/\\\\alpha/g, '\\u03b1').replace(/\\\\beta/g, '\\u03b2').replace(/\\\\gamma/g, '\\u03b3');\n"
-        @"    t = t.replace(/\\\\delta/g, '\\u03b4').replace(/\\\\pi/g, '\\u03c0').replace(/\\\\sigma/g, '\\u03c3');\n"
-        @"    t = t.replace(/\\\\infty/g, '\\u221e').replace(/\\\\rightarrow/g, '\\u2192');\n"
+        @"    t = t.replace(/\\\\delta/g, '\\u03b4').replace(/\\\\Delta/g, '\\u0394').replace(/\\\\theta/g, '\\u03b8');\n"
+        @"    t = t.replace(/\\\\lambda/g, '\\u03bb').replace(/\\\\mu/g, '\\u03bc').replace(/\\\\pi/g, '\\u03c0');\n"
+        @"    t = t.replace(/\\\\sigma/g, '\\u03c3').replace(/\\\\omega/g, '\\u03c9').replace(/\\\\Omega/g, '\\u03a9');\n"
+        @"    t = t.replace(/\\\\infty/g, '\\u221e').replace(/\\\\leftrightarrow/g, '\\u2194').replace(/\\\\Rightarrow/g, '\\u21d2');\n"
+        @"    t = t.replace(/\\\\rightarrow/g, '\\u2192').replace(/\\\\leftarrow/g, '\\u2190');\n"
+        @"    t = t.replace(/\\\\in\\b/g, '\\u2208').replace(/\\\\subset/g, '\\u2282').replace(/\\\\forall/g, '\\u2200').replace(/\\\\exists/g, '\\u2203');\n"
         @"    el.textContent = t;\n"
         @"  }\n"
         @"  function renderNode(el){\n"
@@ -473,8 +540,8 @@ static NSString *recolo_bundle_math_js(void) {
 }
 
 /* This script is constant. WebKit receives the already-sanitized markup as a
- * separate argument only after a deliberate flip. No hidden answer in the
- * page, selection, or accessibility tree. The replacement and typesetting
+ * separate argument only after an explicit update or flip. No hidden answer in
+ * the page, selection, or accessibility tree. The replacement and typesetting
  * run in one JS task and reuse the existing stylesheet, KaTeX and fonts. */
 static NSString *recolo_flip_script(void) {
     return
@@ -482,17 +549,37 @@ static NSString *recolo_flip_script(void) {
         @"const card = document.querySelector('body > main.recolo-card');\n"
         @"if (!card || document.readyState !== 'complete' || typeof window.recoloTypeset !== 'function' ||\n"
         @"    root.getAttribute('data-card-document') !== previous) return false;\n"
+        @"if (typeof theme === 'string') root.setAttribute('data-theme', theme);\n"
+        @"if (typeof lang === 'string') root.setAttribute('lang', lang);\n"
+        @"if (typeof motion === 'string') root.setAttribute('data-motion', motion);\n"
         @"const next = document.createElement('template');\n"
         @"next.innerHTML = markup;\n"
         @"window.getSelection()?.removeAllRanges();\n"
+        @"card.classList.remove('rc-enter');\n"
         @"card.replaceChildren(next.content);\n"
         @"root.setAttribute('data-card-document', identity);\n"
         @"window.recoloTypeset();\n"
+        @"if (root.getAttribute('data-motion') !== 'reduced') { void card.offsetWidth; card.classList.add('rc-enter'); }\n"
         @"window.scrollTo(0, 0);\n"
         @"return true;\n";
 }
 
 @implementation RecoloAssetScheme
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _katexCache = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+
+- (void)setKatexRoot:(nullable NSURL *)katexRoot {
+    if (_katexRoot != katexRoot && ![_katexRoot isEqual:katexRoot]) {
+        _katexRoot = katexRoot;
+        [_katexCache removeAllObjects];
+    }
+}
 
 - (void)webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)task {
     (void)webView;
@@ -513,24 +600,56 @@ static NSString *recolo_flip_script(void) {
 
     if ([host isEqualToString:@"bundle"]) {
         if ([relPath isEqualToString:@"recolo.css"] || relPath.length == 0) {
-            body = [recolo_bundle_css() dataUsingEncoding:NSUTF8StringEncoding];
+            static NSData *cssData = nil;
+            static dispatch_once_t cssOnce;
+            dispatch_once(&cssOnce, ^{
+                cssData = [recolo_bundle_css() dataUsingEncoding:NSUTF8StringEncoding];
+            });
+            body = cssData;
             mime = @"text/css";
             encoding = @"utf-8";
         } else if ([relPath isEqualToString:@"math-cloze.js"]) {
-            body = [recolo_bundle_math_js() dataUsingEncoding:NSUTF8StringEncoding];
+            static NSData *jsData = nil;
+            static dispatch_once_t jsOnce;
+            dispatch_once(&jsOnce, ^{
+                jsData = [recolo_bundle_math_js() dataUsingEncoding:NSUTF8StringEncoding];
+            });
+            body = jsData;
             mime = @"application/javascript";
             encoding = @"utf-8";
         } else if ([relPath hasPrefix:@"katex/"]) {
             NSString *katexRel = [relPath substringFromIndex:6];
-            NSURL *katexRoot = self.katexRoot;
-            body = recolo_read_confined_file(katexRoot, katexRel, &mime, &encoding, &errCode);
+            body = self.katexCache[katexRel];
+            if (body != nil) {
+                mime = recolo_mime_for_extension(katexRel.pathExtension);
+                if ([mime isEqualToString:@"text/css"] || [mime isEqualToString:@"application/javascript"]) {
+                    encoding = @"utf-8";
+                }
+            } else {
+                NSURL *katexRoot = self.katexRoot;
+                body = recolo_read_confined_file(katexRoot, katexRel, &mime, &encoding, &errCode);
+                if (body != nil && self.katexCache.count < 64u) {
+                    self.katexCache[katexRel] = body;
+                }
+            }
         } else {
             [task didFailWithError:[NSError errorWithDomain:@"recolo.surface" code:6 userInfo:nil]];
             return;
         }
     } else if ([host isEqualToString:@"katex"]) {
-        NSURL *katexRoot = self.katexRoot;
-        body = recolo_read_confined_file(katexRoot, relPath, &mime, &encoding, &errCode);
+        body = self.katexCache[relPath];
+        if (body != nil) {
+            mime = recolo_mime_for_extension(relPath.pathExtension);
+            if ([mime isEqualToString:@"text/css"] || [mime isEqualToString:@"application/javascript"]) {
+                encoding = @"utf-8";
+            }
+        } else {
+            NSURL *katexRoot = self.katexRoot;
+            body = recolo_read_confined_file(katexRoot, relPath, &mime, &encoding, &errCode);
+            if (body != nil && self.katexCache.count < 64u) {
+                self.katexCache[relPath] = body;
+            }
+        }
     } else {
         NSURL *vaultRoot = self.vaultMediaRoot ?: recolo_copy_vault_media_root();
         body = recolo_read_confined_file(vaultRoot, relPath, &mime, &encoding, &errCode);
@@ -985,18 +1104,27 @@ int32_t recolo_mac_surface_attach(uint64_t win_handle, uint32_t slot_id) {
     if (win_handle == 0uLL) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
-    NSWindow *resolved = recolo_resolve_nswindow(win_handle);
-    os_unfair_lock_lock(&g_surface_lock);
-    g_host_handle = win_handle;
-    g_slot = slot_id;
-    g_window = resolved;
-    os_unfair_lock_unlock(&g_surface_lock);
-
-    if (resolved != nil && NSApp != nil) {
+    if (NSApp != nil) {
         recolo_on_main_sync(^{
-            recolo_prepare_webview_main();
-            recolo_sync_z_order();
+            NSWindow *resolved = recolo_resolve_nswindow(win_handle);
+            os_unfair_lock_lock(&g_surface_lock);
+            g_host_handle = win_handle;
+            g_slot = slot_id;
+            g_window = resolved;
+            os_unfair_lock_unlock(&g_surface_lock);
+            g_placed_valid = NO;
+            if (resolved != nil) {
+                recolo_prepare_webview_main();
+                recolo_sync_z_order();
+            }
         });
+    } else {
+        NSWindow *resolved = recolo_resolve_nswindow(win_handle);
+        os_unfair_lock_lock(&g_surface_lock);
+        g_host_handle = win_handle;
+        g_slot = slot_id;
+        g_window = resolved;
+        os_unfair_lock_unlock(&g_surface_lock);
     }
     return RECOLO_PLAT_OK;
 }
@@ -1024,6 +1152,8 @@ int32_t recolo_mac_surface_sync_placement(
     }
     g_visible = (visible != 0u);
     g_interactive = (interactive != 0u);
+    BOOL should_show = (g_visible && !g_modal_blocked);
+    BOOL is_interactive = g_interactive;
     BOOL has_gui = (g_webview != nil && NSApp != nil);
     os_unfair_lock_unlock(&g_surface_lock);
 
@@ -1035,25 +1165,42 @@ int32_t recolo_mac_surface_sync_placement(
         if (g_webview == nil) {
             return;
         }
-        recolo_sync_z_order();
-
         CGFloat fy = (CGFloat)y;
         NSWindow *win = g_window;
         if (win != nil && win.contentView != nil && !win.contentView.isFlipped) {
             CGFloat ch = win.contentView.bounds.size.height;
             fy = ch - (CGFloat)y - (CGFloat)height;
         }
+        NSRect target_frame = NSMakeRect((CGFloat)x, fy, (CGFloat)width, (CGFloat)height);
+        CGFloat target_radius = (CGFloat)(corner_radius > 0.0f ? corner_radius : 0.0f);
+        if (g_placed_valid &&
+            win != nil && g_webview.superview == win.contentView &&
+            NSEqualRects(target_frame, g_placed_frame) &&
+            fabs(target_radius - g_placed_radius) < 0.01 &&
+            should_show == g_placed_shown &&
+            is_interactive == g_placed_interactive &&
+            g_webview.hidden == !should_show &&
+            g_webview.acceptsCardInput == (should_show && is_interactive)) {
+            return;
+        }
+        recolo_sync_z_order();
 
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         g_webview.wantsLayer = YES;
-        g_webview.frame = NSMakeRect((CGFloat)x, fy, (CGFloat)width, (CGFloat)height);
+        g_webview.frame = target_frame;
         if (g_webview.layer != nil) {
-            g_webview.layer.cornerRadius = (CGFloat)(corner_radius > 0.0f ? corner_radius : 0.0f);
+            g_webview.layer.cornerRadius = target_radius;
             g_webview.layer.masksToBounds = YES;
         }
         recolo_apply_visibility_and_interaction(YES);
         [CATransaction commit];
+
+        g_placed_frame = target_frame;
+        g_placed_radius = target_radius;
+        g_placed_shown = should_show;
+        g_placed_interactive = is_interactive;
+        g_placed_valid = YES;
     });
     return RECOLO_PLAT_OK;
 }
@@ -1063,7 +1210,10 @@ void recolo_mac_surface_prepare(uint64_t revision, const uint8_t *body, size_t n
     NSString *expected = (body && n > 0 && n <= 131072)
         ? [[NSString alloc] initWithBytes:body length:n encoding:NSUTF8StringEncoding] : nil;
     recolo_on_main_sync(^{
-        if (revision == g_doc_rev) g_next_face = expected;
+        os_unfair_lock_lock(&g_surface_lock);
+        uint64_t current_rev = g_doc_rev;
+        os_unfair_lock_unlock(&g_surface_lock);
+        if (revision == current_rev) g_next_face = expected;
     });
 }
 
@@ -1081,7 +1231,6 @@ int32_t recolo_mac_surface_render_document(
     BOOL dark = (dark_mode != 0u);
 
     os_unfair_lock_lock(&g_surface_lock);
-    BOOL consecutive = (g_doc_rev != 0 && doc_rev == g_doc_rev + 1 && g_dark_mode == dark);
     g_doc_rev = (doc_rev == 0uLL) ? (g_doc_rev + 1uLL) : doc_rev;
     g_dark_mode = dark;
     BOOL has_gui = ((g_webview != nil || g_window != nil) && NSApp != nil);
@@ -1093,11 +1242,13 @@ int32_t recolo_mac_surface_render_document(
 
     recolo_on_main_sync(^{
         recolo_prepare_webview_main();
-        BOOL flip = consecutive && [g_next_face isEqualToString:bodyHtml] &&
-                    !g_webview.hidden && !g_webview.loading && g_webview.acceptsCardInput;
+        BOOL can_swap = !g_webview.hidden && !g_webview.loading &&
+                        (g_last_doc != nil || [g_next_face isEqualToString:bodyHtml]);
         g_next_face = nil;
         recolo_apply_theme_appearance(dark);
         NSString *themeAttr = dark ? @"dark" : @"light";
+        NSString *langAttr = atomic_load_explicit(&g_chinese, memory_order_relaxed) ? @"zh-Hans" : @"en";
+        NSString *motionAttr = atomic_load_explicit(&g_reduced_motion, memory_order_relaxed) ? @"reduced" : @"full";
         NSString *previous = @(g_document_id).stringValue;
         uint64_t identity = ++g_document_id;
         NSString *doc = [NSString stringWithFormat:
@@ -1113,8 +1264,8 @@ int32_t recolo_mac_surface_render_document(
             @"</head>"
             @"<body><main class='recolo-card'>%@</main></body>"
             @"</html>",
-            g_chinese ? @"zh-Hans" : @"en",
-            g_reduced_motion ? @"reduced" : @"full",
+            langAttr,
+            motionAttr,
             themeAttr,
             @(identity).stringValue,
             bodyHtml
@@ -1122,11 +1273,17 @@ int32_t recolo_mac_surface_render_document(
         NSURL *base = [NSURL URLWithString:@"recolo-asset://bundle/"];
         g_last_doc = [doc copy];
         g_last_base_url = base;
-        /* On restore, keep a complete offline document even after a fast flip. */
+        /* On restore, keep a complete offline document even after a fast in-place update. */
         recolo_apply_visibility_and_interaction(NO);
-        if (flip) {
-            NSDictionary *args = @{@"previous": previous, @"identity": @(identity).stringValue,
-                                   @"markup": bodyHtml};
+        if (can_swap) {
+            NSDictionary *args = @{
+                @"previous": previous,
+                @"identity": @(identity).stringValue,
+                @"markup": bodyHtml,
+                @"theme": themeAttr,
+                @"lang": langAttr,
+                @"motion": motionAttr,
+            };
             __weak RecoloCardWebView *view = g_webview;
             [g_webview callAsyncJavaScript:recolo_flip_script() arguments:args inFrame:nil
                             inContentWorld:WKContentWorld.pageWorld
@@ -1156,6 +1313,7 @@ int32_t recolo_mac_surface_set_modal_blocked(uint8_t blocked) {
     }
 
     recolo_on_main_sync(^{
+        g_placed_valid = NO;
         if (g_modal_blocked) {
             recolo_return_focus_to_metal();
         }
@@ -1192,7 +1350,7 @@ int32_t recolo_mac_surface_capture_snapshot(uint32_t external_slot) {
     if (host == 0uLL) {
         return RECOLO_PLAT_ERR_INVALID_ARG;
     }
-    if (!has_gui) {
+    if (!has_gui || external_slot == 0u) {
         return RECOLO_PLAT_OK;
     }
 
@@ -1227,19 +1385,22 @@ int32_t recolo_mac_surface_capture_snapshot(uint32_t external_slot) {
             CVPixelBufferLockBaseAddress(px, 0);
             void *base = CVPixelBufferGetBaseAddress(px);
             size_t bpr = CVPixelBufferGetBytesPerRow(px);
-            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if (cs == NULL) cs = CGColorSpaceCreateDeviceRGB();
             CGContextRef ctx = CGBitmapContextCreate(
                 base, w, h, 8, bpr, cs,
                 (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst
             );
+            BOOL drew = NO;
             if (ctx != NULL) {
                 CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cgImg);
                 CGContextRelease(ctx);
+                drew = YES;
             }
-            CGColorSpaceRelease(cs);
+            if (cs != NULL) CGColorSpaceRelease(cs);
             CVPixelBufferUnlockBaseAddress(px, 0);
 
-            if (external_slot > 0u) {
+            if (drew && external_slot > 0u) {
                 /* kind = 2 (CVPixelBufferRef), flags = 1 (UI_EXT_PREMULTIPLIED) */
                 (void)blood_mac_set_external_texture(host, (uint64_t)external_slot, 2uLL, (uint64_t)(uintptr_t)px, 1uLL);
             }
@@ -1266,6 +1427,7 @@ void recolo_mac_surface_dispose(void) {
 
     if (has_gui) {
         recolo_on_main_sync(^{
+            g_placed_valid = NO;
             if (g_webview != nil) {
                 WKUserContentController *controller = g_webview.configuration.userContentController;
                 [controller removeScriptMessageHandlerForName:@"recoloKey"];

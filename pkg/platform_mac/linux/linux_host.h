@@ -39,7 +39,9 @@ typedef struct {
     uint32_t warnings;
 } RlPixels;
 RlPixels *rl_render(const char *vault, const char *html, unsigned width, bool night);
+void rl_card_clear_cache(void);
 GdkPixbuf *rl_formula(const char *latex, bool display, bool night, unsigned limit);
+bool rl_formula_is_cached(const char *latex, bool display, bool night);
 void rl_formula_clear(void);
 #endif
 #endif
