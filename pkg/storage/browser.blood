@@ -785,14 +785,7 @@ pub fn bulk_move_cards_to_deck(
         owned.push(u.clone())
     }
     db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
-        match get_deck(mut tx, target_deck_uid.clone())? {
-            .Some(d) => {
-                if d.deleted_at_ms is .Some(_) {
-                    fail Error.NotFound { entity: "deck", uid: target_deck_uid.clone() }
-                }
-            }
-            .None => fail Error.NotFound { entity: "deck", uid: target_deck_uid.clone() },
-        }
+        let _ = require_live_deck(mut tx, target_deck_uid)?
         if owned.is_empty() {
             return 0u64
         }
@@ -809,7 +802,26 @@ pub fn bulk_move_cards_to_deck(
             }
             total
         }
-        finalize_prepared_u64(move st, mut tx, loop_res)?
+        let moved = finalize_prepared_u64(move st, mut tx, loop_res)?
+        // Moving the last active sibling also changes the note's default
+        // deck. Moving only one cloze must not move its other siblings.
+        let home = tx.prepare(
+            r#"UPDATE notes SET deck_uid = ?1, updated_at_ms = ?2
+               WHERE uid = (SELECT note_uid FROM cards WHERE uid = ?3 AND deleted_at_ms IS NULL)
+                 AND deleted_at_ms IS NULL AND deck_uid <> ?1
+                 AND NOT EXISTS (SELECT 1 FROM cards c
+                     WHERE c.note_uid = notes.uid AND c.deleted_at_ms IS NULL AND c.deck_uid <> ?1)"#,
+        )?
+        let homes: Result<u64, bsqlite.Error> = try {
+            home.bind(1u32, bsqlite.OwnedVal.text(target_deck_uid.clone()))?
+            home.bind(2u32, bsqlite.OwnedVal.Int(now_ms))?
+            for uid in owned {
+                home.bind(3u32, bsqlite.OwnedVal.text(uid))?
+                let _ = step_and_reset_prepared(mut home, mut tx)?
+            }
+            moved
+        }
+        finalize_prepared_u64(move home, mut tx, homes)?
     })?
 }
 

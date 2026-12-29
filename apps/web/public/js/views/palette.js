@@ -436,9 +436,12 @@ export function renderPaletteOverlay(state, actions) {
         syncActiveRow(true);
       } else if (ev.key === 'Enter') {
         ev.preventDefault();
+        // Closing the palette changes routes before the window's shortcuts run.
+        ev.stopPropagation();
         executeIndex(activeIndex);
       } else if (ev.key === 'Escape') {
         ev.preventDefault();
+        ev.stopPropagation();
         actions.closePalette();
       }
     });
@@ -466,7 +469,8 @@ export function renderPaletteOverlay(state, actions) {
 
     root.appendChild(backdropEl);
     renderList(state, actions);
-    requestAnimationFrame(() => inputEl?.focus());
+    // Accept the very first keystroke, even if the next frame is delayed.
+    inputEl.focus({ preventScroll: true });
     return;
   }
 

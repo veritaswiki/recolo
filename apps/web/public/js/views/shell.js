@@ -212,11 +212,11 @@ export function openLimitsModal(deck, lang, onSave) {
       <form data-limits-form style="display:flex;flex-direction:column;gap:14px;">
         <div class="field-group">
           <label class="field-label" for="modal-new-limit">${escapeHtml(t(lang, 'decks.newLimit'))}</label>
-          <input id="modal-new-limit" class="input tabular" type="number" min="0" max="9999" value="${newLimit}">
+          <input id="modal-new-limit" class="input tabular" type="number" min="0" max="999999" required step="1" value="${newLimit}">
         </div>
         <div class="field-group">
           <label class="field-label" for="modal-review-limit">${escapeHtml(t(lang, 'decks.reviewLimit'))}</label>
-          <input id="modal-review-limit" class="input tabular" type="number" min="0" max="99999" value="${reviewLimit}">
+          <input id="modal-review-limit" class="input tabular" type="number" min="0" max="999999" required step="1" value="${reviewLimit}">
         </div>
       </form>
     `,
@@ -229,8 +229,9 @@ export function openLimitsModal(deck, lang, onSave) {
       const revEl = dialogEl.querySelector('#modal-review-limit');
       const form = dialogEl.querySelector('[data-limits-form]');
       const submit = async () => {
-        const nl = Math.max(0, Math.min(9999, parseInt(newEl?.value || '0', 10) || 0));
-        const rl = Math.max(0, Math.min(99999, parseInt(revEl?.value || '0', 10) || 0));
+        if (!form.reportValidity()) return;
+        const nl = newEl.valueAsNumber;
+        const rl = revEl.valueAsNumber;
         close();
         if (typeof onSave === 'function') await onSave(nl, rl);
       };

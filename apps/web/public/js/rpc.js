@@ -3,6 +3,9 @@
  * Zero external dependencies — pure ES module targeting Node 22 gateway (`recolo.rpc.v1`).
  */
 
+// Per-page identity, never persisted or shared with another tab. It lets
+// SSE ignore only this page's own writes, including long-running uploads.
+export const clientId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('');
 let lastCoreMs = null;
 
 export class RpcError extends Error {
@@ -61,6 +64,7 @@ export async function rpc(method, params = {}, options = {}) {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        'X-Recolo-Client': clientId,
         Accept: 'application/json',
       },
       body: JSON.stringify({ method, params: params ?? {} }),
@@ -99,7 +103,7 @@ export async function rpc(method, params = {}, options = {}) {
  */
 export async function uploadFile(endpoint, file, headers = {}) {
   const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  const reqHeaders = { ...headers };
+  const reqHeaders = { ...headers, 'X-Recolo-Client': clientId };
   if (file && typeof file.name === 'string' && file.name && !reqHeaders['X-Filename'] && !reqHeaders['x-filename']) {
     reqHeaders['X-Filename'] = encodeURIComponent(file.name);
   }
@@ -128,7 +132,7 @@ export async function uploadFile(endpoint, file, headers = {}) {
     throw new RpcError('BAD_RESPONSE', `Invalid JSON response (HTTP ${res.status})`, res.status);
   }
 
-  if (!res.ok || (payload && payload.ok === false)) {
+  if (!res.ok || payload?.ok !== true) {
     const code = payload?.error?.code || `HTTP_${res.status}`;
     const message = payload?.error?.message || `Upload failed (${res.status})`;
     throw new RpcError(code, message, res.status);
@@ -149,6 +153,7 @@ export function subscribeEvents(onEvent) {
 
   let es = null;
   let closed = false;
+  let connectedOnce = false;
   let retryTimer = null;
   let retryMs = 1000;
 
@@ -172,6 +177,8 @@ export function subscribeEvents(onEvent) {
 
     es.onopen = () => {
       retryMs = 1000;
+      if (connectedOnce) onEvent({ type: 'reconnected', data: null });
+      connectedOnce = true;
     };
 
     es.addEventListener('vault-changed', (ev) => {

@@ -764,6 +764,55 @@ pub fn update_deck(mut db: bsqlite.Database, uid: str, upd: UpdateDeck) -> DeckR
     })?
 }
 
+// A foreign key still points to an existing row after a soft delete. New
+// writes need the stricter condition that the destination is still live.
+fn require_live_deck(mut db: bsqlite.Database, uid: str) -> DeckRecord
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    if get_deck(mut db, uid)? is .Some(deck) && deck.deleted_at_ms is .None {
+        return deck
+    }
+    fail Error.NotFound { entity: "deck", uid: uid.clone() }
+}
+
+/// Deletes the selected deck and descendants without deleting notes still
+/// used by cards moved outside the subtree. Decide note ownership only after
+/// removing all cards in the subtree, independent of parent/child ordering.
+pub fn soft_delete_deck_tree(mut db: bsqlite.Database, uid: str, ts: i64)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let root = require_live_deck(mut tx, uid)?
+        let subtree = list_decks_under_prefix(mut tx, root.full_path)?
+        for d in subtree {
+            let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(ts), bsqlite.OwnedVal.text(d.uid)]
+            let _ = tx.exec_params(
+                "UPDATE cards SET deleted_at_ms = ?1, updated_at_ms = ?1 WHERE deck_uid = ?2 AND deleted_at_ms IS NULL",
+                args.view_of(),
+            )?
+            soft_delete_deck(mut tx, d.uid, ts)?
+        }
+        for d in subtree {
+            let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(ts), bsqlite.OwnedVal.text(d.uid)]
+            // Pick the first surviving ordinal as the default for future cards.
+            let _ = tx.exec_params(
+                r#"UPDATE notes SET deck_uid = COALESCE((
+                    SELECT c.deck_uid FROM cards c JOIN decks d ON d.uid = c.deck_uid
+                    WHERE c.note_uid = notes.uid AND c.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL
+                    ORDER BY c.ordinal, c.uid LIMIT 1
+                ), deck_uid), updated_at_ms = ?1 WHERE deck_uid = ?2 AND deleted_at_ms IS NULL"#,
+                args.view_of(),
+            )?
+            let _ = tx.exec_params(
+                "UPDATE notes SET deleted_at_ms = ?1 WHERE deck_uid = ?2 AND deleted_at_ms IS NULL",
+                args.view_of(),
+            )?
+        }
+    })?
+}
+
 /// Soft-deletes a deck by setting `deleted_at_ms`.
 pub fn soft_delete_deck(mut db: bsqlite.Database, uid: str, deleted_at_ms: i64)
     needs { std.sys.Fs }

@@ -8,7 +8,7 @@
 
 | 项目 | 指定内容 |
 | --- | --- |
-| 仓库与分支 | [veritaswiki/recolo](https://github.com/veritaswiki/recolo) 的 [feat/recolo-statistics-v0.5.4](https://github.com/veritaswiki/recolo/tree/feat/recolo-statistics-v0.5.4) |
+| 仓库与分支 | [veritaswiki/recolo](https://github.com/veritaswiki/recolo) 的 [main](https://github.com/veritaswiki/recolo/tree/main) |
 | 验收提交 | 任务发起人消息中的 40 位 `PIN`。包含本文件和验收脚本。禁止用当前 HEAD 推算 PIN |
 | 比较基线 | `v0.5.3` 解引用为 `71349073e4b3d7fcc9e8b79cdb53592ec38d860e` |
 | 历史记录 | 旧 VM 回执 `f7b1c270e020c65fe89b428702426c7bcab27f29`。Linux 中间版 `153c674c9fcd793aa4e06c2f297ea3e6fbdc6623`。迁移前的 QA3 为 `49e6a0f6a150ad1497872832d8ceed4e50b02aaa`。历史数据只作复现线索 |
@@ -17,7 +17,7 @@
 
 **只验收和报告**。只需当前仓库代码读取权限和本地测试目录写权限。在自己的空白测试会话使用新克隆和合成数据。不要推送、改源码或锁文件、建 PR、合并、建标签、发 Release、触发发布流程、锁定后端、切换实现或使用任何签名账号。不要把测试结果发布到公开服务。已有清单中的修复和后端决策只作为建议返回。
 
-本分支的普通推送不触发仅匹配 `main` 推送和 PR 的 [CI](../.github/workflows/ci.yml)。GitHub 托管虚拟机的绿色状态不能确认真机。不要调用 [发布工作流](../.github/workflows/release-macos.yml)。没有仓库读取权限时直接回报在哪一步受阻，请发起人在 Grok 的 GitHub 连接中仅授权这个仓库的内容读取，勿索取令牌或 Cookie。
+合入 `main` 和创建 PR 都会触发 [CI](../.github/workflows/ci.yml)。GitHub 托管虚拟机的绿色状态不能确认真机。不要调用 [发布工作流](../.github/workflows/release-macos.yml)。没有仓库读取权限时直接回报在哪一步受阻，请发起人在 Grok 的 GitHub 连接中仅授权这个仓库的内容读取，勿索取令牌或 Cookie。
 
 ## 2. 先确认能否做真机测试
 
@@ -34,14 +34,15 @@
 set -eu
 umask 077
 : "${PIN:?Set PIN from the assignment first}"
-BRANCH='feat/recolo-statistics-v0.5.4'
+BRANCH='main'
 QA_ROOT="$(mktemp -d "$PWD/recolo-qa.XXXXXX")"
 git clone --no-tags --single-branch --branch "$BRANCH" \
   https://github.com/veritaswiki/recolo.git "$QA_ROOT/recolo"
 cd "$QA_ROOT/recolo"
 git rev-parse HEAD
-test "$(git rev-parse HEAD)" = "$PIN"
+git merge-base --is-ancestor "$PIN" HEAD
 git checkout --detach "$PIN"
+test "$(git rev-parse HEAD)" = "$PIN"
 test -z "$(git status --porcelain --untracked-files=all)"
 BASE=71349073e4b3d7fcc9e8b79cdb53592ec38d860e
 test "$(git ls-remote origin 'refs/tags/v0.5.3^{}' | cut -f1)" = "$BASE"
@@ -101,7 +102,7 @@ if test -f "$OUT/run.json"; then cat "$OUT/run.json"; fi
 
 | ID | 自动项与检查方法 | 通过依据与本地证据 |
 | --- | --- | --- |
-| C1 | 工具、清单、依赖、检查、lint、默认与发布全量测试、两种原生编译、各自 `otool -L` 和双次 `--smoke` | 用例结果缓存关闭，两套均应 picked = executed = passed = 208，failed / skipped / refused 均为 0。零 lint、零原生编译警告。逐一确认 AppKit、CoreFoundation、CoreGraphics、CoreVideo、Foundation、QuartzCore、WebKit、AVFoundation、Accelerate。实机见 `auto/item1-build.log`、`auto/tests.log`、`auto/linkage*.log`、`release-tests.log` |
+| C1 | 工具、清单、依赖、检查、lint、默认与发布全量测试、两种原生编译、各自 `otool -L` 和双次 `--smoke` | 用例结果缓存关闭，两套均应 picked = executed = passed = 235，failed / skipped / refused 均为 0。零 lint、零原生编译警告。逐一确认 AppKit、CoreFoundation、CoreGraphics、CoreVideo、Foundation、QuartzCore、WebKit、AVFoundation、Accelerate。实机见 `auto/item1-build.log`、`auto/tests.log`、`auto/linkage*.log`、`release-tests.log` |
 | C4–C6 | 检查 `card-host.log`，区分编译与窗口执行 | 带 `--window` 时无库夹具检查原生 520×440 按钮边界、选区后的按键、合成组合输入、过期消息、20 次同页翻面、焦点、遮罩、双语与离线 KaTeX。需另做应用内和实体键盘检查 |
 | C2 | 发布版 `--bench-rwkv`、benchmark 与 rwkv 筛选测试，另跑 `--bench-all` | 报 single_step 和 pool48 各自 SimdF32x4 / BlasLive 的 P50、P95、checksum_diff、样本数。检查数值有限、P95 ≥ P50、两个筛选套件非空通过。参考仓库合成测试的差异界限，单步 < 1e-4、池 < 1e-3，硬件若异常或超出则保留原始输出、复测并说明。附 `auto/rwkv.log`、`auto/item2-bench.log`、`bench-all.log`。记录检索、渲染与 48 卡重排时间。不要用合成基准代替真实模型延迟 |
 | C3 | 真实 APFS 上五次写入 SIGKILL，再在 16 MiB 复制途中各中断一次备份与恢复 | 每次回执都有序。已提交可以比已确认多一条，不能少。SQLite 完整性、外键、分片、清单、CRC 和重放一致。无半成品发布、无覆盖，重试哈希和记录一致。额外核对 116 个媒体文件，拒绝 7 类非法源和 15 类损坏备份。见 `auto/item3-apfs-sigkill.log`。这是进程中断，未模拟断电 |

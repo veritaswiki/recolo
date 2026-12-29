@@ -400,6 +400,111 @@ test "v5: v1 JSON snapshot import upgrades cleanly and v2 export/import preserve
     }
 }
 
+test "Deleting nested decks keeps the note and identity of a moved cloze sibling" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/split-decks/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        let ts: i64 = 1_700_000_000_000
+        let p = create_preset(mut db, NewPreset { name: "Default", updated_at_ms: ts })?
+        let root = ensure_deck_path(mut db, "Original", p.uid, ts)?
+        let sub = ensure_deck_path(mut db, "Original::Child", p.uid, ts + 1)?
+        let kept = ensure_deck_path(mut db, "Originals", p.uid, ts + 2)?
+        let note = create_typed_note_with_cards(mut db, NewTypedNote {
+            deck_uid: root.uid.clone(), note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+            fields: ["{{c1::A}} {{c2::B}} {{c3::C}}", ""], created_at_ms: ts + 3,
+        })?
+        let child = create_typed_note_with_cards(mut db, NewTypedNote {
+            deck_uid: sub.uid.clone(), note_type_uid: BUILTIN_NOTETYPE_BASIC_UID,
+            fields: ["only in subtree", ""], created_at_ms: ts + 4,
+        })?
+        let inside: Vec<str> = [note.cards[1].uid.clone()]
+        let outside: Vec<str> = [note.cards[2].uid.clone()]
+        assert bulk_move_cards_to_deck(mut db, inside.view_of(), sub.uid, ts + 5)? == 1u64
+        assert bulk_move_cards_to_deck(mut db, outside.view_of(), kept.uid, ts + 6)? == 1u64
+        soft_delete_deck_tree(mut db, root.uid, ts + 7)?
+        assert list_decks(mut db, false)?.len() == 1u64
+        assert count_live_notes(mut db)? == 1u64
+        assert count_live_cards(mut db)? == 1u64
+        let .Some(owner) = get_note(mut db, note.note.uid)? else {
+            assert false
+            return
+        }
+        assert owner.deck_uid == kept.uid && owner.deleted_at_ms is .None
+        let .Some(removed) = get_note(mut db, child.note.uid)? else {
+            assert false
+            return
+        }
+        assert removed.deleted_at_ms == .Some(ts + 7)
+        let saved = update_typed_note_with_cards(mut db, owner.uid, UpdateTypedNote {
+            deck_uid: kept.uid.clone(), note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+            fields: ["{{c1::a}} {{c2::b}} {{c3::c}}", ""], tags: Vec.new(), media_refs: Vec.new(),
+            updated_at_ms: ts + 8, require_cards: true,
+        })?
+        assert saved.cards.len() == 1u64
+        assert saved.cards[0].uid == outside[0] && saved.cards[0].deck_uid == kept.uid
+    }
+}
+
+test "Moving a note preserves split siblings and rejects writes to a deleted deck" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/move-note/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        let ts: i64 = 1_700_000_000_000
+        let p = create_preset(mut db, NewPreset { name: "Default", updated_at_ms: ts })?
+        let original = ensure_deck_path(mut db, "A", p.uid, ts)?
+        let other = ensure_deck_path(mut db, "B", p.uid, ts + 1)?
+        let target = ensure_deck_path(mut db, "C", p.uid, ts + 2)?
+        let note = create_typed_note_with_cards(mut db, NewTypedNote {
+            deck_uid: original.uid.clone(), note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+            fields: ["{{c1::A}} {{c2::B}}", ""], created_at_ms: ts + 3,
+        })?
+        let split: Vec<str> = [note.cards[1].uid.clone()]
+        assert bulk_move_cards_to_deck(mut db, split.view_of(), other.uid, ts + 4)? == 1u64
+        let moved = update_typed_note_with_cards(mut db, note.note.uid, UpdateTypedNote {
+            deck_uid: target.uid.clone(), note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+            fields: ["{{c1::A}} {{c2::B}} {{c3::C}}", ""], tags: Vec.new(), media_refs: Vec.new(),
+            updated_at_ms: ts + 5, require_cards: true,
+        })?
+        assert moved.cards.len() == 3u64
+        assert moved.cards[0].uid == note.cards[0].uid && moved.cards[0].deck_uid == target.uid
+        assert moved.cards[1].uid == split[0] && moved.cards[1].deck_uid == other.uid
+        assert moved.cards[2].deck_uid == target.uid
+        let all: Vec<str> = [moved.cards[0].uid.clone(), moved.cards[2].uid.clone()]
+        assert bulk_move_cards_to_deck(mut db, all.view_of(), other.uid, ts + 6)? == 2u64
+        let .Some(owner) = get_note(mut db, note.note.uid)? else {
+            assert false
+            return
+        }
+        assert owner.deck_uid == other.uid
+        soft_delete_deck_tree(mut db, original.uid, ts + 7)?
+        let rejected_new = try {
+            let _ = create_typed_note_with_cards(mut db, NewTypedNote {
+                deck_uid: original.uid.clone(), note_type_uid: BUILTIN_NOTETYPE_BASIC_UID,
+                fields: ["Stale", ""], created_at_ms: ts + 8,
+            })?
+            false
+        } catch {
+            Error.NotFound { entity, .. } => entity == "deck",
+            _ => ?,
+        }
+        let rejected_edit = try {
+            let _ = update_typed_note_with_cards(mut db, owner.uid, UpdateTypedNote {
+                deck_uid: original.uid.clone(), note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+                fields: ["{{c1::lost}}", ""], tags: Vec.new(), media_refs: Vec.new(),
+                updated_at_ms: ts + 9, require_cards: true,
+            })?
+            false
+        } catch {
+            Error.NotFound { entity, .. } => entity == "deck",
+            _ => ?,
+        }
+        assert rejected_new && rejected_edit
+        assert get_note(mut db, owner.uid)? == .Some(owner)
+        assert count_live_notes(mut db)? == 1u64
+        assert count_live_cards(mut db)? == 3u64
+    }
+}
+
 test "Editing a note keeps a deleted sibling hidden until the ordinal is removed and reintroduced" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
         let db = open_vault_db("/manual-delete/recolo.sqlite3")?

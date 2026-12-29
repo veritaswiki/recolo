@@ -10,7 +10,8 @@
   "scripts": {
     "start": "node server.mjs",
     "demo": "node server.mjs --demo",
-    "check": "node --check rpc-bridge.mjs && node --check server.mjs"
+    "check": "for file in *.mjs public/js/*.js public/js/views/*.js test/*.mjs; do node --check \"$file\" || exit 1; done",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {}
 }
