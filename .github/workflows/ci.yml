@@ -9,13 +9,19 @@ jobs:
   linux-headless:
     name: Linux Headless (native and Web)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install native build dependencies
         run: |
+          # The hosted Azure mirror can stall on Playwright's large dependency set.
+          # Keep the runner's other mirrors and the distribution's signing keys.
+          mirrors=/etc/apt/apt-mirrors.txt
+          if [[ -f "$mirrors" ]]; then
+            sudo sed -i -E 's|https?://azure\.archive\.ubuntu\.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' "$mirrors"
+          fi
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang libopenblas-dev fonts-noto-cjk
 
@@ -96,7 +102,7 @@ jobs:
       - name: Test study, editing, multi-tab conflicts and responsive layouts in Chromium and WebKit
         run: |
           python3 -m pip install -r scripts/web-requirements.txt
-          python3 -m playwright install --with-deps chromium webkit
+          python3 -m playwright install --with-deps --only-shell chromium webkit
           python3 -B scripts/test-card-web.py --browser chromium
           python3 -B scripts/test-card-web.py --browser webkit
           python3 -B scripts/test-web-e2e.py --core-bin ./build/recolo-linux \
