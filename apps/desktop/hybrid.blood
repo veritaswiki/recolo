@@ -151,13 +151,23 @@ fn accept_hybrid_result(mut s: DesktopSession, result: recolo.sched.InstantReran
     true
 }
 
+fn invalidate_hybrid(mut s: DesktopSession) {
+    s.hybrid.generation = s.hybrid.generation + 1u64
+    s.hybrid.revision = s.hybrid.revision + 1u64
+    s.hybrid.epoch = .None
+    s.hybrid.pending = .None
+    s.hybrid.queue.clear()
+    s.ui.hybrid = .Idle
+}
+
 linear struct HybridWork {
     model: std.sync.Shared<recolo.sched.RwkvModel>,
     job: recolo.storage.InstantRerankJob,
+    backend: recolo.sched.RwkvBackend,
 }
 
 fn HybridWork.release(move work: HybridWork) {
-    let HybridWork { model, job } = move work
+    let HybridWork { model, job, .. } = move work
     std.sync.Shared.release(move model)
     recolo.storage.InstantRerankJob.release(move job)
 }
@@ -167,23 +177,37 @@ enum HybridReply {
     Failed { epoch: recolo.sched.QueueEpoch },
 }
 
-// One worker for the life of the GUI. Closed input wakes the blocked recv
-// before the scope joins. No polling, FFI, UI, filesystem or DB on this task.
-fn hybrid_worker(jobs: std.sync.Channel<HybridWork>, replies: std.sync.Channel<HybridReply>) {
-    loop {
-        let work = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        defer HybridWork.release(move work)
-        if work.job.is_cancelled() { continue }
-        let reply = std.sync.Shared.with(work.model) { model =>
+priv fn run_one_hybrid_work(move work: HybridWork) -> Option<HybridReply>
+    needs { blas.Blas }
+{
+    defer HybridWork.release(move work)
+    if work.job.is_cancelled() { return .None }
+    let reply = std.sync.Shared.with(work.model) { model =>
+        if work.backend == .Blas {
+            let local_cancel = std.sync.Atomic.new(false)
+            try recolo.sched.run_instant_rerank(model, .Blas, work.job.snapshot, local_cancel)
+        } else {
             try recolo.sched.run_instant_rerank_simd_shared(model, work.job.snapshot, work.job.cancel)
         }
-        if work.job.is_cancelled() { continue }
-        let message = match move reply {
-            .Ok(.Completed { result }) => HybridReply.Ranked { result },
-            .Ok(.Cancelled { .. }) => continue,
-            .Err(_) => HybridReply.Failed { epoch: work.job.snapshot.epoch },
+    }
+    if work.job.is_cancelled() { return .None }
+    match move reply {
+        .Ok(.Completed { result }) => .Some(HybridReply.Ranked { result }),
+        .Ok(.Cancelled { .. }) => .None,
+        .Err(_) => .Some(HybridReply.Failed { epoch: work.job.snapshot.epoch }),
+    }
+}
+
+// One worker for the life of the GUI. Closed input wakes the blocked recv
+// before the scope joins. No polling, UI, filesystem or DB on this task.
+fn hybrid_worker(jobs: std.sync.Channel<HybridWork>, replies: std.sync.Channel<HybridReply>)
+    needs { blas.Blas }
+{
+    loop {
+        let work = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        if run_one_hybrid_work(move work) is .Some(message) {
+            let _ = replies.try_send(move message)
         }
-        let _ = replies.try_send(move message)
     }
 }
 
@@ -262,6 +286,7 @@ fn HybridClient.submit(
         let work = HybridWork {
             model: std.sync.Shared.share(handle),
             job: recolo.storage.InstantRerankJob.new(move snapshot, client.cancel),
+            backend: s.rwkv_backend,
         }
         match jobs.try_send(move work) {
             .Ok(_) => (),

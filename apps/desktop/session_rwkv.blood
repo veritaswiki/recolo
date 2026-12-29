@@ -1,0 +1,382 @@
+namespace recolo.app
+
+fn rwkv_load_error_reason(err: recolo.sched.RwkvLoadError) -> recolo.ui.Notice {
+    match err {
+        recolo.sched.RwkvLoadError.FileTooLarge { size, limit } => recolo.ui.notice("文件过大（${size} > ${limit} 字节）", "file too large (${size} > ${limit} bytes)"),
+        recolo.sched.RwkvLoadError.SizeMismatch { buf_len, file_size } => recolo.ui.notice("声明的文件大小 ${file_size} 与实际长度 ${buf_len} 不符", "file size mismatch (buffer ${buf_len} vs header ${file_size})"),
+        recolo.sched.RwkvLoadError.ContainerInvalid { status } => recolo.ui.notice("GGUF 容器无效（${status}）", "invalid GGUF container (${status})"),
+        recolo.sched.RwkvLoadError.UnsupportedVersion { version } => recolo.ui.notice("不支持 GGUF 版本 ${version}，需要 v3", "unsupported GGUF version ${version} (v3 required)"),
+        recolo.sched.RwkvLoadError.MissingKv => recolo.ui.notice("缺少必要的 recolo.* 清单项", "missing required recolo.* manifest KV entry (Gate 1)"),
+        recolo.sched.RwkvLoadError.InvalidKvType => recolo.ui.notice("清单中的键值类型不正确", "invalid KV value type in GGUF manifest (Gate 1)"),
+        recolo.sched.RwkvLoadError.InvalidArch => recolo.ui.notice("不支持该 general.architecture", "unsupported general.architecture (Gate 1)"),
+        recolo.sched.RwkvLoadError.InvalidSpecVersion => recolo.ui.notice("recolo.spec_version 不兼容", "incompatible recolo.spec_version (Gate 1)"),
+        recolo.sched.RwkvLoadError.EmptyConverterVersion => recolo.ui.notice("recolo.converter_version 为空", "empty recolo.converter_version (Gate 1)"),
+        recolo.sched.RwkvLoadError.FeatureSchemaMismatch => recolo.ui.notice("92 维特征定义的 SHA-256 不匹配", "92-dim feature_schema_sha256 mismatch (Gate 1)"),
+        recolo.sched.RwkvLoadError.InvalidHyperparams => recolo.ui.notice("RWKV 超参数无效", "invalid RWKV hyperparameters (Gate 1)"),
+        recolo.sched.RwkvLoadError.InvalidEntityOrder => recolo.ui.notice("实体模块的顺序错误", "invalid entity module order (Gate 1)"),
+        recolo.sched.RwkvLoadError.InvalidModuleLayout => recolo.ui.notice("模块张量布局错误", "invalid module tensor layout (Gate 1)"),
+        recolo.sched.RwkvLoadError.BypassFlagDisabled => recolo.ui.notice("缺少必要的旁路标记", "required bypass flag disabled (Gate 1)"),
+        recolo.sched.RwkvLoadError.ManifestDigestMismatch => recolo.ui.notice("recolo.manifest_sha256 校验失败", "recolo.manifest_sha256 digest mismatch (Gate 1)"),
+        recolo.sched.RwkvLoadError.WrongTensorCount { expected, actual } => recolo.ui.notice("张量数量不匹配，预期 ${expected}，实际 ${actual}", "wrong tensor count (expected ${expected}, got ${actual}; Gate 2)"),
+        recolo.sched.RwkvLoadError.UnknownTensor => recolo.ui.notice("发现未知的张量名", "unexpected tensor name in GGUF (Gate 2)"),
+        recolo.sched.RwkvLoadError.DuplicateTensor => recolo.ui.notice("张量名重复", "duplicate tensor name in GGUF (Gate 2)"),
+        recolo.sched.RwkvLoadError.MissingTensor => recolo.ui.notice("缺少必要的张量", "missing required tensor in GGUF (Gate 2)"),
+        recolo.sched.RwkvLoadError.WrongTensorDtype { expected, actual } => recolo.ui.notice("张量类型不匹配，预期 ${expected}，实际 ${actual}", "wrong tensor dtype (expected ${expected}, got ${actual}; Gate 2)"),
+        recolo.sched.RwkvLoadError.WrongTensorShape => recolo.ui.notice("张量形状不匹配", "tensor shape mismatch (Gate 2)"),
+        recolo.sched.RwkvLoadError.TruncatedTensorPayload => recolo.ui.notice("张量数据不完整", "truncated tensor payload (Gate 2)"),
+        recolo.sched.RwkvLoadError.NonFiniteWeight => recolo.ui.notice("存在非有限权重", "NaN/Inf weight detected (Gate 2)"),
+        recolo.sched.RwkvLoadError.SentinelS1Failed => recolo.ui.notice("哨兵 S1 数值或概率检查失败", "Gate 3 Sentinel S1 finite/probability check failed"),
+        recolo.sched.RwkvLoadError.SentinelS2StateMutated => recolo.ui.notice("哨兵 S2 检测到预览时状态被修改", "Gate 3 Sentinel S2 counterfactual state mutation detected"),
+        recolo.sched.RwkvLoadError.SentinelS3Failed => recolo.ui.notice("哨兵 S3 单调性或敏感度检查失败", "Gate 3 Sentinel S3 monotonicity/sensitivity check failed"),
+        recolo.sched.RwkvLoadError.SentinelS4DigestInvalid => recolo.ui.notice("哨兵 S4 参考摘要无效", "Gate 3 Sentinel S4 reference digest malformed"),
+        recolo.sched.RwkvLoadError.SentinelS4Mismatch => recolo.ui.notice("哨兵 S4 输出摘要不匹配", "Gate 3 Sentinel S4 output digest mismatch"),
+    }
+}
+
+fn sentinel_status_text(st: recolo.sched.SentinelCheckStatus) -> str {
+    match st {
+        recolo.sched.SentinelCheckStatus.PassedBasic => "PASS (S1-S3 internal)",
+        recolo.sched.SentinelCheckStatus.PassedWithDigest => "PASS (S1-S4 reference digest)",
+    }
+}
+
+fn fallback_to_fsrs7_if_rwkv(mut s: DesktopSession, notice: recolo.ui.Notice)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    let active = recolo.storage.decode_active_scheduler_json(meta.active_scheduler_json)
+    if !(active is .Fsrs7) {
+        recolo.storage.switch_scheduler_to_fsrs7(mut s.db, s.tz_offset_s)?
+    }
+    s.rwkv_model = .None
+    s.rwkv_store = .None
+    s.rwkv_diagnostics = .None
+    s.ui.status_notice = notice.clone()
+}
+
+priv fn attach_validated_rwkv_store(
+    mut s: DesktopSession,
+    move loaded: recolo.sched.RwkvLoadOutcome,
+    persist_path: Option<str>,
+) -> Option<recolo.ui.Notice>
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error }
+{
+    try {
+        let (store, _action) = recolo.storage.open_and_reconcile_state_store(
+            mut s.db,
+            s.vault_dir,
+            loaded.model,
+            s.rwkv_backend,
+            recolo.storage.StateLruConfig {},
+            s.tz_offset_s,
+        )?
+        if persist_path is .Some(path) {
+            recolo.storage.set_meta(mut s.db, "last_rwkv_gguf_path", path)?
+        }
+        s.rwkv_model = .Some(move loaded.model)
+        s.rwkv_store = .Some(move store)
+        s.rwkv_diagnostics = .Some(move loaded.diagnostics)
+        .None
+    } catch {
+        recolo.storage.StateStoreError.Io { .. }
+        | recolo.storage.StateStoreError.CorruptHeader { .. }
+        | recolo.storage.StateStoreError.CorruptPayload { .. }
+        | recolo.storage.StateStoreError.UidHashMismatch { .. }
+        | recolo.storage.StateStoreError.CorruptSlotIndex { .. }
+        | recolo.storage.StateStoreError.CorruptManifest { .. }
+        | recolo.storage.StateStoreError.CorruptUndoRing { .. }
+        | recolo.storage.StateStoreError.IdentityMismatch
+        | recolo.storage.StateStoreError.CheckpointNotFound { .. }
+        | recolo.storage.StateStoreError.CorruptCheckpoint { .. }
+        | recolo.storage.StateStoreError.SlotOutOfRange { .. }
+        | recolo.storage.StateStoreError.InvalidArgument { .. }
+        | recolo.storage.StateStoreError.RwkvEngine { .. }
+        | recolo.storage.StateStoreError.Scheduler { .. } => {
+            .Some(recolo.ui.notice("RWKV 状态与历史记录不一致，已切换到 FSRS-7。", "Saved RWKV state store reconciliation failed; fell back to FSRS-7."))
+        }
+        _ => ?
+    }
+}
+
+/// Applies the result of a background `BgJob.LoadGguf` (either deferred startup reload or interactive import).
+fn apply_bg_gguf_outcome(
+    mut s: DesktopSession,
+    path: str,
+    startup: bool,
+    move outcome: BgGgufOutcome,
+)
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error, recolo.ui.PlatformError }
+{
+    match move outcome {
+        .Missing => {
+            if startup {
+                fallback_to_fsrs7_if_rwkv(
+                    mut s,
+                    recolo.ui.notice("未找到模型「${path}」，已切换到 FSRS-7。", "Saved RWKV GGUF missing at '${path}'; fell back to FSRS-7."),
+                )?
+            } else {
+                s.ui.status_notice = recolo.ui.notice("未找到 GGUF 模型文件「${path}」。", "GGUF import IO error: file not found at '${path}'.")
+            }
+        }
+        .IoFailed { detail } => {
+            if startup {
+                fallback_to_fsrs7_if_rwkv(
+                    mut s,
+                    recolo.ui.notice("无法读取模型「${path}」，已切换到 FSRS-7。", "Failed to read saved RWKV GGUF '${path}'; fell back to FSRS-7."),
+                )?
+            } else {
+                s.ui.status_notice = recolo.ui.notice("读取 GGUF 失败（${detail}）", "GGUF import IO error: ${detail}")
+            }
+        }
+        .Invalid { reason } => {
+            if startup {
+                fallback_to_fsrs7_if_rwkv(
+                    mut s,
+                    recolo.ui.notice("模型校验失败（${reason.zh}），已切换到 FSRS-7。", "Saved RWKV GGUF invalid (${reason.en}); fell back to FSRS-7."),
+                )?
+            } else {
+                s.ui.status_notice = recolo.ui.notice("GGUF 校验失败，${reason.zh}", "GGUF import rejected: ${reason.en}")
+            }
+        }
+        .Loaded { outcome: loaded } => {
+            let persist: Option<str> = if startup { .None } else { .Some(path.clone()) }
+            if attach_validated_rwkv_store(mut s, move loaded, persist)? is .Some(err_msg) {
+                fallback_to_fsrs7_if_rwkv(mut s, err_msg)?
+            } else if !startup {
+                s.ui.status_notice = recolo.ui.notice("已导入本地 SrsRWKV GGUF 模型，504 个张量通过三项校验。", "Imported BYO SrsRWKV GGUF model (504 tensors, Gates 1–3 PASS).")
+            }
+        }
+    }
+    refresh_ui_domains(mut s, RefreshMask.for_scheduler_change(), false)?
+}
+
+fn try_reload_saved_rwkv(mut s: DesktopSession, defer_to_worker: bool)
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error }
+{
+    let saved_path_opt = recolo.storage.get_meta(mut s.db, "last_rwkv_gguf_path")?
+    let .Some(saved_path) = saved_path_opt else { return }
+    if saved_path.is_empty() {
+        return
+    }
+    if defer_to_worker {
+        s.rwkv_startup_loading = true
+        s.pending_bg_jobs.push(BgJob.LoadGguf {
+            path: saved_path,
+            vault_dir: s.vault_dir.clone(),
+            startup: true,
+            generation: s.bg_generation,
+        })
+        return
+    }
+    let outcome = execute_bg_gguf(saved_path)
+    match move outcome {
+        .Missing => {
+            fallback_to_fsrs7_if_rwkv(
+                mut s,
+                recolo.ui.notice("未找到模型「${saved_path}」，已切换到 FSRS-7。", "Saved RWKV GGUF missing at '${saved_path}'; fell back to FSRS-7."),
+            )?
+        }
+        .IoFailed { .. } => {
+            fallback_to_fsrs7_if_rwkv(
+                mut s,
+                recolo.ui.notice("无法读取模型「${saved_path}」，已切换到 FSRS-7。", "Failed to read saved RWKV GGUF '${saved_path}'; fell back to FSRS-7."),
+            )?
+        }
+        .Invalid { reason } => {
+            fallback_to_fsrs7_if_rwkv(
+                mut s,
+                recolo.ui.notice("模型校验失败（${reason.zh}），已切换到 FSRS-7。", "Saved RWKV GGUF invalid (${reason.en}); fell back to FSRS-7."),
+            )?
+        }
+        .Loaded { outcome: loaded } => {
+            if attach_validated_rwkv_store(mut s, move loaded, .None)? is .Some(msg) {
+                fallback_to_fsrs7_if_rwkv(mut s, msg)?
+            }
+        }
+    }
+}
+
+/// Imports a BYO SrsRWKV GGUF v3 model from disk through strict Gates 1–3 (`load_rwkv_gguf_strict`),
+/// opens and reconciles its isolated `StateStore`, persists `last_rwkv_gguf_path` in `meta`,
+/// and updates the 5 diagnostic fingerprints.
+pub fn DesktopSession.import_gguf_from_path(mut s: DesktopSession, path: str)
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails {
+        std.sys.IoError,
+        recolo.sched.RwkvLoadError,
+        recolo.storage.StateStoreError,
+        bsqlite.Error,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.ui.PlatformError,
+    }
+{
+    s.rwkv_startup_loading = false
+    s.bg_generation = s.bg_generation + 1u64
+    let raw = std.sys.Fs.read(path)?
+    let loaded = recolo.sched.load_rwkv_gguf_strict(raw.view_of(), raw.len())?
+    let (store, _action) = recolo.storage.open_and_reconcile_state_store(
+        mut s.db,
+        s.vault_dir,
+        loaded.model,
+        s.rwkv_backend,
+        recolo.storage.StateLruConfig {},
+        s.tz_offset_s,
+    )?
+    recolo.storage.set_meta(mut s.db, "last_rwkv_gguf_path", path)?
+    s.rwkv_model = .Some(loaded.model)
+    s.rwkv_store = .Some(store)
+    s.rwkv_diagnostics = .Some(loaded.diagnostics)
+    s.ui.status_notice = recolo.ui.notice("已导入本地 SrsRWKV GGUF 模型，504 个张量通过三项校验。", "Imported BYO SrsRWKV GGUF model (504 tensors, Gates 1–3 PASS).")
+    refresh_ui_domains(mut s, RefreshMask.for_scheduler_change(), false)?
+}
+
+fn handle_switch_to_fsrs7(mut s: DesktopSession)
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error, recolo.ui.PlatformError }
+{
+    s.rwkv_startup_loading = false
+    s.bg_generation = s.bg_generation + 1u64
+    recolo.storage.switch_scheduler_to_fsrs7(mut s.db, s.tz_offset_s)?
+    refresh_ui_domains(mut s, RefreshMask.for_scheduler_change(), false)?
+}
+
+fn handle_switch_to_rwkv(mut s: DesktopSession, want_instant: bool)
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails {
+        bsqlite.Error,
+        recolo.storage.StateStoreError,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.ui.PlatformError,
+    }
+{
+    if s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+        let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+        let switched = false
+        if move taken_store is .Some(st) {
+            let st_mut = move st
+            defer { s.rwkv_store = .Some(move st_mut) }
+            if s.rwkv_model is .Some(m) {
+                let next_active = recolo.storage.switch_scheduler_to_rwkv(
+                    mut s.db,
+                    mut st_mut,
+                    m,
+                    s.rwkv_backend,
+                    want_instant,
+                    s.tz_offset_s,
+                )?
+                s.active_scheduler = next_active
+                switched = true
+            }
+        }
+        if switched {
+            refresh_ui_domains(mut s, RefreshMask.for_scheduler_change(), false)?
+        }
+    } else if s.rwkv_startup_loading {
+        s.ui.status_notice = recolo.ui.notice("正在加载本地 SrsRWKV 模型，请稍候。", "Still loading local SrsRWKV model. Please wait a moment.")
+    } else {
+        s.ui.status_notice = recolo.ui.notice("启用 RWKV 前，请先导入你有权使用的 SrsRWKV GGUF v3 模型。", "Import a BYO SrsRWKV GGUF v3 model before enabling RWKV.")
+        refresh_ui_domains(mut s, RefreshMask.for_scheduler_change(), false)?
+    }
+}
+
+fn handle_step_rwkv_rebuild(mut s: DesktopSession, max_events: u64)
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails {
+        bsqlite.Error,
+        recolo.storage.StateStoreError,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.ui.PlatformError,
+    }
+{
+    if s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+        let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+        let stepped = false
+        if move taken_store is .Some(st) {
+            let st_mut = move st
+            defer { s.rwkv_store = .Some(move st_mut) }
+            if s.rwkv_model is .Some(m) {
+                let next_active = recolo.storage.step_rwkv_rebuild(
+                    mut s.db,
+                    mut st_mut,
+                    m,
+                    s.rwkv_backend,
+                    max_events,
+                    s.tz_offset_s,
+                )?
+                s.active_scheduler = next_active
+                stepped = true
+            }
+        }
+        if stepped {
+            refresh_ui_domains(mut s, RefreshMask.for_scheduler_change(), false)?
+        }
+    } else {
+        s.ui.status_notice = recolo.ui.notice("当前没有正在进行的 RWKV 重建任务。", "No RWKV rebuild active.")
+    }
+}
+
+fn handle_import_gguf_model(mut s: DesktopSession)
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost, recolo.ui.FileDialog }
+    fails {
+        bsqlite.Error,
+        recolo.storage.StateStoreError,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.ui.PlatformError,
+    }
+{
+    let picked = recolo.ui.FileDialog.pick_gguf_file(.Some(s.vault_dir.clone()))?
+    let .Some(path) = picked else { return }
+    s.rwkv_startup_loading = false
+    s.bg_generation = s.bg_generation + 1u64
+    if s.async_workers_attached {
+        s.ui.status_notice = recolo.ui.notice("正在校验本地 SrsRWKV GGUF 模型…", "Validating local SrsRWKV GGUF model…")
+        s.pending_bg_jobs.push(BgJob.LoadGguf {
+            path,
+            vault_dir: s.vault_dir.clone(),
+            startup: false,
+            generation: s.bg_generation,
+        })
+        return
+    }
+    let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch {
+        e => {
+            s.ui.status_notice = recolo.ui.notice("读取 GGUF 失败（$e）", "GGUF import IO error: $e")
+            .None
+        }
+    }
+    if raw_opt is .Some(raw) {
+        let loaded_opt: Option<recolo.sched.RwkvLoadOutcome> = try {
+            .Some(recolo.sched.load_rwkv_gguf_strict(raw.view_of(), raw.len())?)
+        } catch {
+            err => {
+                let reason = rwkv_load_error_reason(err)
+                s.ui.status_notice = recolo.ui.notice("GGUF 校验失败，${reason.zh}", "GGUF import rejected: ${reason.en}")
+                .None
+            }
+        }
+        if move loaded_opt is .Some(loaded) {
+            let (store, _action) = recolo.storage.open_and_reconcile_state_store(
+                mut s.db,
+                s.vault_dir,
+                loaded.model,
+                s.rwkv_backend,
+                recolo.storage.StateLruConfig {},
+                s.tz_offset_s,
+            )?
+            recolo.storage.set_meta(mut s.db, "last_rwkv_gguf_path", path)?
+            s.rwkv_model = .Some(loaded.model)
+            s.rwkv_store = .Some(store)
+            s.rwkv_diagnostics = .Some(loaded.diagnostics)
+            s.ui.status_notice = recolo.ui.notice("已导入本地 SrsRWKV GGUF 模型，504 个张量通过三项校验。", "Imported BYO SrsRWKV GGUF model (504 tensors, Gates 1–3 PASS).")
+            refresh_ui_domains(mut s, RefreshMask.for_scheduler_change(), false)?
+        }
+    }
+}

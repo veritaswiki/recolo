@@ -338,22 +338,36 @@ priv enum CliMode {
     Gui,
     BenchRwkv,
     BenchAll,
+    Rpc,
+    SeedDemo,
 }
 
 priv fn parse_cli_args(args: [str]) -> (CliMode, Option<str>) {
     let mode: CliMode = .Gui
+    let explicit_mode = false
     let vault: Option<str> = .None
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
         if a == "--gui" {
             mode = .Gui
+            explicit_mode = true
+        } else if a == "--rpc" {
+            mode = .Rpc
+            explicit_mode = true
+        } else if a == "--seed-demo" {
+            if !explicit_mode {
+                mode = .SeedDemo
+            }
         } else if a == "--bench-rwkv" {
             mode = .BenchRwkv
+            explicit_mode = true
         } else if a == "--bench-all" {
             mode = .BenchAll
+            explicit_mode = true
         } else if a == "--smoke" {
             mode = .Smoke
+            explicit_mode = true
         } else if a.starts_with("-psn_") {
             ()
         } else if a == "--vault" && (i + 1u64) < args.len() {
@@ -363,6 +377,13 @@ priv fn parse_cli_args(args: [str]) -> (CliMode, Option<str>) {
         i = i + 1u64
     }
     (mode, vault)
+}
+
+priv fn has_cli_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
 }
 
 priv fn run_bench_rwkv() -> u8 needs { std.sys.Clock, std.sys.Stdio, blas.Blas } {
@@ -400,6 +421,26 @@ priv fn run_gui(vault_dir: str) -> u8
         blas.Blas, ui.WindowHost, recolo.platform.mac.SurfaceSys, recolo.ui.SurfaceHost, recolo.ui.AudioPlayer, recolo.ui.FileDialog,
     }
 {
+    let backend = recolo.platform.mac.SurfaceSys.desktop_init(ui.engine.EV_TICK)
+    if backend == 0 {
+        std.sys.Stdio.eprintln("This build has no desktop host. Build the Linux application with scripts/build-linux.sh.")
+        return 1u8
+    }
+    let session = try {
+        DesktopSession.open(vault_dir, 0, true, .Blas, .Deferred)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("recolo.app: failed to open vault '$vault_dir'")
+            return 1u8
+        }
+    }
+    defer session.close()
+
+    session.async_workers_attached = true
+    session.ui.linux_desktop = backend == 1
+    if backend == 2 { session.ui.app_version = recolo.platform.mac.bundle_version() }
+    sync_preferences(session.ui)
+
     let jobs: std.sync.Channel<HybridWork> = std.sync.Channel.new(1u64)
     let replies: std.sync.Channel<HybridReply> = std.sync.Channel.unbounded()
     defer {
@@ -412,29 +453,41 @@ priv fn run_gui(vault_dir: str) -> u8
         std.sync.Channel.release(move transfers)
         std.sync.Channel.release(move results)
     }
+    let bg_jobs: std.sync.Channel<BgJob> = std.sync.Channel.new(8u64)
+    let bg_replies: std.sync.Channel<BgReply> = std.sync.Channel.unbounded()
+    defer {
+        std.sync.Channel.release(move bg_jobs)
+        std.sync.Channel.release(move bg_replies)
+    }
+
     let client = HybridClient.new()
     defer client.close()
     let code = 1u8
     scope {
         let worker = fork { hybrid_worker(jobs, replies) }
         let io_worker = fork { archive_worker(transfers, results) }
-        code = run_gui_loop(vault_dir, mut client, jobs, replies, transfers, results)
+        let bg_task = fork { bg_worker(bg_jobs, bg_replies) }
+        code = run_gui_loop(mut session, mut client, jobs, replies, transfers, results, bg_jobs, bg_replies)
         client.stop()
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(transfers)
+        std.sync.Channel.close(bg_jobs)
         std.tasks.Task.join_ok(move worker)
         std.tasks.Task.join_ok(move io_worker)
+        std.tasks.Task.join_ok(move bg_task)
     }
     code
 }
 
 priv fn run_gui_loop(
-    vault_dir: str,
+    mut session: DesktopSession,
     mut client: HybridClient,
     jobs: std.sync.Channel<HybridWork>,
     replies: std.sync.Channel<HybridReply>,
     transfers: std.sync.Channel<ArchiveJob>,
     results: std.sync.Channel<ArchiveReply>,
+    bg_jobs: std.sync.Channel<BgJob>,
+    bg_replies: std.sync.Channel<BgReply>,
 ) -> u8
     needs {
         std.sys.Stdio,
@@ -448,30 +501,13 @@ priv fn run_gui_loop(
         recolo.ui.FileDialog,
     }
 {
-    let backend = recolo.platform.mac.SurfaceSys.desktop_init(ui.engine.EV_TICK)
-    if backend == 0 {
-        std.sys.Stdio.eprintln("This build has no desktop host. Build the Linux application with scripts/build-linux.sh.")
-        return 1u8
-    }
-    let session = try {
-        DesktopSession.open(vault_dir, 0, true)?
-    } catch {
-        _ => {
-            std.sys.Stdio.eprintln("recolo.app: failed to open vault '$vault_dir'")
-            return 1u8
-        }
-    }
-    defer session.close()
-
-    session.ui.linux_desktop = backend == 1
-    if backend == 2 { session.ui.app_version = recolo.platform.mac.bundle_version() }
-    sync_preferences(session.ui)
     let runner = ui.app.Runner.open<DesktopWindow, recolo.ui.Msg>()
     defer runner.close()
 
     let focus_target = ui.Id.none()
     let prepared_rev = 0u64
     let main_width = 1080.0f32
+    let bg_busy = !session.pending_bg_jobs.is_empty() || session.bg_in_flight > 0u64
     while runner.next(
         mut session.ui,
         { s, mut sh =>
@@ -503,13 +539,17 @@ priv fn run_gui_loop(
             }
             sh.every("local-day", std.time.millis(60_000), .BackgroundTick)
             if s.archive is .Saving || s.archive is .Restoring {
-                sh.every("archive-ready", std.time.millis(150), .BackgroundTick)
+                sh.every("archive-ready", std.time.millis(100), .BackgroundTick)
             }
-            if s.playing {
+            if bg_busy {
+                sh.every("bg-ready", std.time.millis(20), .BackgroundTick)
+            }
+            // On Linux, GStreamer pushes EV_TICK on EOS/ERROR; keep light poll only on macOS AVAudioPlayer.
+            if s.playing && !s.linux_desktop {
                 sh.every("audio-ready", std.time.millis(140), .BackgroundTick)
             }
             if s.hybrid is .Pending {
-                sh.every("rank-ready", std.time.millis(16), .BackgroundTick)
+                sh.every("rank-ready", std.time.millis(8), .BackgroundTick)
             }
         },
         { window, s, mut v =>
@@ -518,8 +558,8 @@ priv fn run_gui_loop(
         },
         { mut s, move msg, mut cmds => recolo.ui.on(mut s, move msg, mut cmds) },
     ) {
-        let ranked = receive_hybrid(mut session, replies)
         let handle = runner.window_handle(DesktopWindow.Main)
+        let ranked = receive_hybrid(mut session, replies)
         let titlebar_changed = if !session.ui.linux_desktop && handle != 0u64 {
             let tools = runner.window_handle(DesktopWindow.Inspector)
             recolo.ui.apply_titlebars(mut session.ui,
@@ -565,6 +605,16 @@ priv fn run_gui_loop(
             }
         }
         let archive_changed = pump_archives(mut session, transfers, results)
+        let bg_changed = if handle != 0u64 {
+            try { pump_bg(mut session, bg_jobs, bg_replies)? } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("recolo.app: background task delivery failed")
+                    session.ui.status_notice = recolo.ui.notice("后台任务未能完成，请重试。", "Background task could not finish. Please retry.")
+                    true
+                }
+            }
+        } else { false }
+        bg_busy = !session.pending_bg_jobs.is_empty() || session.bg_in_flight > 0u64
         let updates_changed = handle != 0u64 && recolo.platform.mac.sync_updater(mut session.ui)
         client.submit(mut session, jobs)
         // The scheduler resolves the actual next card outside the Elm update.
@@ -623,7 +673,7 @@ priv fn run_gui_loop(
                 .None => (),
             }
         }
-        if updates_changed || titlebar_changed || old_height != session.ui.viewport_height || old_compact != session.ui.compact_host || audio_changed || focus_changed || fresh_frame || archive_changed || clock_changed || ranked || had_cmds || !cmd_ok || handled_key {
+        if updates_changed || titlebar_changed || old_height != session.ui.viewport_height || old_compact != session.ui.compact_host || audio_changed || focus_changed || fresh_frame || archive_changed || bg_changed || clock_changed || ranked || had_cmds || !cmd_ok || handled_key {
             // `invalidate` marks the next frame dirty, but macOS `WindowHost.poll`
             // stays asleep until an OS event. Wake it so Review can place WKWebView
             // without waiting for mouse movement.
@@ -670,14 +720,45 @@ pub fn main() -> u8 {
             return run_recovery_drill(args[1u64], args[0u64] == "--drill-check")
         }
         let (mode, vault_opt) = parse_cli_args(args.view_of())
+        let seed_demo = has_cli_flag(args.view_of(), "--seed-demo")
         match mode {
             .Gui => {
                 let vault_dir = match vault_opt {
                     .Some(dir) => dir,
                     .None => default_gui_vault_dir(),
                 }
-                provide { ui.WindowHost, std.tasks.PoolTasks } {
+                provide { blas.cblas.Sys, blas.cblas.Live, ui.WindowHost, std.tasks.PoolTasks } {
                     return run_gui(vault_dir)
+                }
+            }
+            .Rpc => {
+                let vault_dir = match vault_opt {
+                    .Some(dir) => dir,
+                    .None => default_gui_vault_dir(),
+                }
+                provide {
+                    blas.cblas.Sys,
+                    blas.cblas.Live,
+                    RpcSurfaceHost,
+                    RpcAudioPlayer,
+                    RpcFileDialog,
+                } {
+                    return run_rpc_daemon(vault_dir, seed_demo)
+                }
+            }
+            .SeedDemo => {
+                let vault_dir = match vault_opt {
+                    .Some(dir) => dir,
+                    .None => default_gui_vault_dir(),
+                }
+                provide {
+                    blas.cblas.Sys,
+                    blas.cblas.Live,
+                    RpcSurfaceHost,
+                    RpcAudioPlayer,
+                    RpcFileDialog,
+                } {
+                    return run_seed_demo_cli(vault_dir)
                 }
             }
             .BenchRwkv => {

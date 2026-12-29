@@ -1,0 +1,707 @@
+namespace recolo.app
+
+/// Cached rendered card side metadata enabling zero-SQL, zero-re-render flips in `RenderSurface`.
+struct ActiveCardCache {
+    card_uid: str = "",
+    front_audio: Option<str> = .None,
+    back_audio: Option<str> = .None,
+    rendered_typed: Option<str> = .None,
+}
+
+fn build_template_fields_for_note(
+    bundle_opt: Option<recolo.storage.NoteTypeBundle>,
+    note: recolo.storage.NoteRecord,
+) -> Vec<recolo.domain.TemplateField> {
+    let vals = recolo.storage.note_field_values(note)
+    let out: Vec<recolo.domain.TemplateField> = Vec.new()
+    match bundle_opt {
+        .Some(bundle) => {
+            if !bundle.fields.is_empty() {
+                for i in 0u64..bundle.fields.len() {
+                    let v = if i < vals.len() { vals[i].clone() } else { "" }
+                    out.push(recolo.domain.TemplateField {
+                        name: bundle.fields[i].name.clone(),
+                        value: v,
+                    })
+                }
+                return out
+            }
+        }
+        .None => (),
+    }
+    out.push(recolo.domain.TemplateField { name: "Front", value: note.front_md.clone() })
+    out.push(recolo.domain.TemplateField { name: "Back", value: note.back_md.clone() })
+    out.push(recolo.domain.TemplateField { name: "Extra", value: note.extra_md.clone() })
+    out
+}
+
+fn build_editor_preview_html(rendered: recolo.domain.RenderedCard, afmt: str) -> str {
+    if afmt.is_empty() {
+        rendered.front_html.clone()
+    } else if afmt.contains("{{FrontSide}}") {
+        rendered.back_html.clone()
+    } else {
+        "${rendered.front_html}<hr class=\"recolo-preview-sep\"/>${rendered.back_html}"
+    }
+}
+
+fn render_card_with_bundle(
+    note: recolo.storage.NoteRecord,
+    card: recolo.storage.CardRecord,
+    deck_path: str,
+    bundle_opt: Option<recolo.storage.NoteTypeBundle>,
+    typed_answer: Option<str>,
+) -> (recolo.domain.RenderedCard, str, str) {
+    let t_fields = build_template_fields_for_note(bundle_opt, note)
+    let tags: Vec<str> = try { recolo.storage.decode_str_list_json(note.tags_json)? } catch {
+        std.json.Bad { .. } => Vec.new(),
+    }
+
+    let (nt_name, tmpl_name, qfmt, afmt, css, cloze_ord) = match bundle_opt {
+        .Some(bundle) => {
+            if bundle.note_type.kind == "cloze" {
+                let ord_u32 = if card.ordinal > 0 { card.ordinal.to_u32() } else { 1u32 }
+                let (qf, af) = if !bundle.templates.is_empty() {
+                    (bundle.templates[0u64].qfmt.clone(), bundle.templates[0u64].afmt.clone())
+                } else {
+                    ("{{cloze:Text}}", "{{cloze:Text}}<br>{{Back Extra}}")
+                }
+                (
+                    bundle.note_type.name.clone(),
+                    "Cloze ${ord_u32}",
+                    qf,
+                    af,
+                    bundle.note_type.css.clone(),
+                    ord_u32,
+                )
+            } else {
+                let matched_t: Option<recolo.storage.NoteTypeTemplateRecord> = .None
+                for t in bundle.templates {
+                    if t.ord == card.ordinal {
+                        matched_t = .Some(t.clone())
+                        break
+                    }
+                }
+                let chosen: Option<recolo.storage.NoteTypeTemplateRecord> = match matched_t {
+                    .Some(t) => .Some(t),
+                    .None => if !bundle.templates.is_empty() { .Some(bundle.templates[0u64].clone()) } else { .None },
+                }
+                match chosen {
+                    .Some(t) => (
+                        bundle.note_type.name.clone(),
+                        t.name.clone(),
+                        t.qfmt.clone(),
+                        t.afmt.clone(),
+                        bundle.note_type.css.clone(),
+                        0u32,
+                    ),
+                    .None => (
+                        bundle.note_type.name.clone(),
+                        "Card ${card.ordinal + 1}",
+                        "{{Front}}",
+                        "{{FrontSide}}<hr id=answer>{{Back}}{{#Extra}}<div class=\"extra\">{{Extra}}</div>{{/Extra}}",
+                        bundle.note_type.css.clone(),
+                        0u32,
+                    ),
+                }
+            }
+        }
+        .None => {
+            if note.note_kind == "cloze" {
+                let ord_u32 = if card.ordinal > 0 { card.ordinal.to_u32() } else { 1u32 }
+                (
+                    "Cloze",
+                    "Cloze ${ord_u32}",
+                    "{{cloze:Front}}",
+                    "{{cloze:Front}}<br>{{Back}}",
+                    "",
+                    ord_u32,
+                )
+            } else {
+                (
+                    "Basic",
+                    "Card 1",
+                    "{{Front}}",
+                    "{{FrontSide}}<hr id=answer>{{Back}}{{#Extra}}<div class=\"extra\">{{Extra}}</div>{{/Extra}}",
+                    "",
+                    0u32,
+                )
+            }
+        }
+    }
+
+    let rendered = recolo.domain.render_note_card(
+        qfmt,
+        afmt,
+        css,
+        t_fields.view_of(),
+        tags.view_of(),
+        deck_path,
+        nt_name.clone(),
+        tmpl_name.clone(),
+        cloze_ord,
+        typed_answer,
+        note.anki_guid is .None && local_basic_type(resolve_note_type_uid(note)),
+    )
+    (rendered, nt_name, tmpl_name)
+}
+
+fn lookup_note_type_bundle_cached(
+    mut s: DesktopSession,
+    nt_uid: str,
+) -> Option<recolo.storage.NoteTypeBundle>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    if find_note_type_bundle(s.cached_note_types.view_of(), nt_uid) is .Some(b) {
+        return .Some(b)
+    }
+    let fetched = recolo.storage.get_note_type_bundle(mut s.db, nt_uid)?
+    if fetched is .Some(b) {
+        s.cached_note_types.push(b.clone())
+        return .Some(b)
+    }
+    .None
+}
+
+fn refresh_active_review_card(
+    mut s: DesktopSession,
+    move snapshot: recolo.sched.QueueSnapshot,
+    decks: [recolo.storage.DeckRecord],
+    plan: recolo.storage.StudyPlan,
+    policy: recolo.sched.QueuePolicy,
+    now_ms: i64,
+    current_day: i64,
+    epoch_day: i64,
+    rollover_hour: i64,
+    cum_new_global: i64,
+    cum_rev_global: i64,
+    new_today: u64,
+    reviewed_today: u64,
+    transition: HeadTransition,
+)
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error, recolo.ui.PlatformError }
+{
+    let next_card_uid = select_session_head(mut s, move snapshot, policy, transition)
+    if next_card_uid is .None && s.next_due_ms is .Some(due) && due - now_ms < 2 * 86_400_000 {
+        let offset = if s.follow_system_zone { recolo.storage.local_offset_at(due) ?? s.tz_offset_s } else { s.tz_offset_s }
+        let due_day = recolo.domain.day_offset_since_epoch(due, epoch_day, offset, rollover_hour)
+        if due_day == current_day {
+            let minutes = (due + offset * 1_000 + 59_999) / 60_000
+            s.ui.next_review_minute = .Some(minutes % 1_440)
+        }
+    }
+
+    match next_card_uid {
+        .Some(cid) => {
+            let .Some(card) = recolo.storage.get_card(mut s.db, cid)? else {
+                s.ui.current_card = .None
+                s.ui.previews = Vec.new()
+                s.card_cache = ActiveCardCache {}
+                return
+            }
+            let .Some(note) = recolo.storage.get_note(mut s.db, card.note_uid)? else {
+                s.ui.current_card = .None
+                s.ui.previews = Vec.new()
+                s.card_cache = ActiveCardCache {}
+                return
+            }
+            let (deck_path, preset): (str, Option<recolo.storage.PresetRecord>) = match plan.indices.lookup(card.deck_uid) {
+                .Some(idx) => {
+                    let d = decks[idx]
+                    let found: Option<recolo.storage.PresetRecord> = match find_preset_by_uid(s.cached_presets.view_of(), d.preset_uid) {
+                        .Some(p) => .Some(p),
+                        .None => {
+                            ensure_presets_loaded(mut s, true)?
+                            find_preset_by_uid(s.cached_presets.view_of(), d.preset_uid)
+                        }
+                    }
+                    (d.full_path.clone(), found)
+                }
+                .None => (
+                    "Default",
+                    if !s.cached_presets.is_empty() { .Some(s.cached_presets[0u64].clone()) } else { .None },
+                ),
+            }
+            let (preset_uid, desired_ret, fsrs_model) = match preset {
+                .Some(p) => (
+                    p.uid.clone(),
+                    p.desired_retention.to_f32(),
+                    recolo.storage.parse_fsrs7_params_json(p.fsrs7_params_json)?,
+                ),
+                .None => (s.default_preset_uid.clone(), 0.90f32, recolo.sched.Fsrs7Model.default()),
+            }
+
+            let prev_card_uid: Option<str> = match s.ui.current_card {
+                .Some(prev) => .Some(prev.card_uid.clone()),
+                .None => .None,
+            }
+            if prev_card_uid != .Some(card.uid.clone()) {
+                s.review_started_ns = .None
+                s.ui.card_revealed = false
+                s.ui.typed_answer = ""
+            }
+
+            let card_state = recolo.domain.CardState.from_i64(card.state) ?? .New
+            let nt_uid = resolve_note_type_uid(note)
+            let bundle_opt = lookup_note_type_bundle_cached(mut s, nt_uid)?
+            let typed_opt: Option<str> = if s.ui.typed_answer.is_empty() {
+                .None
+            } else {
+                .Some(s.ui.typed_answer.clone())
+            }
+            let (rendered, note_type_name, template_name) = render_card_with_bundle(
+                note,
+                card,
+                deck_path,
+                bundle_opt,
+                typed_opt,
+            )
+            let front_audio = pick_card_audio_rel_path(rendered, false, note.media_refs_json)
+            let back_audio = pick_card_audio_rel_path(rendered, true, note.media_refs_json)
+            let audio_rel = if s.ui.card_revealed { back_audio.clone() } else { front_audio.clone() }
+            s.card_cache = ActiveCardCache {
+                card_uid: card.uid.clone(),
+                front_audio,
+                back_audio,
+                rendered_typed: typed_opt,
+            }
+            let front_html = rendered.front_html
+            let back_html = rendered.back_html
+
+            let prev_fsrs = fsrs_state_from_card(card)
+            let elapsed = elapsed_for_card(card, now_ms)
+            let target = recolo.sched.ReviewTarget {
+                card_uid: card.uid.clone(),
+                note_uid: card.note_uid.clone(),
+                deck_uid: card.deck_uid.clone(),
+                preset_uid: preset_uid.clone(),
+            }
+
+            let has_rwkv = s.active_scheduler is .RwkvCurve { .. } || s.active_scheduler is .RwkvHybrid { .. }
+            let previews = if has_rwkv {
+                let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+                let states = match move taken_store {
+                    .Some(st) => {
+                        let st_mut = move st
+                        let loaded_st = try {
+                            recolo.storage.StateStore.load_five_state(mut st_mut, target)?
+                        } catch {
+                            recolo.storage.StateStoreError.Io { .. }
+                            | recolo.storage.StateStoreError.CorruptHeader { .. }
+                            | recolo.storage.StateStoreError.CorruptPayload { .. }
+                            | recolo.storage.StateStoreError.UidHashMismatch { .. }
+                            | recolo.storage.StateStoreError.CorruptSlotIndex { .. }
+                            | recolo.storage.StateStoreError.CorruptManifest { .. }
+                            | recolo.storage.StateStoreError.CorruptUndoRing { .. }
+                            | recolo.storage.StateStoreError.IdentityMismatch
+                            | recolo.storage.StateStoreError.CheckpointNotFound { .. }
+                            | recolo.storage.StateStoreError.CorruptCheckpoint { .. }
+                            | recolo.storage.StateStoreError.SlotOutOfRange { .. }
+                            | recolo.storage.StateStoreError.InvalidArgument { .. }
+                            | recolo.storage.StateStoreError.RwkvEngine { .. }
+                            | recolo.storage.StateStoreError.Scheduler { .. } => {
+                                recolo.sched.RwkvFiveState.fresh()
+                            }
+                        }
+                        s.rwkv_store = .Some(move st_mut)
+                        loaded_st
+                    }
+                    .None => recolo.sched.RwkvFiveState.fresh(),
+                }
+                let base_input = recolo.sched.ReviewInput {
+                    card_uid: card.uid.clone(),
+                    note_uid: card.note_uid.clone(),
+                    deck_uid: card.deck_uid.clone(),
+                    preset_uid: preset_uid.clone(),
+                    state_before: card_state,
+                    elapsed,
+                    mode: .CounterfactualPreview {
+                        rating: .Good,
+                        duration: .EstimatedMs { ms: DEFAULT_ESTIMATED_REVIEW_MS },
+                    },
+                }
+                let day_diff = match card.last_review_day {
+                    .Some(prev_day) => if current_day > prev_day { current_day - prev_day } else { 0 },
+                    .None => 0,
+                }
+                let diff_new = if cum_new_global > card.last_global_new_seen {
+                    (cum_new_global - card.last_global_new_seen).to_u64()
+                } else {
+                    0u64
+                }
+                let diff_rev = if cum_rev_global > card.last_global_rev_seen {
+                    (cum_rev_global - card.last_global_rev_seen).to_u64()
+                } else {
+                    0u64
+                }
+                let ctx = recolo.sched.RwkvFeatureContext {
+                    elapsed_days_cumulative: card.cum_elapsed_days,
+                    elapsed_seconds_cumulative: card.cum_elapsed_seconds,
+                    day_offset: current_day,
+                    day_offset_diff: day_diff,
+                    first_review_day: card.first_review_day,
+                    diff_new_cards: diff_new,
+                    diff_reviews: diff_rev,
+                    cum_new_cards_today: new_today,
+                    cum_reviews_today: reviewed_today,
+                    note_id_is_nan: false,
+                    deck_id_is_nan: false,
+                    preset_id_is_nan: false,
+                }
+                let set = recolo.sched.counterfactual_preview(
+                    s.active_scheduler,
+                    s.rwkv_model,
+                    s.rwkv_backend,
+                    base_input,
+                    ctx,
+                    states,
+                    desired_ret,
+                    DEFAULT_MIN_INTERVAL_S,
+                    DEFAULT_MAX_INTERVAL_S,
+                    DEFAULT_ESTIMATED_REVIEW_MS,
+                    fsrs_model,
+                    prev_fsrs,
+                )?
+                recolo.ui.preview_items_from_curve(set)
+            } else {
+                let rows = recolo.sched.fsrs7_preview_all(
+                    fsrs_model,
+                    prev_fsrs,
+                    target,
+                    card_state,
+                    elapsed,
+                    DEFAULT_ESTIMATED_REVIEW_MS,
+                    desired_ret,
+                )?
+                recolo.ui.preview_items_from_fsrs7(rows.view_of())
+            }
+
+            let ret_now: Option<f32> = match prev_fsrs {
+                .Some(st) => {
+                    let t_days = match elapsed {
+                        .FirstReview => 0.0f32,
+                        .Subsequent { days, .. } => days,
+                    }
+                    .Some(recolo.sched.fsrs7_forgetting_curve(fsrs_model, t_days, st))
+                }
+                .None => .None,
+            }
+
+            s.ui.current_card = .Some(recolo.ui.ReviewCardView {
+                builtin: local_basic_type(nt_uid) || nt_uid == recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID,
+                card_uid: card.uid.clone(),
+                note_uid: card.note_uid.clone(),
+                deck_uid: card.deck_uid.clone(),
+                deck_full_path: deck_path,
+                state_label: card_state_label(card_state),
+                front_md: note.front_md.clone(),
+                back_md: note.back_md.clone(),
+                front_html: front_html.clone(),
+                back_html: back_html.clone(),
+                audio_rel_path: audio_rel,
+                curve_retention_now: ret_now,
+                instant_p_imm: .None,
+                note_type_name,
+                template_name,
+                ordinal: if card.ordinal < 0 { 0u32 } else { card.ordinal.to_u32() },
+                suspended: card.suspended,
+                buried: card_is_buried_on_day(card.buried_until_day, current_day),
+                has_type_answer: rendered.has_type_answer,
+                type_answer_expected: rendered.type_answer_expected,
+            })
+            s.ui.previews = move previews
+
+            let pinned_document = transition.day_changed && prev_card_uid == .Some(card.uid.clone()) && s.review_started_ns is .Some(_)
+            if !pinned_document {
+                s.ui.surface_doc_rev = s.ui.surface_doc_rev + 1u64
+                let html_to_show = if s.ui.card_revealed { back_html } else { front_html }
+                recolo.ui.SurfaceHost.render_document(s.ui.surface_doc_rev, html_to_show, s.ui.theme)?
+                if s.review_started_ns is .None {
+                    s.review_started_ns = .Some(std.sys.Clock.now())
+                }
+            }
+        }
+        .None => {
+            s.review_started_ns = .None
+            s.ui.current_card = .None
+            s.ui.card_revealed = false
+            s.ui.typed_answer = ""
+            s.ui.previews = Vec.new()
+            s.card_cache = ActiveCardCache {}
+        }
+    }
+}
+
+priv fn elapsed_review_ms(start: Option<u64>, end_ns: u64) -> u32 {
+    let .Some(start_ns) = start else { return 0u32 }
+    if end_ns <= start_ns { return 0u32 }
+    let ms = (end_ns - start_ns) / 1_000_000u64
+    if ms > 4_294_967_295u64 { 4_294_967_295u32 } else { ms.to_u32() }
+}
+
+fn handle_commit_rating(mut s: DesktopSession, card_uid: str, rating: recolo.domain.Rating)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, blas.Blas, recolo.ui.SurfaceHost }
+    fails {
+        bsqlite.Error,
+        std.os.Errno,
+        recolo.storage.Error,
+        recolo.storage.StateStoreError,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.domain.HlcError,
+        recolo.ui.PlatformError,
+    }
+{
+    let .Some(displayed) = s.ui.current_card else { return }
+    if displayed.card_uid != card_uid { return }
+    let ts = now_unix_ms()
+    let is_rwkv_ready = s.active_scheduler is .RwkvCurve { .. } || s.active_scheduler is .RwkvHybrid { .. }
+    let sched_kind = match s.active_scheduler {
+        recolo.sched.ActiveScheduler.RwkvHybrid { .. } => "rwkv_hybrid",
+        recolo.sched.ActiveScheduler.RwkvCurve { .. } => "rwkv_curve",
+        _ => "fsrs7",
+    }
+    let req = recolo.storage.CommitReviewRequest {
+        card_uid: card_uid.clone(),
+        rating,
+        duration_ms: elapsed_review_ms(s.review_started_ns, std.sys.Clock.now()),
+        reviewed_at_ms: ts,
+        tz_offset_s: s.tz_offset_s,
+        scheduler_kind: sched_kind,
+    }
+    if is_rwkv_ready && s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+        let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+        if move taken_store is .Some(st) {
+            let st_mut = move st
+            defer { s.rwkv_store = .Some(move st_mut) }
+            if s.rwkv_model is .Some(m) {
+                let res = recolo.storage.commit_review_rwkv(
+                    mut s.db,
+                    mut st_mut,
+                    m,
+                    s.rwkv_backend,
+                    req,
+                    .None,
+                )?
+                s.queue_progress.record_commit(res.sqlite.event.event_uid, card_uid, rating, res.sqlite.event.state_before == 0)
+            }
+        }
+    } else {
+        let res = recolo.storage.commit_review(mut s.db, req)?
+        s.queue_progress.record_commit(res.event.event_uid, card_uid, rating, res.event.state_before == 0)
+    }
+    s.review_started_ns = .None
+    s.record_write_commit()?
+    refresh_ui_domains(mut s, RefreshMask.for_rating(), true)?
+}
+
+fn handle_suspend_card(mut s: DesktopSession, card_uid: str)
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error, recolo.ui.PlatformError }
+{
+    let ts = now_unix_ms()
+    let uids: Vec<str> = [card_uid.clone()]
+    let _ = recolo.storage.bulk_set_suspended(mut s.db, uids.view_of(), true, ts)?
+    s.ui.status_notice = recolo.ui.notice("已暂停这张卡片。", "Suspended card.")
+    s.record_write_commit()?
+    refresh_ui_domains(mut s, RefreshMask.for_rating(), false)?
+}
+
+fn handle_bury_card(mut s: DesktopSession, card_uid: str)
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error, recolo.ui.PlatformError }
+{
+    let ts = now_unix_ms()
+    let today_day = recolo.domain.day_offset_since_epoch(
+        ts,
+        s.epoch_day,
+        s.tz_offset_s,
+        s.ui.rollover_hour,
+    )
+    let uids: Vec<str> = [card_uid.clone()]
+    let _ = recolo.storage.bulk_set_buried(
+        mut s.db,
+        uids.view_of(),
+        bury_until_day_for_today(today_day),
+        ts,
+    )?
+    s.ui.status_notice = recolo.ui.notice("已搁置这张卡片，下个学习日再出现。", "Buried card until tomorrow.")
+    s.record_write_commit()?
+    refresh_ui_domains(mut s, RefreshMask.for_rating(), false)?
+}
+
+fn handle_undo_last_review(mut s: DesktopSession)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, blas.Blas, recolo.ui.SurfaceHost }
+    fails {
+        bsqlite.Error,
+        std.os.Errno,
+        recolo.storage.Error,
+        recolo.storage.StateStoreError,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.domain.HlcError,
+        recolo.ui.PlatformError,
+    }
+{
+    let target_uid: Option<str> = match s.queue_progress.latest_event_uid() {
+        .Some(u) => .Some(u),
+        .None => {
+            let evs = recolo.storage.list_effective_events(mut s.db)?
+            if evs.is_empty() {
+                .None
+            } else {
+                .Some(evs[evs.len() - 1u64].event_uid.clone())
+            }
+        }
+    }
+    match target_uid {
+        .Some(uid) => {
+            let ts = now_unix_ms()
+            let is_rwkv_ready = s.active_scheduler is .RwkvCurve { .. } || s.active_scheduler is .RwkvHybrid { .. }
+            if is_rwkv_ready && s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+                let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+                if move taken_store is .Some(st) {
+                    let st_mut = move st
+                    defer { s.rwkv_store = .Some(move st_mut) }
+                    if s.rwkv_model is .Some(m) {
+                        let _ = recolo.storage.undo_review_rwkv(
+                            mut s.db,
+                            mut st_mut,
+                            m,
+                            s.rwkv_backend,
+                            uid,
+                            "undo",
+                            ts,
+                            s.tz_offset_s,
+                            .None,
+                        )?
+                    }
+                }
+            } else {
+                let _ = recolo.storage.retract_review_event(
+                    mut s.db,
+                    uid,
+                    "undo",
+                    ts,
+                    s.tz_offset_s,
+                    .None,
+                )?
+            }
+            s.queue_progress.retract(uid)
+            s.review_started_ns = .None
+            s.record_write_commit()?
+            refresh_ui_domains(mut s, RefreshMask.for_undo(), false)?
+        }
+        .None => {
+            s.ui.status_notice = recolo.ui.notice("暂无可撤销的复习记录。", "No effective review event to undo.")
+        }
+    }
+}
+
+/// Fast-path surface render: reuses already-rendered `front_html`/`back_html` and cached
+/// front/back audio paths on ordinary card flips (0 SQL queries, 0 Mustache renders).
+/// Re-renders from SQLite only when revealing a `type:` card with a new typed answer or on cache miss.
+fn handle_render_surface(
+    mut s: DesktopSession,
+    doc_rev: u64,
+    html: str,
+    theme: recolo.ui.ThemeMode,
+)
+    needs { std.sys.Fs, recolo.ui.SurfaceHost }
+    fails { bsqlite.Error, recolo.ui.PlatformError }
+{
+    if doc_rev != s.ui.surface_doc_rev || !(s.ui.route is .CardEditor || s.ui.route is .ReviewSession) {
+        return
+    }
+    let html_to_render = html.clone()
+    if s.ui.route is .ReviewSession {
+        let cur_opt = s.ui.current_card.clone()
+        if move cur_opt is .Some(cur) {
+            let typed_opt: Option<str> = if s.ui.card_revealed && !s.ui.typed_answer.is_empty() {
+                .Some(s.ui.typed_answer.clone())
+            } else {
+                .None
+            }
+            let needs_typed_rerender = cur.has_type_answer && s.ui.card_revealed && s.card_cache.rendered_typed != typed_opt
+            let cache_hit = s.card_cache.card_uid == cur.card_uid && !needs_typed_rerender
+            if cache_hit {
+                let next_audio = if s.ui.card_revealed {
+                    s.card_cache.back_audio.clone()
+                } else {
+                    s.card_cache.front_audio.clone()
+                }
+                if cur.audio_rel_path != next_audio {
+                    let next_view = cur.clone()
+                    next_view.audio_rel_path = next_audio
+                    s.ui.current_card = .Some(next_view)
+                }
+                html_to_render = if s.ui.card_revealed {
+                    cur.back_html.clone()
+                } else {
+                    cur.front_html.clone()
+                }
+            } else {
+                let card_opt = recolo.storage.get_card(mut s.db, cur.card_uid.clone())?
+                let note_opt = recolo.storage.get_note(mut s.db, cur.note_uid.clone())?
+                if card_opt is .Some(c) && note_opt is .Some(n) {
+                    let nt_uid = resolve_note_type_uid(n)
+                    let bundle_opt = lookup_note_type_bundle_cached(mut s, nt_uid)?
+                    let (rendered, _, _) = render_card_with_bundle(
+                        n,
+                        c,
+                        cur.deck_full_path,
+                        bundle_opt,
+                        typed_opt,
+                    )
+                    let front_audio = pick_card_audio_rel_path(rendered, false, n.media_refs_json)
+                    let back_audio = pick_card_audio_rel_path(rendered, true, n.media_refs_json)
+                    let next_audio = if s.ui.card_revealed { back_audio.clone() } else { front_audio.clone() }
+                    s.card_cache = ActiveCardCache {
+                        card_uid: cur.card_uid.clone(),
+                        front_audio,
+                        back_audio,
+                        rendered_typed: typed_opt,
+                    }
+                    let next_view = cur.clone()
+                    next_view.audio_rel_path = next_audio
+                    next_view.front_html = rendered.front_html.clone()
+                    next_view.back_html = rendered.back_html.clone()
+                    html_to_render = if s.ui.card_revealed {
+                        rendered.back_html.clone()
+                    } else {
+                        rendered.front_html.clone()
+                    }
+                    s.ui.current_card = .Some(next_view)
+                }
+            }
+        } else {
+            html_to_render = "<p>No cards due in the current queue.</p>"
+        }
+    }
+    recolo.ui.SurfaceHost.render_document(doc_rev, html_to_render, theme)?
+}
+
+fn handle_audio_play(mut s: DesktopSession, rel_path: str, rate: f32)
+    needs { recolo.ui.AudioPlayer }
+{
+    s.ui.playing = false
+    try {
+        recolo.ui.AudioPlayer.play_vault_media(rel_path, rate)?
+        s.ui.playing = true
+    } catch {
+        recolo.ui.PlatformError.InvalidArgument => {
+            s.ui.status_notice = recolo.ui.notice("媒体路径或播放速度无效，无法播放。", "Audio playback rejected: invalid media path or rate.")
+        }
+        recolo.ui.PlatformError.IoFailed => {
+            s.ui.status_notice = recolo.ui.notice("无法打开音频文件。", "Audio playback failed: media file could not be opened.")
+        }
+        recolo.ui.PlatformError.Unsupported => {
+            s.ui.status_notice = recolo.ui.notice("此设备不支持播放音频。", "Audio playback is unsupported on this host.")
+        }
+        recolo.ui.PlatformError.Internal { code } => {
+            s.ui.status_notice = recolo.ui.notice("播放音频时发生内部错误（$code）。", "Audio playback internal error ($code).")
+        }
+    }
+}

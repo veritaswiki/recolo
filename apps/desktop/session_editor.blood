@@ -1,0 +1,252 @@
+namespace recolo.app
+
+fn handle_save_typed_note(
+    mut s: DesktopSession,
+    editing_note_uid: Option<str>,
+    deck_uid: str,
+    note_type_uid: str,
+    field_values: Vec<str>,
+    tags_csv: str,
+)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, blas.Blas, recolo.ui.SurfaceHost }
+    fails {
+        bsqlite.Error,
+        std.os.Errno,
+        recolo.storage.Error,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.ui.PlatformError,
+    }
+{
+    let ts = now_unix_ms()
+    let tags = split_csv_tags(tags_csv)
+    let nt_uid = if !note_type_uid.is_empty() {
+        note_type_uid.clone()
+    } else if !field_values.is_empty() && !recolo.domain.extract_cloze_ordinals(field_values[0u64]).is_empty() {
+        recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID
+    } else {
+        recolo.storage.BUILTIN_NOTETYPE_BASIC_UID
+    }
+    let outcome = try {
+        match editing_note_uid {
+            .Some(nuid) => {
+                let prev_media = match recolo.storage.get_note(mut s.db, nuid)? {
+                    .Some(n) => recolo.storage.decode_str_list_json(n.media_refs_json)?,
+                    .None => fail recolo.storage.Error.NotFound { entity: "note", uid: nuid.clone() },
+                }
+                recolo.storage.update_typed_note_with_cards(mut s.db, nuid, recolo.storage.UpdateTypedNote {
+                    deck_uid: deck_uid.clone(),
+                    note_type_uid: nt_uid.clone(),
+                    fields: field_values.clone(),
+                    tags,
+                    media_refs: prev_media,
+                    updated_at_ms: ts,
+                    require_cards: true,
+                })?
+            }
+            .None => recolo.storage.create_typed_note_with_cards(mut s.db, recolo.storage.NewTypedNote {
+                deck_uid: deck_uid.clone(),
+                note_type_uid: nt_uid.clone(),
+                fields: field_values.clone(),
+                tags,
+                created_at_ms: ts,
+                require_cards: true,
+            })?,
+        }
+    } catch {
+        recolo.storage.Error.InvalidArgument { msg } => {
+            s.ui.status_notice = recolo.ui.notice("笔记未保存。${input_reason(msg)}", "Note not saved. ${msg}")
+            return
+        }
+        _ => ?
+    }
+    if s.ui.editor.editing_note_uid == editing_note_uid {
+        s.ui.editor.editing_note_uid = .Some(outcome.note.uid.clone())
+        s.ui.editor.dirty = (!s.ui.editor.deck_uid.is_empty() && s.ui.editor.deck_uid != deck_uid)
+            || s.ui.editor.note_type_uid != note_type_uid
+            || s.ui.editor.tags_csv != tags_csv
+            || s.ui.editor.fields_for_save() != field_values
+    }
+    s.ui.status_notice = if s.ui.editor.dirty {
+        recolo.ui.notice("笔记已保存，之后的更改尚未保存。", "Saved note. Newer changes are still unsaved.")
+    } else {
+        recolo.ui.notice("笔记已保存，共 ${outcome.cards.len()} 张卡片。", "Saved note (${outcome.cards.len()} card(s)).")
+    }
+    s.card_cache = ActiveCardCache {}
+    s.record_write_commit()?
+    refresh_ui_domains(mut s, RefreshMask.for_note_mutation(), false)?
+}
+
+fn handle_save_note_type_template(
+    mut s: DesktopSession,
+    note_type_uid: str,
+    template_ord: u32,
+    qfmt: str,
+    afmt: str,
+    css: str,
+)
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails { bsqlite.Error, recolo.storage.Error, std.json.Bad, recolo.sched.Error, recolo.ui.PlatformError }
+{
+    let ts = now_unix_ms()
+    let updated = recolo.storage.update_note_type_template(
+        mut s.db,
+        note_type_uid,
+        template_ord.to_i64(),
+        qfmt,
+        afmt,
+        css,
+        ts,
+    )?
+    if s.ui.editor.note_type_uid == note_type_uid {
+        s.ui.editor.template_dirty = s.ui.editor.qfmt != qfmt || s.ui.editor.afmt != afmt || s.ui.editor.css != css
+    }
+    s.ui.status_notice = recolo.ui.notice("已保存「${updated.note_type.name}」的模板。", "Saved template for '${updated.note_type.name}'.")
+    s.note_types_loaded = false
+    s.card_cache = ActiveCardCache {}
+    s.record_write_commit()?
+    refresh_ui_domains(mut s, RefreshMask { note_types: true, queue: true, browser: true }, false)?
+}
+
+fn handle_load_note_for_editor(mut s: DesktopSession, note_uid: str)
+    needs { std.sys.Fs, recolo.ui.SurfaceHost }
+    fails { bsqlite.Error, recolo.ui.PlatformError }
+{
+    if s.ui.editor.dirty || s.ui.editor.template_dirty {
+        s.ui.status_notice = recolo.ui.notice("打开其他笔记前，请先保存或重置当前草稿。", "Save or reset this draft before opening another note.")
+        return
+    }
+    match recolo.storage.get_note(mut s.db, note_uid)? {
+        .Some(note) => {
+            let nt_uid = resolve_note_type_uid(note)
+            let bundle_opt = lookup_note_type_bundle_cached(mut s, nt_uid.clone())?
+            let raw_vals = recolo.storage.note_field_values(note)
+            let tags: Vec<str> = try { recolo.storage.decode_str_list_json(note.tags_json)? } catch {
+                std.json.Bad { .. } => Vec.new(),
+            }
+            let deck_path = match recolo.storage.get_deck(mut s.db, note.deck_uid.clone())? {
+                .Some(d) => d.full_path,
+                .None => "",
+            }
+            let (nt_kind, nt_name, field_names, field_values, qfmt, afmt, css, tmpl_name) = match bundle_opt {
+                .Some(b) => {
+                    let fnames: Vec<str> = Vec.with_capacity(b.fields.len())
+                    let fvals: Vec<str> = Vec.with_capacity(b.fields.len())
+                    for i in 0u64..b.fields.len() {
+                        fnames.push(b.fields[i].name.clone())
+                        fvals.push(if i < raw_vals.len() { raw_vals[i].clone() } else { "" })
+                    }
+                    // Legacy auto-Cloze and imported notes can have extra data beyond
+                    // the template's declared fields. Keep it editable on round trips.
+                    while fvals.len() < raw_vals.len() {
+                        let index = fvals.len()
+                        fnames.push(if index == 2u64 { "Extra" } else { "Field ${index + 1u64}" })
+                        fvals.push(raw_vals[index].clone())
+                    }
+                    let (qf, af, tn) = if !b.templates.is_empty() {
+                        (
+                            b.templates[0u64].qfmt.clone(),
+                            b.templates[0u64].afmt.clone(),
+                            b.templates[0u64].name.clone(),
+                        )
+                    } else {
+                        ("", "", "Card 1")
+                    }
+                    (
+                        b.note_type.kind.clone(),
+                        b.note_type.name.clone(),
+                        fnames,
+                        fvals,
+                        qf,
+                        af,
+                        b.note_type.css.clone(),
+                        tn,
+                    )
+                }
+                .None => {
+                    let fnames: Vec<str> = ["Front", "Back", "Extra"]
+                    let fvals: Vec<str> = [
+                        note.front_md.clone(),
+                        note.back_md.clone(),
+                        note.extra_md.clone(),
+                    ]
+                    (
+                        if note.note_kind == "cloze" { "cloze" } else { "normal" },
+                        if note.note_kind == "cloze" { "Cloze" } else { "Basic" },
+                        fnames,
+                        fvals,
+                        "{{Front}}",
+                        "{{FrontSide}}<hr id=answer>{{Back}}",
+                        "",
+                        "Card 1",
+                    )
+                }
+            }
+            let t_fields: Vec<recolo.domain.TemplateField> = Vec.with_capacity(field_names.len())
+            for i in 0u64..field_names.len() {
+                t_fields.push(recolo.domain.TemplateField {
+                    name: field_names[i].clone(),
+                    value: if i < field_values.len() { field_values[i].clone() } else { "" },
+                })
+            }
+            let cloze_ords: Vec<u32> = if nt_kind == "cloze" {
+                let specs: Vec<(u32, str)> = if !qfmt.is_empty() { [(0u32, qfmt.clone())] } else { Vec.new() }
+                recolo.domain.compute_note_card_ordinals("cloze", t_fields.view_of(), specs.view_of())
+            } else {
+                Vec.new()
+            }
+            let cloze_ord = if nt_kind == "cloze" {
+                if !cloze_ords.is_empty() { cloze_ords[0u64] } else { 1u32 }
+            } else {
+                0u32
+            }
+            let rendered = recolo.domain.render_note_card(
+                qfmt.clone(),
+                afmt.clone(),
+                css.clone(),
+                t_fields.view_of(),
+                tags.view_of(),
+                deck_path,
+                nt_name,
+                tmpl_name,
+                cloze_ord,
+                .None,
+                note.anki_guid is .None && local_basic_type(nt_uid),
+            )
+            let preview_html = build_editor_preview_html(rendered, afmt)
+            let front_val = if field_values.len() > 0u64 { field_values[0u64].clone() } else { note.front_md.clone() }
+            let back_val = if field_values.len() > 1u64 { field_values[1u64].clone() } else { note.back_md.clone() }
+            let extra_val = if field_values.len() > 2u64 { field_values[2u64].clone() } else { note.extra_md.clone() }
+            s.ui.editor_front_only = false
+            s.ui.editor = recolo.ui.EditorDraft {
+                editing_note_uid: .Some(note.uid.clone()),
+                local_basic: local_basic_type(nt_uid),
+                local_cloze: nt_uid == recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID,
+                imported: note.anki_guid is .Some(_),
+                deck_uid: note.deck_uid.clone(),
+                front_md: front_val,
+                back_md: back_val,
+                extra_md: extra_val,
+                tags_csv: join_csv_tags(tags.view_of()),
+                preview_html: preview_html.clone(),
+                dirty: false,
+                note_type_uid: nt_uid,
+                note_type_kind: nt_kind,
+                field_names,
+                field_values,
+                cloze_ordinals_preview: cloze_ords,
+                show_template_editor: false,
+                qfmt,
+                afmt,
+                css,
+            }
+            if s.ui.route is .CardEditor {
+                s.ui.surface_doc_rev = s.ui.surface_doc_rev + 1u64
+                recolo.ui.SurfaceHost.render_document(s.ui.surface_doc_rev, preview_html, s.ui.theme)?
+            }
+        }
+        .None => {
+            s.ui.status_notice = recolo.ui.notice("未找到笔记。", "Note not found.")
+        }
+    }
+}

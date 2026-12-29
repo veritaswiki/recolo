@@ -1,0 +1,301 @@
+namespace recolo.app
+
+/// Background work offloaded from the GUI thread (strictly read-only DB or pure file/CPU).
+enum BgJob {
+    LoadGguf {
+        path: str,
+        vault_dir: str,
+        startup: bool,
+        generation: u64,
+    },
+    LoadStatistics {
+        db_path: str,
+        vault_dir: str,
+        clock: recolo.storage.ReportClock,
+        prefix: Option<str>,
+        scope: Option<str>,
+        generation: u64,
+    },
+    ExportAnki {
+        db_path: str,
+        vault_dir: str,
+        dest_path: str,
+        options: recolo.storage.AnkiExportOptions,
+        tz_offset_s: i64,
+        generation: u64,
+    },
+}
+
+enum BgGgufOutcome {
+    Missing,
+    IoFailed { detail: str },
+    Invalid { reason: recolo.ui.Notice },
+    Loaded { outcome: recolo.sched.RwkvLoadOutcome },
+}
+
+enum BgReply {
+    Gguf {
+        path: str,
+        vault_dir: str,
+        startup: bool,
+        generation: u64,
+        outcome: BgGgufOutcome,
+    },
+    Statistics {
+        vault_dir: str,
+        scope: Option<str>,
+        generation: u64,
+        report: Option<recolo.domain.StudyReport>,
+    },
+    AnkiExported {
+        vault_dir: str,
+        generation: u64,
+        report: Option<recolo.storage.AnkiExportReport>,
+        error_notice: Option<recolo.ui.Notice>,
+    },
+}
+
+priv fn execute_bg_gguf(path: str) -> BgGgufOutcome
+    needs { std.sys.Fs }
+{
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return .Missing
+    }
+    let raw_res: Result<Vec<u8>, str> = try {
+        .Ok(std.sys.Fs.read(path)?)
+    } catch {
+        e => .Err("$e"),
+    }
+    let raw = match move raw_res {
+        .Ok(bytes) => bytes,
+        .Err(detail) => return .IoFailed { detail },
+    }
+    try {
+        let loaded = recolo.sched.load_rwkv_gguf_strict(raw.view_of(), raw.len())?
+        .Loaded { outcome: loaded }
+    } catch {
+        err => .Invalid { reason: rwkv_load_error_reason(err) },
+    }
+}
+
+priv fn execute_bg_statistics(
+    db_path: str,
+    clock: recolo.storage.ReportClock,
+    prefix: Option<str>,
+) -> Option<recolo.domain.StudyReport>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let key = recolo.storage.random_sip_key()?
+        let ro_db = bsqlite.Database.open_with_key(db_path, key)?
+        defer bsqlite.Database.close(move ro_db)
+        .Some(recolo.storage.study_report(mut ro_db, clock, prefix)?)
+    } catch {
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction
+        | std.os.Errno { .. }
+        | std.json.Bad { .. }
+        | recolo.sched.Error.InvalidElapsed
+        | recolo.sched.Error.InvalidParameters
+        | recolo.sched.Error.InvalidRetention
+        | recolo.sched.Error.InvalidState
+        | recolo.sched.Error.InvalidInput => .None,
+    }
+}
+
+priv fn execute_bg_export_anki(
+    db_path: str,
+    vault_dir: str,
+    dest_path: str,
+    options: recolo.storage.AnkiExportOptions,
+    tz_offset_s: i64,
+) -> (Option<recolo.storage.AnkiExportReport>, Option<recolo.ui.Notice>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let key = recolo.storage.random_sip_key()?
+        let ro_db = bsqlite.Database.open_with_key(db_path, key)?
+        defer bsqlite.Database.close(move ro_db)
+        let rep = recolo.storage.export_anki_package(
+            mut ro_db,
+            vault_dir,
+            dest_path,
+            options,
+            tz_offset_s,
+        )?
+        (.Some(rep), .None)
+    } catch {
+        recolo.domain.AnkiCodecError.UnsupportedLegacyFormat
+        | recolo.domain.AnkiCodecError.MissingCollectionDb
+        | recolo.domain.AnkiCodecError.ZipError
+        | recolo.domain.AnkiCodecError.ZstdError
+        | recolo.domain.AnkiCodecError.ProtoError
+        | recolo.domain.AnkiCodecError.SizeLimitExceeded
+        | recolo.domain.AnkiCodecError.InvalidMediaEntry => {
+            (.None, .Some(recolo.ui.notice("Anki 导出失败，卡包编码出错。", "Anki export failed: codec error")))
+        }
+        bsqlite.Error.Io
+        | bsqlite.Error.Truncated
+        | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader
+        | bsqlite.Error.Unsupported
+        | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound
+        | bsqlite.Error.Usage
+        | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow
+        | bsqlite.Error.ResourceLimit
+        | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe
+        | bsqlite.Error.Busy
+        | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch
+        | bsqlite.Error.Transaction => {
+            (.None, .Some(recolo.ui.notice("Anki 导出失败，生成卡包时 SQLite 出错。", "Anki export failed: SQLite error while building package")))
+        }
+        std.sys.IoError { .. } | std.os.Errno { .. } => {
+            (.None, .Some(recolo.ui.notice("无法写入 Anki 卡包。", "Anki export IO error: could not write package")))
+        }
+    }
+}
+
+fn execute_bg_job(move job: BgJob) -> BgReply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    match move job {
+        .LoadGguf { path, vault_dir, startup, generation } => {
+            let outcome = execute_bg_gguf(path)
+            BgReply.Gguf { path, vault_dir, startup, generation, outcome }
+        }
+        .LoadStatistics { db_path, vault_dir, clock, prefix, scope, generation } => {
+            let report = execute_bg_statistics(db_path, clock, prefix)
+            BgReply.Statistics { vault_dir, scope, generation, report }
+        }
+        .ExportAnki { db_path, vault_dir, dest_path, options, tz_offset_s, generation } => {
+            let (report, error_notice) = execute_bg_export_anki(
+                db_path,
+                vault_dir,
+                dest_path,
+                options,
+                tz_offset_s,
+            )
+            BgReply.AnkiExported { vault_dir, generation, report, error_notice }
+        }
+    }
+}
+
+/// Dedicated background worker for GGUF validation, read-only WAL Statistics, and read-only WAL Anki export.
+fn bg_worker(jobs: std.sync.Channel<BgJob>, replies: std.sync.Channel<BgReply>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let reply = execute_bg_job(move job)
+        let _ = replies.try_send(move reply)
+    }
+}
+
+/// Submits queued background jobs and drains completed replies on the GUI thread.
+fn pump_bg(
+    mut s: DesktopSession,
+    jobs: std.sync.Channel<BgJob>,
+    replies: std.sync.Channel<BgReply>,
+) -> bool
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error, recolo.ui.PlatformError }
+{
+    let changed = false
+    let queued = std.mem.take(mut s.pending_bg_jobs)
+    // Reverse once so O(1) pop() preserves FIFO submission order.
+    let n = queued.len()
+    let left = 0u64
+    let right = n
+    while left + 1u64 < right {
+        right = right - 1u64
+        queued.swap(left, right)
+        left = left + 1u64
+    }
+    while !queued.is_empty() {
+        let .Ok(job) = try queued.pop() else { break }
+        match jobs.try_send(move job) {
+            .Ok(_) => {
+                s.bg_in_flight = s.bg_in_flight + 1u64
+                changed = true
+            }
+            .Err(.Full { item }) => { s.pending_bg_jobs.push(move item) }
+            .Err(.Closed { .. }) => (),
+        }
+    }
+    loop {
+        let .Ok(reply) = replies.try_recv() else { break }
+        if s.bg_in_flight > 0u64 {
+            s.bg_in_flight = s.bg_in_flight - 1u64
+        }
+        if apply_bg_reply(mut s, move reply)? {
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn apply_bg_reply(mut s: DesktopSession, move reply: BgReply) -> bool
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error, recolo.ui.PlatformError }
+{
+    match move reply {
+        .Gguf { path, vault_dir, startup, generation, outcome } => {
+            if vault_dir != s.vault_dir || generation != s.bg_generation {
+                return false
+            }
+            if startup {
+                s.rwkv_startup_loading = false
+            }
+            apply_bg_gguf_outcome(mut s, path, startup, move outcome)?
+            true
+        }
+        .Statistics { vault_dir, scope, generation, report } => {
+            if vault_dir != s.vault_dir || generation != s.bg_stats_generation || !(s.ui.route is .Statistics) {
+                return false
+            }
+            if s.ui.statistics.scope != scope {
+                return false
+            }
+            match move report {
+                .Some(rep) => {
+                    recolo.ui.set_statistics(mut s.ui.statistics, move rep)
+                    true
+                }
+                .None => {
+                    // Fallback cleanly to synchronous read on the live connection if RO open hit contention.
+                    s.load_statistics_sync()?
+                    true
+                }
+            }
+        }
+        .AnkiExported { vault_dir, generation, report, error_notice } => {
+            if vault_dir != s.vault_dir || generation != s.bg_generation {
+                return false
+            }
+            apply_anki_export_result(mut s, report, error_notice)
+            true
+        }
+    }
+}
