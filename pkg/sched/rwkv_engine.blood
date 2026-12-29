@@ -220,17 +220,24 @@ pub fn RwkvEntityState.fresh(module_idx: u8) -> RwkvEntityState fails { RwkvErro
     }
 }
 
+/// Creates a zero-allocation placeholder `RwkvEntityState` used when an `InstantCandidate`
+/// references a deduplicated entity state in `InstantJobSnapshot.shared_*`.
+pub fn RwkvEntityState.empty_placeholder(module_idx: u8) -> RwkvEntityState {
+    RwkvEntityState {
+        module_idx,
+        n_layers: 0u8,
+        initialized: false,
+        data: Vec.new(),
+    }
+}
+
 /// Deep-clones an `RwkvEntityState`.
 pub fn RwkvEntityState.clone_state(s: RwkvEntityState) -> RwkvEntityState {
-    let copy_data: Vec<f32> = std.Vec.with_capacity(s.data.len())
-    for i in 0u64..s.data.len() {
-        copy_data.push(s.data[i])
-    }
     RwkvEntityState {
         module_idx: s.module_idx,
         n_layers: s.n_layers,
         initialized: s.initialized,
-        data: copy_data,
+        data: s.data.clone(),
     }
 }
 
@@ -2221,10 +2228,77 @@ pub fn rwkv_step(
 // Batched immutable `InstantQuery` forward pass (4-card f32x8 GEMM & BLAS SGEMM)
 // ---------------------------------------------------------------------------
 
+priv fn validate_entity_state_len(entity: RwkvEntityState, expected_layers: u64) fails { RwkvError } {
+    if entity.data.len() != expected_layers * RWKV_LAYER_STATE_FLOATS {
+        fail RwkvError.InvalidStateLength
+    }
+}
+
+priv fn validate_batch_states(
+    weights: [f32],
+    has_cands: bool,
+    cands: [InstantCandidate],
+    shared: RwkvFiveState,
+    shared_decks: [RwkvEntityState],
+    shared_notes: [RwkvEntityState],
+    shared_presets: [RwkvEntityState],
+    shared_user: [RwkvEntityState],
+    batch: u64,
+) fails { RwkvError } {
+    if weights.len() != RWKV_TOTAL_PARAMS {
+        fail RwkvError.InvalidWeightBuffer
+    }
+    if !has_cands {
+        validate_states_and_weights(weights, shared)?
+        return
+    }
+    if cands.len() != batch {
+        fail RwkvError.InvalidStateLength
+    }
+    for d in shared_decks {
+        validate_entity_state_len(d, 4u64)?
+    }
+    for n in shared_notes {
+        validate_entity_state_len(n, 2u64)?
+    }
+    for p in shared_presets {
+        validate_entity_state_len(p, 3u64)?
+    }
+    if shared_user.len() > 1u64 {
+        fail RwkvError.InvalidStateLength
+    }
+    if shared_user.len() == 1u64 {
+        validate_entity_state_len(shared_user[0], 4u64)?
+    }
+    for b in 0u64..batch {
+        let c = cands[b]
+        validate_entity_state_len(c.five_state.card, 3u64)?
+        match c.shared_deck_idx {
+            .Some(idx) => if idx >= shared_decks.len() { fail RwkvError.InvalidStateLength },
+            .None => validate_entity_state_len(c.five_state.deck, 4u64)?,
+        }
+        match c.shared_note_idx {
+            .Some(idx) => if idx >= shared_notes.len() { fail RwkvError.InvalidStateLength },
+            .None => validate_entity_state_len(c.five_state.note, 2u64)?,
+        }
+        match c.shared_preset_idx {
+            .Some(idx) => if idx >= shared_presets.len() { fail RwkvError.InvalidStateLength },
+            .None => validate_entity_state_len(c.five_state.preset, 3u64)?,
+        }
+        if shared_user.is_empty() {
+            validate_entity_state_len(c.five_state.user, 4u64)?
+        }
+    }
+}
+
 priv fn batch_module_any_init(
     has_cands: bool,
     cands: [InstantCandidate],
     shared: RwkvFiveState,
+    shared_decks: [RwkvEntityState],
+    shared_notes: [RwkvEntityState],
+    shared_presets: [RwkvEntityState],
+    shared_user: [RwkvEntityState],
     mod_idx: u8,
     batch: u64,
 ) -> bool {
@@ -2237,12 +2311,24 @@ priv fn batch_module_any_init(
             _ => shared.user.initialized,
         }
     }
+    if mod_idx == 4u8 && shared_user.len() == 1u64 {
+        return shared_user[0].initialized
+    }
     for b in 0u64..batch {
         let init = match mod_idx {
             0u8 => cands[b].five_state.card.initialized,
-            1u8 => cands[b].five_state.deck.initialized,
-            2u8 => cands[b].five_state.note.initialized,
-            3u8 => cands[b].five_state.preset.initialized,
+            1u8 => match cands[b].shared_deck_idx {
+                .Some(idx) => shared_decks[idx].initialized,
+                .None => cands[b].five_state.deck.initialized,
+            },
+            2u8 => match cands[b].shared_note_idx {
+                .Some(idx) => shared_notes[idx].initialized,
+                .None => cands[b].five_state.note.initialized,
+            },
+            3u8 => match cands[b].shared_preset_idx {
+                .Some(idx) => shared_presets[idx].initialized,
+                .None => cands[b].five_state.preset.initialized,
+            },
             _ => cands[b].five_state.user.initialized,
         }
         if init {
@@ -2323,6 +2409,10 @@ priv fn batch_module_tm_prep(
     has_cands: bool,
     cands: [InstantCandidate],
     shared: RwkvFiveState,
+    shared_decks: [RwkvEntityState],
+    shared_notes: [RwkvEntityState],
+    shared_presets: [RwkvEntityState],
+    shared_user: [RwkvEntityState],
     mod_idx: u8,
     st_base: u64,
     batch: u64,
@@ -2346,10 +2436,23 @@ priv fn batch_module_tm_prep(
         if has_cands {
             match mod_idx {
                 0u8 => batch_card_tm_prep_for_entity(cands[b].five_state.card, st_base, x_ln, b_off, lerp, mut r_in, mut k_in, mut v_in, mut d_in, mut a_in, mut g_in, mut ks_in, mut vs_in),
-                1u8 => batch_card_tm_prep_for_entity(cands[b].five_state.deck, st_base, x_ln, b_off, lerp, mut r_in, mut k_in, mut v_in, mut d_in, mut a_in, mut g_in, mut ks_in, mut vs_in),
-                2u8 => batch_card_tm_prep_for_entity(cands[b].five_state.note, st_base, x_ln, b_off, lerp, mut r_in, mut k_in, mut v_in, mut d_in, mut a_in, mut g_in, mut ks_in, mut vs_in),
-                3u8 => batch_card_tm_prep_for_entity(cands[b].five_state.preset, st_base, x_ln, b_off, lerp, mut r_in, mut k_in, mut v_in, mut d_in, mut a_in, mut g_in, mut ks_in, mut vs_in),
-                _ => batch_card_tm_prep_for_entity(cands[b].five_state.user, st_base, x_ln, b_off, lerp, mut r_in, mut k_in, mut v_in, mut d_in, mut a_in, mut g_in, mut ks_in, mut vs_in),
+                1u8 => match cands[b].shared_deck_idx {
+                    .Some(idx) => batch_card_tm_prep_for_entity(shared_decks[idx], st_base, x_ln, b_off, lerp, mut r_in, mut k_in, mut v_in, mut d_in, mut a_in, mut g_in, mut ks_in, mut vs_in),
+                    .None => batch_card_tm_prep_for_entity(cands[b].five_state.deck, st_base, x_ln, b_off, lerp, mut r_in, mut k_in, mut v_in, mut d_in, mut a_in, mut g_in, mut ks_in, mut vs_in),
+                },
+                2u8 => match cands[b].shared_note_idx {
+                    .Some(idx) => batch_card_tm_prep_for_entity(shared_notes[idx], st_base, x_ln, b_off, lerp, mut r_in, mut k_in, mut v_in, mut d_in, mut a_in, mut g_in, mut ks_in, mut vs_in),
+                    .None => batch_card_tm_prep_for_entity(cands[b].five_state.note, st_base, x_ln, b_off, lerp, mut r_in, mut k_in, mut v_in, mut d_in, mut a_in, mut g_in, mut ks_in, mut vs_in),
+                },
+                3u8 => match cands[b].shared_preset_idx {
+                    .Some(idx) => batch_card_tm_prep_for_entity(shared_presets[idx], st_base, x_ln, b_off, lerp, mut r_in, mut k_in, mut v_in, mut d_in, mut a_in, mut g_in, mut ks_in, mut vs_in),
+                    .None => batch_card_tm_prep_for_entity(cands[b].five_state.preset, st_base, x_ln, b_off, lerp, mut r_in, mut k_in, mut v_in, mut d_in, mut a_in, mut g_in, mut ks_in, mut vs_in),
+                },
+                _ => if shared_user.len() == 1u64 {
+                    batch_card_tm_prep_for_entity(shared_user[0], st_base, x_ln, b_off, lerp, mut r_in, mut k_in, mut v_in, mut d_in, mut a_in, mut g_in, mut ks_in, mut vs_in)
+                } else {
+                    batch_card_tm_prep_for_entity(cands[b].five_state.user, st_base, x_ln, b_off, lerp, mut r_in, mut k_in, mut v_in, mut d_in, mut a_in, mut g_in, mut ks_in, mut vs_in)
+                },
             }
         } else {
             match mod_idx {
@@ -2367,6 +2470,10 @@ priv fn batch_module_wkv_all(
     has_cands: bool,
     cands: [InstantCandidate],
     shared: RwkvFiveState,
+    shared_decks: [RwkvEntityState],
+    shared_notes: [RwkvEntityState],
+    shared_presets: [RwkvEntityState],
+    shared_user: [RwkvEntityState],
     mod_idx: u8,
     st_base: u64,
     batch: u64,
@@ -2387,10 +2494,23 @@ priv fn batch_module_wkv_all(
         if has_cands {
             match mod_idx {
                 0u8 => batch_card_wkv_for_entity(cands[b].five_state.card, st_base, r, k, v, ks, vs, a_vec, d_vec, g_vec, b, gn_w, gn_b, bonus, mut gated),
-                1u8 => batch_card_wkv_for_entity(cands[b].five_state.deck, st_base, r, k, v, ks, vs, a_vec, d_vec, g_vec, b, gn_w, gn_b, bonus, mut gated),
-                2u8 => batch_card_wkv_for_entity(cands[b].five_state.note, st_base, r, k, v, ks, vs, a_vec, d_vec, g_vec, b, gn_w, gn_b, bonus, mut gated),
-                3u8 => batch_card_wkv_for_entity(cands[b].five_state.preset, st_base, r, k, v, ks, vs, a_vec, d_vec, g_vec, b, gn_w, gn_b, bonus, mut gated),
-                _ => batch_card_wkv_for_entity(cands[b].five_state.user, st_base, r, k, v, ks, vs, a_vec, d_vec, g_vec, b, gn_w, gn_b, bonus, mut gated),
+                1u8 => match cands[b].shared_deck_idx {
+                    .Some(idx) => batch_card_wkv_for_entity(shared_decks[idx], st_base, r, k, v, ks, vs, a_vec, d_vec, g_vec, b, gn_w, gn_b, bonus, mut gated),
+                    .None => batch_card_wkv_for_entity(cands[b].five_state.deck, st_base, r, k, v, ks, vs, a_vec, d_vec, g_vec, b, gn_w, gn_b, bonus, mut gated),
+                },
+                2u8 => match cands[b].shared_note_idx {
+                    .Some(idx) => batch_card_wkv_for_entity(shared_notes[idx], st_base, r, k, v, ks, vs, a_vec, d_vec, g_vec, b, gn_w, gn_b, bonus, mut gated),
+                    .None => batch_card_wkv_for_entity(cands[b].five_state.note, st_base, r, k, v, ks, vs, a_vec, d_vec, g_vec, b, gn_w, gn_b, bonus, mut gated),
+                },
+                3u8 => match cands[b].shared_preset_idx {
+                    .Some(idx) => batch_card_wkv_for_entity(shared_presets[idx], st_base, r, k, v, ks, vs, a_vec, d_vec, g_vec, b, gn_w, gn_b, bonus, mut gated),
+                    .None => batch_card_wkv_for_entity(cands[b].five_state.preset, st_base, r, k, v, ks, vs, a_vec, d_vec, g_vec, b, gn_w, gn_b, bonus, mut gated),
+                },
+                _ => if shared_user.len() == 1u64 {
+                    batch_card_wkv_for_entity(shared_user[0], st_base, r, k, v, ks, vs, a_vec, d_vec, g_vec, b, gn_w, gn_b, bonus, mut gated)
+                } else {
+                    batch_card_wkv_for_entity(cands[b].five_state.user, st_base, r, k, v, ks, vs, a_vec, d_vec, g_vec, b, gn_w, gn_b, bonus, mut gated)
+                },
             }
         } else {
             match mod_idx {
@@ -2408,6 +2528,10 @@ priv fn batch_module_cm_prep(
     has_cands: bool,
     cands: [InstantCandidate],
     shared: RwkvFiveState,
+    shared_decks: [RwkvEntityState],
+    shared_notes: [RwkvEntityState],
+    shared_presets: [RwkvEntityState],
+    shared_user: [RwkvEntityState],
     mod_idx: u8,
     cm_st_off: u64,
     batch: u64,
@@ -2424,10 +2548,23 @@ priv fn batch_module_cm_prep(
         if has_cands {
             match mod_idx {
                 0u8 => batch_card_cm_lerp_for_entity(cands[b].five_state.card, cm_st_off, cm_x, b_off, cm_lerp, mut cm_in),
-                1u8 => batch_card_cm_lerp_for_entity(cands[b].five_state.deck, cm_st_off, cm_x, b_off, cm_lerp, mut cm_in),
-                2u8 => batch_card_cm_lerp_for_entity(cands[b].five_state.note, cm_st_off, cm_x, b_off, cm_lerp, mut cm_in),
-                3u8 => batch_card_cm_lerp_for_entity(cands[b].five_state.preset, cm_st_off, cm_x, b_off, cm_lerp, mut cm_in),
-                _ => batch_card_cm_lerp_for_entity(cands[b].five_state.user, cm_st_off, cm_x, b_off, cm_lerp, mut cm_in),
+                1u8 => match cands[b].shared_deck_idx {
+                    .Some(idx) => batch_card_cm_lerp_for_entity(shared_decks[idx], cm_st_off, cm_x, b_off, cm_lerp, mut cm_in),
+                    .None => batch_card_cm_lerp_for_entity(cands[b].five_state.deck, cm_st_off, cm_x, b_off, cm_lerp, mut cm_in),
+                },
+                2u8 => match cands[b].shared_note_idx {
+                    .Some(idx) => batch_card_cm_lerp_for_entity(shared_notes[idx], cm_st_off, cm_x, b_off, cm_lerp, mut cm_in),
+                    .None => batch_card_cm_lerp_for_entity(cands[b].five_state.note, cm_st_off, cm_x, b_off, cm_lerp, mut cm_in),
+                },
+                3u8 => match cands[b].shared_preset_idx {
+                    .Some(idx) => batch_card_cm_lerp_for_entity(shared_presets[idx], cm_st_off, cm_x, b_off, cm_lerp, mut cm_in),
+                    .None => batch_card_cm_lerp_for_entity(cands[b].five_state.preset, cm_st_off, cm_x, b_off, cm_lerp, mut cm_in),
+                },
+                _ => if shared_user.len() == 1u64 {
+                    batch_card_cm_lerp_for_entity(shared_user[0], cm_st_off, cm_x, b_off, cm_lerp, mut cm_in)
+                } else {
+                    batch_card_cm_lerp_for_entity(cands[b].five_state.user, cm_st_off, cm_x, b_off, cm_lerp, mut cm_in)
+                },
             }
         } else {
             match mod_idx {
@@ -2441,7 +2578,7 @@ priv fn batch_module_cm_prep(
     }
 }
 
-/// Reusable scratch buffers for batched RWKV-7 `InstantQuery` execution (`batch <= 48`).
+/// Reusable scratch buffers for batched read-only RWKV-7 execution (`batch <= 48`).
 priv struct RwkvBatchScratch {
     x_ln: Vec<f32>,
     r_in: Vec<f32>,
@@ -2526,30 +2663,47 @@ priv fn batch_finalize_head_p(p_logits: [f32], batch: u64) -> Vec<RwkvQueryOutpu
     out
 }
 
-priv fn run_query_batch_simd_impl(
+priv fn batch_finalize_all_heads(
+    ahead_logits: [f32],
+    w_logits: [f32],
+    p_logits: [f32],
+    batch: u64,
+) -> Vec<RwkvStepOutput> fails { RwkvError } {
+    let out: Vec<RwkvStepOutput> = Vec.with_capacity(batch)
+    for b in 0u64..batch {
+        let off128 = b * 128u64
+        let off4 = b * 4u64
+        let out_ahead: [f32; 128] = [0.0f32; 128]
+        for j in 0u64..128u64 {
+            out_ahead[j] = ahead_logits[off128 + j]
+        }
+        let out_w: [f32; 128] = [0.0f32; 128]
+        softmax_f32(w_logits[off128..off128 + 128u64], mut out_w)
+        let out_p: [f32; 4] = [0.0f32; 4]
+        softmax_f32(p_logits[off4..off4 + 4u64], mut out_p)
+        out.push(finalize_step_output(out_ahead, out_w, out_p)?)
+    }
+    out
+}
+
+/// Runs the shared read-only 5-level 16-layer RWKV-7 backbone + `prehead_norm` via `SimdF32x4`,
+/// returning `(pre: [batch, 128], fc0_scratch: [batch, 512])` with zero state mutation or cloning.
+priv fn run_readonly_backbone_simd_impl(
     weights: [f32],
     features: [[f32; 92]],
     has_cands: bool,
     cands: [InstantCandidate],
     shared: RwkvFiveState,
-) -> Vec<RwkvQueryOutput> fails { RwkvError } {
+    shared_decks: [RwkvEntityState],
+    shared_notes: [RwkvEntityState],
+    shared_presets: [RwkvEntityState],
+    shared_user: [RwkvEntityState],
+) -> (Vec<f32>, Vec<f32>) fails { RwkvError } {
     let batch = features.len()
-    if batch == 0u64 {
-        return Vec.new()
-    }
-    if weights.len() != RWKV_TOTAL_PARAMS {
-        fail RwkvError.InvalidWeightBuffer
-    }
-    if has_cands {
-        if cands.len() != batch {
-            fail RwkvError.InvalidStateLength
-        }
-        for b in 0u64..batch {
-            validate_states_and_weights(weights, cands[b].five_state)?
-        }
-    } else {
-        validate_states_and_weights(weights, shared)?
-    }
+    validate_batch_states(
+        weights, has_cands, cands, shared,
+        shared_decks, shared_notes, shared_presets, shared_user, batch,
+    )?
 
     let empty_bias: [f32; 1] = [0.0f32; 1]
     let x_flat = batch_pack_features(features)?
@@ -2578,14 +2732,20 @@ priv fn run_query_batch_simd_impl(
         let n_layers = mod_layers[m_idx]
         let k_dim = mod_kdim[m_idx]
         let mod_u8 = m_idx.to_u8()
-        let any_init = batch_module_any_init(has_cands, cands, shared, mod_u8, batch)
+        let any_init = batch_module_any_init(
+            has_cands, cands, shared,
+            shared_decks, shared_notes, shared_presets, shared_user,
+            mod_u8, batch,
+        )
         for l in 0u64..n_layers {
             let tb = 6 + (first_gl + l) * 30
             let st_base = l * RWKV_LAYER_STATE_FLOATS
 
             if any_init {
                 batch_module_tm_prep(
-                    has_cands, cands, shared, mod_u8, st_base, batch, h_batch,
+                    has_cands, cands, shared,
+                    shared_decks, shared_notes, shared_presets, shared_user,
+                    mod_u8, st_base, batch, h_batch,
                     tensor_at(weights, tb + 0), tensor_at(weights, tb + 1), tensor_at(weights, tb + 2),
                     mut sc.x_ln, mut sc.r_in, mut sc.k_in, mut sc.v_in, mut sc.d_in, mut sc.a_in, mut sc.g_in, mut sc.ks_in, mut sc.vs_in,
                 )
@@ -2642,7 +2802,9 @@ priv fn run_query_batch_simd_impl(
             simd_sigmoid_inplace_f32x8(mut sc.vs, 0, batch * 4u64)
 
             batch_module_wkv_all(
-                has_cands, cands, shared, mod_u8, st_base, batch,
+                has_cands, cands, shared,
+                shared_decks, shared_notes, shared_presets, shared_user,
+                mod_u8, st_base, batch,
                 sc.r, sc.k, sc.v, sc.ks, sc.vs, sc.a_vec, sc.d_vec, sc.g_vec,
                 tensor_at(weights, tb + 23), tensor_at(weights, tb + 24), tensor_at(weights, tb + 3),
                 mut sc.gated,
@@ -2655,7 +2817,9 @@ priv fn run_query_batch_simd_impl(
             if any_init {
                 let cm_st_off = st_base + 4224
                 batch_module_cm_prep(
-                    has_cands, cands, shared, mod_u8, cm_st_off, batch, h_batch,
+                    has_cands, cands, shared,
+                    shared_decks, shared_notes, shared_presets, shared_user,
+                    mod_u8, cm_st_off, batch, h_batch,
                     tensor_at(weights, tb + 25), tensor_at(weights, tb + 26), tensor_at(weights, tb + 27),
                     mut sc.x_ln, mut sc.r_in,
                 )
@@ -2674,7 +2838,6 @@ priv fn run_query_batch_simd_impl(
         }
     }
 
-    // prehead_norm + head_p ONLY (skips unused head_ahead & head_w)
     check_all_finite_f32(h_batch, 0, b128)?
     let pre_w = tensor_at(weights, 486)
     let pre_b = tensor_at(weights, 487)
@@ -2682,37 +2845,27 @@ priv fn run_query_batch_simd_impl(
         layer_norm_f32_at(h_batch, b * 128u64, 128, pre_w, pre_b, RWKV_LN_EPS, mut sc.x_ln, b * 128u64)
     }
     check_all_finite_f32(sc.x_ln, 0, b128)?
-    simd_gemm_nt_f32x8(batch, 512, 128, sc.x_ln, tensor_at(weights, 500), true, tensor_at(weights, 501), mut fc0)
-    check_all_finite_f32(fc0, 0, batch * 512u64)?
-    relu_inplace_f32x8(mut fc0, 0, batch * 512u64)
-    simd_gemm_nt_f32x8(batch, 4, 512, fc0, tensor_at(weights, 502), true, tensor_at(weights, 503), mut sc.ks)
-    batch_finalize_head_p(sc.ks, batch)?
+    (sc.x_ln, fc0)
 }
 
-priv fn run_query_batch_blas_impl(
+/// Runs the shared read-only 5-level 16-layer RWKV-7 backbone + `prehead_norm` via `blas.Blas`,
+/// returning `(pre: [batch, 128], fc0_scratch: [batch, 512])` with zero state mutation or cloning.
+priv fn run_readonly_backbone_blas_impl(
     weights: [f32],
     features: [[f32; 92]],
     has_cands: bool,
     cands: [InstantCandidate],
     shared: RwkvFiveState,
-) -> Vec<RwkvQueryOutput> needs { blas.Blas } fails { RwkvError } {
+    shared_decks: [RwkvEntityState],
+    shared_notes: [RwkvEntityState],
+    shared_presets: [RwkvEntityState],
+    shared_user: [RwkvEntityState],
+) -> (Vec<f32>, Vec<f32>) needs { blas.Blas } fails { RwkvError } {
     let batch = features.len()
-    if batch == 0u64 {
-        return Vec.new()
-    }
-    if weights.len() != RWKV_TOTAL_PARAMS {
-        fail RwkvError.InvalidWeightBuffer
-    }
-    if has_cands {
-        if cands.len() != batch {
-            fail RwkvError.InvalidStateLength
-        }
-        for b in 0u64..batch {
-            validate_states_and_weights(weights, cands[b].five_state)?
-        }
-    } else {
-        validate_states_and_weights(weights, shared)?
-    }
+    validate_batch_states(
+        weights, has_cands, cands, shared,
+        shared_decks, shared_notes, shared_presets, shared_user, batch,
+    )?
 
     let empty_bias: [f32; 1] = [0.0f32; 1]
     let x_flat = batch_pack_features(features)?
@@ -2741,14 +2894,20 @@ priv fn run_query_batch_blas_impl(
         let n_layers = mod_layers[m_idx]
         let k_dim = mod_kdim[m_idx]
         let mod_u8 = m_idx.to_u8()
-        let any_init = batch_module_any_init(has_cands, cands, shared, mod_u8, batch)
+        let any_init = batch_module_any_init(
+            has_cands, cands, shared,
+            shared_decks, shared_notes, shared_presets, shared_user,
+            mod_u8, batch,
+        )
         for l in 0u64..n_layers {
             let tb = 6 + (first_gl + l) * 30
             let st_base = l * RWKV_LAYER_STATE_FLOATS
 
             if any_init {
                 batch_module_tm_prep(
-                    has_cands, cands, shared, mod_u8, st_base, batch, h_batch,
+                    has_cands, cands, shared,
+                    shared_decks, shared_notes, shared_presets, shared_user,
+                    mod_u8, st_base, batch, h_batch,
                     tensor_at(weights, tb + 0), tensor_at(weights, tb + 1), tensor_at(weights, tb + 2),
                     mut sc.x_ln, mut sc.r_in, mut sc.k_in, mut sc.v_in, mut sc.d_in, mut sc.a_in, mut sc.g_in, mut sc.ks_in, mut sc.vs_in,
                 )
@@ -2805,7 +2964,9 @@ priv fn run_query_batch_blas_impl(
             simd_sigmoid_inplace_f32x8(mut sc.vs, 0, batch * 4u64)
 
             batch_module_wkv_all(
-                has_cands, cands, shared, mod_u8, st_base, batch,
+                has_cands, cands, shared,
+                shared_decks, shared_notes, shared_presets, shared_user,
+                mod_u8, st_base, batch,
                 sc.r, sc.k, sc.v, sc.ks, sc.vs, sc.a_vec, sc.d_vec, sc.g_vec,
                 tensor_at(weights, tb + 23), tensor_at(weights, tb + 24), tensor_at(weights, tb + 3),
                 mut sc.gated,
@@ -2817,7 +2978,9 @@ priv fn run_query_batch_blas_impl(
             if any_init {
                 let cm_st_off = st_base + 4224
                 batch_module_cm_prep(
-                    has_cands, cands, shared, mod_u8, cm_st_off, batch, h_batch,
+                    has_cands, cands, shared,
+                    shared_decks, shared_notes, shared_presets, shared_user,
+                    mod_u8, cm_st_off, batch, h_batch,
                     tensor_at(weights, tb + 25), tensor_at(weights, tb + 26), tensor_at(weights, tb + 27),
                     mut sc.x_ln, mut sc.r_in,
                 )
@@ -2843,11 +3006,144 @@ priv fn run_query_batch_blas_impl(
         layer_norm_f32_at(h_batch, b * 128u64, 128, pre_w, pre_b, RWKV_LN_EPS, mut sc.x_ln, b * 128u64)
     }
     check_all_finite_f32(sc.x_ln, 0, b128)?
-    blas_gemm_nt(batch, 512, 128, sc.x_ln, tensor_at(weights, 500), true, tensor_at(weights, 501), mut fc0)?
+    (sc.x_ln, fc0)
+}
+
+priv fn run_query_batch_simd_impl(
+    weights: [f32],
+    features: [[f32; 92]],
+    has_cands: bool,
+    cands: [InstantCandidate],
+    shared: RwkvFiveState,
+    shared_decks: [RwkvEntityState],
+    shared_notes: [RwkvEntityState],
+    shared_presets: [RwkvEntityState],
+    shared_user: [RwkvEntityState],
+) -> Vec<RwkvQueryOutput> fails { RwkvError } {
+    let batch = features.len()
+    if batch == 0u64 {
+        return Vec.new()
+    }
+    let (pre, fc0) = run_readonly_backbone_simd_impl(
+        weights, features, has_cands, cands, shared,
+        shared_decks, shared_notes, shared_presets, shared_user,
+    )?
+    // head_p ONLY (skips unused head_ahead & head_w)
+    simd_gemm_nt_f32x8(batch, 512, 128, pre, tensor_at(weights, 500), true, tensor_at(weights, 501), mut fc0)
     check_all_finite_f32(fc0, 0, batch * 512u64)?
     relu_inplace_f32x8(mut fc0, 0, batch * 512u64)
-    blas_gemm_nt(batch, 4, 512, fc0, tensor_at(weights, 502), true, tensor_at(weights, 503), mut sc.ks)?
-    batch_finalize_head_p(sc.ks, batch)?
+    let p_logits: Vec<f32> = std.Vec.filled(batch * 4u64, 0.0f32)
+    simd_gemm_nt_f32x8(batch, 4, 512, fc0, tensor_at(weights, 502), true, tensor_at(weights, 503), mut p_logits)
+    batch_finalize_head_p(p_logits, batch)?
+}
+
+priv fn run_query_batch_blas_impl(
+    weights: [f32],
+    features: [[f32; 92]],
+    has_cands: bool,
+    cands: [InstantCandidate],
+    shared: RwkvFiveState,
+    shared_decks: [RwkvEntityState],
+    shared_notes: [RwkvEntityState],
+    shared_presets: [RwkvEntityState],
+    shared_user: [RwkvEntityState],
+) -> Vec<RwkvQueryOutput> needs { blas.Blas } fails { RwkvError } {
+    let batch = features.len()
+    if batch == 0u64 {
+        return Vec.new()
+    }
+    let (pre, fc0) = run_readonly_backbone_blas_impl(
+        weights, features, has_cands, cands, shared,
+        shared_decks, shared_notes, shared_presets, shared_user,
+    )?
+    blas_gemm_nt(batch, 512, 128, pre, tensor_at(weights, 500), true, tensor_at(weights, 501), mut fc0)?
+    check_all_finite_f32(fc0, 0, batch * 512u64)?
+    relu_inplace_f32x8(mut fc0, 0, batch * 512u64)
+    let p_logits: Vec<f32> = std.Vec.filled(batch * 4u64, 0.0f32)
+    blas_gemm_nt(batch, 4, 512, fc0, tensor_at(weights, 502), true, tensor_at(weights, 503), mut p_logits)?
+    batch_finalize_head_p(p_logits, batch)?
+}
+
+/// Batched zero-clone read-only (`skip=true`) forward pass computing all three output heads
+/// (`head_ahead`, `head_w`, `head_p`) across multiple feature rows sharing an immutable `RwkvFiveState`
+/// (e.g., all 4 counterfactual rating buttons in a single 4-row register-tiled GEMM / BLAS SGEMM).
+pub fn rwkv_step_preview_batch(
+    model: RwkvModel,
+    backend: RwkvBackend,
+    features: [[f32; 92]],
+    states: RwkvFiveState,
+) -> Vec<RwkvStepOutput> needs { blas.Blas } fails { RwkvError } {
+    let batch = features.len()
+    if batch == 0u64 {
+        return Vec.new()
+    }
+    let weights = model.weights
+    let empty_cands: Vec<InstantCandidate> = Vec.new()
+    let empty_ents: Vec<RwkvEntityState> = Vec.new()
+    let b128 = batch * 128u64
+    let b512 = batch * 512u64
+    let ahead_logits: Vec<f32> = std.Vec.filled(b128, 0.0f32)
+    let w0: Vec<f32> = std.Vec.filled(b128, 0.0f32)
+    let w0_ln: Vec<f32> = std.Vec.filled(b128, 0.0f32)
+    let w_logits: Vec<f32> = std.Vec.filled(b128, 0.0f32)
+    let p_logits: Vec<f32> = std.Vec.filled(batch * 4u64, 0.0f32)
+
+    match backend {
+        RwkvBackend.SimdF32x4 => {
+            let (pre, fc0) = run_readonly_backbone_simd_impl(
+                weights, features, false, empty_cands.view_of(), states,
+                empty_ents.view_of(), empty_ents.view_of(), empty_ents.view_of(), empty_ents.view_of(),
+            )?
+            // head_ahead: 128 -> 512 -> ReLU -> 128
+            simd_gemm_nt_f32x8(batch, 512, 128, pre, tensor_at(weights, 488), true, tensor_at(weights, 489), mut fc0)
+            check_all_finite_f32(fc0, 0, b512)?
+            relu_inplace_f32x8(mut fc0, 0, b512)
+            simd_gemm_nt_f32x8(batch, 128, 512, fc0, tensor_at(weights, 490), true, tensor_at(weights, 491), mut ahead_logits)
+            // head_w: 128 -> 128 -> ReLU -> LN -> 512 -> 128 -> Softmax
+            simd_gemm_nt_f32x8(batch, 128, 128, pre, tensor_at(weights, 492), true, tensor_at(weights, 493), mut w0)
+            check_all_finite_f32(w0, 0, b128)?
+            relu_inplace_f32x8(mut w0, 0, b128)
+            let wln_w = tensor_at(weights, 494)
+            let wln_b = tensor_at(weights, 495)
+            for b in 0u64..batch {
+                layer_norm_f32_at(w0, b * 128u64, 128, wln_w, wln_b, RWKV_LN_EPS, mut w0_ln, b * 128u64)
+            }
+            simd_gemm_nt_f32x8(batch, 512, 128, w0_ln, tensor_at(weights, 496), true, tensor_at(weights, 497), mut fc0)
+            simd_gemm_nt_f32x8(batch, 128, 512, fc0, tensor_at(weights, 498), true, tensor_at(weights, 499), mut w_logits)
+            // head_p: 128 -> 512 -> ReLU -> 4 -> Softmax
+            simd_gemm_nt_f32x8(batch, 512, 128, pre, tensor_at(weights, 500), true, tensor_at(weights, 501), mut fc0)
+            check_all_finite_f32(fc0, 0, b512)?
+            relu_inplace_f32x8(mut fc0, 0, b512)
+            simd_gemm_nt_f32x8(batch, 4, 512, fc0, tensor_at(weights, 502), true, tensor_at(weights, 503), mut p_logits)
+        }
+        RwkvBackend.Blas => {
+            let (pre, fc0) = run_readonly_backbone_blas_impl(
+                weights, features, false, empty_cands.view_of(), states,
+                empty_ents.view_of(), empty_ents.view_of(), empty_ents.view_of(), empty_ents.view_of(),
+            )?
+            blas_gemm_nt(batch, 512, 128, pre, tensor_at(weights, 488), true, tensor_at(weights, 489), mut fc0)?
+            check_all_finite_f32(fc0, 0, b512)?
+            relu_inplace_f32x8(mut fc0, 0, b512)
+            blas_gemm_nt(batch, 128, 512, fc0, tensor_at(weights, 490), true, tensor_at(weights, 491), mut ahead_logits)?
+
+            blas_gemm_nt(batch, 128, 128, pre, tensor_at(weights, 492), true, tensor_at(weights, 493), mut w0)?
+            check_all_finite_f32(w0, 0, b128)?
+            relu_inplace_f32x8(mut w0, 0, b128)
+            let wln_w = tensor_at(weights, 494)
+            let wln_b = tensor_at(weights, 495)
+            for b in 0u64..batch {
+                layer_norm_f32_at(w0, b * 128u64, 128, wln_w, wln_b, RWKV_LN_EPS, mut w0_ln, b * 128u64)
+            }
+            blas_gemm_nt(batch, 512, 128, w0_ln, tensor_at(weights, 496), true, tensor_at(weights, 497), mut fc0)?
+            blas_gemm_nt(batch, 128, 512, fc0, tensor_at(weights, 498), true, tensor_at(weights, 499), mut w_logits)?
+
+            blas_gemm_nt(batch, 512, 128, pre, tensor_at(weights, 500), true, tensor_at(weights, 501), mut fc0)?
+            check_all_finite_f32(fc0, 0, b512)?
+            relu_inplace_f32x8(mut fc0, 0, b512)
+            blas_gemm_nt(batch, 4, 512, fc0, tensor_at(weights, 502), true, tensor_at(weights, 503), mut p_logits)?
+        }
+    }
+    batch_finalize_all_heads(ahead_logits, w_logits, p_logits, batch)?
 }
 
 /// Batched immutable `InstantQuery` scoring over a slice of `InstantCandidate`s (zero-FFI SIMD GEMM).
@@ -2855,11 +3151,18 @@ priv fn rwkv_step_query_candidates_simd(
     model: RwkvModel,
     features: [[f32; 92]],
     cands: [InstantCandidate],
+    shared_decks: [RwkvEntityState],
+    shared_notes: [RwkvEntityState],
+    shared_presets: [RwkvEntityState],
+    shared_user: [RwkvEntityState],
 ) -> Vec<RwkvQueryOutput> fails { RwkvError } {
     if cands.len() == 0u64 {
         return Vec.new()
     }
-    run_query_batch_simd_impl(model.weights, features, true, cands, cands[0].five_state)?
+    run_query_batch_simd_impl(
+        model.weights, features, true, cands, cands[0].five_state,
+        shared_decks, shared_notes, shared_presets, shared_user,
+    )?
 }
 
 /// Batched immutable `InstantQuery` scoring over a slice of `InstantCandidate`s (SIMD or BLAS SGEMM).
@@ -2868,13 +3171,23 @@ priv fn rwkv_step_query_candidates(
     backend: RwkvBackend,
     features: [[f32; 92]],
     cands: [InstantCandidate],
+    shared_decks: [RwkvEntityState],
+    shared_notes: [RwkvEntityState],
+    shared_presets: [RwkvEntityState],
+    shared_user: [RwkvEntityState],
 ) -> Vec<RwkvQueryOutput> needs { blas.Blas } fails { RwkvError } {
     if cands.len() == 0u64 {
         return Vec.new()
     }
     match backend {
-        RwkvBackend.SimdF32x4 => run_query_batch_simd_impl(model.weights, features, true, cands, cands[0].five_state)?,
-        RwkvBackend.Blas => run_query_batch_blas_impl(model.weights, features, true, cands, cands[0].five_state)?,
+        RwkvBackend.SimdF32x4 => run_query_batch_simd_impl(
+            model.weights, features, true, cands, cands[0].five_state,
+            shared_decks, shared_notes, shared_presets, shared_user,
+        )?,
+        RwkvBackend.Blas => run_query_batch_blas_impl(
+            model.weights, features, true, cands, cands[0].five_state,
+            shared_decks, shared_notes, shared_presets, shared_user,
+        )?,
     }
 }
 
@@ -2886,9 +3199,16 @@ priv fn rwkv_step_query_shared(
     shared: RwkvFiveState,
 ) -> Vec<RwkvQueryOutput> needs { blas.Blas } fails { RwkvError } {
     let empty_cands: Vec<InstantCandidate> = Vec.new()
+    let empty_ents: Vec<RwkvEntityState> = Vec.new()
     match backend {
-        RwkvBackend.SimdF32x4 => run_query_batch_simd_impl(model.weights, features, false, empty_cands.view_of(), shared)?,
-        RwkvBackend.Blas => run_query_batch_blas_impl(model.weights, features, false, empty_cands.view_of(), shared)?,
+        RwkvBackend.SimdF32x4 => run_query_batch_simd_impl(
+            model.weights, features, false, empty_cands.view_of(), shared,
+            empty_ents.view_of(), empty_ents.view_of(), empty_ents.view_of(), empty_ents.view_of(),
+        )?,
+        RwkvBackend.Blas => run_query_batch_blas_impl(
+            model.weights, features, false, empty_cands.view_of(), shared,
+            empty_ents.view_of(), empty_ents.view_of(), empty_ents.view_of(), empty_ents.view_of(),
+        )?,
     }
 }
 

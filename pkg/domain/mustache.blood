@@ -160,7 +160,7 @@ priv fn must_render_cloze_field(field_val: str, active_ordinal: u32, is_answer: 
                                     .Some(h_start) => {
                                         let h_end = after_close - 2
                                         let hv: view str = field_val[h_start..h_end]
-                                        if must_has_non_ws(hv.to_owned()) {
+                                        if must_has_non_ws(hv) {
                                             out.push(hv)
                                         } else {
                                             out.push("...")
@@ -243,10 +243,16 @@ priv fn must_extract_cloze_expected(field_val: str, active_ordinal: u32) -> str 
 }
 
 priv fn must_to_scalars(s: str) -> Vec<u32> {
-    let out: Vec<u32> = Vec.new()
     let n = s.len()
+    let out: Vec<u32> = Vec.with_capacity(n)
     let i: u64 = 0
     while i < n {
+        let b = std.text.byte(s, i)
+        if b < 128 {
+            out.push(b.to_u32())
+            i = i + 1
+            continue
+        }
         let dec = std.text.decode_char(s, i)
         out.push(std.text.scalar_at(s, i))
         i = i + dec.len
@@ -278,10 +284,10 @@ priv fn must_render_type_diff(expected: str, typed_opt: Option<str>) -> str {
     }
     let exp = san_trim_ascii_ws(expected)
     if typed.is_empty() {
-        return "<div class=\"recolo-type-diff\"><span class=\"typeMissed\">${html_escape(exp)}</span></div>"
+        return "<div class=\"recolo-type-diff\"><span class=\"typeMissed\">${san_html_escape(exp)}</span></div>"
     }
     if typed == exp {
-        return "<div class=\"recolo-type-diff\"><span class=\"typeGood\">${html_escape(exp)}</span></div>"
+        return "<div class=\"recolo-type-diff\"><span class=\"typeGood\">${san_html_escape(exp)}</span></div>"
     }
     let a = must_to_scalars(typed)
     let b = must_to_scalars(exp)
@@ -289,8 +295,8 @@ priv fn must_render_type_diff(expected: str, typed_opt: Option<str>) -> str {
     let n = b.len()
 
     // Bounded LCS for clean character-level alignment.
-    let typed_good: Vec<bool> = Vec.new()
-    let exp_good: Vec<bool> = Vec.new()
+    let typed_good: Vec<bool> = Vec.with_capacity(m)
+    let exp_good: Vec<bool> = Vec.with_capacity(n)
     let ti: u64 = 0
     while ti < m {
         typed_good.push(false)
@@ -304,8 +310,8 @@ priv fn must_render_type_diff(expected: str, typed_opt: Option<str>) -> str {
 
     if m <= MUST_MAX_LCS_LEN && n <= MUST_MAX_LCS_LEN {
         let cols = n + 1
-        let dp: Vec<u32> = Vec.new()
         let total = (m + 1) * cols
+        let dp: Vec<u32> = Vec.with_capacity(total)
         let z: u64 = 0
         while z < total {
             dp.push(0u32)
@@ -395,10 +401,9 @@ priv fn must_lookup_field_index(fields: [TemplateField], name: str) -> Option<u6
         }
         i = i + 1
     }
-    let low = san_ascii_lowercase(name)
     let j: u64 = 0
     while j < fields.len() {
-        if san_ascii_lowercase(fields[j].name) == low {
+        if ascii_eq_ci_both(fields[j].name, name) {
             return .Some(j)
         }
         j = j + 1
@@ -422,16 +427,19 @@ priv fn must_key_is_truthy_slices(
     meta: MustacheMeta,
     raw_key: str,
 ) -> bool {
-    let key = san_trim_ascii_ws(raw_key)
+    let (ka, kb) = san_trim_ws_bounds(raw_key, 0, raw_key.len())
+    let key: view str = raw_key[ka..kb]
     if key.is_empty() {
         return false
     }
-    match must_strip_prefix_ci(key, "cloze:") {
-        .Some(fname) => match must_lookup_field_index(fields, fname) {
-            .Some(idx) => return must_field_has_cloze_ord(fields[idx].value, meta.cloze_ordinal),
-            .None => return false,
-        },
-        .None => ()
+    if std.text.find_byte_in(key, 0, key.len(), 58) != key.len() {
+        match must_strip_prefix_ci(key, "cloze:") {
+            .Some(fname) => match must_lookup_field_index(fields, fname) {
+                .Some(idx) => return must_field_has_cloze_ord(fields[idx].value, meta.cloze_ordinal),
+                .None => return false,
+            },
+            .None => ()
+        }
     }
     if ascii_eq_ci(key, "tags") {
         for t in tags {
@@ -518,7 +526,6 @@ priv fn must_parse_tag_bounds(template: str, tag_start: u64, no_triple_close: bo
 /// Returns `(body_end, next_index_after_close_tag)`.
 priv fn must_find_section_close(template: str, body_start: u64, section_key: str) -> (u64, u64) {
     let n = template.len()
-    let target_low = san_ascii_lowercase(section_key)
     let nest: u64 = 1
     let no_triple_close = false
     let i = std.text.find_byte_in(template, body_start, n, 123)
@@ -530,12 +537,12 @@ priv fn must_find_section_close(template: str, body_start: u64, section_key: str
                         let b0 = std.text.byte(template, t0)
                         if b0 == 35 || b0 == 94 {
                             let (k0, k1) = san_trim_ws_bounds(template, t0 + 1, t1)
-                            if ascii_eq_ci(template[k0..k1], target_low) {
+                            if ascii_eq_ci_both(template[k0..k1], section_key) {
                                 nest = nest + 1
                             }
                         } else if b0 == 47 {
                             let (k0, k1) = san_trim_ws_bounds(template, t0 + 1, t1)
-                            if ascii_eq_ci(template[k0..k1], target_low) {
+                            if ascii_eq_ci_both(template[k0..k1], section_key) {
                                 nest = nest - 1
                                 if nest == 0 {
                                     return (i, next_i)
@@ -980,15 +987,16 @@ priv fn must_tokenize_math_html(html: str) -> str {
             if b == 36 {
                 if i + 1 < n && std.text.byte(html, i + 1) == 36 {
                     if !no_display_dollar_close {
-                        match find_display_math_end(html, i + 2) {
-                            .Some(end_pos) => {
+                        match scan_display_math_end(html, i + 2) {
+                            .Found { end_pos } => {
                                 must_emit_math_elem(mut out, html[i + 2..end_pos], true)
                                 i = end_pos + 2
                                 continue
                             }
-                            .None => {
+                            .NoCloseAnywhere => {
                                 no_display_dollar_close = true
                             }
+                            .EmptyHere => ()
                         }
                     }
                 } else {
@@ -1028,6 +1036,9 @@ priv fn must_find_type_answer_info(
     cloze_ordinal: u32,
 ) -> (bool, Option<str>) {
     let n = template.len()
+    if std.text.find_byte_in(template, 0, n, 58) == n {
+        return (false, .None)
+    }
     let no_triple_close = false
     let i = std.text.find_byte_in(template, 0, n, 123)
     while i < n {
@@ -1096,10 +1107,56 @@ priv fn must_wrap_scoped_card(scoped_css: str, inner_html: str) -> str {
     out
 }
 
+priv fn must_is_known_html_tag(tag: str) -> bool {
+    san_is_allowed_html_tag(tag)
+        || san_is_raw_drop_tag(tag)
+        || san_is_void_drop_tag(tag)
+        || san_is_container_drop_tag(tag)
+}
+
+/// Returns true only when `value` contains an actual HTML tag or comment (`<tag...>`, `</tag>`, `<!--`),
+/// so math/code inequalities like `a < b && c > d` or `$x<y$ and $y>z$` stay on the Markdown path.
+priv fn must_looks_like_html_tag(value: str) -> bool {
+    let n = value.len()
+    let i = std.text.find_byte_in(value, 0, n, 60)
+    while i < n {
+        if slice_matches_at(value, i, "<!--") {
+            return true
+        }
+        let j = i + 1
+        if j < n && std.text.byte(value, j) == 47 {
+            j = j + 1
+        }
+        if j < n && std.text.is_ascii_alpha(std.text.byte(value, j)) {
+            let name_start = j
+            while j < n && (std.text.is_ascii_alnum(std.text.byte(value, j)) || std.text.byte(value, j) == 45) {
+                j = j + 1
+            }
+            if j < n {
+                let delim = std.text.byte(value, j)
+                if delim == 62 || delim == 47 || is_html_space(delim) {
+                    let close = if delim == 62 { j } else { std.text.find_byte_in(value, j + 1, n, 62) }
+                    if close < n {
+                        let raw_name: view str = value[name_start..j]
+                        let has_upper = san_has_ascii_upper(raw_name)
+                        let owned_low = if has_upper { san_ascii_lowercase(raw_name.to_owned()) } else { "" }
+                        let tag_name: view str = if has_upper { owned_low } else { raw_name }
+                        if must_is_known_html_tag(tag_name) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        i = std.text.find_byte_in(value, i + 1, n, 60)
+    }
+    false
+}
+
 /// Local Basic notes accept Markdown. Keep raw Anki HTML, math delimiters,
 /// typed fields and custom templates on the Anki rendering path.
 priv fn basic_markdown_field(value: str) -> str {
-    if value.is_empty() || (value.contains("<") && value.contains(">"))
+    if value.is_empty() || must_looks_like_html_tag(value)
         || value.contains("\\(") || value.contains("\\[") {
         return value.clone()
     }
@@ -1113,6 +1170,101 @@ priv fn basic_markdown_template(qfmt: str, afmt: str) -> bool {
     let plain = "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}"
     let compact = "{{FrontSide}}<hr id=answer>{{Back}}"
     afmt == plain || afmt == "${plain}${extra}" || afmt == compact || afmt == "${compact}${extra}"
+}
+
+priv fn must_template_has_frontside(template: str) -> bool {
+    let n = template.len()
+    let i = std.text.find_byte_in(template, 0, n, 123)
+    while i + 11 < n {
+        if std.text.byte(template, i + 1) == 123 {
+            let j = i + 2
+            if j < n && std.text.byte(template, j) == 123 {
+                j = j + 1
+            }
+            while j < n && is_html_space(std.text.byte(template, j)) {
+                j = j + 1
+            }
+            if slice_matches_ci_at(template, j, "frontside") {
+                return true
+            }
+        }
+        i = std.text.find_byte_in(template, i + 1, n, 123)
+    }
+    false
+}
+
+priv fn must_pick_frontside_marker(afmt: str, fields: [TemplateField], front_sanitized: str) -> str {
+    let marker = "RECOLOFRONTSIDEPH"
+    while true {
+        let collision = afmt.contains(marker) || front_sanitized.contains(marker)
+        if !collision {
+            for f in fields {
+                if f.value.contains(marker) {
+                    collision = true
+                    break
+                }
+            }
+        }
+        if !collision {
+            return marker
+        }
+        marker.push("X")
+    }
+    marker
+}
+
+/// Splices already-sanitized `front_sanitized` HTML in place of `marker` inside `sanitized` back HTML.
+/// Tracks `<...>` tag boundaries so a marker inside an attribute value is HTML-escaped rather than
+/// injected as raw HTML, preserving strict XSS invariants while avoiding double sanitization.
+priv fn must_splice_frontside(move sanitized: str, marker: str, front_sanitized: str) -> str {
+    if !sanitized.contains(marker) {
+        return sanitized
+    }
+    let n = sanitized.len()
+    let ml = marker.len()
+    let m0 = std.text.byte(marker, 0)
+    let out = std.text.with_capacity(n + front_sanitized.len())
+    let seg_start: u64 = 0
+    let in_tag = false
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(sanitized, i)
+        if b == 60 {
+            in_tag = true
+            i = i + 1
+            continue
+        }
+        if b == 62 {
+            in_tag = false
+            i = i + 1
+            continue
+        }
+        if b == m0 && slice_matches_at(sanitized, i, marker) {
+            if i > seg_start {
+                out.push(sanitized[seg_start..i])
+            }
+            if in_tag {
+                san_push_html_escaped(mut out, front_sanitized)
+            } else {
+                out.push(front_sanitized)
+            }
+            i = i + ml
+            seg_start = i
+            continue
+        }
+        i = i + 1
+        while i < n {
+            let c = std.text.byte(sanitized, i)
+            if c == 60 || c == 62 || c == m0 {
+                break
+            }
+            i = i + 1
+        }
+    }
+    if seg_start < n {
+        out.push(sanitized[seg_start..n])
+    }
+    out
 }
 
 /// Full v0.5 typed-note card rendering pipeline:
@@ -1170,12 +1322,25 @@ pub fn render_note_card(
     let scoped_css = if css.is_empty() { "" } else { sanitize_and_scope_css(css, ".recolo-note-scope") }
     let front_html = must_wrap_scoped_card(scoped_css, front_sanitized)
 
-    meta.front_side_html = front_sanitized
+    let use_fs_marker = !front_sanitized.is_empty()
+        && must_has_non_ws(front_sanitized)
+        && must_template_has_frontside(afmt)
+    let fs_marker = if use_fs_marker {
+        must_pick_frontside_marker(afmt, fields, front_sanitized)
+    } else {
+        ""
+    }
+    meta.front_side_html = if use_fs_marker { fs_marker.clone() } else { front_sanitized.clone() }
     meta.is_answer = true
     let back_expanded = must_render_slices(afmt, fields, tags, meta, 0u32)
     let back_extracted = extract_sound_tags(back_expanded)
     let back_math = must_tokenize_math_html(back_extracted.text_without_sounds)
-    let back_sanitized = sanitize_anki_html(back_math)
+    let back_sanitized_raw = sanitize_anki_html(back_math)
+    let back_sanitized = if use_fs_marker {
+        must_splice_frontside(move back_sanitized_raw, fs_marker, front_sanitized)
+    } else {
+        back_sanitized_raw
+    }
 
     let back_html = must_wrap_scoped_card(scoped_css, back_sanitized)
 

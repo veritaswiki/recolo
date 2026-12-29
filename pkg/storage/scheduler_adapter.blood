@@ -176,20 +176,24 @@ priv fn persist_fsrs_due_projection_in_tx(mut tx: bsqlite.Database, tz_offset_s:
 {
     let meta = read_vault_meta(mut tx)?
     let cards = list_cards(mut tx, false)?
-    for card in cards {
-        let day = recolo.domain.day_offset_since_epoch(
-            card.fsrs_due_at_ms, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
-        )
-        let params: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.Int(card.fsrs_due_at_ms),
-            bsqlite.OwnedVal.Int(day),
-            bsqlite.OwnedVal.text(card.uid),
-        ]
-        let _ = tx.exec_params(
-            "UPDATE cards SET due_at_ms = ?, due_day = ? WHERE uid = ? AND deleted_at_ms IS NULL",
-            params.view_of(),
-        )?
+    let st = tx.prepare(
+        "UPDATE cards SET due_at_ms = ?, due_day = ? WHERE uid = ? AND deleted_at_ms IS NULL",
+    )?
+    let loop_res: Result<(), bsqlite.Error> = try {
+        for card in cards {
+            let day = recolo.domain.day_offset_since_epoch(
+                card.fsrs_due_at_ms, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+            )
+            if card.due_at_ms == card.fsrs_due_at_ms && card.due_day == day {
+                continue
+            }
+            st.bind(1u32, bsqlite.OwnedVal.Int(card.fsrs_due_at_ms))?
+            st.bind(2u32, bsqlite.OwnedVal.Int(day))?
+            st.bind(3u32, bsqlite.OwnedVal.text(card.uid))?
+            step_and_reset_stmt(mut st, mut tx)?
+        }
     }
+    finish_prepared_stmt_bsqlite(move st, mut tx, loop_res)?
 }
 
 /// Aligns `store` with the longest valid prefix of `events` (or recovers from the
@@ -366,67 +370,150 @@ priv fn promote_ready_rwkv_atomically(
             set_meta(mut tx, "active_scheduler_json", encode_active_scheduler_json(rebuilding))?
             rebuilding
         } else {
-            for i in 0u64..stale_uids.len() {
-                delete_card_rwkv_curve_in_tx(mut tx, stale_uids[i])?
+            let meta = read_vault_meta(mut tx)?
+            let (deck_map, preset_map) = preload_deck_and_preset_maps(mut tx)?
+            let st_upsert = tx.prepare(
+                r#"INSERT INTO card_rwkv_curve (
+                    card_uid, model_sha256, feature_schema_hash,
+                    state_revision, curve_blob, updated_at_ms
+                   ) VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(card_uid) DO UPDATE SET
+                       model_sha256 = excluded.model_sha256,
+                       feature_schema_hash = excluded.feature_schema_hash,
+                       state_revision = excluded.state_revision,
+                       curve_blob = excluded.curve_blob,
+                       updated_at_ms = excluded.updated_at_ms"#,
+            )?
+            let st_del = match try tx.prepare("DELETE FROM card_rwkv_curve WHERE card_uid = ?") {
+                .Ok(s) => s,
+                .Err(e) => {
+                    let _ = finish_owned_statement(move st_upsert, mut tx)
+                    fail e
+                }
+            }
+            let st_upd_vis = match try tx.prepare(
+                "UPDATE cards SET rwkv_due_at_ms = ?, due_at_ms = ?, due_day = ? WHERE uid = ?",
+            ) {
+                .Ok(s) => s,
+                .Err(e) => {
+                    let _ = finish_owned_statement(move st_del, mut tx)
+                    let _ = finish_owned_statement(move st_upsert, mut tx)
+                    fail e
+                }
             }
 
-            let live_cards = list_cards(mut tx, false)?
-            for card in live_cards {
-                if !active_cards.contains(card.uid) {
-                    delete_card_rwkv_curve_in_tx(mut tx, card.uid)?
-                    update_card_rwkv_due_in_db(mut tx, card, .None, true, tz_offset_s)?
-                    continue
+            let loop_res: Result<(), bsqlite.Error> = try {
+                for i in 0u64..stale_uids.len() {
+                    st_del.bind(1u32, bsqlite.OwnedVal.text(stale_uids[i].clone()))?
+                    step_and_reset_stmt(mut st_del, mut tx)?
                 }
-                let curve_entry: Option<(Vec<u8>, i64)> = match existing_valid.lookup(card.uid) {
-                    .Some(pair) => .Some(pair),
-                    .None => match oracle_opt {
-                        .Some(oracle) => oracle.card_curves.lookup(card.uid),
-                        .None => .None,
-                    },
-                }
-                match curve_entry {
-                    .Some((blob, updated_at_ms)) => match try recolo.sched.decode_rwkv_curve_blob(blob.view_of()) {
-                        .Ok(curve) => {
-                            let anchor: Option<i64> = match card.last_review_ms {
-                                .Some(t) => .Some(t),
-                                .None => .Some(updated_at_ms),
-                            }
-                            match solve_rwkv_curve_due_at_ms(
-                                mut tx,
-                                card,
-                                curve.out_w,
-                                curve.out_ahead_logits,
-                                anchor,
-                            )? {
-                                .Some(rwkv_due) => {
-                                    upsert_card_rwkv_curve_raw(
-                                        mut tx,
-                                        card.uid,
-                                        model_sha_hex,
-                                        schema_sha_hex,
-                                        max_rev,
-                                        blob,
-                                        updated_at_ms,
-                                    )?
-                                    update_card_rwkv_due_in_db(mut tx, card, .Some(rwkv_due), true, tz_offset_s)?
-                                }
-                                .None => {
-                                    delete_card_rwkv_curve_in_tx(mut tx, card.uid)?
-                                    update_card_rwkv_due_in_db(mut tx, card, .None, true, tz_offset_s)?
-                                }
-                            }
+
+                let live_cards = list_cards(mut tx, false)?
+                for card in live_cards {
+                    if !active_cards.contains(card.uid) {
+                        let fsrs_day = recolo.domain.day_offset_since_epoch(
+                            card.fsrs_due_at_ms, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                        )
+                        if card.rwkv_due_at_ms is .Some(_)
+                            || card.due_at_ms != card.fsrs_due_at_ms
+                            || card.due_day != fsrs_day
+                        {
+                            st_del.bind(1u32, bsqlite.OwnedVal.text(card.uid))?
+                            step_and_reset_stmt(mut st_del, mut tx)?
+                            st_upd_vis.bind(1u32, bsqlite.OwnedVal.Null)?
+                            st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(card.fsrs_due_at_ms))?
+                            st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(fsrs_day))?
+                            st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(card.uid))?
+                            step_and_reset_stmt(mut st_upd_vis, mut tx)?
                         }
-                        .Err(_) => {
-                            delete_card_rwkv_curve_in_tx(mut tx, card.uid)?
-                            update_card_rwkv_due_in_db(mut tx, card, .None, true, tz_offset_s)?
+                        continue
+                    }
+                    let from_existing = existing_valid.contains(card.uid)
+                    let curve_entry: Option<(Vec<u8>, i64)> = match existing_valid.lookup(card.uid) {
+                        .Some(pair) => .Some(pair),
+                        .None => match oracle_opt {
+                            .Some(oracle) => oracle.card_curves.lookup(card.uid),
+                            .None => .None,
+                        },
+                    }
+                    match curve_entry {
+                        .Some((blob, updated_at_ms)) => match try recolo.sched.decode_rwkv_curve_blob(blob.view_of()) {
+                            .Ok(curve) => {
+                                let anchor: Option<i64> = match card.last_review_ms {
+                                    .Some(t) => .Some(t),
+                                    .None => .Some(updated_at_ms),
+                                }
+                                match solve_rwkv_curve_due_with_maps(
+                                    card, deck_map, preset_map,
+                                    curve.out_w, curve.out_ahead_logits, anchor,
+                                ) {
+                                    .Some(rwkv_due) => {
+                                        if !from_existing {
+                                            st_upsert.bind(1u32, bsqlite.OwnedVal.text(card.uid))?
+                                            st_upsert.bind(2u32, bsqlite.OwnedVal.text(model_sha_hex.clone()))?
+                                            st_upsert.bind(3u32, bsqlite.OwnedVal.text(schema_sha_hex.clone()))?
+                                            st_upsert.bind(4u32, bsqlite.OwnedVal.Int(max_rev))?
+                                            st_upsert.bind(5u32, bsqlite.OwnedVal.Blob(blob))?
+                                            st_upsert.bind(6u32, bsqlite.OwnedVal.Int(updated_at_ms))?
+                                            step_and_reset_stmt(mut st_upsert, mut tx)?
+                                        }
+                                        let day = recolo.domain.day_offset_since_epoch(
+                                            rwkv_due, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                                        )
+                                        st_upd_vis.bind(1u32, bsqlite.OwnedVal.Int(rwkv_due))?
+                                        st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(rwkv_due))?
+                                        st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(day))?
+                                        st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(card.uid))?
+                                        step_and_reset_stmt(mut st_upd_vis, mut tx)?
+                                    }
+                                    .None => {
+                                        st_del.bind(1u32, bsqlite.OwnedVal.text(card.uid))?
+                                        step_and_reset_stmt(mut st_del, mut tx)?
+                                        let day = recolo.domain.day_offset_since_epoch(
+                                            card.fsrs_due_at_ms, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                                        )
+                                        st_upd_vis.bind(1u32, bsqlite.OwnedVal.Null)?
+                                        st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(card.fsrs_due_at_ms))?
+                                        st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(day))?
+                                        st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(card.uid))?
+                                        step_and_reset_stmt(mut st_upd_vis, mut tx)?
+                                    }
+                                }
+                            }
+                            .Err(_) => {
+                                st_del.bind(1u32, bsqlite.OwnedVal.text(card.uid))?
+                                step_and_reset_stmt(mut st_del, mut tx)?
+                                let day = recolo.domain.day_offset_since_epoch(
+                                    card.fsrs_due_at_ms, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                                )
+                                st_upd_vis.bind(1u32, bsqlite.OwnedVal.Null)?
+                                st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(card.fsrs_due_at_ms))?
+                                st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(day))?
+                                st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(card.uid))?
+                                step_and_reset_stmt(mut st_upd_vis, mut tx)?
+                            }
+                        },
+                        .None => {
+                            st_del.bind(1u32, bsqlite.OwnedVal.text(card.uid))?
+                            step_and_reset_stmt(mut st_del, mut tx)?
+                            let day = recolo.domain.day_offset_since_epoch(
+                                card.fsrs_due_at_ms, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
+                            )
+                            st_upd_vis.bind(1u32, bsqlite.OwnedVal.Null)?
+                            st_upd_vis.bind(2u32, bsqlite.OwnedVal.Int(card.fsrs_due_at_ms))?
+                            st_upd_vis.bind(3u32, bsqlite.OwnedVal.Int(day))?
+                            st_upd_vis.bind(4u32, bsqlite.OwnedVal.text(card.uid))?
+                            step_and_reset_stmt(mut st_upd_vis, mut tx)?
                         }
-                    },
-                    .None => {
-                        delete_card_rwkv_curve_in_tx(mut tx, card.uid)?
-                        update_card_rwkv_due_in_db(mut tx, card, .None, true, tz_offset_s)?
                     }
                 }
             }
+            let del_res = finish_owned_statement(move st_del, mut tx)
+            let vis_res = finish_owned_statement(move st_upd_vis, mut tx)
+            finish_prepared_stmt_bsqlite(move st_upsert, mut tx, loop_res)?
+            match del_res { .Ok => (), .SqlError(e) => fail e, .WrongOwner => () }
+            match vis_res { .Ok => (), .SqlError(e) => fail e, .WrongOwner => () }
+
             set_meta(mut tx, "active_scheduler_json", encoded_active)?
             active
         }
@@ -474,7 +561,7 @@ pub fn switch_scheduler_to_rwkv(
 
     let done = align_store_to_effective_prefix(mut store, prefixes.view_of(), total)?
     if done == total && store.manifest.effective_prefix_sha256 == target_prefix {
-        return promote_ready_rwkv_atomically(
+        let promoted = promote_ready_rwkv_atomically(
             mut db,
             store,
             events.view_of(),
@@ -483,6 +570,10 @@ pub fn switch_scheduler_to_rwkv(
             want_instant,
             tz_offset_s,
         )?
+        if !(promoted is recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { .. }) {
+            store.eff_cache = .Some(build_eff_cache_from_events(mut db, events.view_of(), target_prefix)?)
+        }
+        return promoted
     }
 
     let active = recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 {
@@ -500,10 +591,10 @@ pub fn switch_scheduler_to_rwkv(
 }
 
 /// Replays up to `max_events` real events from SQLite `E_eff` into `store` during an
-/// active `RwkvRebuildingFallbackFsrs7` rebuild. Real FSRS-7 reviews committed mid-rebuild
-/// dynamically grow `total`. Never writes stale `rwkv_due_at_ms`/`cards.due_at_ms` during
-/// intermediate batches; promotes atomically ONLY when `store.manifest.effective_prefix_sha256`
-/// matches the full `E_eff` digest and `applied_event_count == E_eff.len()`.
+/// active `RwkvRebuildingFallbackFsrs7` rebuild (with batched shard flushes and progressive
+/// `card_rwkv_curve` persistence so promotion avoids a 2nd full replay). Never writes stale
+/// `rwkv_due_at_ms`/`cards.due_at_ms` during intermediate batches; promotes atomically ONLY
+/// when `store.manifest.effective_prefix_sha256` matches the full `E_eff` digest.
 pub fn step_rwkv_rebuild(
     mut db: bsqlite.Database,
     mut store: StateStore,
@@ -542,6 +633,7 @@ pub fn step_rwkv_rebuild(
         recolo.sched.ActiveScheduler.Fsrs7 => return .Fsrs7,
     }
 
+    let wm_before = read_db_eff_watermark(mut db)?
     let events = list_effective_events(mut db)?
     let prefixes = compute_effective_prefix_chain(events.view_of())
     let total = events.len()
@@ -551,24 +643,64 @@ pub fn step_rwkv_rebuild(
     let step_count = if max_events < remaining { max_events } else { remaining }
     let end_idx = start_idx + step_count
     if step_count > 0u64 {
-        let _ = replay_batch_into_store_only(
+        let _ = replay_batch_into_store_and_curves(
+            mut db,
             mut store,
             events.view_of(),
             start_idx,
             end_idx,
             model,
             backend,
+            tz_offset_s,
         )?
     }
 
-    // Re-read `E_eff` before deciding promotion so mid-rebuild commits cannot be skipped.
+    // Re-check `E_eff` watermark before deciding promotion (avoids re-scanning all events when unchanged).
+    let wm_after = read_db_eff_watermark(mut db)?
+    if wm_after == wm_before {
+        let latest_prefix = prefixes[total]
+        if store.manifest.applied_event_count == total
+            && store.manifest.effective_prefix_sha256 == latest_prefix
+        {
+            let promoted = promote_ready_rwkv_atomically(
+                mut db,
+                store,
+                events.view_of(),
+                model,
+                backend,
+                want_instant,
+                tz_offset_s,
+            )?
+            if !(promoted is recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { .. }) {
+                store.eff_cache = .Some(build_eff_cache_from_events(mut db, events.view_of(), latest_prefix)?)
+            }
+            return promoted
+        }
+        let safe_done = if store.manifest.applied_event_count <= total
+            && prefixes[store.manifest.applied_event_count] == store.manifest.effective_prefix_sha256
+        {
+            store.manifest.applied_event_count
+        } else {
+            0u64
+        }
+        let next_active = recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 {
+            target: clone_model_identity(model.identity),
+            want_instant,
+            done: safe_done,
+            total,
+        }
+        set_meta(mut db, "active_scheduler_json", encode_active_scheduler_json(next_active))?
+        return next_active
+    }
+
+    // `E_eff` changed mid-batch: re-read full stream so mid-rebuild commits cannot be skipped.
     let latest_events = list_effective_events(mut db)?
     let latest_total = latest_events.len()
     let latest_prefix = compute_effective_prefix(latest_events.view_of())
     if store.manifest.applied_event_count == latest_total
         && store.manifest.effective_prefix_sha256 == latest_prefix
     {
-        return promote_ready_rwkv_atomically(
+        let promoted = promote_ready_rwkv_atomically(
             mut db,
             store,
             latest_events.view_of(),
@@ -577,6 +709,10 @@ pub fn step_rwkv_rebuild(
             want_instant,
             tz_offset_s,
         )?
+        if !(promoted is recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { .. }) {
+            store.eff_cache = .Some(build_eff_cache_from_events(mut db, latest_events.view_of(), latest_prefix)?)
+        }
+        return promoted
     }
 
     let safe_done = compute_aligned_rebuild_done(store, latest_events.view_of())

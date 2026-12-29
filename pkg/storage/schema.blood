@@ -369,6 +369,8 @@ CREATE TABLE IF NOT EXISTS notes (
 
 CREATE INDEX IF NOT EXISTS idx_notes_deck
     ON notes(deck_uid) WHERE deleted_at_ms IS NULL;
+CREATE INDEX IF NOT EXISTS idx_notes_created
+    ON notes(created_at_ms) WHERE deleted_at_ms IS NULL;
 
 CREATE TABLE IF NOT EXISTS review_events (
     seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -402,6 +404,8 @@ CREATE INDEX IF NOT EXISTS idx_review_events_study_day
     ON review_events(day_offset, deck_uid, is_first_review, event_uid);
 CREATE INDEX IF NOT EXISTS idx_review_events_rating_time
     ON review_events(rating, reviewed_at_ms);
+CREATE INDEX IF NOT EXISTS idx_review_events_history
+    ON review_events(day_offset, card_uid, reviewed_at_ms);
 
 CREATE TABLE IF NOT EXISTS event_retractions (
     seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -455,6 +459,8 @@ CREATE INDEX IF NOT EXISTS idx_cards_note
     ON cards(note_uid) WHERE deleted_at_ms IS NULL;
 CREATE INDEX IF NOT EXISTS idx_cards_state_flags
     ON cards(suspended, buried_until_day, state, due_at_ms) WHERE deleted_at_ms IS NULL;
+CREATE INDEX IF NOT EXISTS idx_cards_due_queue
+    ON cards(suspended, state, due_at_ms) WHERE deleted_at_ms IS NULL;
 
 CREATE TABLE IF NOT EXISTS card_rwkv_curve (
     card_uid            TEXT PRIMARY KEY REFERENCES cards(uid),
@@ -507,6 +513,28 @@ pub fn migrate_schema_to_current(mut db: bsqlite.Database, now_ms: i64)
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
+    // Fast-path for already-migrated v2 vaults: skip BEGIN IMMEDIATE write tx, 4 PRAGMA table_info
+    // checks, 14 INSERT OR IGNORE statements, and full `notes` table scan on every open.
+    let cur_ver_fast = parse_meta_i64(get_meta(mut db, "schema_version")?, 1)
+    if cur_ver_fast >= SCHEMA_VERSION {
+        let chk = db.query(r#"
+SELECT
+    (SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name IN (
+        'idx_cards_state_flags', 'idx_cards_due_queue', 'idx_notes_created',
+        'idx_review_events_history', 'idx_review_events_study_day', 'idx_review_events_rating_time'
+    )),
+    (SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'note_types')
+"#)?
+        if !chk.is_empty() && cell_i64(chk, 0, 0) == 6 && cell_i64(chk, 0, 1) == 1 {
+            let nt_chk = db.query(
+                "SELECT COUNT(*) FROM note_types WHERE uid IN ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000002')",
+            )?
+            if !nt_chk.is_empty() && cell_i64(nt_chk, 0, 0) == 2 {
+                return
+            }
+        }
+    }
+
     db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
         let _ = tx.exec(r#"
 CREATE TABLE IF NOT EXISTS note_types (
@@ -542,8 +570,18 @@ CREATE TABLE IF NOT EXISTS note_type_templates (
     UNIQUE(note_type_uid, ord)
 ) STRICT;
 
+CREATE INDEX IF NOT EXISTS idx_notes_created
+    ON notes(created_at_ms) WHERE deleted_at_ms IS NULL;
+CREATE INDEX IF NOT EXISTS idx_review_events_study_day
+    ON review_events(day_offset, deck_uid, is_first_review, event_uid);
+CREATE INDEX IF NOT EXISTS idx_review_events_rating_time
+    ON review_events(rating, reviewed_at_ms);
+CREATE INDEX IF NOT EXISTS idx_review_events_history
+    ON review_events(day_offset, card_uid, reviewed_at_ms);
 CREATE INDEX IF NOT EXISTS idx_cards_state_flags
     ON cards(suspended, buried_until_day, state, due_at_ms) WHERE deleted_at_ms IS NULL;
+CREATE INDEX IF NOT EXISTS idx_cards_due_queue
+    ON cards(suspended, state, due_at_ms) WHERE deleted_at_ms IS NULL;
 "#)?
 
         if !table_has_column(mut tx, "PRAGMA table_info(decks);", "collapsed")? {
@@ -627,6 +665,13 @@ pub fn ensure_vault_meta(
     needs { std.sys.Fs, std.sys.Random }
     fails { bsqlite.Error, std.os.Errno }
 {
+    let existing = db.query("SELECT key, value FROM meta")?
+    if existing.len() >= 8u64 {
+        let m = vault_meta_from_rows(existing)
+        if !m.vault_uid.is_empty() && !m.device_uid.is_empty() {
+            return m
+        }
+    }
     let vault_uid = generate_uuid_v4()?
     let device_uid = generate_uuid_v4()?
     let epoch_day = recolo.domain.study_day_index(
@@ -696,24 +741,63 @@ priv fn parse_meta_i64(opt: Option<str>, fallback: i64) -> i64 {
     }
 }
 
-/// Reads the structured `VaultMeta` from `meta`.
+priv fn parse_meta_str_i64(s: str, fallback: i64) -> i64 {
+    try { std.num.parse_i64(s)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn vault_meta_from_rows(rows: bsqlite.RowSet) -> VaultMeta {
+    let schema_version: i64 = SCHEMA_VERSION
+    let vault_uid = ""
+    let device_uid = ""
+    let epoch_day_utc: i64 = 0
+    let day_rollover_hour: i64 = recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR
+    let active_scheduler_json = "{\"kind\":\"fsrs7\"}"
+    let hlc_last_ms: i64 = 0
+    let hlc_last_counter: i64 = 0
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let k = cell_str(rows, i, 0)
+        let v = cell_str(rows, i, 1)
+        if k == "schema_version" {
+            schema_version = parse_meta_str_i64(v, SCHEMA_VERSION)
+        } else if k == "vault_uid" {
+            vault_uid = v
+        } else if k == "device_uid" {
+            device_uid = v
+        } else if k == "epoch_day_utc" {
+            epoch_day_utc = parse_meta_str_i64(v, 0)
+        } else if k == "day_rollover_hour" {
+            day_rollover_hour = parse_meta_str_i64(v, recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR)
+        } else if k == "active_scheduler_json" {
+            active_scheduler_json = v
+        } else if k == "hlc_last_ms" {
+            hlc_last_ms = parse_meta_str_i64(v, 0)
+        } else if k == "hlc_last_counter" {
+            hlc_last_counter = parse_meta_str_i64(v, 0)
+        }
+        i = i + 1u64
+    }
+    VaultMeta {
+        schema_version,
+        vault_uid,
+        device_uid,
+        epoch_day_utc,
+        day_rollover_hour,
+        active_scheduler_json,
+        hlc_last_ms,
+        hlc_last_counter,
+    }
+}
+
+/// Reads the structured `VaultMeta` from `meta` in a single query.
 pub fn read_vault_meta(mut db: bsqlite.Database) -> VaultMeta
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
-    VaultMeta {
-        schema_version: parse_meta_i64(get_meta(mut db, "schema_version")?, SCHEMA_VERSION),
-        vault_uid: get_meta(mut db, "vault_uid")? ?? "",
-        device_uid: get_meta(mut db, "device_uid")? ?? "",
-        epoch_day_utc: parse_meta_i64(get_meta(mut db, "epoch_day_utc")?, 0),
-        day_rollover_hour: parse_meta_i64(
-            get_meta(mut db, "day_rollover_hour")?,
-            recolo.domain.DEFAULT_DAY_ROLLOVER_HOUR,
-        ),
-        active_scheduler_json: get_meta(mut db, "active_scheduler_json")? ?? "{\"kind\":\"fsrs7\"}",
-        hlc_last_ms: parse_meta_i64(get_meta(mut db, "hlc_last_ms")?, 0),
-        hlc_last_counter: parse_meta_i64(get_meta(mut db, "hlc_last_counter")?, 0),
-    }
+    let rows = db.query("SELECT key, value FROM meta")?
+    vault_meta_from_rows(rows)
 }
 
 /// Persists all fields of `VaultMeta` into `meta`.

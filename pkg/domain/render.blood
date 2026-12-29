@@ -21,37 +21,6 @@ priv struct ClozeToken {
     hint: Option<str>,
 }
 
-priv fn html_escape(s: str) -> str {
-    let out = std.text.with_capacity(s.len())
-    let n = s.len()
-    let i: u64 = 0
-    while i < n {
-        let b = std.text.byte(s, i)
-        if b == 38 {
-            out.push("&amp;")
-            i = i + 1
-        } else if b == 60 {
-            out.push("&lt;")
-            i = i + 1
-        } else if b == 62 {
-            out.push("&gt;")
-            i = i + 1
-        } else if b == 34 {
-            out.push("&quot;")
-            i = i + 1
-        } else if b == 39 {
-            out.push("&#39;")
-            i = i + 1
-        } else {
-            let dec = std.text.decode_char(s, i)
-            let ch: view str = s[i..i + dec.len]
-            out.push(ch)
-            i = i + dec.len
-        }
-    }
-    out
-}
-
 /// Picks a collision-free ASCII placeholder prefix guaranteed absent from `src`.
 priv fn pick_placeholder_prefix(src: str) -> str {
     let prefix = "RECOLOPHX"
@@ -125,13 +94,8 @@ priv fn match_fenced_code_open(s: str, line_start: u64) -> Option<(u8, u64, u64)
 priv fn scan_fenced_code(s: str, fence_start: u64, fence_ch: u8, fence_len: u64) -> u64 {
     let n = s.len()
     // Advance past opening fence line
-    let i = fence_start + fence_len
-    while i < n && std.text.byte(s, i) != 10 {
-        i = i + 1
-    }
-    if i < n {
-        i = i + 1
-    }
+    let nl = std.text.find_byte_in(s, fence_start + fence_len, n, 10)
+    let i = if nl < n { nl + 1 } else { n }
     while i < n {
         let line_start = i
         // Skip up to 3 leading spaces
@@ -151,55 +115,71 @@ priv fn scan_fenced_code(s: str, fence_start: u64, fence_ch: u8, fence_len: u64)
             }
         }
         // Advance to next line
-        i = line_start
-        while i < n && std.text.byte(s, i) != 10 {
-            i = i + 1
-        }
-        if i < n {
-            i = i + 1
-        }
+        let next_nl = std.text.find_byte_in(s, line_start, n, 10)
+        i = if next_nl < n { next_nl + 1 } else { n }
     }
     n
 }
 
-/// Scans past an inline backtick code span opening at `at`.
-/// Returns index after closing backticks, or `at + tick_len` if unclosed.
-priv fn scan_inline_code(s: str, at: u64, tick_len: u64) -> u64 {
+@derive(Copy, Eq, Show)
+priv enum InlineCodeScan {
+    Found { end_pos: u64 },
+    UnmatchedHere,
+    NoMoreTicks,
+}
+
+/// Scans past an inline backtick code span opening at `at`, distinguishing reaching EOF
+/// with no remaining backticks so repeated unmatched ticks stay O(N).
+priv fn scan_inline_code_checked(s: str, at: u64, tick_len: u64) -> InlineCodeScan {
     let n = s.len()
-    let i = at + tick_len
-    while i < n {
-        if std.text.byte(s, i) == 96 {
-            let run = count_run(s, i, 96)
-            if run == tick_len {
-                return i + run
-            }
-            i = i + run
-            continue
-        }
-        i = i + 1
+    let i = std.text.find_byte_in(s, at + tick_len, n, 96)
+    if i >= n {
+        return .NoMoreTicks
     }
-    at + tick_len
+    let seen_any = false
+    while i < n {
+        let run = count_run(s, i, 96)
+        if run == tick_len {
+            return .Found { end_pos: i + run }
+        }
+        seen_any = true
+        i = std.text.find_byte_in(s, i + run, n, 96)
+    }
+    if seen_any { .UnmatchedHere } else { .NoMoreTicks }
+}
+
+@derive(Copy, Eq, Show)
+priv enum DisplayMathScan {
+    Found { end_pos: u64 },
+    EmptyHere,
+    NoCloseAnywhere,
 }
 
 /// Finds the closing `$$` for display math starting at `content_start`.
-priv fn find_display_math_end(s: str, content_start: u64) -> Option<u64> {
+/// Distinguishes empty `$$$$` from EOF with no closing `$$` so callers never rescan O(N^2).
+priv fn scan_display_math_end(s: str, content_start: u64) -> DisplayMathScan {
     let n = s.len()
     let i = content_start
     while i + 1 < n {
         let b = std.text.byte(s, i)
         if b == 92 {
-            i = i + 2
+            let bs_run = count_run(s, i, 92)
+            if (bs_run % 2) == 1 && i + bs_run < n {
+                i = i + bs_run + 1
+            } else {
+                i = i + bs_run
+            }
             continue
         }
         if b == 36 && std.text.byte(s, i + 1) == 36 {
             if i > content_start {
-                return .Some(i)
+                return .Found { end_pos: i }
             }
-            return .None
+            return .EmptyHere
         }
         i = i + 1
     }
-    .None
+    .NoCloseAnywhere
 }
 
 /// Finds the closing `$` for inline math starting at `content_start` (single line, non-empty).
@@ -237,29 +217,49 @@ priv fn find_inline_math_end(s: str, content_start: u64) -> Option<u64> {
 
 /// Pass 1: Extracts LaTeX `$$...$$` and `$...$` outside code blocks/spans into collision-free placeholders.
 priv fn tokenize_math(src: str, prefix: str, mut tokens: Vec<MathToken>) -> str {
-    let out = std.text.with_capacity(src.len())
     let n = src.len()
+    if std.text.find_byte_in(src, 0, n, 36) == n {
+        return src.clone()
+    }
+    let out = std.text.with_capacity(n)
+    let seg_start: u64 = 0
     let i: u64 = 0
+    let no_display_dollar = false
+    let no_more_backticks = false
+    let no_single_tick = false
     while i < n {
         if at_line_start(src, i) {
-            match match_fenced_code_open(src, i) {
-                .Some((fence_ch, fence_start, run)) => {
-                    let end = scan_fenced_code(src, fence_start, fence_ch, run)
-                    let slice: view str = src[i..end]
-                    out.push(slice)
-                    i = end
-                    continue
+            let b0 = std.text.byte(src, i)
+            if b0 == 32 || b0 == 96 || b0 == 126 {
+                match match_fenced_code_open(src, i) {
+                    .Some((fence_ch, fence_start, run)) => {
+                        i = scan_fenced_code(src, fence_start, fence_ch, run)
+                        continue
+                    }
+                    .None => ()
                 }
-                .None => ()
             }
         }
         let b = std.text.byte(src, i)
         if b == 96 {
             let run = count_run(src, i, 96)
-            let end = scan_inline_code(src, i, run)
-            let slice: view str = src[i..end]
-            out.push(slice)
-            i = end
+            if !no_more_backticks && !(run == 1 && no_single_tick) {
+                match scan_inline_code_checked(src, i, run) {
+                    .Found { end_pos } => {
+                        i = end_pos
+                        continue
+                    }
+                    .NoMoreTicks => {
+                        no_more_backticks = true
+                    }
+                    .UnmatchedHere => {
+                        if run == 1 {
+                            no_single_tick = true
+                        }
+                    }
+                }
+            }
+            i = i + run
             continue
         }
         if b == 92 {
@@ -267,44 +267,262 @@ priv fn tokenize_math(src: str, prefix: str, mut tokens: Vec<MathToken>) -> str 
             // while even count (e.g. `\\$x$`) pairs backslashes and leaves `$` unescaped.
             let bs_run = count_run(src, i, 92)
             if i + bs_run < n && std.text.byte(src, i + bs_run) == 36 && (bs_run % 2) == 1 {
-                let slice: view str = src[i..i + bs_run + 1]
-                out.push(slice)
                 i = i + bs_run + 1
                 continue
             }
-            let slice: view str = src[i..i + bs_run]
-            out.push(slice)
             i = i + bs_run
             continue
         }
         if b == 36 {
             if i + 1 < n && std.text.byte(src, i + 1) == 36 {
-                match find_display_math_end(src, i + 2) {
-                    .Some(end) => {
-                        let latex: view str = src[i + 2..end]
-                        let ph = make_placeholder(prefix, "M", tokens.len())
-                        out.push(ph)
-                        tokens.push(MathToken {
-                            placeholder: ph,
-                            latex: latex.to_owned(),
-                            display: true,
-                        })
-                        i = end + 2
-                        continue
+                if !no_display_dollar {
+                    match scan_display_math_end(src, i + 2) {
+                        .Found { end_pos } => {
+                            if i > seg_start {
+                                out.push(src[seg_start..i])
+                            }
+                            let ph = make_placeholder(prefix, "M", tokens.len())
+                            out.push(ph)
+                            let latex: view str = src[i + 2..end_pos]
+                            tokens.push(MathToken {
+                                placeholder: ph,
+                                latex: latex.to_owned(),
+                                display: true,
+                            })
+                            i = end_pos + 2
+                            seg_start = i
+                            continue
+                        }
+                        .NoCloseAnywhere => {
+                            no_display_dollar = true
+                        }
+                        .EmptyHere => ()
                     }
-                    .None => ()
                 }
             } else {
                 match find_inline_math_end(src, i + 1) {
                     .Some(end) => {
-                        let latex: view str = src[i + 1..end]
+                        if i > seg_start {
+                            out.push(src[seg_start..i])
+                        }
                         let ph = make_placeholder(prefix, "M", tokens.len())
                         out.push(ph)
+                        let latex: view str = src[i + 1..end]
                         tokens.push(MathToken {
                             placeholder: ph,
                             latex: latex.to_owned(),
                             display: false,
                         })
+                        i = end + 1
+                        seg_start = i
+                        continue
+                    }
+                    .None => ()
+                }
+            }
+        }
+        // Bulk-advance over safe bytes up to next `$`, `\`, `` ` ``, or line start.
+        i = i + 1
+        while i < n {
+            let c = std.text.byte(src, i)
+            if c == 36 || c == 92 || c == 96 {
+                break
+            }
+            if c == 10 {
+                i = i + 1
+                break
+            }
+            i = i + 1
+        }
+    }
+    if seg_start == 0 {
+        return src.clone()
+    }
+    if seg_start < n {
+        out.push(src[seg_start..n])
+    }
+    out
+}
+
+/// Pass 2: Extracts Cloze `{{cN::answer[::hint]}}` outside code blocks/spans into collision-free placeholders.
+priv fn tokenize_cloze(src: str, prefix: str, mut tokens: Vec<ClozeToken>) -> str {
+    let n = src.len()
+    if std.text.find_byte_in(src, 0, n, 123) == n {
+        return src.clone()
+    }
+    let out = std.text.with_capacity(n)
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    let no_more_backticks = false
+    let no_single_tick = false
+    while i < n {
+        if at_line_start(src, i) {
+            let b0 = std.text.byte(src, i)
+            if b0 == 32 || b0 == 96 || b0 == 126 {
+                match match_fenced_code_open(src, i) {
+                    .Some((fence_ch, fence_start, run)) => {
+                        i = scan_fenced_code(src, fence_start, fence_ch, run)
+                        continue
+                    }
+                    .None => ()
+                }
+            }
+        }
+        let b = std.text.byte(src, i)
+        if b == 96 {
+            let run = count_run(src, i, 96)
+            if !no_more_backticks && !(run == 1 && no_single_tick) {
+                match scan_inline_code_checked(src, i, run) {
+                    .Found { end_pos } => {
+                        i = end_pos
+                        continue
+                    }
+                    .NoMoreTicks => {
+                        no_more_backticks = true
+                    }
+                    .UnmatchedHere => {
+                        if run == 1 {
+                            no_single_tick = true
+                        }
+                    }
+                }
+            }
+            i = i + run
+            continue
+        }
+        if b == 123 {
+            match parse_cloze_open(src, i) {
+                .Some((ord, body_start)) => {
+                    match scan_cloze_body_checked(src, body_start) {
+                        .Found { ans_end, hint_start, after_close } => {
+                            if i > seg_start {
+                                out.push(src[seg_start..i])
+                            }
+                            let ans: view str = src[body_start..ans_end]
+                            let hint_val: Option<str> = match hint_start {
+                                .Some(h_start) => {
+                                    let hint_end = after_close - 2
+                                    let hv: view str = src[h_start..hint_end]
+                                    .Some(hv.to_owned())
+                                }
+                                .None => .None,
+                            }
+                            let ph = make_placeholder(prefix, "C", tokens.len())
+                            out.push(ph)
+                            tokens.push(ClozeToken {
+                                placeholder: ph,
+                                ordinal: ord,
+                                answer: ans.to_owned(),
+                                hint: hint_val,
+                            })
+                            i = after_close
+                            seg_start = i
+                            continue
+                        }
+                        .NoCloseAnywhere => break,
+                        .UnclosedHere => (),
+                    }
+                }
+                .None => ()
+            }
+        }
+        // Bulk-advance over safe bytes up to next `{`, `` ` ``, or line start.
+        i = i + 1
+        while i < n {
+            let c = std.text.byte(src, i)
+            if c == 123 || c == 96 {
+                break
+            }
+            if c == 10 {
+                i = i + 1
+                break
+            }
+            i = i + 1
+        }
+    }
+    if seg_start == 0 {
+        return src.clone()
+    }
+    if seg_start < n {
+        out.push(src[seg_start..n])
+    }
+    out
+}
+
+/// Extracts sorted, deduplicated positive Cloze ordinals (`1..N`) from `markdown`,
+/// ignoring Cloze-like text inside fenced/inline code spans or standalone math spans,
+/// in a single zero-allocation pass over the input string.
+pub fn extract_cloze_ordinals(markdown: str) -> Vec<u32> {
+    let n = markdown.len()
+    if std.text.find_byte_in(markdown, 0, n, 123) == n {
+        return Vec.new()
+    }
+    let ords: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    let no_display_dollar = false
+    let no_more_backticks = false
+    let no_single_tick = false
+    while i < n {
+        if at_line_start(markdown, i) {
+            let b0 = std.text.byte(markdown, i)
+            if b0 == 32 || b0 == 96 || b0 == 126 {
+                match match_fenced_code_open(markdown, i) {
+                    .Some((fence_ch, fence_start, run)) => {
+                        i = scan_fenced_code(markdown, fence_start, fence_ch, run)
+                        continue
+                    }
+                    .None => ()
+                }
+            }
+        }
+        let b = std.text.byte(markdown, i)
+        if b == 96 {
+            let run = count_run(markdown, i, 96)
+            if !no_more_backticks && !(run == 1 && no_single_tick) {
+                match scan_inline_code_checked(markdown, i, run) {
+                    .Found { end_pos } => {
+                        i = end_pos
+                        continue
+                    }
+                    .NoMoreTicks => {
+                        no_more_backticks = true
+                    }
+                    .UnmatchedHere => {
+                        if run == 1 {
+                            no_single_tick = true
+                        }
+                    }
+                }
+            }
+            i = i + run
+            continue
+        }
+        if b == 92 {
+            let bs_run = count_run(markdown, i, 92)
+            if i + bs_run < n && std.text.byte(markdown, i + bs_run) == 36 && (bs_run % 2) == 1 {
+                i = i + bs_run + 1
+                continue
+            }
+            i = i + bs_run
+            continue
+        }
+        if b == 36 {
+            if i + 1 < n && std.text.byte(markdown, i + 1) == 36 {
+                if !no_display_dollar {
+                    match scan_display_math_end(markdown, i + 2) {
+                        .Found { end_pos } => {
+                            i = end_pos + 2
+                            continue
+                        }
+                        .NoCloseAnywhere => {
+                            no_display_dollar = true
+                        }
+                        .EmptyHere => ()
+                    }
+                }
+            } else {
+                match find_inline_math_end(markdown, i + 1) {
+                    .Some(end) => {
                         i = end + 1
                         continue
                     }
@@ -312,92 +530,40 @@ priv fn tokenize_math(src: str, prefix: str, mut tokens: Vec<MathToken>) -> str 
                 }
             }
         }
-        let dec = std.text.decode_char(src, i)
-        let ch: view str = src[i..i + dec.len]
-        out.push(ch)
-        i = i + dec.len
-    }
-    out
-}
-
-/// Pass 2: Extracts Cloze `{{cN::answer[::hint]}}` outside code blocks/spans into collision-free placeholders.
-priv fn tokenize_cloze(src: str, prefix: str, mut tokens: Vec<ClozeToken>) -> str {
-    let out = std.text.with_capacity(src.len())
-    let n = src.len()
-    let i: u64 = 0
-    while i < n {
-        if at_line_start(src, i) {
-            match match_fenced_code_open(src, i) {
-                .Some((fence_ch, fence_start, run)) => {
-                    let end = scan_fenced_code(src, fence_start, fence_ch, run)
-                    let slice: view str = src[i..end]
-                    out.push(slice)
-                    i = end
-                    continue
+        if b == 123 {
+            match parse_cloze_open(markdown, i) {
+                .Some((ord, body_start)) => {
+                    match scan_cloze_body_checked(markdown, body_start) {
+                        .Found { after_close, .. } => {
+                            ords.push(ord)
+                            i = after_close
+                            continue
+                        }
+                        .NoCloseAnywhere => break,
+                        .UnclosedHere => (),
+                    }
                 }
                 .None => ()
             }
         }
-        let b = std.text.byte(src, i)
-        if b == 96 {
-            let run = count_run(src, i, 96)
-            let end = scan_inline_code(src, i, run)
-            let slice: view str = src[i..end]
-            out.push(slice)
-            i = end
-            continue
-        }
-        match parse_cloze_open(src, i) {
-            .Some((ord, body_start)) => {
-                match scan_cloze_body(src, body_start) {
-                    .Some((ans_end, hint_opt, after_close)) => {
-                        let ans: view str = src[body_start..ans_end]
-                        let hint_val: Option<str> = match hint_opt {
-                            .Some(h_start) => {
-                                let hint_end = after_close - 2
-                                let hv: view str = src[h_start..hint_end]
-                                .Some(hv.to_owned())
-                            }
-                            .None => .None,
-                        }
-                        let ph = make_placeholder(prefix, "C", tokens.len())
-                        out.push(ph)
-                        tokens.push(ClozeToken {
-                            placeholder: ph,
-                            ordinal: ord,
-                            answer: ans.to_owned(),
-                            hint: hint_val,
-                        })
-                        i = after_close
-                        continue
-                    }
-                    .None => ()
-                }
+        i = i + 1
+        while i < n {
+            let c = std.text.byte(markdown, i)
+            if c == 123 || c == 96 || c == 36 || c == 92 {
+                break
             }
-            .None => ()
+            if c == 10 {
+                i = i + 1
+                break
+            }
+            i = i + 1
         }
-        let dec = std.text.decode_char(src, i)
-        let ch: view str = src[i..i + dec.len]
-        out.push(ch)
-        i = i + dec.len
     }
-    out
-}
-
-/// Extracts sorted, deduplicated positive Cloze ordinals (`1..N`) from `markdown`,
-/// ignoring Cloze-like text inside fenced or inline code spans.
-pub fn extract_cloze_ordinals(markdown: str) -> Vec<u32> {
-    let prefix = pick_placeholder_prefix(markdown)
-    let math_tokens: Vec<MathToken> = Vec.new()
-    let after_math = tokenize_math(markdown, prefix, mut math_tokens)
-    let cloze_tokens: Vec<ClozeToken> = Vec.new()
-    let _ = tokenize_cloze(after_math, prefix, mut cloze_tokens)
-    let ords: Vec<u32> = Vec.new()
-    for tok in cloze_tokens {
-        ords.push(tok.ordinal)
+    if ords.is_empty() {
+        return ords
     }
     std.slice.sort_u32(mut ords.slice_mut(0, ords.len()))
-    let unique: Vec<u32> = Vec.new()
+    let unique: Vec<u32> = Vec.with_capacity(ords.len())
     for ord in ords {
         if unique.is_empty() || unique[unique.len() - 1] != ord {
             unique.push(ord)
@@ -467,153 +633,154 @@ priv fn push_math_plain(mut out: str, mtok: MathToken) {
 
 /// Restores math placeholders in `s` back to plain LaTeX source text (`$...$` / `$$...$$`).
 priv fn restore_math_plain(s: str, prefix: str, math_tokens: [MathToken]) -> str {
-    if !s.contains(prefix) {
+    if math_tokens.is_empty() || !s.contains(prefix) {
         return s.clone()
     }
-    let out = std.text.with_capacity(s.len())
     let n = s.len()
-    let i: u64 = 0
-    while i < n {
-        match parse_placeholder_at(s, i, prefix) {
-            .Some((kind, idx, end)) => {
-                if kind == 77 && idx < math_tokens.len() {
-                    push_math_plain(mut out, math_tokens[idx])
-                    i = end
-                    continue
-                }
-            }
-            .None => ()
-        }
-        let dec = std.text.decode_char(s, i)
-        let ch: view str = s[i..i + dec.len]
-        out.push(ch)
-        i = i + dec.len
-    }
-    out
-}
-
-priv fn render_math_token(tok: MathToken) -> str {
-    let escaped = html_escape(tok.latex)
-    if tok.display {
-        let out = std.text.with_capacity(escaped.len() * 2 + 64)
-        out.push("<div class=\"recolo-math-display\" data-latex=\"")
-        out.push(escaped)
-        out.push("\">")
-        out.push(escaped)
-        out.push("</div>")
-        out
-    } else {
-        let out = std.text.with_capacity(escaped.len() * 2 + 64)
-        out.push("<span class=\"recolo-math-inline\" data-latex=\"")
-        out.push(escaped)
-        out.push("\">")
-        out.push(escaped)
-        out.push("</span>")
-        out
-    }
-}
-
-/// Renders raw text that may contain math placeholders into escaped HTML text + structured math elements.
-priv fn render_text_with_math(s: str, prefix: str, math_tokens: [MathToken]) -> str {
-    if !s.contains(prefix) {
-        return html_escape(s)
-    }
-    let out = std.text.with_capacity(s.len() + 32)
-    let n = s.len()
+    let p0 = std.text.byte(prefix, 0)
+    let out = std.text.with_capacity(n)
     let seg_start: u64 = 0
-    let i: u64 = 0
+    let i = std.text.find_byte_in(s, 0, n, p0)
     while i < n {
         match parse_placeholder_at(s, i, prefix) {
             .Some((kind, idx, end)) => {
                 if kind == 77 && idx < math_tokens.len() {
                     if i > seg_start {
-                        let seg: view str = s[seg_start..i]
-                        out.push(html_escape(seg.to_owned()))
+                        out.push(s[seg_start..i])
                     }
-                    out.push(render_math_token(math_tokens[idx]))
-                    i = end
-                    seg_start = i
+                    push_math_plain(mut out, math_tokens[idx])
+                    seg_start = end
+                    if seg_start >= n {
+                        break
+                    }
+                    i = std.text.find_byte_in(s, seg_start, n, p0)
                     continue
                 }
             }
             .None => ()
         }
-        let dec = std.text.decode_char(s, i)
-        i = i + dec.len
+        i = std.text.find_byte_in(s, i + 1, n, p0)
+    }
+    if seg_start == 0 {
+        return s.clone()
     }
     if seg_start < n {
-        let tail: view str = s[seg_start..n]
-        out.push(html_escape(tail.to_owned()))
+        out.push(s[seg_start..n])
     }
     out
 }
 
-/// Renders a Cloze token in HTML text-node context.
+priv fn push_math_token(mut out: str, tok: MathToken) {
+    if tok.display {
+        out.push("<div class=\"recolo-math-display\" data-latex=\"")
+        san_push_html_escaped(mut out, tok.latex)
+        out.push("\">")
+        san_push_html_escaped(mut out, tok.latex)
+        out.push("</div>")
+    } else {
+        out.push("<span class=\"recolo-math-inline\" data-latex=\"")
+        san_push_html_escaped(mut out, tok.latex)
+        out.push("\">")
+        san_push_html_escaped(mut out, tok.latex)
+        out.push("</span>")
+    }
+}
+
+/// Appends raw text that may contain math placeholders as escaped HTML text + structured math elements.
+priv fn push_text_with_math(mut out: str, s: str, prefix: str, math_tokens: [MathToken]) {
+    if math_tokens.is_empty() || !s.contains(prefix) {
+        san_push_html_escaped(mut out, s)
+        return
+    }
+    let n = s.len()
+    let p0 = std.text.byte(prefix, 0)
+    let seg_start: u64 = 0
+    let i = std.text.find_byte_in(s, 0, n, p0)
+    while i < n {
+        match parse_placeholder_at(s, i, prefix) {
+            .Some((kind, idx, end)) => {
+                if kind == 77 && idx < math_tokens.len() {
+                    if i > seg_start {
+                        san_push_html_escaped(mut out, s[seg_start..i])
+                    }
+                    push_math_token(mut out, math_tokens[idx])
+                    seg_start = end
+                    if seg_start >= n {
+                        break
+                    }
+                    i = std.text.find_byte_in(s, seg_start, n, p0)
+                    continue
+                }
+            }
+            .None => ()
+        }
+        i = std.text.find_byte_in(s, i + 1, n, p0)
+    }
+    if seg_start < n {
+        san_push_html_escaped(mut out, s[seg_start..n])
+    }
+}
+
+/// Appends a Cloze token directly into `mut out` in HTML text-node context.
 /// In `PreviewAll`, `data-hint` restores any math placeholders to plain LaTeX text and HTML-escapes
 /// the attribute value rather than nesting `<span>` elements inside the attribute.
-priv fn render_cloze_token_text(
+priv fn push_cloze_token_text(
+    mut out: str,
     tok: ClozeToken,
     mode: ClozeRenderMode,
     prefix: str,
     math_tokens: [MathToken],
-) -> str {
-    let ord_str = std.text.with_capacity(8)
-    std.text.push_u64(mut ord_str, tok.ordinal.to_u64())
+) {
     match mode {
         ClozeRenderMode.Question { active_ordinal } => {
             if tok.ordinal == active_ordinal {
-                let label = match tok.hint {
-                    .Some(h) => {
-                        if h.is_empty() { "..." } else { render_text_with_math(h, prefix, math_tokens) }
-                    }
-                    .None => "...",
-                }
-                let out = std.text.with_capacity(label.len() + 80)
                 out.push("<span class=\"recolo-cloze recolo-cloze-active\" data-cloze=\"")
-                out.push(ord_str)
+                std.text.push_u64(mut out, tok.ordinal.to_u64())
                 out.push("\">[")
-                out.push(label)
+                match tok.hint {
+                    .Some(h) => {
+                        if h.is_empty() {
+                            out.push("...")
+                        } else {
+                            push_text_with_math(mut out, h, prefix, math_tokens)
+                        }
+                    }
+                    .None => out.push("..."),
+                }
                 out.push("]</span>")
-                out
             } else {
-                render_text_with_math(tok.answer, prefix, math_tokens)
+                push_text_with_math(mut out, tok.answer, prefix, math_tokens)
             }
         }
         ClozeRenderMode.Answer { active_ordinal } => {
-            let safe_ans = render_text_with_math(tok.answer, prefix, math_tokens)
             if tok.ordinal == active_ordinal {
-                let out = std.text.with_capacity(safe_ans.len() + 80)
                 out.push("<span class=\"recolo-cloze recolo-cloze-reveal\" data-cloze=\"")
-                out.push(ord_str)
+                std.text.push_u64(mut out, tok.ordinal.to_u64())
                 out.push("\">")
-                out.push(safe_ans)
+                push_text_with_math(mut out, tok.answer, prefix, math_tokens)
                 out.push("</span>")
-                out
             } else {
-                safe_ans
+                push_text_with_math(mut out, tok.answer, prefix, math_tokens)
             }
         }
         ClozeRenderMode.PreviewAll => {
-            let safe_ans = render_text_with_math(tok.answer, prefix, math_tokens)
-            let out = std.text.with_capacity(safe_ans.len() + 96)
             out.push("<span class=\"recolo-cloze\" data-cloze=\"")
-            out.push(ord_str)
+            std.text.push_u64(mut out, tok.ordinal.to_u64())
             out.push("\"")
             match tok.hint {
                 .Some(h) => {
                     if !h.is_empty() {
                         let plain_hint = restore_math_plain(h, prefix, math_tokens)
                         out.push(" data-hint=\"")
-                        out.push(html_escape(plain_hint))
+                        san_push_html_escaped(mut out, plain_hint)
                         out.push("\"")
                     }
                 }
                 .None => ()
             }
             out.push(">")
-            out.push(safe_ans)
+            push_text_with_math(mut out, tok.answer, prefix, math_tokens)
             out.push("</span>")
-            out
         }
     }
 }
@@ -659,6 +826,20 @@ priv fn ascii_eq_ci(a: str, lower_b: str) -> bool {
     true
 }
 
+priv fn ascii_eq_ci_both(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if std.text.ascii_lower(std.text.byte(a, i)) != std.text.ascii_lower(std.text.byte(b, i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
 priv fn is_url_attr_name(name: str) -> bool {
     ascii_eq_ci(name, "href")
         || ascii_eq_ci(name, "src")
@@ -680,100 +861,6 @@ priv fn slice_matches_ci_at(s: str, at: u64, lower_needle: str) -> bool {
         i = i + 1
     }
     true
-}
-
-/// Decodes common named and numeric HTML character references for URL scheme inspection.
-priv fn unescape_html_entities_for_url(s: str) -> str {
-    if !s.contains("&") {
-        return s.clone()
-    }
-    let out = std.text.with_capacity(s.len())
-    let n = s.len()
-    let i: u64 = 0
-    while i < n {
-        if std.text.byte(s, i) == 38 {
-            if slice_matches_ci_at(s, i, "&amp;") {
-                out.push("&")
-                i = i + 5
-                continue
-            }
-            if slice_matches_ci_at(s, i, "&lt;") {
-                out.push("<")
-                i = i + 4
-                continue
-            }
-            if slice_matches_ci_at(s, i, "&gt;") {
-                out.push(">")
-                i = i + 4
-                continue
-            }
-            if slice_matches_ci_at(s, i, "&quot;") {
-                out.push("\"")
-                i = i + 6
-                continue
-            }
-            if slice_matches_ci_at(s, i, "&colon;") {
-                out.push(":")
-                i = i + 7
-                continue
-            }
-            if slice_matches_ci_at(s, i, "&tab;") {
-                std.text.push_byte(mut out, 9)
-                i = i + 5
-                continue
-            }
-            if slice_matches_ci_at(s, i, "&newline;") {
-                std.text.push_byte(mut out, 10)
-                i = i + 9
-                continue
-            }
-            if i + 2 < n && std.text.byte(s, i + 1) == 35 {
-                let is_hex = i + 3 < n
-                    && (std.text.byte(s, i + 2) == 120 || std.text.byte(s, i + 2) == 88)
-                let j = if is_hex { i + 3 } else { i + 2 }
-                let val: u64 = 0
-                let digits: u64 = 0
-                while j < n {
-                    let b = std.text.byte(s, j)
-                    if is_hex {
-                        if b >= 48 && b <= 57 {
-                            if val <= 0x10_FFFF { val = val * 16 + (b - 48).to_u64() }
-                        } else if b >= 65 && b <= 70 {
-                            if val <= 0x10_FFFF { val = val * 16 + (b - 55).to_u64() }
-                        } else if b >= 97 && b <= 102 {
-                            if val <= 0x10_FFFF { val = val * 16 + (b - 87).to_u64() }
-                        } else {
-                            break
-                        }
-                    } else if b >= 48 && b <= 57 {
-                        if val <= 0x10_FFFF { val = val * 10 + (b - 48).to_u64() }
-                    } else {
-                        break
-                    }
-                    digits = digits + 1
-                    j = j + 1
-                }
-                if digits > 0 {
-                    if val < 128 {
-                        std.text.push_byte(mut out, val.to_u8())
-                    } else {
-                        out.push("?")
-                    }
-                    if j < n && std.text.byte(s, j) == 59 {
-                        i = j + 1
-                    } else {
-                        i = j
-                    }
-                    continue
-                }
-            }
-        }
-        let dec = std.text.decode_char(s, i)
-        let ch: view str = s[i..i + dec.len]
-        out.push(ch)
-        i = i + dec.len
-    }
-    out
 }
 
 /// Strict URL allowlist for restored `href`/`src` attributes: allows relative paths/fragments/queries,
@@ -843,56 +930,84 @@ priv fn is_safe_restored_url(url: str) -> bool {
 
 /// Restores placeholders inside a single HTML attribute value without ever emitting unescaped HTML tags.
 /// For URL attributes (`href`/`src`/etc.), re-validates the fully restored URL against the strict allowlist.
-priv fn restore_attr_value(
+priv fn push_restored_attr_value(
+    mut out: str,
     raw_val: str,
     is_url: bool,
     mode: ClozeRenderMode,
     prefix: str,
     cloze_tokens: [ClozeToken],
     math_tokens: [MathToken],
-) -> str {
+) {
     if !raw_val.contains(prefix) {
-        return raw_val.clone()
+        out.push(raw_val)
+        return
     }
-    let escaped_out = std.text.with_capacity(raw_val.len())
-    let raw_check = std.text.with_capacity(raw_val.len())
     let n = raw_val.len()
-    let i: u64 = 0
+    let p0 = std.text.byte(prefix, 0)
+    let escaped_out = std.text.with_capacity(n)
+    let raw_check = if is_url { std.text.with_capacity(n) } else { "" }
+    let seg_start: u64 = 0
+    let i = std.text.find_byte_in(raw_val, 0, n, p0)
     while i < n {
         match parse_placeholder_at(raw_val, i, prefix) {
             .Some((kind, idx, end)) => {
                 if kind == 67 && idx < cloze_tokens.len() {
+                    if i > seg_start {
+                        let seg: view str = raw_val[seg_start..i]
+                        escaped_out.push(seg)
+                        if is_url { raw_check.push(seg) }
+                    }
                     let plain = render_cloze_token_plain(cloze_tokens[idx], mode, prefix, math_tokens)
-                    escaped_out.push(html_escape(plain))
-                    raw_check.push(plain)
-                    i = end
+                    san_push_html_escaped(mut escaped_out, plain)
+                    if is_url { raw_check.push(plain) }
+                    seg_start = end
+                    if seg_start >= n {
+                        break
+                    }
+                    i = std.text.find_byte_in(raw_val, seg_start, n, p0)
                     continue
                 }
                 if kind == 77 && idx < math_tokens.len() {
+                    if i > seg_start {
+                        let seg: view str = raw_val[seg_start..i]
+                        escaped_out.push(seg)
+                        if is_url { raw_check.push(seg) }
+                    }
                     let mtok = math_tokens[idx]
                     let plain = std.text.with_capacity(mtok.latex.len() + 4)
                     push_math_plain(mut plain, mtok)
-                    escaped_out.push(html_escape(plain))
-                    raw_check.push(plain)
-                    i = end
+                    san_push_html_escaped(mut escaped_out, plain)
+                    if is_url { raw_check.push(plain) }
+                    seg_start = end
+                    if seg_start >= n {
+                        break
+                    }
+                    i = std.text.find_byte_in(raw_val, seg_start, n, p0)
                     continue
                 }
             }
             .None => ()
         }
-        let dec = std.text.decode_char(raw_val, i)
-        let ch: view str = raw_val[i..i + dec.len]
-        escaped_out.push(ch)
-        raw_check.push(ch)
-        i = i + dec.len
+        i = std.text.find_byte_in(raw_val, i + 1, n, p0)
+    }
+    if seg_start < n {
+        let tail: view str = raw_val[seg_start..n]
+        escaped_out.push(tail)
+        if is_url { raw_check.push(tail) }
     }
     if is_url {
-        let decoded = unescape_html_entities_for_url(raw_check)
-        if !is_safe_restored_url(raw_check) || !is_safe_restored_url(decoded) {
-            return ""
+        if !is_safe_restored_url(raw_check) {
+            return
+        }
+        if std.text.find_byte_in(raw_check, 0, raw_check.len(), 38) != raw_check.len() {
+            let decoded = san_decode_html_entities(raw_check)
+            if !is_safe_restored_url(decoded) {
+                return
+            }
         }
     }
-    escaped_out
+    out.push(escaped_out)
 }
 
 priv fn is_html_space(b: u8) -> bool {
@@ -916,20 +1031,15 @@ priv fn restore_html_tag(
 ) -> u64 {
     let n = html.len()
     let i = tag_start
-    // Copy `<` and optional `/`
-    std.text.push_byte(mut out, 60)
+    // Copy `<`, optional `/`, and tag name in one slice.
     i = i + 1
     if i < n && std.text.byte(html, i) == 47 {
-        std.text.push_byte(mut out, 47)
         i = i + 1
     }
-    // Copy tag name
     while i < n && !is_html_space(std.text.byte(html, i)) && std.text.byte(html, i) != 62 && std.text.byte(html, i) != 47 {
-        let dec = std.text.decode_char(html, i)
-        let ch: view str = html[i..i + dec.len]
-        out.push(ch)
-        i = i + dec.len
+        i = i + 1
     }
+    out.push(html[tag_start..i])
     // Parse attributes until `>`
     while i < n {
         let ws0 = i
@@ -937,8 +1047,7 @@ priv fn restore_html_tag(
             i = i + 1
         }
         if i > ws0 {
-            let ws_slice: view str = html[ws0..i]
-            out.push(ws_slice)
+            out.push(html[ws0..i])
         }
         if i >= n {
             break
@@ -960,22 +1069,20 @@ priv fn restore_html_tag(
         if i == name_start {
             // Unexpected character inside tag: copy safely and advance.
             let dec = std.text.decode_char(html, i)
-            let ch: view str = html[i..i + dec.len]
-            out.push(ch)
+            out.push(html[i..i + dec.len])
             i = i + dec.len
             continue
         }
         let attr_name: view str = html[name_start..i]
         out.push(attr_name)
-        let is_url = is_url_attr_name(attr_name.to_owned())
+        let is_url = is_url_attr_name(attr_name)
 
         let ws1 = i
         while i < n && is_html_space(std.text.byte(html, i)) {
             i = i + 1
         }
         if i > ws1 {
-            let ws_slice: view str = html[ws1..i]
-            out.push(ws_slice)
+            out.push(html[ws1..i])
         }
         if i >= n || std.text.byte(html, i) != 61 {
             // Boolean attribute without `=value`
@@ -988,8 +1095,7 @@ priv fn restore_html_tag(
             i = i + 1
         }
         if i > ws2 {
-            let ws_slice: view str = html[ws2..i]
-            out.push(ws_slice)
+            out.push(html[ws2..i])
         }
         if i >= n {
             break
@@ -997,21 +1103,18 @@ priv fn restore_html_tag(
         let q = std.text.byte(html, i)
         if q == 34 || q == 39 {
             let val_start = i + 1
-            let j = val_start
-            while j < n && std.text.byte(html, j) != q {
-                j = j + 1
-            }
+            let j = std.text.find_byte_in(html, val_start, n, q)
             let raw_val: view str = html[val_start..j]
-            let restored = restore_attr_value(
-                raw_val.to_owned(),
+            std.text.push_byte(mut out, q)
+            push_restored_attr_value(
+                mut out,
+                raw_val,
                 is_url,
                 mode,
                 prefix,
                 cloze_tokens,
                 math_tokens,
             )
-            std.text.push_byte(mut out, q)
-            out.push(restored)
             if j < n {
                 std.text.push_byte(mut out, q)
                 i = j + 1
@@ -1024,16 +1127,16 @@ priv fn restore_html_tag(
                 i = i + 1
             }
             let raw_val: view str = html[val_start..i]
-            let restored = restore_attr_value(
-                raw_val.to_owned(),
+            std.text.push_byte(mut out, 34)
+            push_restored_attr_value(
+                mut out,
+                raw_val,
                 is_url,
                 mode,
                 prefix,
                 cloze_tokens,
                 math_tokens,
             )
-            std.text.push_byte(mut out, 34)
-            out.push(restored)
             std.text.push_byte(mut out, 34)
         }
     }
@@ -1051,15 +1154,20 @@ priv fn restore_html_placeholders(
     cloze_tokens: [ClozeToken],
     math_tokens: [MathToken],
 ) -> str {
-    if !md_html.contains(prefix) {
+    if (cloze_tokens.is_empty() && math_tokens.is_empty()) || !md_html.contains(prefix) {
         return md_html.clone()
     }
-    let out = std.text.with_capacity(md_html.len() + 64)
     let n = md_html.len()
+    let p0 = std.text.byte(prefix, 0)
+    let out = std.text.with_capacity(n + 64)
+    let seg_start: u64 = 0
     let i: u64 = 0
     while i < n {
         let b = std.text.byte(md_html, i)
         if b == 60 {
+            if i > seg_start {
+                out.push(md_html[seg_start..i])
+            }
             i = restore_html_tag(
                 md_html,
                 i,
@@ -1069,27 +1177,45 @@ priv fn restore_html_placeholders(
                 math_tokens,
                 mut out,
             )
+            seg_start = i
             continue
         }
-        match parse_placeholder_at(md_html, i, prefix) {
-            .Some((kind, idx, end)) => {
-                if kind == 67 && idx < cloze_tokens.len() {
-                    out.push(render_cloze_token_text(cloze_tokens[idx], mode, prefix, math_tokens))
-                    i = end
-                    continue
+        if b == p0 {
+            match parse_placeholder_at(md_html, i, prefix) {
+                .Some((kind, idx, end)) => {
+                    if kind == 67 && idx < cloze_tokens.len() {
+                        if i > seg_start {
+                            out.push(md_html[seg_start..i])
+                        }
+                        push_cloze_token_text(mut out, cloze_tokens[idx], mode, prefix, math_tokens)
+                        i = end
+                        seg_start = i
+                        continue
+                    }
+                    if kind == 77 && idx < math_tokens.len() {
+                        if i > seg_start {
+                            out.push(md_html[seg_start..i])
+                        }
+                        push_math_token(mut out, math_tokens[idx])
+                        i = end
+                        seg_start = i
+                        continue
+                    }
                 }
-                if kind == 77 && idx < math_tokens.len() {
-                    out.push(render_math_token(math_tokens[idx]))
-                    i = end
-                    continue
-                }
+                .None => ()
             }
-            .None => ()
         }
-        let dec = std.text.decode_char(md_html, i)
-        let ch: view str = md_html[i..i + dec.len]
-        out.push(ch)
-        i = i + dec.len
+        i = i + 1
+        while i < n {
+            let c = std.text.byte(md_html, i)
+            if c == 60 || c == p0 {
+                break
+            }
+            i = i + 1
+        }
+    }
+    if seg_start < n {
+        out.push(md_html[seg_start..n])
     }
     out
 }
@@ -1100,13 +1226,30 @@ priv fn restore_html_placeholders(
 /// 3. Restores Cloze and LaTeX tokens with HTML tag/attribute context awareness so text nodes receive
 ///    structured HTML elements while attribute values receive escaped plain text and re-validated URLs.
 pub fn render_card_html(markdown: str, mode: ClozeRenderMode) -> str {
+    let n = markdown.len()
+    let has_dollar = std.text.find_byte_in(markdown, 0, n, 36) < n
+    let has_brace = std.text.find_byte_in(markdown, 0, n, 123) < n
+    if !has_dollar && !has_brace {
+        return md.to_html_with(markdown, md.Options.gfm())
+    }
     let prefix = pick_placeholder_prefix(markdown)
     let math_tokens: Vec<MathToken> = Vec.new()
-    let after_math = tokenize_math(markdown, prefix, mut math_tokens)
+    let after_math = if has_dollar {
+        tokenize_math(markdown, prefix, mut math_tokens)
+    } else {
+        markdown.clone()
+    }
     let cloze_tokens: Vec<ClozeToken> = Vec.new()
-    let after_cloze = tokenize_cloze(after_math, prefix, mut cloze_tokens)
+    let after_cloze = if has_brace {
+        tokenize_cloze(after_math, prefix, mut cloze_tokens)
+    } else {
+        after_math
+    }
 
     let html = md.to_html_with(after_cloze, md.Options.gfm())
+    if math_tokens.is_empty() && cloze_tokens.is_empty() {
+        return html
+    }
     restore_html_placeholders(
         html,
         mode,

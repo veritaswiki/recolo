@@ -316,38 +316,6 @@ priv fn persist_card_projection(mut db: bsqlite.Database, c: CardRecord)
     let _ = db.exec_params(SQL_UPDATE_CARD_PROJECTION, params.view_of())?
 }
 
-priv fn refresh_daily_counter_cumulatives(mut db: bsqlite.Database)
-    needs { std.sys.Fs }
-    fails { bsqlite.Error }
-{
-    let rows = list_daily_counters(mut db)?
-    let cum_new: i64 = 0
-    let cum_rev: i64 = 0
-    let dirty: Vec<(i64, i64, i64)> = Vec.new()
-    for r in rows {
-        cum_new = cum_new + r.new_cards_today
-        cum_rev = cum_rev + r.reviews_today
-        if r.cum_new_cards_global != cum_new || r.cum_reviews_global != cum_rev {
-            dirty.push((cum_new, cum_rev, r.day_offset))
-        }
-    }
-    if dirty.is_empty() {
-        return
-    }
-    let st = db.prepare(
-        "UPDATE daily_counters SET cum_new_cards_global = ?, cum_reviews_global = ? WHERE day_offset = ?",
-    )?
-    let loop_res: Result<(), bsqlite.Error> = try {
-        for (cn, cr, day_off) in dirty {
-            st.bind(1u32, bsqlite.OwnedVal.Int(cn))?
-            st.bind(2u32, bsqlite.OwnedVal.Int(cr))?
-            st.bind(3u32, bsqlite.OwnedVal.Int(day_off))?
-            step_and_reset_stmt(mut st, mut db)?
-        }
-    }
-    finish_prepared_stmt_bsqlite(move st, mut db, loop_res)?
-}
-
 priv fn insert_review_event_returning_seq(mut db: bsqlite.Database, ev: ReviewEventRecord) -> i64
     needs { std.sys.Fs }
     fails { bsqlite.Error, Error }
@@ -629,12 +597,13 @@ pub fn commit_review(mut db: bsqlite.Database, req: CommitReviewRequest) -> Comm
             }
         }
 
-        // Sum existing daily counters for global totals prior to this review.
+        // Read global totals and max day_offset in one lightweight query.
         let sum_rows = tx.query(
-            "SELECT COALESCE(SUM(new_cards_today), 0), COALESCE(SUM(reviews_today), 0) FROM daily_counters",
+            "SELECT COALESCE(SUM(new_cards_today), 0), COALESCE(SUM(reviews_today), 0), MAX(day_offset) FROM daily_counters",
         )?
         let global_new_before = if sum_rows.is_empty() { 0 } else { cell_i64(sum_rows, 0, 0) }
         let global_rev_before = if sum_rows.is_empty() { 0 } else { cell_i64(sum_rows, 0, 1) }
+        let max_day_opt = if sum_rows.is_empty() { Option<i64>.None } else { cell_opt_i64(sum_rows, 0, 2) }
 
         let step = project_card_with_fsrs7(
             card,
@@ -675,42 +644,107 @@ pub fn commit_review(mut db: bsqlite.Database, req: CommitReviewRequest) -> Comm
         persist_card_projection(mut tx, step.card)?
 
         let new_inc: i64 = if step.is_first_review { 1 } else { 0 }
-        let dc_params: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.Int(day_offset),
-            bsqlite.OwnedVal.Int(new_inc),
-            bsqlite.OwnedVal.Int(1),
-            bsqlite.OwnedVal.Int(global_new_before + new_inc),
-            bsqlite.OwnedVal.Int(global_rev_before + 1),
-        ]
-        let _ = tx.exec_params(
-            r#"INSERT INTO daily_counters (
-                day_offset, new_cards_today, reviews_today,
-                cum_new_cards_global, cum_reviews_global
-               ) VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(day_offset) DO UPDATE SET
-                   new_cards_today = new_cards_today + excluded.new_cards_today,
-                   reviews_today = reviews_today + excluded.reviews_today"#,
-            dc_params.view_of(),
-        )?
-        refresh_daily_counter_cumulatives(mut tx)?
-
-        let dc_q: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(day_offset)]
-        let dc_rows = tx.query_params(
-            r#"SELECT day_offset, new_cards_today, reviews_today,
-                      cum_new_cards_global, cum_reviews_global
-               FROM daily_counters WHERE day_offset = ?"#,
-            dc_q.view_of(),
-        )?
-        let daily_counter = if dc_rows.is_empty() {
-            DailyCounterRecord {
-                day_offset,
-                new_cards_today: new_inc,
-                reviews_today: 1,
-                cum_new_cards_global: global_new_before + new_inc,
-                cum_reviews_global: global_rev_before + 1,
+        let is_latest_day = match max_day_opt {
+            .None => true,
+            .Some(max_d) => day_offset >= max_d,
+        }
+        let daily_counter = if is_latest_day {
+            let next_cum_new = global_new_before + new_inc
+            let next_cum_rev = global_rev_before + 1
+            let dc_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(day_offset),
+                bsqlite.OwnedVal.Int(new_inc),
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(next_cum_new),
+                bsqlite.OwnedVal.Int(next_cum_rev),
+            ]
+            let _ = tx.exec_params(
+                r#"INSERT INTO daily_counters (
+                    day_offset, new_cards_today, reviews_today,
+                    cum_new_cards_global, cum_reviews_global
+                   ) VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(day_offset) DO UPDATE SET
+                       new_cards_today = new_cards_today + excluded.new_cards_today,
+                       reviews_today = reviews_today + excluded.reviews_today,
+                       cum_new_cards_global = excluded.cum_new_cards_global,
+                       cum_reviews_global = excluded.cum_reviews_global"#,
+                dc_params.view_of(),
+            )?
+            let dc_q: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(day_offset)]
+            let dc_rows = tx.query_params(
+                r#"SELECT day_offset, new_cards_today, reviews_today,
+                          cum_new_cards_global, cum_reviews_global
+                   FROM daily_counters WHERE day_offset = ?"#,
+                dc_q.view_of(),
+            )?
+            if dc_rows.is_empty() {
+                DailyCounterRecord {
+                    day_offset,
+                    new_cards_today: new_inc,
+                    reviews_today: 1,
+                    cum_new_cards_global: next_cum_new,
+                    cum_reviews_global: next_cum_rev,
+                }
+            } else {
+                row_to_daily_counter(dc_rows, 0)
             }
         } else {
-            row_to_daily_counter(dc_rows, 0)
+            let prev_q: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(day_offset)]
+            let prev_rows = tx.query_params(
+                r#"SELECT cum_new_cards_global, cum_reviews_global
+                   FROM daily_counters WHERE day_offset < ?
+                   ORDER BY day_offset DESC LIMIT 1"#,
+                prev_q.view_of(),
+            )?
+            let prev_cn = if prev_rows.is_empty() { 0 } else { cell_i64(prev_rows, 0, 0) }
+            let prev_cr = if prev_rows.is_empty() { 0 } else { cell_i64(prev_rows, 0, 1) }
+            let dc_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(day_offset),
+                bsqlite.OwnedVal.Int(new_inc),
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(prev_cn),
+                bsqlite.OwnedVal.Int(prev_cr),
+            ]
+            let _ = tx.exec_params(
+                r#"INSERT INTO daily_counters (
+                    day_offset, new_cards_today, reviews_today,
+                    cum_new_cards_global, cum_reviews_global
+                   ) VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(day_offset) DO UPDATE SET
+                       new_cards_today = new_cards_today + excluded.new_cards_today,
+                       reviews_today = reviews_today + excluded.reviews_today"#,
+                dc_params.view_of(),
+            )?
+            let shift_p: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(new_inc),
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(day_offset),
+            ]
+            let _ = tx.exec_params(
+                r#"UPDATE daily_counters
+                   SET cum_new_cards_global = cum_new_cards_global + ?,
+                       cum_reviews_global = cum_reviews_global + ?
+                   WHERE day_offset >= ?"#,
+                shift_p.view_of(),
+            )?
+            let dc_q: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(day_offset)]
+            let dc_rows = tx.query_params(
+                r#"SELECT day_offset, new_cards_today, reviews_today,
+                          cum_new_cards_global, cum_reviews_global
+                   FROM daily_counters WHERE day_offset = ?"#,
+                dc_q.view_of(),
+            )?
+            if dc_rows.is_empty() {
+                DailyCounterRecord {
+                    day_offset,
+                    new_cards_today: new_inc,
+                    reviews_today: 1,
+                    cum_new_cards_global: prev_cn + new_inc,
+                    cum_reviews_global: prev_cr + 1,
+                }
+            } else {
+                row_to_daily_counter(dc_rows, 0)
+            }
         }
 
         CommitReviewOutcome {
@@ -1024,7 +1058,279 @@ pub fn rebuild_projections(mut db: bsqlite.Database, tz_offset_s: i64) -> u64
     })?
 }
 
-/// Appends an immutable `event_retractions` row and deterministically rebuilds projections from `E_eff` in one transaction.
+priv struct TailEventProbe {
+    event_uid: str,
+    card_uid: str,
+    day_offset: i64,
+}
+
+priv fn probe_effective_tail_in_tx(mut tx: bsqlite.Database) -> Option<TailEventProbe>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = tx.query(
+        r#"SELECT e.event_uid, e.card_uid, e.day_offset
+           FROM review_events e
+           WHERE NOT EXISTS (SELECT 1 FROM event_retractions r WHERE r.target_event_uid = e.event_uid)
+           ORDER BY e.hlc_ms DESC, e.hlc_counter DESC, e.device_uid DESC, e.event_uid DESC
+           LIMIT 1"#,
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(TailEventProbe {
+        event_uid: cell_str(rows, 0, 0),
+        card_uid: cell_str(rows, 0, 1),
+        day_offset: cell_i64(rows, 0, 2),
+    })
+}
+
+priv fn list_effective_card_events_in_tx(mut tx: bsqlite.Database, card_uid: str) -> Vec<ReviewEventRecord>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(card_uid)]
+    let rows = tx.query_params(
+        r#"SELECT e.event_uid, e.device_uid, e.hlc_ms, e.hlc_counter,
+                  e.card_uid, e.note_uid, e.deck_uid, e.preset_uid,
+                  e.reviewed_at_ms, e.day_offset, e.duration_ms, e.rating, e.state_before,
+                  e.is_first_review, e.elapsed_seconds, e.elapsed_days,
+                  e.scheduler_kind, e.model_sha256, e.feature_schema_ver
+           FROM review_events e
+           WHERE e.card_uid = ?
+             AND NOT EXISTS (SELECT 1 FROM event_retractions r WHERE r.target_event_uid = e.event_uid)
+           ORDER BY e.hlc_ms ASC, e.hlc_counter ASC, e.device_uid ASC, e.event_uid ASC"#,
+        p.view_of(),
+    )?
+    let out: Vec<ReviewEventRecord> = Vec.with_capacity(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        out.push(row_to_review_event(rows, i))
+        i = i + 1u64
+    }
+    out
+}
+
+/// Attempts an O(k_card) single-card projection rollback after a strict-tail event has been
+/// retracted. Returns `true` when completed bit-identically to `rebuild_projections_in_tx_opts`,
+/// or `false` if any precondition requires falling back to a full projection rebuild.
+priv fn try_apply_tail_undo_projection_in_tx(
+    mut tx: bsqlite.Database,
+    meta: VaultMeta,
+    tail: TailEventProbe,
+    tz_offset_s: i64,
+    clear_rwkv_curves: bool,
+) -> bool
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error, std.json.Bad, recolo.sched.Error }
+{
+    if clear_rwkv_curves {
+        let curve_chk = tx.query("SELECT 1 FROM card_rwkv_curve LIMIT 1")?
+        if !curve_chk.is_empty() {
+            return false
+        }
+        let rd_chk = tx.query("SELECT 1 FROM cards WHERE rwkv_due_at_ms IS NOT NULL LIMIT 1")?
+        if !rd_chk.is_empty() {
+            return false
+        }
+    }
+    let cur_card = match get_card(mut tx, tail.card_uid)? {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let remaining = list_effective_card_events_in_tx(mut tx, tail.card_uid)?
+    let was_first = remaining.is_empty()
+    let new_dec: i64 = if was_first { 1 } else { 0 }
+
+    // Verify `daily_counters` has the expected day bucket before mutating incrementally.
+    let dc_q: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(tail.day_offset)]
+    let dc_rows = tx.query_params(
+        "SELECT new_cards_today, reviews_today FROM daily_counters WHERE day_offset = ?",
+        dc_q.view_of(),
+    )?
+    if dc_rows.is_empty() {
+        return false
+    }
+    let day_new_cur = cell_i64(dc_rows, 0, 0)
+    let day_rev_cur = cell_i64(dc_rows, 0, 1)
+    if day_rev_cur < 1 || day_new_cur < new_dec {
+        return false
+    }
+
+    let tot_rows = tx.query(
+        "SELECT COALESCE(SUM(new_cards_today), 0), COALESCE(SUM(reviews_today), 0), MAX(day_offset) FROM daily_counters",
+    )?
+    let total_new_after = (if tot_rows.is_empty() { 0 } else { cell_i64(tot_rows, 0, 0) }) - new_dec
+    let total_rev_after = (if tot_rows.is_empty() { 0 } else { cell_i64(tot_rows, 0, 1) }) - 1
+    if total_new_after < 0 || total_rev_after < 0 {
+        return false
+    }
+
+    // If card still has remaining events, compute exact `(last_global_new_seen, last_global_rev_seen)`
+    // at its new last effective event using the tail suffix `(e > last_ev)` of `idx_review_events_total_order`.
+    let last_gn: i64 = 0
+    let last_gr: i64 = 0
+    if !remaining.is_empty() {
+        let last_ev = remaining[remaining.len() - 1u64]
+        // Only use `e.is_first_review` subtraction when no prior mid-history retraction exists <= `last_ev`.
+        let prior_ret_p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(last_ev.hlc_ms),
+            bsqlite.OwnedVal.Int(last_ev.hlc_ms),
+            bsqlite.OwnedVal.Int(last_ev.hlc_counter),
+        ]
+        let prior_ret = tx.query_params(
+            r#"SELECT 1 FROM event_retractions r
+               JOIN review_events e ON e.event_uid = r.target_event_uid
+               WHERE e.hlc_ms < ? OR (e.hlc_ms = ? AND e.hlc_counter <= ?)
+               LIMIT 1"#,
+            prior_ret_p.view_of(),
+        )?
+        if !prior_ret.is_empty() {
+            return false
+        }
+        let after_p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(last_ev.hlc_ms),
+            bsqlite.OwnedVal.Int(last_ev.hlc_ms),
+            bsqlite.OwnedVal.Int(last_ev.hlc_counter),
+            bsqlite.OwnedVal.Int(last_ev.hlc_counter),
+            bsqlite.OwnedVal.text(last_ev.device_uid),
+            bsqlite.OwnedVal.text(last_ev.device_uid),
+            bsqlite.OwnedVal.text(last_ev.event_uid),
+        ]
+        let after_rows = tx.query_params(
+            r#"SELECT COUNT(*), COALESCE(SUM(CASE WHEN e.is_first_review != 0 THEN 1 ELSE 0 END), 0)
+               FROM review_events e
+               WHERE (e.hlc_ms > ?
+                   OR (e.hlc_ms = ? AND (e.hlc_counter > ?
+                       OR (e.hlc_counter = ? AND (e.device_uid > ?
+                           OR (e.device_uid = ? AND e.event_uid > ?))))))
+                 AND NOT EXISTS (SELECT 1 FROM event_retractions r WHERE r.target_event_uid = e.event_uid)"#,
+            after_p.view_of(),
+        )?
+        let after_rev = if after_rows.is_empty() { 0 } else { cell_i64(after_rows, 0, 0) }
+        let after_new = if after_rows.is_empty() { 0 } else { cell_i64(after_rows, 0, 1) }
+        if after_rev > total_rev_after || after_new > total_new_after {
+            return false
+        }
+        last_gr = total_rev_after - after_rev
+        last_gn = total_new_after - after_new
+    }
+
+    // Recompute ONLY this single card's FSRS-7 projection from scratch over its `k_card` events.
+    let rebuilt = CardRecord {
+        uid: cur_card.uid.clone(),
+        note_uid: cur_card.note_uid.clone(),
+        deck_uid: cur_card.deck_uid.clone(),
+        ordinal: cur_card.ordinal,
+        state: 0,
+        due_at_ms: 0,
+        due_day: 0,
+        first_review_day: .None,
+        last_review_ms: .None,
+        last_review_day: .None,
+        cum_elapsed_days: 0.0,
+        cum_elapsed_seconds: 0.0,
+        last_global_new_seen: 0,
+        last_global_rev_seen: 0,
+        review_count: 0,
+        lapses: 0,
+        suspended: cur_card.suspended,
+        buried_until_day: cur_card.buried_until_day,
+        fsrs_s: .None,
+        fsrs_s_fast: .None,
+        fsrs_d: .None,
+        fsrs_due_at_ms: 0,
+        rwkv_due_at_ms: if clear_rwkv_curves { .None } else { cur_card.rwkv_due_at_ms },
+        updated_at_ms: cur_card.updated_at_ms,
+        deleted_at_ms: cur_card.deleted_at_ms,
+    }
+
+    if !remaining.is_empty() {
+        let preset_cache: Map<str, PresetRecord> = Map.new()
+        let model_cache: Map<str, recolo.sched.Fsrs7Model> = Map.new()
+        for ev in remaining {
+            let preset = match preset_cache.lookup(ev.preset_uid) {
+                .Some(p) => p,
+                .None => {
+                    let loaded = match get_preset(mut tx, ev.preset_uid)? {
+                        .Some(p) => p,
+                        .None => fail Error.NotFound { entity: "preset", uid: ev.preset_uid.clone() },
+                    }
+                    let m = parse_fsrs7_params_json(loaded.fsrs7_params_json)?
+                    preset_cache.insert(ev.preset_uid.clone(), loaded.clone())
+                    model_cache.insert(ev.preset_uid.clone(), m)
+                    loaded
+                }
+            }
+            let model = match model_cache.lookup(ev.preset_uid) {
+                .Some(m) => m,
+                .None => fail Error.NotFound { entity: "preset", uid: ev.preset_uid.clone() },
+            }
+            let step = project_card_with_fsrs7(
+                rebuilt,
+                preset,
+                model,
+                ev,
+                meta.epoch_day_utc,
+                tz_offset_s,
+                meta.day_rollover_hour,
+                0,
+                0,
+            )?
+            rebuilt = step.card
+        }
+        rebuilt.last_global_new_seen = last_gn
+        rebuilt.last_global_rev_seen = last_gr
+    }
+
+    // Apply incremental `daily_counters` update and persist the single rolled-back card.
+    if day_rev_cur == 1 && day_new_cur == new_dec {
+        let del_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(tail.day_offset)]
+        let _ = tx.exec_params("DELETE FROM daily_counters WHERE day_offset = ?", del_p.view_of())?
+        let shift_p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(new_dec),
+            bsqlite.OwnedVal.Int(1),
+            bsqlite.OwnedVal.Int(tail.day_offset),
+        ]
+        let _ = tx.exec_params(
+            r#"UPDATE daily_counters
+               SET cum_new_cards_global = cum_new_cards_global - ?,
+                   cum_reviews_global = cum_reviews_global - ?
+               WHERE day_offset > ?"#,
+            shift_p.view_of(),
+        )?
+    } else {
+        let upd_p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(new_dec),
+            bsqlite.OwnedVal.Int(1),
+            bsqlite.OwnedVal.Int(tail.day_offset),
+        ]
+        let _ = tx.exec_params(
+            r#"UPDATE daily_counters
+               SET new_cards_today = new_cards_today - ?,
+                   reviews_today = reviews_today - ?
+               WHERE day_offset = ?"#,
+            upd_p.view_of(),
+        )?
+        let shift_p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(new_dec),
+            bsqlite.OwnedVal.Int(1),
+            bsqlite.OwnedVal.Int(tail.day_offset),
+        ]
+        let _ = tx.exec_params(
+            r#"UPDATE daily_counters
+               SET cum_new_cards_global = cum_new_cards_global - ?,
+                   cum_reviews_global = cum_reviews_global - ?
+               WHERE day_offset >= ?"#,
+            shift_p.view_of(),
+        )?
+    }
+    persist_card_projection(mut tx, rebuilt)?
+    true
+}
+
+/// Appends an immutable `event_retractions` row and deterministically updates projections from `E_eff` in one transaction.
+/// Uses O(k_card) single-card rollback for strict-tail retractions and full `rebuild_projections_in_tx` for mid-history retractions.
 pub fn retract_review_event(
     mut db: bsqlite.Database,
     target_event_uid: str,
@@ -1054,6 +1360,7 @@ pub fn retract_review_event(
         set_meta(mut tx, "hlc_last_ms", "${next_hlc.ms}")?
         set_meta(mut tx, "hlc_last_counter", "${next_hlc.counter}")?
 
+        let tail_before = probe_effective_tail_in_tx(mut tx)?
         let ret = EventRetractionRecord {
             retraction_uid: ret_uid.clone(),
             target_event_uid: target_event_uid.clone(),
@@ -1064,14 +1371,25 @@ pub fn retract_review_event(
             created_at_ms,
         }
         let _ = insert_retraction_returning_seq(mut tx, ret)?
-        let _ = rebuild_projections_in_tx(mut tx, tz_offset_s)?
+
+        let fast_ok = match tail_before {
+            .Some(tail) => if tail.event_uid == target_event_uid {
+                try_apply_tail_undo_projection_in_tx(mut tx, meta, tail, tz_offset_s, true)?
+            } else {
+                false
+            },
+            .None => false,
+        }
+        if !fast_ok {
+            let _ = rebuild_projections_in_tx(mut tx, tz_offset_s)?
+        }
         ret
     })?
 }
 
 /// Appends an immutable `event_retractions` row for an O(1) RWKV `TailFastPath` undo,
-/// rebuilding FSRS-7 projections while preserving other cards' valid `card_rwkv_curve` rows
-/// and synchronously rolling back or deleting ONLY `card_uid`'s `card_rwkv_curve` row.
+/// rolling back ONLY `card_uid`'s FSRS-7 projection and `card_rwkv_curve` row in O(k_card)
+/// while leaving all other cards untouched (falling back to full rebuild only if needed).
 priv fn retract_review_event_for_rwkv_tail_undo(
     mut db: bsqlite.Database,
     target_event_uid: str,
@@ -1105,6 +1423,7 @@ priv fn retract_review_event_for_rwkv_tail_undo(
         set_meta(mut tx, "hlc_last_ms", "${next_hlc.ms}")?
         set_meta(mut tx, "hlc_last_counter", "${next_hlc.counter}")?
 
+        let tail_before = probe_effective_tail_in_tx(mut tx)?
         let ret = EventRetractionRecord {
             retraction_uid: ret_uid.clone(),
             target_event_uid: target_event_uid.clone(),
@@ -1115,7 +1434,18 @@ priv fn retract_review_event_for_rwkv_tail_undo(
             created_at_ms,
         }
         let _ = insert_retraction_returning_seq(mut tx, ret)?
-        let _ = rebuild_projections_in_tx_opts(mut tx, tz_offset_s, false)?
+
+        let fast_ok = match tail_before {
+            .Some(tail) => if tail.event_uid == target_event_uid && tail.card_uid == card_uid {
+                try_apply_tail_undo_projection_in_tx(mut tx, meta, tail, tz_offset_s, false)?
+            } else {
+                false
+            },
+            .None => false,
+        }
+        if !fast_ok {
+            let _ = rebuild_projections_in_tx_opts(mut tx, tz_offset_s, false)?
+        }
 
         let active_sched = decode_active_scheduler_json(meta.active_scheduler_json)
         let restore_visible_rwkv = !(active_sched is recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { .. })
@@ -1153,11 +1483,11 @@ priv fn retract_review_event_for_rwkv_tail_undo(
                             prev_curve.curve_blob,
                             prev_curve.updated_at_ms,
                         )?
-                        update_card_rwkv_due_in_db(mut tx, card, .Some(rwkv_due), restore_visible_rwkv, tz_offset_s)?
+                        update_card_rwkv_due_with_meta_in_db(mut tx, meta, card, .Some(rwkv_due), restore_visible_rwkv, tz_offset_s)?
                     }
                     .None => {
                         delete_card_rwkv_curve_in_tx(mut tx, card_uid)?
-                        update_card_rwkv_due_in_db(mut tx, card, .None, true, tz_offset_s)?
+                        update_card_rwkv_due_with_meta_in_db(mut tx, meta, card, .None, true, tz_offset_s)?
                     }
                 }
             }
@@ -1166,23 +1496,23 @@ priv fn retract_review_event_for_rwkv_tail_undo(
             }
         }
 
-        // Preserve visible `due_at_ms = rwkv_due_at_ms` (and `due_day`) for all other
-        // active RWKV cards untouched by this tail undo, and clear any orphaned
-        // `rwkv_due_at_ms` on cards that have 0 remaining reviews.
-        let all_cards = list_cards(mut tx, true)?
-        for other in all_cards {
-            if other.uid == card_uid {
-                continue
-            }
-            if other.review_count <= 0 {
-                if other.rwkv_due_at_ms is .Some(_) {
-                    delete_card_rwkv_curve_in_tx(mut tx, other.uid)?
-                    update_card_rwkv_due_in_db(mut tx, other, .None, true, tz_offset_s)?
+        // Only scan other cards when full `rebuild_projections_in_tx_opts` overwrote their visible due dates.
+        if !fast_ok {
+            let all_cards = list_cards(mut tx, true)?
+            for other in all_cards {
+                if other.uid == card_uid {
+                    continue
                 }
-            } else if restore_visible_rwkv {
-                if other.rwkv_due_at_ms is .Some(rd) {
-                    if other.due_at_ms != rd {
-                        update_card_rwkv_due_in_db(mut tx, other, .Some(rd), true, tz_offset_s)?
+                if other.review_count <= 0 {
+                    if other.rwkv_due_at_ms is .Some(_) {
+                        delete_card_rwkv_curve_in_tx(mut tx, other.uid)?
+                        update_card_rwkv_due_with_meta_in_db(mut tx, meta, other, .None, true, tz_offset_s)?
+                    }
+                } else if restore_visible_rwkv {
+                    if other.rwkv_due_at_ms is .Some(rd) {
+                        if other.due_at_ms != rd {
+                            update_card_rwkv_due_with_meta_in_db(mut tx, meta, other, .Some(rd), true, tz_offset_s)?
+                        }
                     }
                 }
             }

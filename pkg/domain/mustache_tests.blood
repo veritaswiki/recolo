@@ -15,3 +15,38 @@ test "Basic markdown matches editor and review while imported templates and medi
     let custom = render_note_card("{{Front}}", "X {{Back}}", "", fields, [], "", "Basic", "Card 1", 0u32, .None, true)
     assert custom.front_html.contains("**月球**") && custom.back_html.contains("X")
 }
+
+test "Basic markdown preserves inequalities and FrontSide single-pass splicing remains XSS-safe" {
+    let fields: [TemplateField; 2] = [
+        TemplateField { name: "Front", value: r#"If $a < b$ and $c > d$ (or a < b && c > d), then **true**!"# },
+        TemplateField { name: "Back", value: "<b>Raw HTML</b> stays untouched RECOLOFRONTSIDEPH" },
+    ]
+    let back = "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}"
+    let card = render_note_card("{{Front}}", back, "", fields, [], "", "Basic", "Card 1", 0u32, .None, true)
+    assert card.front_html.contains("<strong>true</strong>")
+    assert card.front_html.contains("recolo-math-inline")
+    assert card.back_html.contains("<strong>true</strong>")
+    assert card.back_html.contains("<b>Raw HTML</b>")
+    assert card.back_html.contains("RECOLOFRONTSIDEPH")
+
+    // Adversarial FrontSide inside <script> (dropped) and attribute value (escaped, never breakout).
+    let evil_fields: [TemplateField; 1] = [
+        TemplateField { name: "Front", value: "<b>Safe</b> \"quote\"" },
+    ]
+    let attr_card = render_note_card(
+        "{{Front}}",
+        "<script>{{FrontSide}}</script><div title=\"{{FrontSide}}\">{{FrontSide}}</div>",
+        "",
+        evil_fields,
+        [],
+        "",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert !attr_card.back_html.contains("<script")
+    assert attr_card.back_html.contains("title=\"&lt;b&gt;Safe&lt;/b&gt; &quot;quote&quot;\"")
+    assert attr_card.back_html.contains("><b>Safe</b> \"quote\"</div>")
+}
+

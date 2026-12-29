@@ -2191,3 +2191,132 @@ test "Layer B [Wave 3A P1-3]: promote_ready_rwkv_atomically aborts promotion whe
         )?, 0, 0) == 3
     }
 }
+
+// ---------------------------------------------------------------------------
+// Test 20: O(1) `EffStreamCache` Commit/Undo + O(k_card) Tail Undo Exact Parity
+// ---------------------------------------------------------------------------
+
+test "Layer B [Perf Audit]: O(1) EffStreamCache commit/undo and O(k_card) tail-undo rollback match full rebuild & from-zero oracle bit-for-bit" {
+    let model = make_fast_synthetic_model(0xA0D1_0020u32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let day_ms: i64 = 86_400_000
+        let t0: i64 = 1_700_000_000_000
+        let tz: i64 = 0
+        let db = open_vault_db("/vault_o1_parity/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        let (store, act0) = open_and_reconcile_state_store(
+            mut db, "/vault_o1_parity", model, .SimdF32x4, StateLruConfig {}, tz,
+        )?
+        assert act0 == .Ready
+
+        // Commit 6 reviews across 3 cards and 2 distinct study days (exercising warm `eff_cache`).
+        let evs: Vec<str> = Vec.new()
+        let plan_commits: Vec<(str, recolo.domain.Rating, i64)> = [
+            ("card-1", .Good, t0),
+            ("card-2", .Hard, t0 + 10_000),
+            ("card-1", .Easy, t0 + 20_000),
+            ("card-3", .Again, t0 + day_ms),
+            ("card-2", .Good, t0 + day_ms + 10_000),
+            ("card-4", .Good, t0 + day_ms + 20_000),
+        ]
+        for (cid, rat, ts) in plan_commits {
+            let out = commit_review_rwkv(
+                mut db, mut store, model, .SimdF32x4,
+                CommitReviewRequest {
+                    card_uid: cid.clone(),
+                    rating: rat,
+                    duration_ms: 1500,
+                    reviewed_at_ms: ts,
+                    tz_offset_s: tz,
+                    scheduler_kind: "rwkv_hybrid",
+                },
+                .None,
+            )?
+            assert out.completed_all_steps
+            evs.push(out.sqlite.event.event_uid)
+        }
+        assert store.eff_cache is .Some(_)
+
+        // Undo 3 tail events in a row (card-4 reset to New, card-2 rolled back from 2 -> 1,
+        // card-3 reset to New AND emptying day 2's `daily_counters` bucket cleanly!).
+        for u in 0u64..3u64 {
+            let target_uid = evs[evs.len() - 1u64 - u]
+            let uout = undo_review_rwkv(
+                mut db, mut store, model, .SimdF32x4,
+                target_uid, "undo", t0 + day_ms + 60_000 + u.to_i64() * 1000, tz, .None,
+            )?
+            assert uout is .TailFastPath { .. }
+            assert store.eff_cache is .Some(_)
+        }
+
+        // Re-commit 2 reviews after chained tail undos (still hitting O(1) warm `eff_cache`).
+        let _ = commit_review_rwkv(
+            mut db, mut store, model, .SimdF32x4,
+            CommitReviewRequest {
+                card_uid: "card-2", rating: .Easy, duration_ms: 1200,
+                reviewed_at_ms: t0 + day_ms * 2, tz_offset_s: tz, scheduler_kind: "rwkv_hybrid",
+            },
+            .None,
+        )?
+        let _ = commit_review_rwkv(
+            mut db, mut store, model, .SimdF32x4,
+            CommitReviewRequest {
+                card_uid: "card-3", rating: .Good, duration_ms: 1800,
+                reviewed_at_ms: t0 + day_ms * 2 + 15_000, tz_offset_s: tz, scheduler_kind: "rwkv_hybrid",
+            },
+            .None,
+        )?
+
+        // Verify exact bit-parity of StateStore and curves against from-zero RWKV oracle.
+        assert_store_matches_from_zero_oracle(mut db, mut store, model)?
+        assert_curves_match_oracle(mut db, model)?
+
+        // Snapshot every card's FSRS-7 fields & daily_counters, then run full `rebuild_projections`
+        // and verify bit-for-bit equality (proving O(k_card) tail undo had zero drift).
+        let before_cards = list_cards(mut db, true)?
+        let before_dc = list_daily_counters(mut db)?
+        let _ = rebuild_projections(mut db, tz)?
+        let after_cards = list_cards(mut db, true)?
+        let after_dc = list_daily_counters(mut db)?
+        assert before_dc == after_dc
+        assert before_cards.len() == after_cards.len()
+        for i in 0u64..before_cards.len() {
+            let b = before_cards[i]
+            let a = after_cards[i]
+            assert b.uid == a.uid
+            assert b.state == a.state
+            assert b.first_review_day == a.first_review_day
+            assert b.last_review_ms == a.last_review_ms
+            assert b.last_review_day == a.last_review_day
+            assert b.cum_elapsed_days == a.cum_elapsed_days
+            assert b.cum_elapsed_seconds == a.cum_elapsed_seconds
+            assert b.last_global_new_seen == a.last_global_new_seen
+            assert b.last_global_rev_seen == a.last_global_rev_seen
+            assert b.review_count == a.review_count
+            assert b.lapses == a.lapses
+            assert b.fsrs_s == a.fsrs_s
+            assert b.fsrs_s_fast == a.fsrs_s_fast
+            assert b.fsrs_d == a.fsrs_d
+            assert b.fsrs_due_at_ms == a.fsrs_due_at_ms
+        }
+
+        // Verify `TzCache` matches `local_offset_at` identically across repeated & cross-day stamps.
+        let tz_cache = TzCache.new()
+        let probes: [i64; 6] = [
+            1_700_000_000_000,
+            1_700_000_001_000,
+            1_710_064_799_000, // 2024-03-10 US DST transition window
+            1_710_064_801_000,
+            1_730_624_399_000, // 2024-11-03 US DST transition window
+            1_730_624_401_000,
+        ]
+        for ts in probes {
+            let direct = local_offset_at(ts) ?? -99999
+            let cached = TzCache.offset_at(mut tz_cache, ts, -99999)
+            assert cached == direct
+        }
+    }
+}
+

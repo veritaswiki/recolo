@@ -722,16 +722,15 @@ priv fn rewrite_schema_leaf_cell(
 }
 
 /// Normalizes `COLLATE unicase` -> `COLLATE NOCASE ` (exact 7-byte length preservation) strictly
+/// In-place normalizes `COLLATE unicase` / `COLLATE UNICASE` -> `COLLATE NOCASE ` strictly
 /// within SQLite's `sqlite_schema` B-tree pages (root page 1 + its child/overflow pages, column 4
 /// DDL text only; user table/index data pages are never touched).
-/// Returns `.None` without copying `sqlite_bytes` when no `sqlite_schema` DDL cell mentions
-/// `unicase`/`UNICASE`.
-/// Required because real Anki 23.10+ `collection.anki21b` declares `COLLATE unicase`, which
-/// `bsqlite` maps to `Collation.Unknown` and rejects on any `SELECT` projecting those columns.
-priv fn normalize_anki_sqlite_schema_unicase_opt(sqlite_bytes: [u8]) -> Option<Vec<u8>> {
-    if sqlite_bytes.len() < 100u64 {
-        return .None
+/// Mutates `buf` in place to avoid duplicating multi-100 MB Anki SQLite files in RAM.
+priv fn normalize_anki_sqlite_schema_unicase_inplace(mut buf: Vec<u8>) {
+    if buf.len() < 100u64 {
+        return
     }
+    let sqlite_bytes = buf.view_of()
     // Verify `"SQLite format 3\0"` header magic.
     let magic: [u8; 16] = [
         83u8, 81u8, 76u8, 105u8, 116u8, 101u8, 32u8, 102u8,
@@ -740,7 +739,7 @@ priv fn normalize_anki_sqlite_schema_unicase_opt(sqlite_bytes: [u8]) -> Option<V
     let mi: u64 = 0u64
     while mi < 16u64 {
         if sqlite_bytes[mi] != magic[mi] {
-            return .None
+            return
         }
         mi = mi + 1u64
     }
@@ -748,19 +747,18 @@ priv fn normalize_anki_sqlite_schema_unicase_opt(sqlite_bytes: [u8]) -> Option<V
     let raw_ps = sqlite_u16_be(sqlite_bytes, 16u64)
     let page_size = if raw_ps == 1u64 { 65536u64 } else { raw_ps }
     if page_size < 512u64 || page_size > 65536u64 || (page_size & (page_size - 1u64)) != 0u64 {
-        return .None
+        return
     }
     let reserved = sqlite_bytes[20u64].to_u64()
     if reserved >= page_size || page_size - reserved < 480u64 {
-        return .None
+        return
     }
     let usable_size = page_size - reserved
     let num_pages = sqlite_bytes.len() / page_size
     if num_pages == 0u64 {
-        return .None
+        return
     }
 
-    // Collect `sqlite_schema` leaf pages once and quick-check if any cell mentions `unicase`.
     let leaf_pages: Vec<u64> = Vec.new()
     let needs_rewrite = false
     let stack: Vec<u64> = [1u64]
@@ -826,13 +824,9 @@ priv fn normalize_anki_sqlite_schema_unicase_opt(sqlite_bytes: [u8]) -> Option<V
     }
 
     if !needs_rewrite {
-        return .None
+        return
     }
 
-    let buf: Vec<u8> = Vec.with_capacity(sqlite_bytes.len())
-    for b in sqlite_bytes {
-        buf.push(b)
-    }
     for pgno in leaf_pages {
         let page_off = (pgno - 1u64) * page_size
         let page_end = page_off + usable_size
@@ -852,24 +846,20 @@ priv fn normalize_anki_sqlite_schema_unicase_opt(sqlite_bytes: [u8]) -> Option<V
             ci = ci + 1u64
         }
     }
-    .Some(buf)
 }
 
 /// Reads an Anki schema 18 SQLite database in read-only memory after normalizing
-/// `sqlite_schema` `COLLATE unicase` -> `COLLATE NOCASE ` and using ONLY plain scans or
+/// `sqlite_schema` `COLLATE unicase` -> `COLLATE NOCASE ` in place and using ONLY plain scans or
 /// `ORDER BY` integer PKs.
 priv fn read_anki_collection_memory(
-    sqlite_bytes: [u8],
+    mut sqlite_bytes: Vec<u8>,
 ) -> ParsedAnkiCollection
     needs { std.sys.Fs, std.sys.Random }
     fails { bsqlite.Error, std.os.Errno, recolo.domain.AnkiCodecError }
 {
-    let normalized_opt = normalize_anki_sqlite_schema_unicase_opt(sqlite_bytes)
+    normalize_anki_sqlite_schema_unicase_inplace(mut sqlite_bytes)
     let key = random_sip_key()?
-    let anki_db = match normalized_opt {
-        .Some(norm_buf) => bsqlite.Database.open_memory_with_key(norm_buf.view_of(), .Reader, key)?,
-        .None => bsqlite.Database.open_memory_with_key(sqlite_bytes, .Reader, key)?,
-    }
+    let anki_db = bsqlite.Database.open_memory_with_key(sqlite_bytes.view_of(), .Reader, key)?
     defer bsqlite.Database.close(move anki_db)
 
     let tables = list_anki_tables(mut anki_db)?
@@ -1214,8 +1204,10 @@ pub fn import_anki_package(
     if pkg_stat.len > recolo.domain.ANKI_MAX_PACKAGE_BYTES {
         fail recolo.domain.AnkiCodecError.SizeLimitExceeded
     }
-    let zip_bytes = std.sys.Fs.read(package_path)?
-    let unpacked = recolo.domain.unpack_anki_package(zip_bytes.view_of())?
+    let unpacked = {
+        let zip_bytes = std.sys.Fs.read(package_path)?
+        recolo.domain.unpack_anki_package(zip_bytes.view_of())?
+    }
 
     // Validate all media filenames up-front before touching the DB or `<vault_dir>/media/`.
     // Store indices into `unpacked.media_files` to avoid doubling peak media memory.
@@ -1236,20 +1228,23 @@ pub fn import_anki_package(
         media_idx = media_idx + 1u64
     }
 
-    let parsed = read_anki_collection_memory(unpacked.db_sqlite_bytes.view_of())?
+    let parsed = read_anki_collection_memory(mut unpacked.db_sqlite_bytes)?
+    // Release the unpacked SQLite image before entering the write transaction & media copy.
+    unpacked.db_sqlite_bytes = Vec.new()
 
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
     let default_params_json = default_fsrs7_params_json()
     // Draw ONE 16-byte random seed for the entire import batch to avoid per-row `getrandom` syscalls.
     let uuid_gen = BatchUuidGen.from_random()?
 
-    // Anki revlog times are UTC instants. Resolve historical offsets before
+    // Anki revlog times are UTC instants. Resolve historical offsets via DST-exact `TzCache` before
     // opening the write transaction. Fixed-offset callers keep their policy.
     let offsets: Map<i64, i64> = Map.new()
     if follow_system_zone {
+        let tz = TzCache.new()
         for row in parsed.revlogs {
             if row.id > 0 {
-                let offset = local_offset_at(row.id) ?? tz_offset_s
+                let offset = TzCache.offset_at(mut tz, row.id, tz_offset_s)
                 if offset != tz_offset_s { offsets.insert(row.id, offset) }
             }
         }
@@ -2107,13 +2102,18 @@ pub fn import_anki_package(
                 if existing_is_dir.contains(safe_name) {
                     media_files_skipped = media_files_skipped + 1u64
                 } else {
-                    let cur_bytes = std.sys.Fs.read(dest)?
-                    if bytes_equal(cur_bytes.view_of(), incoming.view_of()) {
-                        // Identical content already present on disk: skip redundant write.
-                        media_files_imported = media_files_imported + 1u64
-                    } else {
-                        // Preserve differing existing media file untouched (never overwrite).
+                    let cur_stat = std.sys.Fs.stat(dest)?
+                    if cur_stat.len != incoming.len() {
                         media_files_skipped = media_files_skipped + 1u64
+                    } else {
+                        let cur_bytes = std.sys.Fs.read(dest)?
+                        if bytes_equal(cur_bytes.view_of(), incoming.view_of()) {
+                            // Identical content already present on disk: skip redundant write.
+                            media_files_imported = media_files_imported + 1u64
+                        } else {
+                            // Preserve differing existing media file untouched (never overwrite).
+                            media_files_skipped = media_files_skipped + 1u64
+                        }
                     }
                 }
             } else if existing_folded.contains(folded) {
