@@ -9,7 +9,7 @@ priv fn document_view(mut v: ui.View<Msg>, key: str, state: AppState, th: ui.tok
         return
     }
     let f = state.frame
-    let t = pal(th)
+    let p = palette(th)
     v.stack(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.surface("placement", CARD_SURFACE_SLOT_ID, .Fill, .Fill)
         if f.revision == state.surface_doc_rev && f.texture != 0u32 {
@@ -19,10 +19,19 @@ priv fn document_view(mut v: ui.View<Msg>, key: str, state: AppState, th: ui.tok
                 v.image("document", ui.Size { w: f.width, h: f.height }, ui.ImageId { raw: f.texture })
             }
         } else if !(state.route is .CardEditor) || editor_has_any_content(state.editor) {
-            v.col("pending", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
-                let failure = tr(state, "无法显示卡片", "Unable to display card")
-                fill_text(mut v, "hint", if f.revision == state.surface_doc_rev { failure } else { "…" },
-                    14.0, ui.FACE_REGULAR, t.muted, .Center)
+            v.col("pending", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
+                if f.revision == state.surface_doc_rev {
+                    let failure = tr(state, "无法显示卡片", "Unable to display card")
+                    badge(mut v, "hint", failure, .Warn, th)
+                } else {
+                    let pill = v.style(ui.Style {
+                        bg: .Some(p.subtle_fill), radius: 10.0, corners: .Capsule,
+                        pad: ui.Insets.xy(12.0, 5.0),
+                    })
+                    v.row("loading-pill", ui.Box { w: .Hug, style: pill, align: .Center }) { mut v =>
+                        label_text(mut v, "hint", tr(state, "正在加载卡片…", "Loading card…"), 12.5, ui.FACE_MEDIUM, p.muted)
+                    }
+                }
             }
         }
     }

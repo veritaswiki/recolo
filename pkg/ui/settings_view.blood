@@ -1,34 +1,49 @@
 namespace recolo.ui
 
 priv fn section_title(mut v: ui.View<Msg>, key: str, title: str, th: ui.tokens.Theme) {
-    fill_text(mut v, key, title, 16.0, ui.FACE_SEMIBOLD, pal(th).text, .Left)
+    fill_text(mut v, key, title, 15.5, ui.FACE_SEMIBOLD, palette(th).text, .Left)
     v.describe_heading()
 }
 
 priv fn detail(mut v: ui.View<Msg>, key: str, text: str, th: ui.tokens.Theme) {
-    fill_text(mut v, key, text, 13.0, ui.FACE_REGULAR, pal(th).muted, .Left)
+    fill_text(mut v, key, text, 13.0, ui.FACE_REGULAR, palette(th).muted, .Left)
 }
 
 priv fn kv_row(mut v: ui.View<Msg>, key: str, name: str, value: str, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     v.row(key, ui.Box { gap: 12.0, align: .Center }) { mut v =>
-        cell_text(mut v, "k", name, 116.0, 12.5, ui.FACE_MEDIUM, t.muted, .Left)
-        fill_text(mut v, "v", value, 12.0, ui.FACE_MONO, t.text, .Left)
+        cell_text(mut v, "k", name, 116.0, 12.5, ui.FACE_MEDIUM, p.muted, .Left)
+        fill_text(mut v, "v", value, 12.0, ui.FACE_MONO, p.text, .Left)
+    }
+}
+
+priv fn fp_value(state: AppState, value: str) -> str {
+    if !state.chinese { return value.clone() }
+    match value {
+        "not imported" => "未导入",
+        "not run" => "未运行",
+        "passed" => "已通过",
+        "failed" => "未通过",
+        _ => value.clone(),
     }
 }
 
 priv fn archive_feedback(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
     if state.archive is .Idle { return }
-    let t = pal(th)
-    let ink = if state.archive is .Failed { tone_color(th, .Red) } else { t.accent }
+    let p = palette(th)
+    let failed = state.archive is .Failed
+    let done = state.archive is .Saved || state.archive is .Restored
+    let ink = if failed { p.danger } else if done { p.ok } else { p.accent }
+    let bg = if failed { p.danger_soft } else if done { p.ok_soft } else { p.accent_soft }
     let st = v.style(ui.Style {
-        bg: .Some(ink.with_alpha(0.08)), pad: ui.Insets.all(12.0), radius: 10.0,
+        bg: .Some(bg), border_w: 1.0, border: .Some(ink.with_alpha(0.28)),
+        pad: ui.Insets.all(12.0), radius: 10.0, corners: .Rounded,
     })
     v.col("result", ui.Box { style: st, gap: 6.0 }) { mut v =>
         fill_text(mut v, "summary", notice_text(state, state.archive_note), 13.5, ui.FACE_MEDIUM, ink, .Left)
         v.describe_live_polite()
         if !state.archive_path.is_empty() {
-            fill_text(mut v, "folder", state.archive_path, 12.5, ui.FACE_MONO, t.text, .Left)
+            fill_text(mut v, "folder", state.archive_path, 12.5, ui.FACE_MONO, p.text, .Left)
         }
         if state.archive is .Restored && !state.restored_path.is_empty() {
             detail(mut v, "scheduler", tr(state, "新学习库使用 FSRS-7。要继续使用 Hybrid，请重新导入你的本地模型。", "The restored vault uses FSRS-7. To resume Hybrid, import your own model again."), th)
@@ -38,13 +53,13 @@ priv fn archive_feedback(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
 }
 
 priv fn draw_vault_settings(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     let busy = state.archive is .Saving || state.archive is .Restoring
     let small = small_page(mut v, state)
     let box = panel(mut v, th, 11.0, if small { 13.0 } else { 18.0 })
     v.col("backup", box) { mut v =>
         v.row("heading", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
-            symbol(mut v, "symbol", "externaldrive.badge.checkmark", 20.0, t.accent)
+            symbol(mut v, "symbol", "externaldrive.badge.checkmark", 19.5, p.accent)
             v.decorative()
             section_title(mut v, "title", tr(state, "备份与恢复", "Backup and restore"), th)
             if busy {
@@ -66,14 +81,14 @@ priv fn draw_vault_settings(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
             section_title(mut v, "title", tr(state, "当前学习库", "Current vault"), th)
             if !busy { act_btn(mut v, "open", tr(state, "打开其他学习库…", "Open another vault…"), .Secondary, th, .Vault { action: .OpenExisting }) }
         }
-        if !state.vault_path.is_empty() { fill_text(mut v, "path", state.vault_path, 12.5, ui.FACE_MONO, t.muted, .Left) }
+        if !state.vault_path.is_empty() { fill_text(mut v, "path", state.vault_path, 12.5, ui.FACE_MONO, p.muted, .Left) }
         v.row("stats", ui.Box { gap: 8.0 }) { mut v =>
-            stat_tile(mut v, "decks", "${state.stats.total_decks}", tr(state, "卡组", "Decks"), t.text, th)
-            stat_tile(mut v, "notes", "${state.stats.total_notes}", tr(state, "笔记", "Notes"), t.text, th)
-            stat_tile(mut v, "cards", "${state.stats.total_cards}", tr(state, "卡片", "Cards"), t.text, th)
-            if !small { stat_tile(mut v, "events", "${state.stats.total_effective_events}", tr(state, "有效复习", "Effective reviews"), t.accent, th) }
+            stat_tile(mut v, "decks", "${state.stats.total_decks}", tr(state, "卡组", "Decks"), p.text, th)
+            stat_tile(mut v, "notes", "${state.stats.total_notes}", tr(state, "笔记", "Notes"), p.text, th)
+            stat_tile(mut v, "cards", "${state.stats.total_cards}", tr(state, "卡片", "Cards"), p.text, th)
+            if !small { stat_tile(mut v, "events", "${state.stats.total_effective_events}", tr(state, "有效复习", "Effective reviews"), p.accent, th) }
         }
-        act_btn(mut v,"statistics",tr(state,"查看全库统计","View all statistics"),.Secondary,th,.OpenStatistics { uid: .None })
+        act_btn(mut v, "statistics", tr(state, "查看全库统计", "View all statistics"), .Secondary, th, .OpenStatistics { uid: .None })
         if small { detail(mut v, "events", tr(state, "有效复习 ${state.stats.total_effective_events} 次", "${state.stats.total_effective_events} effective reviews"), th) }
     }
     v.col("daily", box) { mut v =>
@@ -81,14 +96,14 @@ priv fn draw_vault_settings(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
         let learned = state.stats.learned_today
         detail(mut v, "zone", tr(state, "今天已答 ${state.stats.reviewed_today} 张，其中新卡 ${learned} 张。每日限额在 ${day_label(state)} 重置。", "${state.stats.reviewed_today} answers today, including ${learned} new cards. Daily limits reset at ${day_label(state)}."), th)
         if !state.zone_available {
-            fill_text(mut v, "warning", tr(state, "无法读取系统时区，正在使用上次的时区偏移或 UTC。", "Your system time zone is unavailable. The last known offset or UTC is in use."), 13.0, ui.FACE_MEDIUM, tone_color(th, .Orange), .Left)
+            fill_text(mut v, "warning", tr(state, "无法读取系统时区，正在使用上次的时区偏移或 UTC。", "Your system time zone is unavailable. The last known offset or UTC is in use."), 13.0, ui.FACE_MEDIUM, p.warn, .Left)
         }
         detail(mut v, "hint", tr(state, "在“卡组”中选择卡组即可调整限额。子卡组共享父卡组的额度。", "Select a deck in Decks to adjust its limits. Subdecks share the parent’s allowance."), th)
     }
 }
 
 priv fn draw_scheduler_settings(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
-    let box = panel(mut v, th, 10.0, 16.0)
+    let box = panel(mut v, th, 10.0, 18.0)
     v.col("engine", box) { mut v =>
         v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             section_title(mut v, "title", tr(state, "复习调度", "Review scheduler"), th)
@@ -107,7 +122,7 @@ priv fn draw_scheduler_settings(mut v: ui.View<Msg>, state: AppState, th: ui.tok
         if state.scheduler is .RebuildingFallback {
             let target = if state.rebuild_want_instant { "Hybrid" } else { "Curve" }
             let pct = if state.rebuild_total > 0u64 { (state.rebuild_done * 100u64) / state.rebuild_total } else { 0u64 }
-            detail(mut v, "progress", tr(state, "正在准备 ${target}   ·   已处理 ${state.rebuild_done} / ${state.rebuild_total} 次复习   ·   ${pct}%", "Preparing ${target}   ·   ${state.rebuild_done} of ${state.rebuild_total} reviews   ·   ${pct}%"), th)
+            detail(mut v, "progress", tr(state, "正在准备 ${target} · 已处理 ${state.rebuild_done} / ${state.rebuild_total} 次复习 · ${pct}%", "Preparing ${target} · ${state.rebuild_done} of ${state.rebuild_total} reviews · ${pct}%"), th)
             ui.kit.progress_bar(mut v, "progress-bar", pct.to_f32() / 100.0, 260.0, th)
             act_btn(mut v, "step", tr(state, "继续处理 32 条复习记录", "Process next 32 reviews"), .Secondary, th, .StepRebuild { amount: 32u64 })
         }
@@ -125,17 +140,17 @@ priv fn draw_scheduler_settings(mut v: ui.View<Msg>, state: AppState, th: ui.tok
         if !state.fingerprint.loaded {
             detail(mut v, "hint", tr(state, "请选择已获授权、格式兼容的 SrsRWKV GGUF v3 文件。Recolo 会在本机校验模型。", "Choose a compatible SrsRWKV GGUF v3 file you have permission to use. Recolo verifies the model locally."), th)
         } else {
-            kv_row(mut v, "model", tr(state, "模型 SHA-256", "Model SHA-256"), state.fingerprint.model_sha256.clone(), th)
-            kv_row(mut v, "manifest", tr(state, "清单", "Manifest"), state.fingerprint.manifest_sha256.clone(), th)
-            kv_row(mut v, "schema", tr(state, "特征定义", "Feature schema"), state.fingerprint.feature_schema_sha256.clone(), th)
-            kv_row(mut v, "converter", tr(state, "转换器", "Converter"), state.fingerprint.converter_version.clone(), th)
-            kv_row(mut v, "sentinel", tr(state, "哨兵校验", "Sentinel check"), state.fingerprint.sentinel_check_status.clone(), th)
+            kv_row(mut v, "model", tr(state, "模型 SHA-256", "Model SHA-256"), fp_value(state, state.fingerprint.model_sha256), th)
+            kv_row(mut v, "manifest", tr(state, "清单", "Manifest"), fp_value(state, state.fingerprint.manifest_sha256), th)
+            kv_row(mut v, "schema", tr(state, "特征定义", "Feature schema"), fp_value(state, state.fingerprint.feature_schema_sha256), th)
+            kv_row(mut v, "converter", tr(state, "转换器", "Converter"), fp_value(state, state.fingerprint.converter_version), th)
+            kv_row(mut v, "sentinel", tr(state, "哨兵校验", "Sentinel check"), fp_value(state, state.fingerprint.sentinel_check_status), th)
         }
     }
 }
 
 priv fn draw_exchange(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
-    let box = panel(mut v, th, 10.0, 16.0)
+    let box = panel(mut v, th, 10.0, 18.0)
     v.col("anki", box) { mut v =>
         section_title(mut v, "title", tr(state, "Anki 卡包", "Anki packages"), th)
         if state.archive is .Saving {
@@ -144,7 +159,7 @@ priv fn draw_exchange(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme)
             detail(mut v, "import-hint", tr(state, "从 .apkg 或 .colpkg 文件导入卡片和媒体到当前学习库。", "Import cards and media from an .apkg or .colpkg file into your current vault."), th)
             act_btn(mut v, "import", tr(state, "导入 Anki 卡包…", "Import Anki package…"), .Primary, th, .ImportAnkiPackage)
         }
-        ui.kit.divider_h(mut v, "rule", th)
+        divider_h(mut v, "rule", th)
         detail(mut v, "export-hint", tr(state, "将选中卡组及其子卡组导出为 .apkg 文件。选择“全部卡组”可导出整个学习库。", "Export the selected deck and its subdecks as an .apkg file. Choose All decks to export the entire collection."), th)
         v.row("exports", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             act_btn(mut v, "scheduled", tr(state, "包含调度记录…", "With scheduling…"), .Secondary, th, .ExportAnkiPackage { include_scheduling: true })
@@ -174,12 +189,8 @@ priv fn draw_exchange(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme)
 
 priv fn draw_settings_and_stats(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
     let page = state.settings_page
-    let small = small_page(mut v, state)
+    // Sleek tab strip (eliminates duplicate "设置" heading directly below the top nav bar).
     v.row("tabs", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-        if !small {
-            fill_text(mut v, "label", tr(state, "设置", "Settings"), 22.0, ui.FACE_SEMIBOLD, pal(th).text, .Left)
-            v.describe_heading()
-        }
         nav_tab(mut v, "display", tr(state, "外观与语言", "Display"), page is .Appearance, th, .SettingsTab { page: .Appearance })
         nav_tab(mut v, "vault", tr(state, "学习库", "Vault"), page is .Vault, th, .SettingsTab { page: .Vault })
         nav_tab(mut v, "scheduling", tr(state, "调度", "Scheduling"), page is .Scheduling, th, .SettingsTab { page: .Scheduling })
@@ -195,23 +206,35 @@ priv fn draw_settings_and_stats(mut v: ui.View<Msg>, state: AppState, th: ui.tok
 }
 
 priv fn draw_appearance(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
+    let p = palette(th)
     let box = panel(mut v, th, 14.0, 20.0)
     v.col("appearance", box) { mut v =>
-        section_title(mut v, "language", "语言   Language", th)
-        v.row("languages", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            pill_button(mut v, "chinese", "简体中文", s.chinese, th, .SetLanguage { chinese: true })
-            pill_button(mut v, "english", "English", !s.chinese, th, .SetLanguage { chinese: false })
+        v.row("lang-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            label_text(mut v, "language", "语言", 15.5, ui.FACE_SEMIBOLD, p.text)
+            v.describe_heading()
+            label_text(mut v, "language-en", "Language", 13.0, ui.FACE_MEDIUM, p.muted)
+        }
+        v.row("languages", segments_box(mut v, th)) { mut v =>
+            segment_btn(mut v, "chinese", "简体中文", s.chinese, th, .SetLanguage { chinese: true })
+            segment_btn(mut v, "english", "English", !s.chinese, th, .SetLanguage { chinese: false })
         }
         detail(mut v, "hint", tr(s, "仅切换界面语言，卡片、标签和模板保留原文。", "Interface language only. Your cards, tags and templates keep their original text."), th)
-        ui.kit.divider_h(mut v, "line", th)
+        divider_h(mut v, "line", th)
         v.row("mode", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            fill_text(mut v, "name", tr(s, "外观", "Appearance"), 15.0, ui.FACE_MEDIUM, pal(th).text, .Left)
-            act_btn(mut v, "theme", if s.theme is .Dark { tr(s, "切换到浅色", "Use light mode") } else { tr(s, "切换到深色", "Use dark mode") }, .Secondary, th, .ToggleTheme)
+            fill_text(mut v, "name", tr(s, "外观", "Appearance"), 14.5, ui.FACE_MEDIUM, p.text, .Left)
+            v.row("theme-seg", segments_box(mut v, th)) { mut v =>
+                segment_btn(mut v, "light", tr(s, "浅色", "Light"), !(s.theme is .Dark), th,
+                    if s.theme is .Dark { .ToggleTheme } else { .BackgroundTick })
+                segment_btn(mut v, "dark", tr(s, "深色", "Dark"), s.theme is .Dark, th,
+                    if s.theme is .Dark { .BackgroundTick } else { .ToggleTheme })
+            }
         }
         v.row("motion", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            fill_text(mut v, "name", tr(s, "减少动态效果", "Reduce motion"), 15.0, ui.FACE_MEDIUM, pal(th).text, .Left)
-            act_btn(mut v, "reduce", if s.reduce_motion { tr(s, "已开启", "On") } else { tr(s, "已关闭", "Off") }, .Secondary, th, .ToggleReducedMotion)
-            v.describe_switch(s.reduce_motion)
+            v.col("motion-copy", ui.Box { gap: 2.0 }) { mut v =>
+                fill_text(mut v, "name", tr(s, "减少动态效果", "Reduce motion"), 14.5, ui.FACE_MEDIUM, p.text, .Left)
+                fill_text(mut v, "sub", tr(s, "关闭面板和卡片切换过渡动画。", "Disable panel and card transition animations."), 12.0, ui.FACE_REGULAR, p.muted, .Left)
+            }
+            toggle_switch(mut v, "reduce", tr(s, "减少动态效果", "Reduce motion"), s.reduce_motion, th, .ToggleReducedMotion)
         }
         detail(mut v, "local", tr(s, "偏好保存在当前学习库，下次打开时自动恢复。", "These choices are remembered for this vault."), th)
     }
@@ -227,6 +250,7 @@ pub fn update_blocked_notice() -> Notice {
 }
 
 priv fn draw_software_updates(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
+    let p = palette(th)
     let version = s.app_version
     v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         section_title(mut v, "title", tr(s, "软件更新", "Software update"), th)
@@ -243,10 +267,9 @@ priv fn draw_software_updates(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Th
     if !(s.updates is .Restart) {
         let daily = s.updates is .Daily
         v.row("daily", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            fill_text(mut v, "name", tr(s, "每天自动检查", "Check daily"), 15.0, ui.FACE_MEDIUM, pal(th).text, .Left)
-            act_btn(mut v, "switch", if daily { tr(s, "已开启", "On") } else { tr(s, "已关闭", "Off") },
-                .Secondary, th, .SoftwareUpdate { request: if daily { .DisableDaily } else { .EnableDaily } })
-            v.describe_switch(daily)
+            fill_text(mut v, "name", tr(s, "每天自动检查", "Check daily"), 14.5, ui.FACE_MEDIUM, p.text, .Left)
+            toggle_switch(mut v, "switch", tr(s, "每天自动检查", "Check daily"), daily, th,
+                .SoftwareUpdate { request: if daily { .DisableDaily } else { .EnableDaily } })
         }
         detail(mut v, "privacy", tr(s, "从 GitHub 检查新版本，不上传学习内容。由你确认安装，设置适用于这台 Mac 上的所有学习库。", "Checks GitHub without sending your study data. You choose when to install. Applies to all vaults on this Mac."), th)
     }

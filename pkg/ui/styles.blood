@@ -1,6 +1,7 @@
 namespace recolo.ui
 
-// Shared Apple-native view helpers (pure styling over `ui.View`; no state, no IO).
+// Unified design system & shared Apple/Linear-grade view primitives.
+// Pure styling over `ui.View`; zero IO, zero scattered raw hex literals.
 // ---------------------------------------------------------------------------
 
 /// Semantic accent families shared by counters, status pills, and rating buttons.
@@ -14,33 +15,193 @@ priv enum Tone {
 
 priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
-/// The same ink, paper and accent roles are used for every route and its controls.
-priv fn pal(th: ui.tokens.Theme) -> ui.Theme {
+/// Complete warm editorial (Light) and warm obsidian (Dark) design tokens,
+/// synced with `platform_mac` card surfaces and verified for WCAG AA contrast.
+priv struct Palette {
+    bg: ui.Color,
+    sidebar_bg: ui.Color,
+    surface: ui.Color,
+    subtle_fill: ui.Color,
+    hover_bg: ui.Color,
+    text: ui.Color,
+    muted: ui.Color,
+    subtle: ui.Color,
+    subtle_line: ui.Color,
+    border: ui.Color,
+    accent: ui.Color,
+    accent_hover: ui.Color,
+    accent_soft: ui.Color,
+    accent_border: ui.Color,
+    hero_bg: ui.Color,
+    hero_border: ui.Color,
+    primary_bg: ui.Color,
+    primary_ink: ui.Color,
+    ok: ui.Color,
+    ok_soft: ui.Color,
+    warn: ui.Color,
+    warn_soft: ui.Color,
+    danger: ui.Color,
+    danger_soft: ui.Color,
+    info: ui.Color,
+    info_soft: ui.Color,
+    scrim: ui.Color,
+    shadow_alpha: f32,
+}
+
+priv fn palette(th: ui.tokens.Theme) -> Palette {
     match th {
-        ui.tokens.Theme.Dark => ui.Theme {
-            bg: rgb(0x20201fu32), surface: rgb(0x272725u32), border: rgb(0x43423fu32),
-            text: rgb(0xf7f6f3u32), muted: rgb(0xc4c3bfu32), subtle: rgb(0xa3a29eu32),
-            accent: rgb(0xffae8bu32),
+        ui.tokens.Theme.Dark => Palette {
+            bg: rgb(0x191918u32),
+            sidebar_bg: rgb(0x1f1f1du32),
+            surface: rgb(0x272725u32),
+            subtle_fill: rgb(0x302f2cu32),
+            hover_bg: rgb(0x353430u32),
+            text: rgb(0xf3f1ecu32),
+            muted: rgb(0xa4a096u32),
+            subtle: rgb(0x98948bu32),
+            subtle_line: rgb(0x78746cu32),
+            border: rgb(0x383733u32),
+            accent: rgb(0xf08e69u32),
+            accent_hover: rgb(0xf59d7bu32),
+            accent_soft: rgb(0x3b261fu32),
+            accent_border: rgb(0x5e382bu32),
+            hero_bg: rgb(0x252220u32),
+            hero_border: rgb(0x3d3632u32),
+            primary_bg: rgb(0xf3f1ecu32),
+            primary_ink: rgb(0x191918u32),
+            ok: rgb(0x5cc98du32),
+            ok_soft: rgb(0x1d3327u32),
+            warn: rgb(0xebb05bu32),
+            warn_soft: rgb(0x36291au32),
+            danger: rgb(0xf58c82u32),
+            danger_soft: rgb(0x3a211fu32),
+            info: rgb(0x82bde9u32),
+            info_soft: rgb(0x1f2e3bu32),
+            scrim: rgb(0x0d0c0bu32).with_alpha(0.62),
+            shadow_alpha: 0.24,
         },
-        ui.tokens.Theme.Light => ui.Theme {
-            bg: rgb(0xf5f4f2u32), surface: rgb(0xffffffu32), border: rgb(0xe6e5e2u32),
-            text: rgb(0x232220u32), muted: rgb(0x666460u32), subtle: rgb(0x716d69u32),
-            accent: rgb(0x9f4120u32),
+        ui.tokens.Theme.Light => Palette {
+            bg: rgb(0xf4f3efu32),
+            sidebar_bg: rgb(0xeeece7u32),
+            surface: rgb(0xffffffu32),
+            subtle_fill: rgb(0xebe9e3u32),
+            hover_bg: rgb(0xe6e3dcu32),
+            text: rgb(0x1f1e1cu32),
+            muted: rgb(0x65625bu32),
+            subtle: rgb(0x67635bu32),
+            subtle_line: rgb(0x8a867du32),
+            border: rgb(0xdfddd6u32),
+            accent: rgb(0xa63d1cu32),
+            accent_hover: rgb(0x8f3316u32),
+            accent_soft: rgb(0xfaece6u32),
+            accent_border: rgb(0xebc8b9u32),
+            hero_bg: rgb(0xf7efe7u32),
+            hero_border: rgb(0xe7d9ccu32),
+            primary_bg: rgb(0x1f1e1cu32),
+            primary_ink: rgb(0xffffffu32),
+            ok: rgb(0x1a7044u32),
+            ok_soft: rgb(0xe6f4ecu32),
+            warn: rgb(0x944e0fu32),
+            warn_soft: rgb(0xfbf0e2u32),
+            danger: rgb(0xb83224u32),
+            danger_soft: rgb(0xfceae8u32),
+            info: rgb(0x2c6693u32),
+            info_soft: rgb(0xe8f1f8u32),
+            scrim: rgb(0x181716u32).with_alpha(0.24),
+            shadow_alpha: 0.045,
         },
+    }
+}
+
+fn rail_color(th: ui.tokens.Theme) -> ui.Color { palette(th).sidebar_bg }
+
+/// Harmonious warm earth/sage/slate/terracotta/ochre deck identity accents.
+fn deck_ink(i: u64, th: ui.tokens.Theme) -> ui.Color {
+    if th is .Dark {
+        return match i % 5u64 {
+            0 => rgb(0xe8805au32),
+            1 => rgb(0x5ec28eu32),
+            2 => rgb(0x74addau32),
+            3 => rgb(0xe2a255u32),
+            _ => rgb(0xd48ba2u32),
+        }
+    }
+    match i % 5u64 {
+        0 => rgb(0xa63d1cu32),
+        1 => rgb(0x1f7a4cu32),
+        2 => rgb(0x2c6693u32),
+        3 => rgb(0x9c5a18u32),
+        _ => rgb(0x8e415bu32),
+    }
+}
+
+/// Unified warm editorial data-viz palette (terracotta, ochre, coral, slate, sage, stone, plum, clay).
+priv fn graph_ink(th: ui.tokens.Theme, index: u64) -> ui.Color {
+    let light: [u32; 8] = [
+        0xa63d1cu32, 0xc77722u32, 0xc43c2du32, 0x2c6693u32,
+        0x1f7a4cu32, 0x8a867du32, 0x8e5673u32, 0xb85c38u32,
+    ]
+    let dark: [u32; 8] = [
+        0xe07550u32, 0xe29a47u32, 0xe56b5eu32, 0x6aa6d6u32,
+        0x4fba7fu32, 0x9c988fu32, 0xc98ab0u32, 0xd98962u32,
+    ]
+    rgb(if th is .Dark { dark[index % 8u64] } else { light[index % 8u64] })
+}
+
+/// Five-step warm terracotta/clay intensity ramp for activity heatmaps & month calendars.
+priv fn heatmap_level(n: u64) -> u64 {
+    if n == 0u64 { 0u64 } else if n < 5u64 { 1u64 } else if n < 15u64 { 2u64 }
+    else if n < 30u64 { 3u64 } else { 4u64 }
+}
+
+priv fn heatmap_color(th: ui.tokens.Theme, level: u64) -> ui.Color {
+    let light: [u32; 5] = [0xeae7e0u32, 0xf2cfc1u32, 0xdf9b82u32, 0xc46645u32, 0x9f3c1cu32]
+    let dark: [u32; 5] = [0x2f2e2bu32, 0x4d2d22u32, 0x7c412cu32, 0xb4593au32, 0xe07550u32]
+    let i = if level > 4u64 { 4u64 } else { level }
+    rgb(if th is .Dark { dark[i] } else { light[i] })
+}
+
+/// Month-calendar cell fills & contrast-guaranteed text ink (WCAG AA >= 4.5:1 on every level).
+priv fn calendar_cell_bg(th: ui.tokens.Theme, level: u64) -> ui.Color {
+    let light: [u32; 5] = [0xeae7e0u32, 0xf4d5c8u32, 0xe5a991u32, 0xb84f2cu32, 0x8f3114u32]
+    let dark: [u32; 5] = [0x2f2e2bu32, 0x4d2d22u32, 0x7c412cu32, 0xa34d30u32, 0xe07550u32]
+    let i = if level > 4u64 { 4u64 } else { level }
+    rgb(if th is .Dark { dark[i] } else { light[i] })
+}
+
+priv fn calendar_cell_ink(th: ui.tokens.Theme, level: u64) -> ui.Color {
+    let p = palette(th)
+    if th is .Dark {
+        if level >= 4u64 { p.primary_ink } else { p.text }
+    } else {
+        if level >= 3u64 { p.primary_ink } else { p.text }
     }
 }
 
 priv fn compact(mut v: ui.View<Msg>) -> bool { v.width() < 780.0 }
 priv fn short_window(mut v: ui.View<Msg>) -> bool { v.height() < 620.0 }
 
+/// Elevated surface panel sitting cleanly above the warm canvas (`p.bg`).
 priv fn panel(mut v: ui.View<Msg>, th: ui.tokens.Theme, gap: f32, pad: f32) -> ui.Box {
-    let t = pal(th)
+    let p = palette(th)
     let st = v.style(ui.Style {
-        bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0,
+        bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0,
         radius: 14.0, corners: .Rounded, pad: ui.Insets.all(pad),
+        shadow_alpha: p.shadow_alpha, shadow_blur: 10.0, shadow_dy: 2.0,
     })
     ui.Box { gap, style: st }
 }
+
+/// Unified 1pt hairline divider replacing both `ui.kit.divider_h` and `stats_rule`.
+priv fn divider_h(mut v: ui.View<Msg>, key: str, th: ui.tokens.Theme) {
+    let line = v.style(ui.Style { bg: .Some(palette(th).border) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
+    v.decorative()
+}
+
+/// Zero-padded two-digit formatter shared across clocks, calendars, and timestamps.
+fn digits2(n: u64) -> str { if n < 10u64 { "0${n}" } else { "${n}" } }
+priv fn two_digits(n: i64) -> str { if n < 0 { "00" } else { digits2(n.to_u64()) } }
 
 /// Truncate display text at whole graphemes only. The original always stays
 /// in the model, search results and accessible button description.
@@ -64,59 +225,64 @@ priv fn short_line(raw: str, width: f32, cell: f32) -> str {
 }
 
 priv fn badge(mut v: ui.View<Msg>, key: str, label: str, tone: ui.kit.BadgeTone, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     let ink = match tone {
-        .Danger => tone_color(th, .Red),
-        .Warn => tone_color(th, .Orange),
-        .Link => tone_color(th, .Blue),
-        .Accent => t.accent,
-        .Ok => tone_color(th, .Green),
-        .Neutral => t.muted,
+        .Danger => p.danger,
+        .Warn => p.warn,
+        .Link => p.info,
+        .Accent => p.accent,
+        .Ok => p.ok,
+        .Neutral => p.muted,
     }
-    // Opaque chip backgrounds keep the same contrast over a highlighted row.
     let bg = match tone {
-        .Danger => if th is .Dark { rgb(0x432833u32) } else { rgb(0xfeebeeu32) },
-        .Warn => if th is .Dark { rgb(0x3b2f21u32) } else { rgb(0xfff1dfu32) },
-        .Link => if th is .Dark { rgb(0x203858u32) } else { rgb(0xe3effbu32) },
-        .Accent => if th is .Dark { rgb(0x563b30u32) } else { rgb(0xfae9dfu32) },
-        .Ok => if th is .Dark { rgb(0x1e4035u32) } else { rgb(0xe0f3e9u32) },
-        .Neutral => t.bg,
+        .Danger => p.danger_soft,
+        .Warn => p.warn_soft,
+        .Link => p.info_soft,
+        .Accent => p.accent_soft,
+        .Ok => p.ok_soft,
+        .Neutral => p.subtle_fill,
     }
-    let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(7.0, 3.0), radius: 6.0 })
+    let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(7.0, 2.5), radius: 6.0, corners: .Rounded })
     v.row(key, ui.Box { w: .Hug, style: st, align: .Center }) { mut v =>
         label_text(mut v, "label", label, 11.5, ui.FACE_MEDIUM, ink)
     }
 }
 
-priv fn field_spec(mut v: ui.View<Msg>, key: str, th: ui.tokens.Theme, h: f32) -> ui.FieldSpec {
-    let t = pal(th)
+priv fn field_spec_font(mut v: ui.View<Msg>, key: str, th: ui.tokens.Theme, h: f32, face: u8, pt: f32) -> ui.FieldSpec {
+    let p = palette(th)
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
-        bg: .Some(t.surface), color: .Some(t.text),
-        border_w: 1.0, border: .Some(t.subtle.with_alpha(0.29)),
-        hover_border: .Some(t.accent), pressed_border: .Some(t.accent),
-        radius: 10.0, corners: .Rounded, focus_for: id,
-        pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(13.5, ui.FACE_REGULAR),
+        bg: .Some(p.surface), color: .Some(p.text), caret_ink: .Some(p.accent),
+        border_w: 1.0, border: .Some(p.border),
+        hover_border: .Some(p.subtle_line), pressed_border: .Some(p.accent),
+        radius: 9.0, corners: .Rounded, focus_for: id,
+        pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(pt, face),
     })
     ui.FieldSpec { w: .Fill, h: .Fixed { pt: h }, style: st }
 }
 
+priv fn field_spec(mut v: ui.View<Msg>, key: str, th: ui.tokens.Theme, h: f32) -> ui.FieldSpec {
+    field_spec_font(mut v, key, th, h, ui.FACE_REGULAR, 13.5)
+}
+
 priv fn tone_color(th: ui.tokens.Theme, tone: Tone) -> ui.Color {
-    let rgb: u32 = match th {
-        ui.tokens.Theme.Dark => match tone {
-            Tone.Red => 0xffa5a0u32,
-            Tone.Orange => 0xffb454u32,
-            Tone.Green => 0x87dbbcu32,
-            Tone.Blue => 0x8ec5ffu32,
-        },
-        ui.tokens.Theme.Light => match tone {
-            Tone.Red => 0x922837u32,
-            Tone.Orange => 0x90420cu32,
-            Tone.Green => 0x17604du32,
-            Tone.Blue => 0x124d98u32,
-        },
+    let p = palette(th)
+    match tone {
+        Tone.Red => p.danger,
+        Tone.Orange => p.warn,
+        Tone.Green => p.ok,
+        Tone.Blue => p.info,
     }
-    ui.Color.from_rgb(rgb, 1.0)
+}
+
+priv fn tone_soft(th: ui.tokens.Theme, tone: Tone) -> ui.Color {
+    let p = palette(th)
+    match tone {
+        Tone.Red => p.danger_soft,
+        Tone.Orange => p.warn_soft,
+        Tone.Green => p.ok_soft,
+        Tone.Blue => p.info_soft,
+    }
 }
 
 priv fn rating_tone(r: recolo.domain.Rating) -> Tone {
@@ -160,45 +326,64 @@ priv fn fill_text(
     v.text_box(key, s, .Fill, .Hug, st)
 }
 
-/// Large page title with a muted one-line subtitle.
-priv fn page_header(mut v: ui.View<Msg>, title: str, subtitle: str, th: ui.tokens.Theme) {
-    let t = pal(th)
-    v.col("page-header", ui.Box { gap: 2.0 }) { mut v =>
-        label_text(mut v, "heading", title, 22.0, ui.FACE_SEMIBOLD, t.text)
-        if !subtitle.is_empty() {
-            label_text(mut v, "subtitle", subtitle, 13.0, ui.FACE_REGULAR, t.muted)
-        }
-    }
-}
-
 /// Small muted caption above a form control.
 priv fn field_caption(mut v: ui.View<Msg>, key: str, s: str, th: ui.tokens.Theme) {
-    label_text(mut v, key, s, 11.5, ui.FACE_MEDIUM, pal(th).muted)
+    label_text(mut v, key, s, 11.5, ui.FACE_MEDIUM, palette(th).muted)
 }
 
-/// Keep action targets consistent across dense toolbars and spacious panels.
-priv fn action_style(mut v: ui.View<Msg>, key: str, kind: ui.kit.ButtonKind, th: ui.tokens.Theme, large: bool) -> ui.StyleId {
-    let t = pal(th)
+/// Consistent action button tokens across toolbars, forms, and hero CTAs.
+priv fn action_style_radius(
+    mut v: ui.View<Msg>,
+    key: str,
+    kind: ui.kit.ButtonKind,
+    th: ui.tokens.Theme,
+    large: bool,
+    radius: f32,
+) -> ui.StyleId {
+    let p = palette(th)
     let primary = kind is .Primary
     let ghost = kind is .Ghost
     let danger = kind is .Danger
-    let accent = if primary { t.text } else if danger { tone_color(th, .Red) } else { t.accent }
-    let ink = if primary {
-        if th is .Dark { rgb(0x252320u32) } else { rgb(0xffffffu32) }
-    } else if danger { accent } else if ghost { t.muted } else { t.text }
-    let bg = if primary { accent } else if ghost { ui.Color.clear() } else if danger { accent.with_alpha(0.08) } else { t.surface }
-    let border = if primary || ghost { ui.Color.clear() } else if danger { accent.with_alpha(0.34) } else { t.subtle.with_alpha(0.34) }
+    let ink = if primary { p.primary_ink }
+        else if danger { p.danger }
+        else if ghost { p.muted }
+        else { p.text }
+    let bg = if primary { p.primary_bg }
+        else if ghost { ui.Color.clear() }
+        else if danger { p.danger_soft }
+        else { p.surface }
+    let hover = if primary { p.primary_bg.with_alpha(0.88) }
+        else if danger { p.danger.with_alpha(0.16) }
+        else if ghost { p.hover_bg }
+        else { p.subtle_fill }
+    let pressed = if primary { p.primary_bg.with_alpha(0.78) }
+        else if danger { p.danger.with_alpha(0.24) }
+        else { p.hover_bg }
+    let border = if primary || ghost { ui.Color.clear() }
+        else if danger { p.danger.with_alpha(0.36) }
+        else { p.border }
+    let hover_b = if primary { ui.Color.clear() }
+        else if danger { p.danger.with_alpha(0.55) }
+        else if ghost { ui.Color.clear() }
+        else { p.subtle_line }
     let id = v.scope_id().child(key)
-    let pad = if large { ui.Insets.xy(18.0, 10.0) } else if compact(mut v) { ui.Insets.xy(8.0, 6.0) } else { ui.Insets.xy(11.0, 6.0) }
+    let pad = if large { ui.Insets.xy(18.0, 10.0) }
+        else if compact(mut v) { ui.Insets.xy(8.0, 6.0) }
+        else { ui.Insets.xy(11.0, 6.0) }
     v.style(ui.Style {
         font: ui.Font.aligned(if large { 14.0 } else { 13.0 }, if primary || large { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center),
         text_align: .Some(.Center),
-        bg: .Some(bg), color: .Some(ink), border_w: 1.0, border: .Some(border),
-        hover_bg: .Some(if primary { accent.with_alpha(0.92) } else { accent.with_alpha(0.09) }),
-        pressed_bg: .Some(if primary { accent.with_alpha(0.84) } else { accent.with_alpha(0.15) }),
-        hover_border: .Some(if primary { ui.Color.clear() } else { accent.with_alpha(0.36) }),
-        corners: .Rounded, radius: if large { 13.0 } else { 9.0 }, pad, focus_for: id,
+        bg: .Some(bg), color: .Some(ink),
+        hover_color: .Some(if ghost { p.text } else { ink }),
+        border_w: 1.0, border: .Some(border),
+        hover_bg: .Some(hover), pressed_bg: .Some(pressed),
+        hover_border: .Some(hover_b),
+        corners: .Rounded, radius, pad, focus_for: id,
     })
+}
+
+priv fn action_style(mut v: ui.View<Msg>, key: str, kind: ui.kit.ButtonKind, th: ui.tokens.Theme, large: bool) -> ui.StyleId {
+    action_style_radius(mut v, key, kind, th, large, if large { 12.0 } else { 8.0 })
 }
 
 priv fn act_btn(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, th: ui.tokens.Theme, move msg: Msg) {
@@ -206,30 +391,227 @@ priv fn act_btn(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKi
     v.button_box(key, label, .Hug, .Fixed { pt: 32.0 }, st, move msg)
 }
 
-priv fn primary_btn(mut v: ui.View<Msg>, key: str, label: str, th: ui.tokens.Theme, move msg: Msg) {
-    let st = action_style(mut v, key, .Primary, th, true)
-    v.button_box(key, label, .Hug, .Fixed { pt: 40.0 }, st, move msg)
+/// Capsule-radius action button for nested pill bars (concentric with 22pt search bar).
+priv fn capsule_btn(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, th: ui.tokens.Theme, move msg: Msg) {
+    let st = action_style_radius(mut v, key, kind, th, false, 16.0)
+    v.button_box(key, label, .Hug, .Fixed { pt: 32.0 }, st, move msg)
+}
+
+/// Action button paired with an inline `keycap` shortcut hint (replaces multi-space strings).
+priv fn key_action_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    shortcut_key: str,
+    kind: ui.kit.ButtonKind,
+    th: ui.tokens.Theme,
+    move msg: Msg,
+) {
+    if shortcut_key.is_empty() {
+        act_btn(mut v, key, label, kind, th, move msg)
+        return
+    }
+    let p = palette(th)
+    let primary = kind is .Primary
+    let danger = kind is .Danger
+    let ghost = kind is .Ghost
+    let ink = if primary { p.primary_ink }
+        else if danger { p.danger }
+        else if ghost { p.muted }
+        else { p.text }
+    let st = action_style(mut v, key, kind, th, false)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: 7.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        label_text(mut v, "label", label, 13.0, if primary { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, ink)
+        keycap(mut v, shortcut_key, ink)
+    }
+    v.on_click(move msg)
+    v.describe_click_label("${label}  ${shortcut_key}")
+}
+
+/// Bordered dropdown-trigger button with trailing chevron for Deck & Note Type selectors.
+priv fn select_trigger(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    budget: f32,
+    th: ui.tokens.Theme,
+    move msg: Msg,
+) {
+    let p = palette(th)
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(p.surface), hover_bg: .Some(p.subtle_fill), pressed_bg: .Some(p.hover_bg),
+        border_w: 1.0, border: .Some(p.border), hover_border: .Some(p.subtle_line),
+        radius: 9.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0), focus_for: id,
+    })
+    let short = short_line(label, budget - 34.0, 8.2)
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 6.0, align: .Center, style: st }) { mut v =>
+        fill_text(mut v, "value", short, 13.0, ui.FACE_MEDIUM, p.text, .Left)
+        symbol(mut v, "chev", "down", 13.5, p.muted)
+        v.decorative()
+    }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+/// Compact frosted pill button used inside editorial hero banners.
+priv fn hero_pill_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: str,
+    label: str,
+    trailing_next: bool,
+    th: ui.tokens.Theme,
+    move msg: Msg,
+) {
+    let p = palette(th)
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(p.surface.with_alpha(0.78)), hover_bg: .Some(p.surface), pressed_bg: .Some(p.subtle_fill),
+        border_w: 1.0, border: .Some(p.border.with_alpha(0.85)),
+        radius: 14.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0), focus_for: id,
+        shadow_alpha: p.shadow_alpha, shadow_blur: 4.0, shadow_dy: 1.0,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style: st }) { mut v =>
+        symbol(mut v, "symbol", icon, 14.5, p.accent)
+        v.decorative()
+        label_text(mut v, "label", label, 12.0, ui.FACE_MEDIUM, p.text)
+        if trailing_next {
+            symbol(mut v, "next", "next", 11.5, p.muted)
+            v.decorative()
+        }
+    }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+/// Real sliding capsule toggle switch for Settings booleans.
+priv fn toggle_switch(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    on: bool,
+    th: ui.tokens.Theme,
+    move msg: Msg,
+) {
+    let p = palette(th)
+    let id = v.scope_id().child(key)
+    let track = v.style(ui.Style {
+        bg: .Some(if on { p.accent } else { p.subtle_fill }),
+        hover_bg: .Some(if on { p.accent_hover } else { p.hover_bg }),
+        border_w: 1.0, border: .Some(if on { p.accent } else { p.border }),
+        radius: 12.0, corners: .Capsule, pad: ui.Insets.all(2.0), focus_for: id,
+    })
+    let knob = v.style(ui.Style {
+        bg: .Some(if on { p.primary_ink } else if th is .Dark { p.muted } else { p.surface }),
+        radius: 9.0, corners: .Circle,
+        shadow_alpha: 0.16, shadow_blur: 3.0, shadow_dy: 1.0,
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+        v.rect("thumb", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
+        v.decorative()
+    }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+    v.describe_switch(on)
+}
+
+/// Tactile 18×18 rounded square checkbox inside a 30×30 hit target.
+priv fn checkbox_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    checked: bool,
+    title: str,
+    th: ui.tokens.Theme,
+    move msg: Msg,
+) {
+    let p = palette(th)
+    let id = v.scope_id().child(key)
+    let outer = v.style(ui.Style {
+        radius: 7.0, focus_for: id,
+        hover_bg: .Some(p.hover_bg.with_alpha(0.70)),
+    })
+    let box_st = v.style(ui.Style {
+        bg: .Some(if checked { p.accent } else { p.surface }),
+        border_w: if checked { 0.0 } else { 1.4 },
+        border: .Some(if checked { p.accent } else { p.subtle_line }),
+        radius: 5.0, corners: .Rounded,
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: outer }) { mut v =>
+        v.row("box", ui.Box { w: .Fixed { pt: 17.0 }, h: .Fixed { pt: 17.0 }, align: .Center, justify: .Center, style: box_st }) { mut v =>
+            if checked {
+                symbol(mut v, "tick", "check", 12.0, p.primary_ink)
+                v.decorative()
+            }
+        }
+        v.decorative()
+    }
+    v.on_click(move msg)
+    v.describe_click_label(title)
+}
+
+/// Slim rounded progress track usable inside Hero, Review, and Inspector quotas.
+priv fn progress_track(mut v: ui.View<Msg>, key: str, ratio: f32, track_w: f32, h: f32, color: ui.Color, th: ui.tokens.Theme) {
+    let p = palette(th)
+    let clamped = bounded(ratio, 0.0, 1.0)
+    let track = v.style(ui.Style { bg: .Some(p.border.with_alpha(0.85)), radius: h * 0.5, corners: .Capsule, clip_children: true })
+    v.row(key, ui.Box { h: .Fixed { pt: h }, style: track }) { mut v =>
+        if clamped > 0.001 {
+            let fill = v.style(ui.Style { bg: .Some(color), radius: h * 0.5, corners: .Capsule })
+            v.rect("done", ui.Box { w: .Fixed { pt: bounded(track_w * clamped, h, track_w) }, h: .Fill, style: fill })
+        }
+    }
+    v.describe_range(clamped * 100.0, 0.0, 100.0)
 }
 
 /// A width-constrained label doubles as a target, e.g. in the search and picker lists.
 priv fn row_action(mut v: ui.View<Msg>, key: str, label: str, active: bool, th: ui.tokens.Theme, move msg: Msg, budget: f32 = 0.0) {
     let id = v.scope_id().child(key)
-    let t = pal(th)
+    let p = palette(th)
     let st = v.style(ui.Style {
         font: ui.Font.aligned(13.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Left),
-        color: .Some(if active { t.accent } else { t.text }),
-        bg: .Some(if active { t.accent.with_alpha(0.06) } else { ui.Color.clear() }),
-        hover_bg: .Some(t.accent.with_alpha(0.13)),
-        radius: if budget > 0.0 && budget < 200.0 { 3.0 } else { 7.0 },
-        pad: ui.Insets.xy(8.0, 4.0), focus_for: id,
+        color: .Some(if active { p.accent } else { p.text }),
+        bg: .Some(if active { p.accent_soft } else { ui.Color.clear() }),
+        hover_bg: .Some(if active { p.accent_soft } else { p.hover_bg }),
+        radius: if budget > 0.0 && budget < 188.0 { 3.5 } else { 8.0 }, corners: .Rounded,
+        pad: ui.Insets.xy(10.0, 4.0), focus_for: id,
     })
     let available = if budget > 0.0 { budget } else { v.width() - 130.0 }
-    let short = short_line(label, available - 16.0, 8.5)
+    let short = short_line(label, available - 20.0, 8.2)
     v.button_box(key, short, .Fill, .Fixed { pt: 34.0 }, st, move msg)
     if short != label { v.describe_click_label(label) }
 }
 
-/// Filter/choice pill with a clear active state (replaces `[bracketed]` labels).
+/// Shared searchable deck list rows used by Browser, Editor, and Statistics deck pickers.
+priv fn deck_picker_rows(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    query: str,
+    active_key: Option<str>,
+    match_by_path: bool,
+    budget: f32,
+    th: ui.tokens.Theme,
+    make_msg: DeckListItem -> Msg,
+) {
+    let q = recolo.domain.normalize_search(query.trim())
+    let found = false
+    for i in 0u64..s.decks.len() {
+        let d = s.decks[i]
+        if !q.is_empty() && !recolo.domain.normalize_search(d.full_path).contains(q) { continue }
+        found = true
+        let active = match active_key {
+            .Some(k) => if match_by_path { d.full_path == k } else { d.uid == k },
+            .None => false,
+        }
+        row_action(mut v, "deck-${i}", deck_title(d.full_path, if budget > 0.0 { budget - 16.0 } else { 0.0 }, 8.5), active, th, make_msg(d.clone()), budget)
+        v.describe_click_label(d.full_path)
+    }
+    if !found && !q.is_empty() {
+        detail(mut v, "no-match", tr(s, "找不到匹配的卡组。", "No matching decks."), th)
+    }
+}
+
+/// Filter/choice pill with crisp active fill & unified hairline border.
 priv fn pill_button(
     mut v: ui.View<Msg>,
     key: str,
@@ -238,30 +620,69 @@ priv fn pill_button(
     th: ui.tokens.Theme,
     move msg: Msg,
 ) {
-    let t = pal(th)
-    let blue = t.accent
-    let bg = if active { blue.with_alpha(0.09) } else { ui.Color.clear() }
-    let ink = if active { blue } else { t.muted }
-    let border = if active { blue.with_alpha(0.55) } else { t.subtle.with_alpha(0.30) }
+    let p = palette(th)
+    let bg = if active { p.accent_soft } else { ui.Color.clear() }
+    let ink = if active { p.accent } else { p.muted }
+    let border = if active { p.accent_border } else { p.border }
     let face = if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, face)
-        bg: .Some(bg)
-        hover_bg: .Some(t.subtle.with_alpha(0.16))
-        color: .Some(ink)
-        border_w: 1.0
-        border: .Some(border)
-        radius: 11.0
-        corners: .Rounded
-        pad: ui.Insets.xy(10.0, 4.0)
-        focus_for: id
+        font: ui.Font.sized(12.0, face),
+        bg: .Some(bg),
+        hover_bg: .Some(if active { p.accent_soft } else { p.subtle_fill }),
+        color: .Some(ink),
+        hover_color: .Some(if active { p.accent } else { p.text }),
+        border_w: 1.0,
+        border: .Some(border),
+        radius: 12.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(10.0, 4.0),
+        focus_for: id,
     })
     v.button_styled(key, label, st, move msg)
     v.describe_radio(active)
 }
 
-/// One segment of the top navigation with a raised active state.
+/// Segmented control container (macOS / Linear pill bar) + individual segment button.
+priv fn segments_box(mut v: ui.View<Msg>, th: ui.tokens.Theme, full: bool = false) -> ui.Box {
+    let p = palette(th)
+    let style = v.style(ui.Style {
+        bg: .Some(p.subtle_fill), radius: 9.0, corners: .Rounded, pad: ui.Insets.all(3.0),
+    })
+    ui.Box { w: if full { .Fill } else { .Hug }, gap: 2.0, align: .Center, style }
+}
+
+priv fn segment_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    th: ui.tokens.Theme,
+    move msg: Msg,
+    wide: bool = false,
+) {
+    let p = palette(th)
+    let id = v.scope_id().child(key)
+    let style = v.style(ui.Style {
+        bg: .Some(if active { p.surface } else { ui.Color.clear() }),
+        hover_bg: .Some(if active { p.surface } else { p.hover_bg }),
+        pressed_bg: .Some(p.hover_bg),
+        color: .Some(if active { p.text } else { p.muted }),
+        hover_color: .Some(p.text),
+        font: ui.Font.aligned(12.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center),
+        radius: 7.0, corners: .Rounded, focus_for: id,
+        pad: ui.Insets.xy(if wide { 6.0 } else { 10.0 }, 2.0),
+        border_w: if active { 1.0 } else { 0.0 },
+        border: .Some(p.border.with_alpha(0.75)),
+        shadow_alpha: if active { p.shadow_alpha * 1.4 } else { 0.0 },
+        shadow_blur: if active { 4.0 } else { 0.0 },
+        shadow_dy: if active { 1.0 } else { 0.0 },
+    })
+    v.button_box(key, label, if wide { .Fill } else { .Hug }, .Fixed { pt: 27.0 }, style, move msg)
+    v.describe_radio(active)
+}
+
+/// One segment of the top or section navigation with a warm terracotta active pill.
 priv fn nav_tab(
     mut v: ui.View<Msg>,
     key: str,
@@ -270,54 +691,69 @@ priv fn nav_tab(
     th: ui.tokens.Theme,
     move msg: Msg,
 ) {
-    let t = pal(th)
-    let bg = if active { t.accent.with_alpha(0.11) } else { ui.Color.clear() }
-    let ink = if active { t.accent } else { t.muted }
-    let border = ui.Color.clear()
+    let p = palette(th)
+    let bg = if active { p.accent_soft } else { ui.Color.clear() }
+    let ink = if active { p.accent } else { p.muted }
     let face = if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, face)
-        bg: .Some(bg)
-        hover_bg: .Some(t.subtle.with_alpha(0.16))
-        color: .Some(ink)
-        border_w: 1.0
-        border: .Some(border)
-        radius: 8.0
-        corners: .Rounded
-        pad: ui.Insets.xy(if compact(mut v) { 7.0 } else { 13.0 }, 7.0)
-        focus_for: id
+        font: ui.Font.sized(13.0, face),
+        bg: .Some(bg),
+        hover_bg: .Some(if active { p.accent_soft } else { p.subtle_fill }),
+        color: .Some(ink),
+        hover_color: .Some(if active { p.accent } else { p.text }),
+        border_w: if active { 1.0 } else { 0.0 },
+        border: .Some(if active { p.accent_border } else { ui.Color.clear() }),
+        radius: 8.0,
+        corners: .Rounded,
+        pad: ui.Insets.xy(if compact(mut v) { 7.0 } else { 12.0 }, 6.0),
+        focus_for: id,
     })
     v.button_styled(key, label, st, move msg)
     v.describe_radio(active)
 }
 
-priv fn keycap(mut v: ui.View<Msg>, value: str, ink: ui.Color) {
+priv fn keycap(mut v: ui.View<Msg>, value: str, ink: ui.Color, key: str = "keycap") {
     let st = v.style(ui.Style {
-        bg: .Some(ink.with_alpha(0.08)), border: .Some(ink.with_alpha(0.22)),
-        border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(5.0,0.0),
+        bg: .Some(ink.with_alpha(0.09)), border: .Some(ink.with_alpha(0.24)),
+        border_w: 1.0, radius: 5.0, corners: .Rounded, pad: ui.Insets.xy(5.0, 0.0),
     })
-    v.row("keycap",ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, style: st }) { mut v =>
-        label_text(mut v,"key",value,11.0,ui.FACE_MEDIUM,ink)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, style: st }) { mut v =>
+        label_text(mut v, "key", value, 10.5, ui.FACE_MEDIUM, ink)
     }
     v.decorative()
 }
 
+/// Rating dock button: elevates `Good` (3) subtly as the primary recall outcome
+/// and softens interval captions for fast visual scanning.
 priv fn dock_button(mut v: ui.View<Msg>, key: str, rating: recolo.domain.Rating, name: str, interval: str, th: ui.tokens.Theme) {
-    let c = tone_color(th,rating_tone(rating))
+    let p = palette(th)
+    let tone = rating_tone(rating)
+    let c = tone_color(th, tone)
+    let soft = tone_soft(th, tone)
+    let is_good = rating is .Good
     let number = "${rating.to_i64()}"
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
-        bg: .Some(c.with_alpha(0.065)), hover_bg: .Some(c.with_alpha(0.14)), pressed_bg: .Some(c.with_alpha(0.20)),
-        border_w: 1.0, border: .Some(c.with_alpha(0.24)), hover_border: .Some(c.with_alpha(0.58)),
-        radius: 11.0, corners: .Rounded, focus_for: id,
+        bg: .Some(if is_good { soft } else { soft.with_alpha(0.68) }),
+        hover_bg: .Some(c.with_alpha(if th is .Dark { 0.20 } else { 0.14 })),
+        pressed_bg: .Some(c.with_alpha(if th is .Dark { 0.28 } else { 0.20 })),
+        border_w: if is_good { 1.3 } else { 1.0 },
+        border: .Some(c.with_alpha(if is_good { 0.44 } else { 0.24 })),
+        hover_border: .Some(c.with_alpha(0.64)),
+        radius: 11.0, corners: .Squircle, focus_for: id,
+        shadow_alpha: if is_good { p.shadow_alpha } else { 0.0 },
+        shadow_blur: if is_good { 6.0 } else { 0.0 },
+        shadow_dy: if is_good { 1.0 } else { 0.0 },
     })
-    v.col(key,ui.Box { w: .Fill, h: .Fixed { pt: 46.0 },align: .Center,justify: .Center,style: st,gap: 1.0 }) { mut v =>
-        v.row("grade",ui.Box { w: .Hug, gap: 6.0,align: .Center }) { mut v =>
-            keycap(mut v,number,c)
-            label_text(mut v,"label",name,13.5,ui.FACE_SEMIBOLD,c)
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, align: .Center, justify: .Center, style: st, gap: 1.0 }) { mut v =>
+        v.row("grade", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            keycap(mut v, number, c)
+            label_text(mut v, "label", name, 13.5, ui.FACE_SEMIBOLD, c)
         }
-        if !interval.is_empty() { label_text(mut v,"interval",interval,11.5,ui.FACE_MEDIUM,c) }
+        if !interval.is_empty() {
+            label_text(mut v, "interval", interval, 11.0, ui.FACE_MEDIUM, p.muted)
+        }
     }
     v.on_click(.Rate { rating })
     v.describe_click_label("${number}  ${name}  ${interval}")
@@ -331,17 +767,18 @@ priv struct EmptyCopy {
 }
 
 priv fn empty_block(mut v: ui.View<Msg>, key: str, copy: EmptyCopy, th: ui.tokens.Theme) {
-    let t = pal(th)
-    let symbol = copy.symbol.clone()
+    let p = palette(th)
+    let sym = copy.symbol.clone()
     let title = copy.title.clone()
     let detail = copy.detail.clone()
-    v.col(key, ui.Box { w: .Fill, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 22.0) }) }) { mut v =>
-        if !symbol.is_empty() {
-            fill_text(mut v, "symbol", symbol, 26.0, ui.FACE_REGULAR, t.subtle, ui.TextAlign.Center)
+    v.col(key, ui.Box { w: .Fill, gap: 6.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 22.0) }) }) { mut v =>
+        if !sym.is_empty() {
+            symbol(mut v, "symbol", sym, 28.0, p.subtle_line)
+            v.decorative()
         }
-        fill_text(mut v, "title", title, 15.0, ui.FACE_SEMIBOLD, t.text, ui.TextAlign.Center)
+        fill_text(mut v, "title", title, 15.0, ui.FACE_SEMIBOLD, p.text, .Center)
         if !detail.is_empty() {
-            fill_text(mut v, "detail", detail, 13.0, ui.FACE_REGULAR, t.muted, ui.TextAlign.Center)
+            fill_text(mut v, "detail", detail, 13.0, ui.FACE_REGULAR, p.muted, .Center)
         }
     }
 }
@@ -366,23 +803,41 @@ priv fn card_state_tone(label: str) -> ui.kit.BadgeTone {
 }
 
 priv fn stat_tile(mut v: ui.View<Msg>, key: str, value: str, caption: str, c: ui.Color, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     let st = v.style(ui.Style {
-        bg: .Some(t.bg)
-        radius: 10.0
-        corners: .Rounded
-        pad: ui.Insets.xy(14.0, 10.0)
+        bg: .Some(p.bg), border_w: 1.0, border: .Some(p.border.with_alpha(0.75)),
+        radius: 10.0, corners: .Rounded, pad: ui.Insets.xy(14.0, 10.0),
     })
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st }) { mut v =>
         label_text(mut v, "value", value, 24.0, ui.FACE_SEMIBOLD, c)
-        label_text(mut v, "caption", caption, 12.0, ui.FACE_MEDIUM, t.muted)
+        label_text(mut v, "caption", caption, 12.0, ui.FACE_MEDIUM, p.muted)
     }
 }
 
 priv fn deck_count_color(th: ui.tokens.Theme, n: u64, tone: Tone) -> ui.Color {
-    if n == 0u64 { pal(th).subtle } else { tone_color(th, tone) }
+    if n == 0u64 { palette(th).subtle } else { tone_color(th, tone) }
 }
 
-fn peach(th: ui.tokens.Theme) -> ui.Color {
-    if th is .Dark { rgb(0x603c31u32) } else { rgb(0xf7d4c4u32) }
+/// Infer a semantic notice tone from bilingual feedback copy without changing `Notice`'s public API.
+priv fn notice_tone(n: Notice) -> ui.kit.BadgeTone {
+    let en = n.en
+    if en.contains("Could not") || en.contains("failed") || en.contains("Failed")
+        || en.contains("missing") || en.contains("Missing") || en.contains("Unknown")
+        || en.contains("cannot") || en.contains("Cannot") || en.contains("Error")
+        || en.contains("error") || en.contains("invalid") || en.contains("Invalid")
+        || en.contains("No text") || en.contains("NUL") || en.contains("No free") {
+        return .Danger
+    }
+    if en.contains("Save or") || en.contains("Select ") || en.contains("Choose ")
+        || en.contains("Enter ") || en.contains("Finish ") || en.contains("Wait ")
+        || en.contains("Clear ") || en.contains("already running") || en.contains("no audio") {
+        return .Warn
+    }
+    if en.contains("Saved") || en.contains("Created") || en.contains("Ready")
+        || en.contains("Imported") || en.contains("Exported") || en.contains("Updated")
+        || en.contains("Restored") || en.contains("Backup complete") || n.zh.contains("已就绪")
+        || n.zh.contains("已保存") || n.zh.contains("已导入") || n.zh.contains("已完成") {
+        return .Ok
+    }
+    .Accent
 }

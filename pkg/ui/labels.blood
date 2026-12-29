@@ -3,12 +3,29 @@ namespace recolo.ui
 /// Keep paths literal for storage, search and editing. In display-only rows
 /// preserve the leaf name when there is too little room for the full path.
 fn deck_title(path: str, w: f32 = 0.0, cell: f32 = 8.0) -> str {
-    let title = std.text.replace(path,"::","  ›  ")
+    let title = std.text.replace(path, "::", " › ")
     if w <= 0.0 { return title }
-    let short = short_line(title,w,cell)
+    let short = short_line(title, w, cell)
     if short == title || !path.contains("::") { return short }
     let parts = path.split("::")
-    short_line("…  ›  ${parts[parts.len()-1u64]}",w,cell)
+    short_line("… › ${parts[parts.len() - 1u64]}", w, cell)
+}
+
+/// Format comma-separated tags so every individual tag carries a `#` prefix.
+fn format_tags_hash(csv: str) -> str {
+    if csv.is_empty() { return "" }
+    let parts = std.text.split(csv, ",")
+    let out = std.text.with_capacity(csv.len() + 8u64)
+    let count = 0u64
+    for part in parts {
+        let trimmed = part.trim()
+        if trimmed.is_empty() { continue }
+        if count > 0u64 { out.push("  ") }
+        if !trimmed.starts_with("#") { out.push("#") }
+        out.push(trimmed)
+        count = count + 1u64
+    }
+    out
 }
 
 /// These labels describe scheduler states and units. User-entered tags,
@@ -26,7 +43,8 @@ fn card_status(s: AppState, value: str) -> str {
         "Due" | "Due now" => "已到期",
         _ => {
             if value.starts_with("in ") {
-                let interval = interval_copy(s, std.text.replace(value, "in ", ""))
+                let tail: view str = value[3u64..value.len()]
+                let interval = interval_copy(s, tail.to_owned())
                 return "${interval}后"
             }
             value.clone()
@@ -35,11 +53,12 @@ fn card_status(s: AppState, value: str) -> str {
 }
 
 fn interval_copy(s: AppState, value: str) -> str {
-    if !s.chinese { return value.clone() }
-    if value.ends_with("m") { return std.text.replace(value, "m", "分") }
-    if value.ends_with("h") { return std.text.replace(value, "h", "时") }
-    if value.ends_with("d") { return std.text.replace(value, "d", "天") }
-    if value.ends_with("y") { return std.text.replace(value, "y", "年") }
+    if !s.chinese || value.is_empty() { return value.clone() }
+    let prefix: view str = value[0u64..(value.len() - 1u64)]
+    if value.ends_with("m") { return "${prefix.to_owned()}分" }
+    if value.ends_with("h") { return "${prefix.to_owned()}时" }
+    if value.ends_with("d") { return "${prefix.to_owned()}天" }
+    if value.ends_with("y") { return "${prefix.to_owned()}年" }
     value.clone()
 }
 

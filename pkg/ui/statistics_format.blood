@@ -1,7 +1,5 @@
 namespace recolo.ui
 
-fn digits2(n: u64) -> str { if n < 10u64 { "0${n}" } else { "${n}" } }
-
 fn stat_date(report: recolo.domain.StudyReport, day: i64, year: bool = false) -> str {
     let d = calendar_date(day + report.epoch_day)
     let m = digits2(d.month.to_u64())
@@ -12,12 +10,12 @@ fn stat_date(report: recolo.domain.StudyReport, day: i64, year: bool = false) ->
 fn stat_range(report: recolo.domain.StudyReport, a: i64, b: i64) -> str {
     if a == b { return stat_date(report, a, true) }
     let across = calendar_date(report.epoch_day + a).year != calendar_date(report.epoch_day + b).year
-    "${stat_date(report,a,across)} – ${stat_date(report,b,across)}"
+    "${stat_date(report, a, across)} – ${stat_date(report, b, across)}"
 }
 
 fn stat_pct(value: u64, total: u64) -> str {
     if total == 0u64 { return "—" }
-    let fraction = (value.to_f64()*100.0 / total.to_f64() + 0.5).to_u64()
+    let fraction = (value.to_f64() * 100.0 / total.to_f64() + 0.5).to_u64()
     if fraction == 0u64 && value > 0u64 { return "<1%" }
     if fraction == 100u64 && value < total { return ">99%" }
     "${fraction}%"
@@ -26,9 +24,9 @@ fn stat_pct(value: u64, total: u64) -> str {
 fn stat_decimal(x: f64) -> str {
     if x < 0.0 || !std.f64.is_finite(x) { return "—" }
     if x >= 1_000_000_000.0 { return "1B+" }
-    let tenths = (x*10.0 + 0.5).to_u64()
+    let tenths = (x * 10.0 + 0.5).to_u64()
     if tenths == 0u64 && x > 0.0 { return "<0.1" }
-    "${tenths/10u64}.${tenths%10u64}"
+    "${tenths / 10u64}.${tenths % 10u64}"
 }
 
 /// Zero means that no timed response was recorded, including older imports.
@@ -36,21 +34,21 @@ fn stat_decimal(x: f64) -> str {
 fn stat_duration(s: AppState, ms: u64) -> str {
     if ms == 0u64 { return "—" }
     if ms < 1000u64 { return tr(s, "<1 秒", "<1s") }
-    let seconds = ms/1000u64
+    let seconds = ms / 1000u64
     if seconds < 60u64 { return tr(s, "${seconds} 秒", "${seconds}s") }
-    let minutes = seconds/60u64
+    let minutes = seconds / 60u64
     if minutes < 60u64 {
-        let rest = digits2(seconds%60u64)
+        let rest = digits2(seconds % 60u64)
         return tr(s, "${minutes} 分 ${rest} 秒", "${minutes}m ${rest}s")
     }
-    let hours = minutes/60u64
-    let rest = digits2(minutes%60u64)
+    let hours = minutes / 60u64
+    let rest = digits2(minutes % 60u64)
     tr(s, "${hours} 时 ${rest} 分", "${hours}h ${rest}m")
 }
 
 fn avg_time(s: AppState, t: recolo.domain.StudyTotals) -> str {
     if t.timed == 0u64 { return "—" }
-    let secs = stat_decimal(t.duration_ms.to_f64()/t.timed.to_f64()/1000.0)
+    let secs = stat_decimal(t.duration_ms.to_f64() / t.timed.to_f64() / 1000.0)
     tr(s, "${secs} 秒", "${secs}s")
 }
 
@@ -59,16 +57,16 @@ fn pretty_number(n: u64) -> str {
     let at = n
     let result = ""
     while at >= 1000u64 {
-        let rest = at%1000u64
+        let rest = at % 1000u64
         let suffix = if rest < 100u64 { "0${digits2(rest)}" } else { "${rest}" }
         result = ",${suffix}${result}"
-        at = at/1000u64
+        at = at / 1000u64
     }
     "${at}${result}"
 }
 
 fn trend_value(s: AppState, value: u64) -> str {
-    if s.statistics.metric is .Time { stat_duration(s,value) } else { pretty_number(value) }
+    if s.statistics.metric is .Time { stat_duration(s, value) } else { pretty_number(value) }
 }
 
 fn stats_tab_name(s: AppState, tab: StatisticsTab) -> str {

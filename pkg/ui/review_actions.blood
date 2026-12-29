@@ -1,0 +1,93 @@
+namespace recolo.ui
+
+fn handle_review_msg(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        Msg.StartReview => navigate(mut state, .ReviewSession, .None),
+        Msg.ToggleCard => {
+            if state.route is .ReviewSession && !state.modal_open && state.current_card is .Some(_) {
+                state.card_revealed = !state.card_revealed
+                state.text_input_focused = false
+                cmds.focus(review_focus_key(state))
+                state.pending_commands.push(.AudioStop)
+                let prior = state.surface_doc_rev
+                queue_surface_render(mut state)
+                swap_review_faces(mut state, prior)
+            }
+        }
+        Msg.Rate { rating } => {
+            if !state.card_revealed || state.modal_open || !(state.route is .ReviewSession) { return }
+            if state.current_card is .Some(card) {
+                discard_faces(mut state)
+                state.card_revealed = false
+                state.typed_answer = ""
+                state.pending_commands.push(.AudioStop)
+                state.pending_commands.push(.CommitRating {
+                    card_uid: card.card_uid.clone(),
+                    rating,
+                })
+            }
+        }
+        Msg.SuspendCurrentCard => {
+            if state.current_card is .Some(card) {
+                discard_faces(mut state)
+                state.card_revealed = false
+                state.typed_answer = ""
+                state.pending_commands.push(.AudioStop)
+                state.pending_commands.push(.SuspendCard { card_uid: card.card_uid.clone() })
+                state.status_notice = notice("已暂停这张卡片。", "Suspended card.")
+            }
+        }
+        Msg.BuryCurrentCard => {
+            if state.current_card is .Some(card) {
+                discard_faces(mut state)
+                state.card_revealed = false
+                state.typed_answer = ""
+                state.pending_commands.push(.AudioStop)
+                state.pending_commands.push(.BuryCard { card_uid: card.card_uid.clone() })
+                state.status_notice = notice("已搁置这张卡片，下个学习日再出现。", "Buried card until tomorrow.")
+            }
+        }
+        Msg.EditCurrentCard => {
+            if state.current_card is .Some(card) {
+                let uid = card.note_uid.clone()
+                navigate(mut state, .CardEditor, .Some(uid))
+            }
+        }
+        Msg.TypedAnswerChanged { value } => state.typed_answer = value,
+        Msg.StopAudio => {
+            state.pending_commands.push(.AudioStop)
+            if answering_in_field(state) { cmds.focus(review_focus_key(state)) }
+        }
+        Msg.ChangeAudioRate => {
+            if state.modal_open || !(state.route is .ReviewSession) { return }
+            state.audio_rate = if state.audio_rate == 1.0f32 { 1.5f32 } else { 1.0f32 }
+            if state.playing { on(mut state, .ReplayAudio, mut cmds) }
+            else if answering_in_field(state) { cmds.focus(review_focus_key(state)) }
+        }
+        Msg.ReplayAudio => {
+            if state.modal_open || !(state.route is .ReviewSession) { return }
+            if answering_in_field(state) { cmds.focus(review_focus_key(state)) }
+            if state.current_card is .Some(card) {
+                match card.audio_rel_path {
+                    .Some(rel_path) => {
+                        state.pending_commands.push(.AudioPlay {
+                            rel_path: rel_path.clone(),
+                            rate: state.audio_rate,
+                        })
+                    }
+                    .None => {
+                        state.status_notice = notice("这张卡片没有音频附件。", "Current card has no audio attachment.")
+                    }
+                }
+            }
+        }
+        Msg.Undo => {
+            if !state.modal_open {
+                if state.route is .ReviewSession { cmds.focus(review_focus_key(state)) }
+                state.pending_commands.push(.AudioStop)
+                state.pending_commands.push(.UndoLastReview)
+            }
+        }
+        _ => (),
+    }
+}

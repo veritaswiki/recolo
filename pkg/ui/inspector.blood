@@ -11,65 +11,80 @@ fn inspected_deck(s: AppState) -> Option<str> {
 }
 
 priv fn inspect_line(mut v: ui.View<Msg>, key: str, name: str, value: str, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     v.row(key, ui.Box { gap: 12.0, align: .Center }) { mut v =>
-        fill_text(mut v, "name", name, 13.0, ui.FACE_REGULAR, t.muted, .Left)
-        label_text(mut v, "value", value, 13.5, ui.FACE_MEDIUM, t.text)
+        fill_text(mut v, "name", name, 13.0, ui.FACE_REGULAR, p.muted, .Left)
+        label_text(mut v, "value", value, 13.5, ui.FACE_MEDIUM, p.text)
     }
 }
 
-priv fn detail_box(mut v: ui.View<Msg>, th: ui.tokens.Theme, color: ui.Color, open: bool, opacity: f32 = 1.0) -> ui.StyleId {
+priv fn detail_box(mut v: ui.View<Msg>, th: ui.tokens.Theme, color: ui.Color, border_c: ui.Color, open: bool, opacity: f32 = 1.0) -> ui.StyleId {
+    let p = palette(th)
     v.style(ui.Style {
-        clip_children: true, opacity, bg: .Some(color), hover_bg: if open { .None } else { .Some(peach(th)) },
-        pad: ui.Insets.all(if open { 15.0 } else { 11.0 }), radius: if open { 15.0 } else { 11.0 },
+        clip_children: true, opacity, bg: .Some(color),
+        hover_bg: if open { .None } else { .Some(p.accent_soft) },
+        border_w: 1.0, border: .Some(border_c),
+        pad: ui.Insets.all(if open { 15.0 } else { 11.0 }),
+        radius: if open { 14.0 } else { 10.0 }, corners: .Rounded,
         transition: .Curve(motion.Spring { duration: if open { 0.35 } else { 0.28 }, bounce: 0.0 }),
     })
 }
 
-priv fn inspector_deck(mut v: ui.View<Msg>, s: AppState, d: DeckListItem, th: ui.tokens.Theme, amount: f32) {
-    let t = pal(th)
-    let background = if th is .Dark { rgb(0x493229u32) } else { rgb(0xfbe9e1u32) }
-    let style = detail_box(mut v, th, background, true)
-    v.col("chosen-deck", ui.Box { gap: 13.0, style }) { mut v =>
+priv fn inspector_deck(mut v: ui.View<Msg>, s: AppState, d: DeckListItem, th: ui.tokens.Theme, amount: f32, pane_w: f32) {
+    let p = palette(th)
+    let style = detail_box(mut v, th, p.hero_bg, p.hero_border, true)
+    v.col("chosen-deck", ui.Box { gap: 12.0, style }) { mut v =>
         if !s.reduce_motion { v.shared("context-${d.uid}") }
-        fill_text(mut v, "title", deck_title(d.full_path), 17.0, ui.FACE_SEMIBOLD, t.text, .Left)
+        fill_text(mut v, "title", deck_title(d.full_path), 16.5, ui.FACE_SEMIBOLD, p.text, .Left)
         v.describe_heading()
         let ready = d.ready_new + d.ready_due + d.ready_ahead
         let title = if ready > 0u64 { tr(s, "${ready} 张待学", "${ready} ready") }
             else if d.total_count == 0u64 { tr(s, "尚未添加卡片", "No cards yet") }
             else if d.due_count + d.new_count > 0u64 { tr(s, "已达今日限额", "Daily limit reached") }
             else { tr(s, "今日已完成", "All caught up") }
-        fill_text(mut v, "ready", title, 22.0, ui.FACE_SEMIBOLD, t.text, .Left)
-        fill_text(mut v, "counts", tr(s, "复习 ${d.ready_due+d.ready_ahead}    新卡 ${d.ready_new}    共 ${d.total_count} 张",
-            "${d.ready_due+d.ready_ahead} reviews   ·   ${d.ready_new} new   ·   ${d.total_count} total"), 13.0, ui.FACE_MEDIUM, t.text, .Left)
+        fill_text(mut v, "ready", title, 22.0, ui.FACE_SEMIBOLD, p.text, .Left)
+        fill_text(mut v, "counts", tr(s, "复习 ${d.ready_due + d.ready_ahead} · 新卡 ${d.ready_new} · 共 ${d.total_count} 张",
+            "${d.ready_due + d.ready_ahead} reviews · ${d.ready_new} new · ${d.total_count} total"), 12.5, ui.FACE_MEDIUM, p.muted, .Left)
         if s.follow_review && s.route is .ReviewSession {
-            label_text(mut v, "follow", tr(s, "跟随当前卡片", "Following current card"), 12.0, ui.FACE_MEDIUM, t.text)
+            badge(mut v, "follow", tr(s, "跟随当前卡片", "Following current card"), .Accent, th)
         } else {
             act_btn(mut v, "open", tr(s, "打开卡组", "Open deck"), .Primary, th, .JumpDeck { uid: d.uid.clone() })
         }
     }
-    // The selected row still occupies its old Y position at the start
-    // of the shared transition. Reveal its neighbours only once it clears
-    // their bounds, including when the selected row was far down the list.
+    // Reveal neighbours only once the rising shared card clears their bounds.
     let reveal = v.style(ui.Style { opacity: bounded((amount - 0.984) / 0.016, 0.0, 1.0) })
-    v.col("progress", ui.Box { style: reveal, gap: 12.0 }) { mut v =>
-        v.row("links",ui.Box { align: .Center,gap: 6.0 }) { mut v =>
+    let bar_w = bounded(pane_w - 36.0, 180.0, 420.0)
+    v.col("progress", ui.Box { style: reveal, gap: 11.0 }) { mut v =>
+        v.row("links", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
             section_title(mut v, "limits", tr(s, "今日进度", "Daily limits"), th)
-            act_btn(mut v,"statistics",tr(s,"查看统计","Statistics"),.Secondary,th,.OpenStatistics { uid: .Some(d.uid.clone()) })
+            act_btn(mut v, "edit-limits", tr(s, "限额", "Limits"), .Ghost, th, .EditLimits { deck_uid: d.uid.clone() })
+            act_btn(mut v, "statistics", tr(s, "统计", "Stats"), .Secondary, th, .OpenStatistics { uid: .Some(d.uid.clone()) })
         }
-        inspect_line(mut v, "new", tr(s, "已学新卡", "New cards"), "${d.learned_today} / ${d.daily_new_limit}", th)
-        inspect_line(mut v, "due", tr(s, "已复习", "Reviews"), "${d.reviewed_today} / ${d.daily_review_limit}", th)
-        detail(mut v, "day", tr(s, "${day_label(s)} 重置。子卡组与父级共用额度。", "Resets at ${day_label(s)}. Child decks also use their parent’s allowance."), th)
+        v.col("new-quota", ui.Box { gap: 5.0 }) { mut v =>
+            inspect_line(mut v, "new", tr(s, "已学新卡", "New cards"), "${d.learned_today} / ${d.daily_new_limit}", th)
+            let new_ratio = if d.daily_new_limit > 0 { d.learned_today.to_f32() / d.daily_new_limit.to_f32() } else { 0.0 }
+            progress_track(mut v, "new-bar", new_ratio, bar_w, 4.0, p.info, th)
+        }
+        v.col("due-quota", ui.Box { gap: 5.0 }) { mut v =>
+            inspect_line(mut v, "due", tr(s, "已复习", "Reviews"), "${d.reviewed_today} / ${d.daily_review_limit}", th)
+            let rev_ratio = if d.daily_review_limit > 0 { d.reviewed_today.to_f32() / d.daily_review_limit.to_f32() } else { 0.0 }
+            progress_track(mut v, "due-bar", rev_ratio, bar_w, 4.0, p.accent, th)
+        }
+        detail(mut v, "day", tr(s, "每日重置：${day_label(s)}（子卡组与父级共用额度）", "Resets at ${day_label(s)}. Subdecks share their parent’s allowance."), th)
     }
 }
 
 priv fn inspector_card(mut v: ui.View<Msg>, s: AppState, item: BrowserCardItem, th: ui.tokens.Theme) {
-    let t = pal(th)
-    let style = detail_box(mut v, th, if th is .Dark { rgb(0x262f3du32) } else { rgb(0xe6f1fcu32) }, true)
-    v.col("chosen-card", ui.Box { gap: 12.0, style }) { mut v =>
-        fill_text(mut v, "where", deck_title(item.deck_full_path), 12.0, ui.FACE_MEDIUM, t.text, .Left)
-        fill_text(mut v, "note", item.front_preview, 17.0, ui.FACE_MEDIUM, t.text, .Left)
-        act_btn(mut v, "edit", tr(s, "编辑笔记", "Edit note"), .Primary, th, .BrowserOpenInEditor { note_uid: item.note_uid.clone() })
+    let p = palette(th)
+    let style = detail_box(mut v, th, p.accent_soft, p.accent_border, true)
+    v.col("chosen-card", ui.Box { gap: 10.0, style }) { mut v =>
+        fill_text(mut v, "where", deck_title(item.deck_full_path), 12.0, ui.FACE_MEDIUM, p.accent, .Left)
+        fill_text(mut v, "note", short_line(if item.front_preview.is_empty() { tr(s, "无标题卡片", "Untitled card") } else { item.front_preview.clone() }, 360.0, 8.2), 16.0, ui.FACE_SEMIBOLD, p.text, .Left)
+        v.row("card-btns", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            act_btn(mut v, "edit", tr(s, "编辑笔记", "Edit note"), .Primary, th, .BrowserOpenInEditor { note_uid: item.note_uid.clone() })
+            act_btn(mut v, "bury", if item.buried { tr(s, "取消搁置", "Unbury") } else { tr(s, "搁置", "Bury") }, .Secondary, th, .InspectorBuryCard { card_uid: item.card_uid.clone(), buried: !item.buried })
+            act_btn(mut v, "suspend", if item.suspended { tr(s, "恢复", "Unsuspend") } else { tr(s, "暂停", "Suspend") }, if item.suspended { .Danger } else { .Secondary }, th, .InspectorSuspendCard { card_uid: item.card_uid.clone(), suspended: !item.suspended })
+        }
     }
     inspect_line(mut v, "state", tr(s, "卡片状态", "Card state"), card_status(s, item.state_label), th)
     if item.due_label != item.state_label {
@@ -77,52 +92,55 @@ priv fn inspector_card(mut v: ui.View<Msg>, s: AppState, item: BrowserCardItem, 
     }
     inspect_line(mut v, "count", tr(s, "复习次数", "Reviews"), "${item.review_count}", th)
     inspect_line(mut v, "lapses", tr(s, "遗忘次数", "Lapses"), "${item.lapses}", th)
-    ui.kit.divider_h(mut v, "rule", th)
+    divider_h(mut v, "rule", th)
     detail(mut v, "type", template_pair(s, item.note_type_name, item.template_name, item.builtin), th)
-    if !item.tags_csv.is_empty() { detail(mut v, "tags", item.tags_csv, th) }
+    if !item.tags_csv.is_empty() { detail(mut v, "tags", format_tags_hash(item.tags_csv), th) }
     if s.card_history.card_uid == item.card_uid {
-        stats_rule(mut v,"history-rule",th)
-        inspector_history(mut v,s,th)
+        divider_h(mut v, "history-rule", th)
+        inspector_history(mut v, s, th)
     }
 }
 
 priv fn card_steps(mut v: ui.View<Msg>, s: AppState, i: u64, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     let b = s.browser
     let n = b.rows.len()
-    let heading = tr(s, "本页 ${i+1u64} / ${n}", "On page  ${i+1u64} / ${n}")
+    let heading = tr(s, "本页 ${i + 1u64} / ${n}", "On page ${i + 1u64} / ${n}")
     v.row("position", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets.xy(14.0, 2.0) }) { mut v =>
-        fill_text(mut v, "index", heading, 12.0, ui.FACE_MEDIUM, t.muted, .Left)
+        fill_text(mut v, "index", heading, 12.0, ui.FACE_MEDIUM, p.muted, .Left)
         if i > 0u64 {
             icon_button(mut v, "previous", "prev", tr(s, "上一张", "Previous card"), false, th,
-                .InspectCard { uid: b.rows[i-1u64].card_uid.clone(), separate: false })
+                .InspectCard { uid: b.rows[i - 1u64].card_uid.clone(), separate: false })
         }
-        if i+1u64 < n {
+        if i + 1u64 < n {
             icon_button(mut v, "next", "next", tr(s, "下一张", "Next card"), false, th,
-                .InspectCard { uid: b.rows[i+1u64].card_uid.clone(), separate: false })
+                .InspectCard { uid: b.rows[i + 1u64].card_uid.clone(), separate: false })
         }
     }
 }
 
-priv fn inspector_items(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, amount: f32) {
-    let t = pal(th)
-    let decks = visible_deck_indices(s.decks.view_of())
+priv fn inspector_items(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, amount: f32, pane_w: f32) {
+    let p = palette(th)
+    let decks = cached_visible_decks(s)
     if decks.is_empty() {
         detail(mut v, "prompt", tr(s, "新建一个卡组，或导入已有的 Anki 牌组。", "Create a deck or import an Anki package."), th)
         act_btn(mut v, "import", tr(s, "导入 Anki…", "Import Anki…"), .Secondary, th, .ImportAnkiPackage)
     }
+    let text_budget = bounded(pane_w - 118.0, 120.0, 340.0)
     for i in 0u64..decks.len() {
-        let d = s.decks[decks[i]]
+        let deck_idx = decks[i]
+        let d = s.decks[deck_idx]
         let active = s.last_inspected == .Some(d.uid.clone()) || (s.last_inspected is .None && s.selected_deck_uid == .Some(d.uid.clone()))
         let visible = if active { 1.0f32 } else { bounded(1.0 - amount * 25.0, 0.0, 1.0) }
-        let style = detail_box(mut v, th, if active { peach(th) } else { t.bg }, false, visible)
+        let style = detail_box(mut v, th, if active { p.accent_soft } else { p.bg },
+            if active { p.accent_border } else { p.border.with_alpha(0.7) }, false, visible)
         v.row_at("entry", i, ui.Box { style, gap: 8.0, align: .Center }) { mut v =>
             if !s.reduce_motion { v.shared("context-${d.uid}") }
-            symbol(mut v, "icon", "card", 17.0, deck_ink(i, th))
+            symbol(mut v, "icon", if d.has_children { "deck" } else { "card" }, 16.5, deck_ink(deck_idx, th))
             v.decorative()
-            fill_text(mut v, "name", deck_title(d.full_path, 150.0, 7.5), 13.0, ui.FACE_MEDIUM, t.text, .Left)
-            label_text(mut v, "ready", "${d.ready_due + d.ready_ahead + d.ready_new}", 12.0, ui.FACE_MEDIUM, if active { t.text } else { t.muted })
-            symbol(mut v, "more", "next", 14.0, t.text)
+            fill_text(mut v, "name", deck_title(d.full_path, text_budget, 7.6), 13.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, p.text, .Left)
+            label_text(mut v, "ready", "${d.ready_due + d.ready_ahead + d.ready_new}", 12.0, ui.FACE_MEDIUM, if active { p.accent } else { p.muted })
+            symbol(mut v, "more", "next", 13.5, p.muted)
             v.decorative()
         }
         v.on_click(.InspectDeck { uid: d.uid.clone(), separate: false })
@@ -130,8 +148,8 @@ priv fn inspector_items(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, a
     }
 }
 
-fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separate: bool) {
-    let t = pal(th)
+fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separate: bool, pane_w: f32) {
+    let p = palette(th)
     let deck: Option<u64> = if inspected_deck(s) is .Some(uid) {
         for i in 0u64..s.decks.len() { if s.decks[i].uid == uid { break .Some(i) } } else { .None }
     } else { .None }
@@ -159,7 +177,7 @@ fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separ
             icon_button(mut v, "back", "prev", tr(s, "返回学习清单", "Back to study list"), false, th, .InspectorBack)
         }
         let label = if detail { tr(s, "详情", "Details") } else { tr(s, "学习清单", "Study list") }
-        fill_text(mut v, "title", label, 14.0, ui.FACE_SEMIBOLD, t.text, .Left)
+        fill_text(mut v, "title", label, 14.0, ui.FACE_SEMIBOLD, p.text, .Left)
         if !separate || !s.compact_host {
             icon_button(mut v, "detach", if separate { "right" } else { "pop" },
                 if separate { tr(s, "放回主窗口", "Dock in main window") } else { tr(s, "移到独立窗口", "Open in separate window") },
@@ -170,7 +188,7 @@ fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separ
     if separate {
         if s.compact_host {
             v.row("compact", ui.Box { pad: ui.Insets.xy(14.0, 3.0) }) { mut v =>
-                fill_text(mut v, "help", tr(s, "调宽主窗口后，可将清单放回右侧。", "Widen the main window to dock this list."), 12.0, ui.FACE_REGULAR, t.muted, .Left)
+                fill_text(mut v, "help", tr(s, "调宽主窗口后，可将清单放回右侧。", "Widen the main window to dock this list."), 12.0, ui.FACE_REGULAR, p.muted, .Left)
             }
         }
         v.key(.Escape, ui.Mods {}, if detail { .InspectorBack } else { .CloseInspector })
@@ -178,7 +196,7 @@ fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separ
     }
     let box = ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { top: 5.0, left: 14.0, right: 14.0, bottom: 18.0 } }
     if deck is .Some(i) {
-        v.scroll("details", box) { mut v => inspector_deck(mut v, s, s.decks[i], th, amount) }
+        v.scroll("details", box) { mut v => inspector_deck(mut v, s, s.decks[i], th, amount, pane_w) }
         return
     }
     if card is .Some(i) {
@@ -186,17 +204,17 @@ fn inspect_contents(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, separ
         v.scroll("details", box) { mut v => inspector_card(mut v, s, s.browser.rows[i], th) }
         return
     }
-    v.scroll("items", box) { mut v => inspector_items(mut v, s, th, amount) }
+    v.scroll("items", box) { mut v => inspector_items(mut v, s, th, amount, pane_w) }
 }
 
-fn draw_inspector(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
-    let style = v.style(ui.Style { clip_children: true, bg: .Some(pal(th).surface) })
+fn draw_inspector(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32, target_w: f32) {
+    let style = v.style(ui.Style { clip_children: true, bg: .Some(palette(th).surface) })
     v.row("inspector", ui.Box { w: .Fixed { pt: w }, h: .Fill, style }) { mut v =>
         pane_grip(mut v, false, th)
         if w > 90.0 {
-            let inner = v.style(ui.Style { opacity: bounded((w-90.0)/176.0, 0.0, 1.0) })
+            let inner = v.style(ui.Style { opacity: bounded((w - 90.0) / 176.0, 0.0, 1.0) })
             v.col("body", ui.Box { h: .Fill, min_w: 278.0, style: inner }) { mut v =>
-                inspect_contents(mut v, s, th, false)
+                inspect_contents(mut v, s, th, false, target_w)
             }
         }
     }
@@ -204,60 +222,61 @@ fn draw_inspector(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32)
 
 pub fn draw_inspector_window(s: AppState, mut v: ui.View<Msg>) {
     let th = kit_theme_mode(s)
+    let p = palette(th)
     let style = v.style(ui.Style {
-        bg: .Some(pal(th).surface), border: .Some(pal(th).border),
+        bg: .Some(p.surface), border: .Some(p.border),
         border_w: if s.linux_desktop { 1.0 } else { 0.0 },
     })
     v.col("study-window", ui.Box { h: .Fill, style }) { mut v =>
         if s.modal_open {
             v.col("blocked", ui.Box { h: .Fill, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
                 fill_text(mut v, "message", tr(s, "请先在主窗口完成当前操作。", "Finish the current action in the main window."),
-                    14.0, ui.FACE_MEDIUM, pal(th).muted, .Center)
+                    14.0, ui.FACE_MEDIUM, p.muted, .Center)
             }
-        } else { inspect_contents(mut v, s, th, true) }
+        } else { inspect_contents(mut v, s, th, true, v.width()) }
     }
     v.describe_locale(if s.chinese { "zh-Hans" } else { "en" })
 }
 
 priv fn inspector_history(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
-    let t = pal(th)
+    let p = palette(th)
     let history = s.card_history
-    v.row("history-head",ui.Box { gap: 4.0, align: .Center }) { mut v =>
-        section_title(mut v,"title",tr(s,"作答记录","Review history"),th)
+    v.row("history-head", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        section_title(mut v, "title", tr(s, "作答记录", "Review history"), th)
         if history.offset > 0u64 {
-            icon_button(mut v,"recent","prev",tr(s,"更新的记录","Newer answers"),false,th,.HistoryPage { older: false })
+            icon_button(mut v, "recent", "prev", tr(s, "更新的记录", "Newer answers"), false, th, .HistoryPage { older: false })
         }
         if history.older {
-            icon_button(mut v,"older","next",tr(s,"更早的记录","Older answers"),false,th,.HistoryPage { older: true })
+            icon_button(mut v, "older", "next", tr(s, "更早的记录", "Older answers"), false, th, .HistoryPage { older: true })
         }
     }
     if history.entries.is_empty() {
-        detail(mut v,"no-answers",tr(s,"还没有作答记录。","No answers yet."),th)
+        detail(mut v, "no-answers", tr(s, "还没有作答记录。", "No answers yet."), th)
         return
     }
-    let start = history.offset+1u64
-    let end = history.offset+history.entries.len()
-    fill_text(mut v,"range",tr(s,"第 ${start} – ${end} 条   ·   由新到旧","${start} – ${end}   ·   Newest first"),12.0,ui.FACE_REGULAR,t.muted,.Left)
+    let start = history.offset + 1u64
+    let end = history.offset + history.entries.len()
+    fill_text(mut v, "range", tr(s, "第 ${start}–${end} 条 · 由新到旧", "${start}–${end} · Newest first"), 12.0, ui.FACE_REGULAR, p.muted, .Left)
     v.describe_live_polite()
     for i in 0u64..history.entries.len() {
         let e = history.entries[i]
         let date = calendar_date(e.local_day)
-        let stamp = "${date.year}-${digits2(date.month.to_u64())}-${digits2(date.day.to_u64())}  ${digits2(e.minute/60u64)}:${digits2(e.minute%60u64)}"
-        let gap = if e.first { tr(s,"首次学习","First answer") }
+        let stamp = "${date.year}-${digits2(date.month.to_u64())}-${digits2(date.day.to_u64())}  ${digits2(e.minute / 60u64)}:${digits2(e.minute % 60u64)}"
+        let gap = if e.first { tr(s, "首次学习", "First answer") }
             else if e.elapsed_days is .Some(days) {
-                tr(s,"相隔 ${stat_decimal(days)} 天","${stat_decimal(days)} days later")
-            } else { tr(s,"间隔未知","Unknown gap") }
-        let ink = tone_color(th,rating_tone(e.rating))
-        v.col_at("answer",i,ui.Box { gap: 4.0 }) { mut v =>
-            v.row("date",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
-                fill_text(mut v,"time",stamp,12.5,ui.FACE_MEDIUM,t.text,.Left)
-                label_text(mut v,"grade",rating_copy(s,e.rating),13.0,ui.FACE_SEMIBOLD,ink)
+                tr(s, "相隔 ${stat_decimal(days)} 天", "${stat_decimal(days)} days later")
+            } else { tr(s, "间隔未知", "Unknown gap") }
+        let ink = tone_color(th, rating_tone(e.rating))
+        v.col_at("answer", i, ui.Box { gap: 3.0 }) { mut v =>
+            v.row("date", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                fill_text(mut v, "time", stamp, 12.5, ui.FACE_MEDIUM, p.text, .Left)
+                label_text(mut v, "grade", rating_copy(s, e.rating), 12.5, ui.FACE_SEMIBOLD, ink)
             }
-            v.row("details",ui.Box { align: .Center,gap: 6.0 }) { mut v =>
-                fill_text(mut v,"gap",gap,12.0,ui.FACE_REGULAR,t.muted,.Left)
-                label_text(mut v,"duration",stat_duration(s,e.duration_ms),12.0,ui.FACE_REGULAR,t.muted)
+            v.row("details", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                fill_text(mut v, "gap", gap, 12.0, ui.FACE_REGULAR, p.muted, .Left)
+                label_text(mut v, "duration", stat_duration(s, e.duration_ms), 12.0, ui.FACE_REGULAR, p.muted)
             }
         }
-        if i+1u64 < history.entries.len() { stats_rule(mut v,"line-${i}",th) }
+        if i + 1u64 < history.entries.len() { divider_h(mut v, "line-${i}", th) }
     }
 }

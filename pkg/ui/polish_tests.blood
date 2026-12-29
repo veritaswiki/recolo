@@ -1,0 +1,222 @@
+namespace recolo.ui
+
+test "Phase 2: unified warm palette, multi-level calendar contrast, and Focus Mode pass layout & contrast lint" {
+    let app = sample_review_state()?
+    app.selected_deck_uid = .Some("deck-01")
+    app.decks[0].ready_due = 3
+    app.decks[0].ready_new = 4
+    app.decks[0].learned_today = 5
+    app.decks[0].reviewed_today = 12
+    app.stats.ready_due = 3
+    app.stats.ready_new = 4
+    app.stats.reviewed_today = 17
+    app.deck_grid = true
+
+    // Populate a rich report hitting all 5 heatmap intensity levels (0, 2, 8, 20, 45 answers).
+    let report = recolo.domain.StudyReport { today: 400, epoch_day: 20415 }
+    let volumes: [(i64, u64); 4] = [(0, 45u64), (1, 20u64), (2, 8u64), (3, 2u64)]
+    for pair in volumes {
+        let (age, count) = pair
+        let d = recolo.domain.StudyDay { day: 400 - age }
+        for _ in 0u64..count {
+            d.record(recolo.domain.StatAnswer {
+                rating: 3, state_before: 2, duration_ms: 1500, hour: 10u64,
+                first_ever: false, first_today: true, elapsed_days: .Some(14.0),
+            })
+        }
+        report.days.push(move d)
+    }
+    set_statistics(mut app.statistics, move report)
+    assert app.statistics.year_active_days == 4u64
+    assert app.statistics.year_counts[364u64] == 45u64
+    assert app.statistics.year_counts[363u64] == 20u64
+    assert app.statistics.year_counts[362u64] == 8u64
+    assert app.statistics.year_counts[361u64] == 2u64
+    assert app.statistics.year_counts[360u64] == 0u64
+
+    for zh in [true, false] {
+        app.chinese = zh
+        for mode in [ThemeMode.Light, ThemeMode.Dark] {
+            app.theme = mode
+            // 1. Statistics Calendar across all 5 terracotta intensity levels
+            app.route = .Statistics
+            app.statistics.tab = .Calendar
+            check_layout(app, 520.0, 440.0)?
+            check_layout(app, 1080.0, 720.0)?
+            // 2. Statistics loading state (must not flash unavailable error)
+            app.statistics.loaded = false
+            app.statistics.loading = true
+            check_layout(app, 1080.0, 720.0)?
+            app.statistics.loaded = true
+            app.statistics.loading = false
+            // 3. Decks Grid with selected deck (inline Study -> CTA + Due/New pills + Hero progress bar)
+            app.route = .DeckOverview
+            check_layout(app, 520.0, 440.0)?
+            check_layout(app, 1080.0, 720.0)?
+            // 4. Active Review Focus Mode (unrevealed + revealed)
+            app.route = .ReviewSession
+            app.focus_mode = true
+            app.card_revealed = false
+            check_layout(app, 520.0, 440.0)?
+            check_layout(app, 1080.0, 720.0)?
+            app.card_revealed = true
+            check_layout(app, 1080.0, 720.0)?
+            app.focus_mode = false
+            // 5. Type-answer mismatch prefix diff (check layout + contrast)
+            if app.current_card is .Some(orig) {
+                let c = orig.clone()
+                c.has_type_answer = true
+                c.type_answer_expected = .Some("catamaran")
+                app.current_card = .Some(move c)
+            }
+            app.typed_answer = "catalog"
+            app.card_revealed = true
+            check_layout(app, 800.0, 600.0)?
+            app.typed_answer = ""
+            app.card_revealed = false
+        }
+    }
+}
+
+test "Phase 2: browser deck_picker persists across unrelated chrome events, row stepping, tag hash, and skip-aware cache" {
+    assert format_tags_hash("biology, cells, #dna") == "#biology  #cells  #dna"
+    assert format_tags_hash("") == ""
+    assert notice_tone(notice("保存失败", "Failed to save")) is .Danger
+    assert notice_tone(notice("请先输入", "Enter a deck name.")) is .Warn
+    assert notice_tone(notice("已保存", "Saved note.")) is .Ok
+
+    let app = sample_review_state()?
+    app.route = .CardBrowser
+    app.browser.rows = [
+        BrowserCardItem {
+            card_uid: "c-1", note_uid: "n-1", deck_uid: "deck-01", deck_full_path: "Languages::Japanese",
+            note_type_name: "Basic", template_name: "Card 1", ordinal: 0u32, front_preview: "First",
+            tags_csv: "jlpt, n5", state_label: "New", due_label: "New",
+        },
+        BrowserCardItem {
+            card_uid: "c-2", note_uid: "n-2", deck_uid: "deck-01", deck_full_path: "Languages::Japanese",
+            note_type_name: "Basic", template_name: "Card 1", ordinal: 0u32, front_preview: "Second",
+            tags_csv: "", state_label: "Review", due_label: "in 2d",
+        },
+    ]
+    app.browser.total_matching = 2u64
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Bug fix: unrelated Theme / Notice events must NOT close BrowserDeckPicker!
+    on(mut app, .BrowserPickDeck { picker: .Filter }, mut cmds)
+    assert app.browser.deck_picker is .Filter
+    on(mut app, .ToggleTheme, mut cmds)
+    assert app.browser.deck_picker is .Filter
+    on(mut app, .DismissNotice, mut cmds)
+    assert app.browser.deck_picker is .Filter
+    on(mut app, .DeckPickerQueryChanged { value: "Jap" }, mut cmds)
+    assert app.browser.deck_picker is .Filter && app.deck_picker_query == "Jap"
+    on(mut app, .BrowserDeckPrefixChanged { deck_prefix: .Some("Languages::Japanese") }, mut cmds)
+    assert app.browser.deck_picker is .Closed && app.deck_picker_query.is_empty()
+
+    // Non-invalidating bulk tag input keeps effective_rev stable while bumping browser_cache_revision.
+    let eff_before = app.browser_cache_revision - app.browser_rows_skip
+    on(mut app, .BrowserBulkTagInputChanged { value: "a" }, mut cmds)
+    on(mut app, .BrowserMoveTargetChanged { deck_uid: "deck-01" }, mut cmds)
+    assert app.browser_cache_revision - app.browser_rows_skip == eff_before
+
+    // Arrow stepping selects and moves through rows cleanly.
+    app.browser.rows = [
+        BrowserCardItem {
+            card_uid: "c-1", note_uid: "n-1", deck_uid: "deck-01", deck_full_path: "Languages::Japanese",
+            note_type_name: "Basic", template_name: "Card 1", ordinal: 0u32, front_preview: "First",
+            tags_csv: "", state_label: "New", due_label: "New",
+        },
+        BrowserCardItem {
+            card_uid: "c-2", note_uid: "n-2", deck_uid: "deck-01", deck_full_path: "Languages::Japanese",
+            note_type_name: "Basic", template_name: "Card 1", ordinal: 0u32, front_preview: "Second",
+            tags_csv: "", state_label: "Review", due_label: "in 2d",
+        },
+    ]
+    on(mut app, .BrowserStepRow { down: true }, mut cmds)
+    assert app.detail_card == .Some("c-1") && app.inspector_open
+    on(mut app, .BrowserStepRow { down: true }, mut cmds)
+    assert app.detail_card == .Some("c-2")
+    on(mut app, .BrowserStepRow { down: false }, mut cmds)
+    assert app.detail_card == .Some("c-1")
+
+    // Inspector quick Bury & Suspend actions emit single-card bulk commands.
+    let _ = drain_commands(mut app)
+    on(mut app, .InspectorSuspendCard { card_uid: "c-1", suspended: true }, mut cmds)
+    on(mut app, .InspectorBuryCard { card_uid: "c-1", buried: true }, mut cmds)
+    let icmds = drain_commands(mut app)
+    assert icmds.len() == 2u64
+    assert icmds[0] == .BulkSetSuspended { card_uids: ["c-1"], suspended: true }
+    assert icmds[1] == .BulkSetBuried { card_uids: ["c-1"], buried: true }
+}
+
+test "Phase 2: editor debounces RenderSurface, switches Cloze preview ordinal, smart Cmd+S saves template, and palette caches" {
+    let app = sample_review_state()?
+    app.route = .CardEditor
+    app.note_types = [
+        NoteTypeOption {
+            uid: "nt-cloze", name: "Cloze", kind: "cloze",
+            field_names: ["Text", "Extra"],
+            qfmt: "{{cloze:Text}}", afmt: "{{cloze:Text}}<br>{{Extra}}", css: "",
+            template_ord: 0u32, template_name: "Cloze",
+        },
+    ]
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut app, .EditorSelectNoteType { note_type_uid: "nt-cloze" }, mut cmds)
+    let _ = drain_commands(mut app)
+
+    // Typing updates preview_html synchronously but debounces RenderSurface via EditorPreviewReady.
+    on(mut app, .EditorFieldChanged { index: 0u64, value: "{{c1::alpha}} and {{c2::beta}}" }, mut cmds)
+    assert app.editor.cloze_ordinals_preview == [1u32, 2u32]
+    assert app.editor.preview_html.contains("alpha")
+    assert drain_commands(mut app).is_empty()
+    let .Some(.After { msg: ready_msg, .. }) = cmds.pop() else { assert false; return }
+    on(mut app, move ready_msg, mut cmds)
+    let flushed = drain_commands(mut app)
+    assert flushed.len() == 1u64 && flushed[0] is .RenderSurface { .. }
+
+    // Cloze ordinal switcher previews c2 immediately.
+    app.editor_front_only = true
+    on(mut app, .EditorSelectClozeOrd { ordinal: 2u32 }, mut cmds)
+    assert app.editor_cloze_ord == 2u32
+    assert app.editor.preview_html.contains("alpha")
+    assert !app.editor.preview_html.contains(">beta<")
+    let _ = drain_commands(mut app)
+
+    // Smart Cmd+S saves shared template when only template_dirty is set.
+    app.editor.dirty = false
+    app.editor.template_dirty = true
+    on(mut app, .SaveEditorCard, mut cmds)
+    let scmds = drain_commands(mut app)
+    assert scmds.len() == 1u64 && scmds[0] is .SaveNoteTypeTemplate { note_type_uid: "nt-cloze", .. }
+
+    // Basic hides + Cloze; Cloze shows + Cloze.
+    assert !show_cloze_helper(AppState {})
+    assert show_cloze_helper(app)
+
+    // Inspector card row [Edit note] [Bury] [Suspend] fits cleanly at min 292pt width in EN & ZH.
+    let insp = sample_review_state()?
+    insp.route = .CardBrowser
+    insp.inspector_open = true
+    insp.inspector_width = 292.0
+    insp.detail_card = .Some("c-1")
+    insp.browser.total_matching = 1u64
+    insp.browser.rows = [
+        BrowserCardItem {
+            card_uid: "c-1", note_uid: "n-1", deck_uid: "deck-01", deck_full_path: "Languages::Japanese",
+            note_type_name: "Basic", template_name: "Card 1", ordinal: 0u32, front_preview: "Question",
+            tags_csv: "jlpt", state_label: "New", due_label: "New",
+        },
+    ]
+    for zh in [false, true] {
+        insp.chinese = zh
+        check_layout(insp, 1080.0, 720.0)?
+    }
+
+    // Palette cache stays hot on open & query updates, and every row has an icon.
+    on(mut app, .SetModalOpen { open: true }, mut cmds)
+    assert !app.palette_cache_rows.is_empty()
+    let cached = palette_rows_cached(app)
+    assert cached.len() == app.palette_cache_rows.len()
+    for row in cached { assert !row.icon.is_empty() }
+}

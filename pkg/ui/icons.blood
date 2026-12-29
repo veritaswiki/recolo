@@ -1,203 +1,262 @@
 namespace recolo.ui
 
-/// One 24-point grid for both desktop hosts. No fallback font glyphs.
+/// Crisp 24-point vector icon set for both desktop hosts. Rounded geometry
+/// throughout so icons harmonize with the 8–14pt squircle UI chrome.
 fn pen(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
     ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
 }
 
 fn segment(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, x: f32, y: f32, u: f32, v: f32) {
-    c.line(ui.canvas.Pt.new(x,y), ui.canvas.Pt.new(u,v), st)
+    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(u, v), st)
+}
+
+/// Stroke a rounded rectangle using straight edges + quarter-circle corner arcs.
+priv fn rounded_rect(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let pi = 3.14159265f32
+    let half = pi * 0.5
+    let rr = if r * 2.0 > w { w * 0.5 } else if r * 2.0 > h { h * 0.5 } else { r }
+    let x1 = x + w
+    let y1 = y + h
+    segment(mut c, st, x + rr, y, x1 - rr, y)
+    segment(mut c, st, x1, y + rr, x1, y1 - rr)
+    segment(mut c, st, x1 - rr, y1, x + rr, y1)
+    segment(mut c, st, x, y1 - rr, x, y + rr)
+    if rr > 0.2 {
+        c.arc(ui.canvas.Pt.new(x1 - rr, y + rr), rr, -half, 0.0, st)
+        c.arc(ui.canvas.Pt.new(x1 - rr, y1 - rr), rr, 0.0, half, st)
+        c.arc(ui.canvas.Pt.new(x + rr, y1 - rr), rr, half, pi, st)
+        c.arc(ui.canvas.Pt.new(x + rr, y + rr), rr, pi, pi + half, st)
+    }
 }
 
 priv fn glyph(mut c: ui.canvas.Ctx, name: str, color: ui.Color, k: f32) {
-    let st = pen(color, if k < 0.82 { 1.42f32 } else { 1.72*k })
-    let dot = pen(color, 3.25*k)
-    let mid = ui.canvas.Pt.new(12.0*k,12.0*k)
+    let st = pen(color, if k < 0.78 { 1.48f32 } else { 1.72 * k })
+    let dot = pen(color, 2.85 * k)
+    let mid = ui.canvas.Pt.new(12.0 * k, 12.0 * k)
     let pi = 3.14159265f32
     match name {
         "deck" | "square.stack" | "square.stack.3d.up.fill" => {
-            segment(mut c, st, 2.0*k,8.0*k,12.0*k,2.8*k)
-            segment(mut c, st, 12.0*k,2.8*k,22.0*k,8.0*k)
-            segment(mut c, st, 22.0*k,8.0*k,12.0*k,13.0*k)
-            segment(mut c, st, 12.0*k,13.0*k,2.0*k,8.0*k)
+            segment(mut c, st, 2.5 * k, 8.2 * k, 12.0 * k, 3.2 * k)
+            segment(mut c, st, 12.0 * k, 3.2 * k, 21.5 * k, 8.2 * k)
+            segment(mut c, st, 21.5 * k, 8.2 * k, 12.0 * k, 13.0 * k)
+            segment(mut c, st, 12.0 * k, 13.0 * k, 2.5 * k, 8.2 * k)
             for i in 0u64..2u64 {
-                let y = (12.3+i.to_f32()*4.2)*k
-                segment(mut c, st, 2.0*k,y,12.0*k,y+5.0*k)
-                segment(mut c, st, 12.0*k,y+5.0*k,22.0*k,y)
+                let y = (12.4 + i.to_f32() * 4.0) * k
+                segment(mut c, st, 2.5 * k, y, 12.0 * k, y + 4.8 * k)
+                segment(mut c, st, 12.0 * k, y + 4.8 * k, 21.5 * k, y)
             }
         }
         "calendar" => {
-            segment(mut c,st,3.2*k,5.0*k,20.8*k,5.0*k)
-            segment(mut c,st,3.2*k,9.8*k,20.8*k,9.8*k)
-            segment(mut c,st,3.2*k,5.0*k,3.2*k,20.6*k)
-            segment(mut c,st,20.8*k,5.0*k,20.8*k,20.6*k)
-            segment(mut c,st,3.2*k,20.6*k,20.8*k,20.6*k)
-            segment(mut c,st,7.4*k,2.4*k,7.4*k,7.0*k)
-            segment(mut c,st,16.6*k,2.4*k,16.6*k,7.0*k)
-            segment(mut c,dot,8.1*k,14.8*k,8.2*k,14.8*k)
+            rounded_rect(mut c, st, 3.2 * k, 5.2 * k, 17.6 * k, 15.6 * k, 2.8 * k)
+            segment(mut c, st, 3.4 * k, 10.0 * k, 20.6 * k, 10.0 * k)
+            segment(mut c, st, 7.6 * k, 2.6 * k, 7.6 * k, 6.6 * k)
+            segment(mut c, st, 16.4 * k, 2.6 * k, 16.4 * k, 6.6 * k)
+            segment(mut c, dot, 8.2 * k, 14.8 * k, 8.3 * k, 14.8 * k)
+            segment(mut c, dot, 12.0 * k, 14.8 * k, 12.1 * k, 14.8 * k)
         }
         "refresh" => {
-            c.arc(mid,8.2*k,-0.30,4.91,st)
-            segment(mut c,st,14.4*k,0.85*k,17.6*k,4.7*k)
-            segment(mut c,st,17.6*k,4.7*k,12.7*k,6.2*k)
+            c.arc(mid, 8.0 * k, -0.35, 4.88, st)
+            segment(mut c, st, 15.0 * k, 1.4 * k, 17.8 * k, 4.9 * k)
+            segment(mut c, st, 17.8 * k, 4.9 * k, 13.4 * k, 6.2 * k)
+        }
+        "undo" => {
+            c.arc(ui.canvas.Pt.new(12.5 * k, 13.5 * k), 6.8 * k, -pi * 0.55, pi * 0.55, st)
+            segment(mut c, st, 5.2 * k, 8.5 * k, 12.2 * k, 6.7 * k)
+            segment(mut c, st, 8.2 * k, 4.0 * k, 5.0 * k, 8.5 * k)
+            segment(mut c, st, 5.0 * k, 8.5 * k, 9.6 * k, 11.2 * k)
         }
         "chart" => {
-            let bar = pen(color, 2.6*k)
-            segment(mut c, bar, 4.5*k,13.8*k,4.5*k,19.3*k)
-            segment(mut c, bar, 9.5*k,5.0*k,9.5*k,19.3*k)
-            segment(mut c, bar, 14.5*k,10.3*k,14.5*k,19.3*k)
-            segment(mut c, bar, 19.5*k,7.0*k,19.5*k,19.3*k)
+            let bar = pen(color, 2.45 * k)
+            segment(mut c, bar, 4.8 * k, 14.2 * k, 4.8 * k, 19.2 * k)
+            segment(mut c, bar, 9.6 * k, 5.4 * k, 9.6 * k, 19.2 * k)
+            segment(mut c, bar, 14.4 * k, 10.6 * k, 14.4 * k, 19.2 * k)
+            segment(mut c, bar, 19.2 * k, 7.2 * k, 19.2 * k, 19.2 * k)
         }
         "review" | "clock" => {
-            c.arc(mid,8.7*k,-2.4,3.72,st)
-            segment(mut c,st,12.0*k,6.8*k,12.0*k,12.0*k)
-            segment(mut c,st,12.0*k,12.0*k,16.0*k,14.4*k)
+            c.arc(mid, 8.5 * k, -2.35, 3.72, st)
+            segment(mut c, st, 12.0 * k, 7.0 * k, 12.0 * k, 12.0 * k)
+            segment(mut c, st, 12.0 * k, 12.0 * k, 15.8 * k, 14.2 * k)
             if name == "review" {
-                segment(mut c,st,3.1*k,3.3*k,3.1*k,8.3*k)
-                segment(mut c,st,3.1*k,8.3*k,8.0*k,8.3*k)
+                segment(mut c, st, 3.4 * k, 3.8 * k, 3.4 * k, 8.4 * k)
+                segment(mut c, st, 3.4 * k, 8.4 * k, 8.0 * k, 8.4 * k)
             }
         }
         "browse" | "list" => {
             for i in 0u64..3u64 {
-                let y = (5.5+i.to_f32()*6.5)*k
-                segment(mut c,dot,4.0*k,y,4.1*k,y)
-                segment(mut c,st,9.0*k,y,21.0*k,y)
+                let y = (6.0 + i.to_f32() * 6.0) * k
+                segment(mut c, dot, 4.2 * k, y, 4.3 * k, y)
+                segment(mut c, st, 9.0 * k, y, 20.6 * k, y)
             }
         }
         "edit" => {
-            segment(mut c,st,4.0*k,15.0*k,16.0*k,3.0*k)
-            segment(mut c,st,16.0*k,3.0*k,21.0*k,8.0*k)
-            segment(mut c,st,21.0*k,8.0*k,9.0*k,20.0*k)
-            segment(mut c,st,9.0*k,20.0*k,3.0*k,21.0*k)
-            segment(mut c,st,3.0*k,21.0*k,4.0*k,15.0*k)
-            segment(mut c,st,13.0*k,6.0*k,18.0*k,11.0*k)
-            segment(mut c,st,15.0*k,20.0*k,21.0*k,20.0*k)
+            segment(mut c, st, 4.2 * k, 15.2 * k, 15.8 * k, 3.6 * k)
+            segment(mut c, st, 15.8 * k, 3.6 * k, 20.4 * k, 8.2 * k)
+            segment(mut c, st, 20.4 * k, 8.2 * k, 8.8 * k, 19.8 * k)
+            segment(mut c, st, 8.8 * k, 19.8 * k, 3.4 * k, 20.6 * k)
+            segment(mut c, st, 3.4 * k, 20.6 * k, 4.2 * k, 15.2 * k)
+            segment(mut c, st, 13.0 * k, 6.4 * k, 17.6 * k, 11.0 * k)
+            segment(mut c, st, 14.5 * k, 20.2 * k, 20.6 * k, 20.2 * k)
         }
         "settings" => {
-            c.arc(mid,3.2*k,0.0,2.0*pi,st)
-            c.arc(mid,7.6*k,0.0,2.0*pi,st)
+            // Balanced thin-stroke gear with clean proportional teeth.
+            let tooth = pen(color, if k < 0.78 { 1.65f32 } else { 2.0 * k })
+            c.arc(mid, 3.2 * k, 0.0, 2.0 * pi, st)
+            c.arc(mid, 7.1 * k, 0.0, 2.0 * pi, st)
             for i in 0u64..8u64 {
-                let theta = i.to_f32()*pi/4.0
-                c.line(ui.canvas.Pt.new(12.0*k,4.0*k).rotate(mid,theta),ui.canvas.Pt.new(12.0*k,2.0*k).rotate(mid,theta),dot)
+                let theta = i.to_f32() * pi / 4.0
+                c.line(
+                    ui.canvas.Pt.new(12.0 * k, 4.5 * k).rotate(mid, theta),
+                    ui.canvas.Pt.new(12.0 * k, 2.6 * k).rotate(mid, theta),
+                    tooth,
+                )
             }
         }
         "plus" => {
-            segment(mut c,st,4.0*k,12.0*k,20.0*k,12.0*k)
-            segment(mut c,st,12.0*k,4.0*k,12.0*k,20.0*k)
+            segment(mut c, st, 4.5 * k, 12.0 * k, 19.5 * k, 12.0 * k)
+            segment(mut c, st, 12.0 * k, 4.5 * k, 12.0 * k, 19.5 * k)
         }
         "search" => {
-            c.arc(ui.canvas.Pt.new(10.3*k,10.3*k),7.2*k,0.0,2.0*pi,st)
-            segment(mut c,st,15.7*k,15.7*k,21.0*k,21.0*k)
+            c.arc(ui.canvas.Pt.new(10.5 * k, 10.5 * k), 6.8 * k, 0.0, 2.0 * pi, st)
+            segment(mut c, st, 15.6 * k, 15.6 * k, 20.6 * k, 20.6 * k)
         }
         "prev" | "next" | "down" | "arrow" => {
             if name == "down" {
-                segment(mut c,st,5.0*k,9.0*k,12.0*k,16.0*k)
-                segment(mut c,st,12.0*k,16.0*k,19.0*k,9.0*k)
+                segment(mut c, st, 5.5 * k, 9.2 * k, 12.0 * k, 15.6 * k)
+                segment(mut c, st, 12.0 * k, 15.6 * k, 18.5 * k, 9.2 * k)
             } else {
-                let a = if name == "prev" { 15.0*k } else { 9.0*k }
-                let b = if name == "prev" { 8.0*k } else { 16.0*k }
-                segment(mut c,st,a,5.0*k,b,12.0*k)
-                segment(mut c,st,a,19.0*k,b,12.0*k)
-                if name == "arrow" { segment(mut c,st,1.0*k,12.0*k,b,12.0*k) }
+                let a = if name == "prev" { 14.8 * k } else { 9.2 * k }
+                let b = if name == "prev" { 8.4 * k } else { 15.6 * k }
+                segment(mut c, st, a, 5.6 * k, b, 12.0 * k)
+                segment(mut c, st, a, 18.4 * k, b, 12.0 * k)
+                if name == "arrow" { segment(mut c, st, 2.5 * k, 12.0 * k, b, 12.0 * k) }
             }
         }
         "close" => {
-            segment(mut c,st,5.0*k,5.0*k,19.0*k,19.0*k)
-            segment(mut c,st,5.0*k,19.0*k,19.0*k,5.0*k)
+            segment(mut c, st, 5.5 * k, 5.5 * k, 18.5 * k, 18.5 * k)
+            segment(mut c, st, 5.5 * k, 18.5 * k, 18.5 * k, 5.5 * k)
         }
         "pop" => {
-            segment(mut c,st,20.0*k,4.0*k,12.0*k,4.0*k)
-            segment(mut c,st,20.0*k,4.0*k,20.0*k,12.0*k)
-            segment(mut c,st,20.0*k,4.0*k,10.0*k,14.0*k)
-            segment(mut c,st,4.0*k,8.0*k,9.0*k,8.0*k)
-            segment(mut c,st,4.0*k,8.0*k,4.0*k,20.0*k)
-            segment(mut c,st,4.0*k,20.0*k,16.0*k,20.0*k)
-            segment(mut c,st,16.0*k,20.0*k,16.0*k,15.0*k)
+            segment(mut c, st, 19.6 * k, 4.4 * k, 12.4 * k, 4.4 * k)
+            segment(mut c, st, 19.6 * k, 4.4 * k, 19.6 * k, 11.6 * k)
+            segment(mut c, st, 19.6 * k, 4.4 * k, 10.4 * k, 13.6 * k)
+            segment(mut c, st, 6.2 * k, 8.0 * k, 9.2 * k, 8.0 * k)
+            c.arc(ui.canvas.Pt.new(6.2 * k, 10.2 * k), 2.2 * k, pi, pi * 1.5, st)
+            segment(mut c, st, 4.0 * k, 10.2 * k, 4.0 * k, 17.8 * k)
+            c.arc(ui.canvas.Pt.new(6.2 * k, 17.8 * k), 2.2 * k, pi * 0.5, pi, st)
+            segment(mut c, st, 6.2 * k, 20.0 * k, 13.8 * k, 20.0 * k)
+            c.arc(ui.canvas.Pt.new(13.8 * k, 17.8 * k), 2.2 * k, 0.0, pi * 0.5, st)
+            segment(mut c, st, 16.0 * k, 17.8 * k, 16.0 * k, 14.8 * k)
         }
         "grid" => {
             for i in 0u64..4u64 {
-                let x = (4.0+(i%2u64).to_f32()*10.0)*k
-                let y = (4.0+(i/2u64).to_f32()*10.0)*k
-                segment(mut c,st,x,y,x+6.0*k,y)
-                segment(mut c,st,x+6.0*k,y,x+6.0*k,y+6.0*k)
-                segment(mut c,st,x,y+6.0*k,x+6.0*k,y+6.0*k)
-                segment(mut c,st,x,y,x,y+6.0*k)
+                let x = (3.8 + (i % 2u64).to_f32() * 9.8) * k
+                let y = (3.8 + (i / 2u64).to_f32() * 9.8) * k
+                rounded_rect(mut c, st, x, y, 6.6 * k, 6.6 * k, 1.8 * k)
             }
         }
         "externaldrive.badge.checkmark" => {
-            segment(mut c,st,3.0*k,10.0*k,6.0*k,4.0*k)
-            segment(mut c,st,6.0*k,4.0*k,18.0*k,4.0*k)
-            segment(mut c,st,18.0*k,4.0*k,21.0*k,10.0*k)
-            segment(mut c,st,3.0*k,10.0*k,21.0*k,10.0*k)
-            segment(mut c,st,3.0*k,10.0*k,3.0*k,18.0*k)
-            segment(mut c,st,3.0*k,18.0*k,10.0*k,18.0*k)
-            segment(mut c,dot,7.0*k,14.0*k,7.3*k,14.0*k)
-            segment(mut c,st,13.0*k,17.0*k,16.0*k,20.0*k)
-            segment(mut c,st,16.0*k,20.0*k,22.0*k,14.0*k)
+            segment(mut c, st, 3.2 * k, 10.2 * k, 6.0 * k, 4.4 * k)
+            segment(mut c, st, 6.0 * k, 4.4 * k, 18.0 * k, 4.4 * k)
+            segment(mut c, st, 18.0 * k, 4.4 * k, 20.8 * k, 10.2 * k)
+            segment(mut c, st, 3.2 * k, 10.2 * k, 20.8 * k, 10.2 * k)
+            segment(mut c, st, 3.2 * k, 10.2 * k, 3.2 * k, 17.8 * k)
+            segment(mut c, st, 3.2 * k, 17.8 * k, 10.0 * k, 17.8 * k)
+            segment(mut c, dot, 7.0 * k, 14.0 * k, 7.2 * k, 14.0 * k)
+            segment(mut c, st, 13.2 * k, 17.0 * k, 16.0 * k, 19.8 * k)
+            segment(mut c, st, 16.0 * k, 19.8 * k, 21.4 * k, 14.2 * k)
         }
         "checkmark.circle.fill" | "check" => {
-            if name != "check" { c.arc(mid,9.5*k,0.0,2.0*pi,st) }
-            segment(mut c,st,7.0*k,12.0*k,10.5*k,15.5*k)
-            segment(mut c,st,10.5*k,15.5*k,17.0*k,8.5*k)
+            if name != "check" { c.arc(mid, 9.2 * k, 0.0, 2.0 * pi, st) }
+            segment(mut c, st, 6.8 * k, 12.2 * k, 10.4 * k, 15.8 * k)
+            segment(mut c, st, 10.4 * k, 15.8 * k, 17.2 * k, 8.6 * k)
         }
         "light" | "dark" => {
             if name == "dark" {
-                c.arc(mid,9.0*k,0.26,4.47,st)
-                c.arc(ui.canvas.Pt.new(17.0*k,7.0*k),8.0*k,1.06,3.64,st)
+                // Geometrically exact crescent intersection of two circles.
+                c.arc(mid, 8.4 * k, 0.36, 4.35, st)
+                c.arc(ui.canvas.Pt.new(16.6 * k, 7.4 * k), 6.6 * k, 1.18, 3.53, st)
             } else {
-                c.arc(mid,4.7*k,0.0,2.0*pi,st)
+                c.arc(mid, 4.4 * k, 0.0, 2.0 * pi, st)
                 for i in 0u64..8u64 {
-                    let theta = i.to_f32()*pi/4.0
-                    c.line(ui.canvas.Pt.new(12.0*k,4.0*k).rotate(mid,theta),ui.canvas.Pt.new(12.0*k,1.7*k).rotate(mid,theta),st)
+                    let theta = i.to_f32() * pi / 4.0
+                    c.line(
+                        ui.canvas.Pt.new(12.0 * k, 4.4 * k).rotate(mid, theta),
+                        ui.canvas.Pt.new(12.0 * k, 2.2 * k).rotate(mid, theta),
+                        st,
+                    )
                 }
             }
         }
         "focus" => {
             for i in 0u64..4u64 {
-                let theta = i.to_f32()*pi/2.0
-                let a = ui.canvas.Pt.new(4.0*k,4.0*k).rotate(mid,theta)
-                c.line(a,ui.canvas.Pt.new(4.0*k,9.0*k).rotate(mid,theta),st)
-                c.line(a,ui.canvas.Pt.new(9.0*k,4.0*k).rotate(mid,theta),st)
+                let theta = i.to_f32() * pi / 2.0
+                let a = ui.canvas.Pt.new(4.4 * k, 4.4 * k).rotate(mid, theta)
+                c.line(a, ui.canvas.Pt.new(4.4 * k, 8.8 * k).rotate(mid, theta), st)
+                c.line(a, ui.canvas.Pt.new(8.8 * k, 4.4 * k).rotate(mid, theta), st)
             }
         }
+        "play" => {
+            segment(mut c, st, 7.2 * k, 5.2 * k, 18.6 * k, 12.0 * k)
+            segment(mut c, st, 18.6 * k, 12.0 * k, 7.2 * k, 18.8 * k)
+            segment(mut c, st, 7.2 * k, 18.8 * k, 7.2 * k, 5.2 * k)
+        }
+        "pause" => {
+            segment(mut c, st, 8.0 * k, 5.5 * k, 8.0 * k, 18.5 * k)
+            segment(mut c, st, 16.0 * k, 5.5 * k, 16.0 * k, 18.5 * k)
+        }
+        "globe" => {
+            c.arc(mid, 8.4 * k, 0.0, 2.0 * pi, st)
+            segment(mut c, st, 3.8 * k, 12.0 * k, 20.2 * k, 12.0 * k)
+            c.quad_bezier(ui.canvas.Pt.new(12.0 * k, 3.6 * k), ui.canvas.Pt.new(7.2 * k, 12.0 * k), ui.canvas.Pt.new(12.0 * k, 20.4 * k), st)
+            c.quad_bezier(ui.canvas.Pt.new(12.0 * k, 3.6 * k), ui.canvas.Pt.new(16.8 * k, 12.0 * k), ui.canvas.Pt.new(12.0 * k, 20.4 * k), st)
+        }
         "left" | "right" | "card" | "rectangle.stack" | "box" => {
-            let a = if name == "box" { 4.0*k } else { 2.0*k }
-            let b = 24.0*k-a
-            segment(mut c,st,a,4.0*k,b,4.0*k)
-            segment(mut c,st,b,4.0*k,b,20.0*k)
-            segment(mut c,st,b,20.0*k,a,20.0*k)
-            segment(mut c,st,a,20.0*k,a,4.0*k)
+            let a = if name == "box" { 4.2 * k } else { 2.4 * k }
+            let w = 24.0 * k - 2.0 * a
+            rounded_rect(mut c, st, a, 4.2 * k, w, 15.6 * k, 2.6 * k)
             if name == "left" || name == "right" {
-                let x = if name == "left" { 9.0*k } else { 15.0*k }
-                segment(mut c,st,x,4.0*k,x,20.0*k)
+                let x = if name == "left" { 9.0 * k } else { 15.0 * k }
+                segment(mut c, st, x, 4.4 * k, x, 19.6 * k)
             } else if name != "box" {
-                segment(mut c,st,6.0*k,9.0*k,15.0*k,9.0*k)
-                segment(mut c,st,6.0*k,13.0*k,12.0*k,13.0*k)
+                segment(mut c, st, 6.2 * k, 9.2 * k, 15.2 * k, 9.2 * k)
+                segment(mut c, st, 6.2 * k, 13.4 * k, 12.2 * k, 13.4 * k)
             }
         }
         _ => {
-            c.arc(mid,8.5*k,0.0,2.0*pi,st)
-            segment(mut c,st,7.0*k,12.0*k,17.0*k,12.0*k)
+            c.arc(mid, 8.2 * k, 0.0, 2.0 * pi, st)
+            segment(mut c, st, 7.2 * k, 12.0 * k, 16.8 * k, 12.0 * k)
         }
     }
 }
 
 fn symbol(mut v: ui.View<Msg>, key: str, name: str, pt: f32, color: ui.Color) {
-    v.canvas_static(key, ui.Size { w: pt, h: pt }, |mut c| glyph(mut c, name, color, pt/24.0))
+    v.canvas_static(key, ui.Size { w: pt, h: pt }, |mut c| glyph(mut c, name, color, pt / 24.0))
 }
 
 fn icon_button(mut v: ui.View<Msg>, key: str, icon: str, title: str, active: bool, th: ui.tokens.Theme, move msg: Msg) {
-    let t = pal(th)
+    let p = palette(th)
     let id = v.scope_id().child(key)
     let style = v.style(ui.Style {
-        radius: 7.0, focus_for: id,
-        bg: .Some(if active { t.border.with_alpha(0.58) } else { ui.Color.clear() }),
-        hover_bg: .Some(t.text.with_alpha(0.09)), pressed_bg: .Some(t.text.with_alpha(0.15)),
+        radius: 8.0, corners: .Rounded, focus_for: id,
+        bg: .Some(if active { p.accent_soft } else { ui.Color.clear() }),
+        border_w: if active { 1.0 } else { 0.0 },
+        border: .Some(if active { p.accent_border } else { ui.Color.clear() }),
+        hover_bg: .Some(if active { p.accent_soft } else { p.hover_bg }),
+        pressed_bg: .Some(p.hover_bg),
     })
     v.row(key, ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style }) { mut v =>
-        symbol(mut v, "icon", icon, 17.5, if active { t.accent } else { t.text })
+        symbol(mut v, "icon", icon, 17.0, if active { p.accent } else { p.muted })
         v.decorative()
     }
     v.on_click(move msg)
     v.describe_click_label(title)
+}
+
+/// Disabled icon slot with exact matching 30×30 box & 17pt glyph (prevents size jumps).
+fn icon_button_disabled(mut v: ui.View<Msg>, key: str, icon: str, th: ui.tokens.Theme) {
+    let p = palette(th)
+    v.row(key, ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
+        symbol(mut v, "icon", icon, 17.0, p.subtle_line.with_alpha(0.42))
+        v.decorative()
+    }
 }
