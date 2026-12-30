@@ -89,7 +89,7 @@ function blankCard(note, ordinal, stamp) {
 }
 
 function cardOrdinals(type, fields) {
-  if (type.note_type.kind === 'cloze') return ordinals(fields);
+  if (type.note_type.kind === 'cloze') return ordinals(fields,type);
   return type.templates.filter(t => {
     const {front_html,front_audio} = render(type, fields, '', [], t.ord);
     return plain(front_html) || /<img\b/.test(front_html) || front_audio.length;
@@ -172,14 +172,15 @@ export function editorOperation(ctx, method, p) {
     }
     const fields = JSON.parse(note.fields_json);
     return {note_uid: note.uid, revision: ctx.noteRev(note), deck_uid: note.deck_uid,
-      note_type_uid: note.note_type_uid, tags: JSON.parse(note.tags_json), field_values: fields, cloze_ordinals: ordinals(fields)};
+      note_type_uid: note.note_type_uid, tags: JSON.parse(note.tags_json), field_values: fields,
+      cloze_ordinals: ordinals(fields,ctx.types.get(note.note_type_uid))};
   }
   const type = ctx.types.get(p.note_type_uid);
   requireValue(type, 'Note type missing', 'NOT_FOUND', 404);
   const ordinal = p.template_ordinal ?? 0;
   if (method === 'editor.preview') {
     const fields = strings(p.field_values);
-    const indices = ordinals(fields);
+    const indices = ordinals(fields,type,p.qfmt);
     const active = indices.includes(p.cloze_ordinal) ? p.cloze_ordinal : (indices[0] || 1);
     return {...render(type, fields, ctx.decks.get(p.deck_uid)?.full_path || '', strings(p.tags || []),
       type.note_type.kind === 'cloze' ? active : ordinal, p), active_cloze: active, cloze_ordinals: indices};
@@ -192,8 +193,12 @@ export function editorOperation(ctx, method, p) {
   const old = structuredClone(type);
   Object.assign(template, {qfmt: p.qfmt, afmt: p.afmt});
   Object.assign(type.note_type, {css: p.css ?? '', updated_at_ms: ctx.stamp});
+  // Deleting the last card leaves its note for history. Template edits should
+  // neither resurrect such notes nor make an unrelated edit fail.
+  const activeNotes = new Set(ctx.cards.map(c=>c.note_uid));
   for (const n of ctx.notes.values()) {
-    if (n.note_type_uid === type.note_type.uid) syncCards(ctx, n, type, cardOrdinals(old, JSON.parse(n.fields_json)), n.deck_uid);
+    if (n.note_type_uid !== type.note_type.uid || !activeNotes.has(n.uid)) continue;
+    syncCards(ctx, n, type, cardOrdinals(old, JSON.parse(n.fields_json)), n.deck_uid);
   }
   return {ok:true, revision: ctx.typeRev(type)};
 }

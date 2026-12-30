@@ -3,6 +3,7 @@ import { requireValue } from './vault.mjs';
 
 const md = new MarkdownIt({ html: false, linkify: false, breaks: true, maxNesting: 24 });
 const escape = md.utils.escapeHtml;
+const templateTag = /(\{\{[^{}]{1,150}\}\})/g;
 
 // Parse whole deletions before splitting off their hints. Nested answers are
 // unwrapped for an active parent and retained when studying a child instead.
@@ -40,15 +41,34 @@ function clozeField(value, active, back = false) {
   return {text:visit(value,0,false), ids, answers};
 }
 
-function typedCloze(value, ordinal) {
-  // Unlike a search key, an expected answer must keep punctuation such as C#.
-  return clozeField(value,ordinal).answers.map(answer => {
-    const text = answer.replace(/<br\s*\/?>/gi,' ').replace(/<\/?[a-z][^>]{0,1024}>|\[sound:[^\]]+\]/gi,'');
-    return md.utils.unescapeAll(text).replace(/\s+/g,' ').trim();
-  }).filter(Boolean).join(', ');
+// Unlike search keys, typed answers keep punctuation, including C# and code.
+function answerText(answer) {
+  const text = answer.replace(/<br\s*\/?>/gi,' ').replace(/<\/?[a-z][^>]{0,1024}>|\[sound:[^\]]+\]/gi,'');
+  return md.utils.unescapeAll(text).replace(/\s+/g,' ').trim();
 }
 
-export function ordinals(fields) {
+function fieldTag(key, type) {
+  const parts = key.split(':');
+  const field = parts.pop().trim();
+  const match = type.fields.find(f => f.name === field)
+    || type.fields.find(f => f.name.toLowerCase() === field.toLowerCase());
+  return {name:match?.name ?? field, filters:parts.map(p=>p.trim().toLowerCase())};
+}
+
+export function ordinals(fields, type, previewQuestion) {
+  if (type?.note_type.kind === 'cloze') {
+    // Only filters on the question create deletions. Unfiltered Extra fields
+    // and answer-only tags must not introduce cards without a hidden prompt.
+    const names = new Set();
+    const questions = previewQuestion == null ? type.templates.map(t=>t.qfmt) : [previewQuestion];
+    for (const question of questions) {
+      for (const [tag] of question.matchAll(templateTag)) {
+        const {name,filters} = fieldTag(tag.slice(2,-2).trim(),type);
+        if (name && filters.includes('cloze')) names.add(name);
+      }
+    }
+    if (names.size) fields = fields.filter((_,i)=>names.has(type.fields[i]?.name));
+  }
   return [...new Set(fields.flatMap(f => clozeField(f).ids))].sort((a,b) => a-b);
 }
 export function plain(value) {
@@ -126,7 +146,7 @@ export function render(type, fields, deck, tags, ordinal, options = {}) {
   function side(format, back, audio) {
     let result = '';
     const visible = [true];
-    const tokens = format.split(/(\{\{[^{}]{1,150}\}\})/g);
+    const tokens = format.split(templateTag);
     requireValue(tokens.length < 2000, 'Template too complex');
     for (const token of tokens) {
       if (!token.startsWith('{{') || !token.endsWith('}}')) {
@@ -144,20 +164,21 @@ export function render(type, fields, deck, tags, ordinal, options = {}) {
         continue;
       }
       if (!visible.at(-1)) continue;
-      const parts = key.split(':');
-      const name = parts.pop().trim();
+      const {name,filters} = fieldTag(key,type);
       let value = data.get(name) || '';
       remaining -= value.length;
       requireValue(remaining >= 0, 'Rendered card too large');
       if (name === 'FrontSide') { result += value; continue; }
-      if (parts.includes('type')) {
-        expected = parts.includes('cloze') ? typedCloze(value,ordinal) : plain(value);
+      if (filters.includes('type')) {
+        expected = filters.includes('cloze')
+          ? clozeField(value,ordinal).answers.map(answerText).filter(Boolean).join(', ')
+          : answerText(value);
         if (back) result += `<div class="recolo-type-diff">${escape(expected)}</div>`;
-      } else if (parts.includes('cloze')) {
+      } else if (filters.includes('cloze')) {
         value = clozeField(value,ordinal,back).text;
         result += richText(value, audio).replaceAll('\uE002', '<span class="cloze">').replaceAll('\uE003', '</span>');
       } else {
-        result += richText(parts.includes('text') ? plain(value) : value, audio);
+        result += richText(filters.includes('text') ? plain(value) : value, audio);
       }
     }
     requireValue(result.length < 500000, 'Rendered card too large');

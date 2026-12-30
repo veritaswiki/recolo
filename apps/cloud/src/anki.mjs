@@ -34,7 +34,7 @@ function readRows(SQL, input, modern) {
     }
     return {...metadata,
       notes:rows('SELECT id,guid,mid,tags,flds FROM notes ORDER BY id',1500),
-      cards:rows('SELECT id,nid,did,ord,queue,ivl,reps,lapses FROM cards ORDER BY id',3000),
+      cards:rows('SELECT id,nid,did,ord,type,queue,ivl,reps,lapses FROM cards ORDER BY id',3000),
       history:names.has('revlog') ? rows('SELECT id,cid,ease,time FROM revlog WHERE ease BETWEEN 1 AND 4 ORDER BY id',6000) : []};
   } finally { db.close(); }
 }
@@ -96,6 +96,7 @@ async function load(ctx,io,pkg,content) {
     ctx = context(ctx.v,ctx.now,ctx.tz);
   }
   const grouped = new Map();
+  const logged = new Set(history.map(([,cid])=>cid));
   for (const c of cards) {
     if (!grouped.has(c[1])) grouped.set(c[1],[]);
     grouped.get(c[1]).push(c);
@@ -122,14 +123,22 @@ async function load(ctx,io,pkg,content) {
     if (Number.isSafeInteger(id) && id > 0 && id <= ctx.now) note.created_at_ms = id;
     const siblings = ctx.s.cards.filter(c=>c.note_uid===note_uid);
     const used = new Set();
-    for (const [cid,,did,ord,queue,ivl,reps,lapses] of matches) {
+    for (const [cid,,did,ord,type,queue,ivl,reps,lapses] of matches) {
       const c = siblings.find(c=>c.ordinal === ord + Number(model.note_type.kind === 'cloze'));
       check(c && !used.has(c) && !byCard.has(cid));
       c.deck_uid = deck(did);
       c.suspended = queue === -1;
       if (queue <= -2) c.buried_until_day = ctx.day;
-      if (queue === 2 && reps > 0 && ivl > 0) {
-        Object.assign(c,{state:2,review_count:reps,lapses,due_day:ctx.day+ivl,due_at_ms:ctx.now+ivl*DAY});
+      // Card type retains the learning state even for suspended/buried queues.
+      // Real revlogs are authoritative. Otherwise mirror Blood's interval seed
+      // without inventing reviews or consuming today's quotas.
+      if (!logged.has(cid) && type === 2 && reps > 0 && ivl > 0) {
+        check([ivl,reps,lapses].every(Number.isSafeInteger));
+        const days = Math.min(36500,ivl);
+        const due = ctx.now + days*DAY;
+        Object.assign(c,{state:2,review_count:reps,lapses:Math.max(0,lapses),due_day:ctx.day+days,
+          due_at_ms:due,fsrs_due_at_ms:due,last_review_ms:ctx.now,last_review_day:ctx.day,
+          fsrs_s:days,fsrs_s_fast:days,fsrs_d:5});
       }
       used.add(c);
       byCard.set(cid,c);

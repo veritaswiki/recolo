@@ -57,11 +57,15 @@ function plan(ctx, prefix) {
     if (e.day_offset !== ctx.day) continue;
     studied++;
     for (const d of ancestors.get(e.deck_uid) || []) {
-      d.reviewed_today++;
-      if (e.is_first_review) d.new_today++;
-      d.new_left = Math.max(0,d.new_limit - d.new_today);
-      d.review_left = Math.max(0,d.review_limit - d.reviewed_today);
+      if (e.is_first_review) d.new_today++; else d.reviewed_today++;
     }
+  }
+  // Each allowance is limited by the tightest balance on the path. The
+  // study-day total above still includes every grade, including first grades.
+  for (const path of ancestors.values()) {
+    const deck = path[0];
+    deck.new_left = Math.max(0,Math.min(...path.map(d=>d.new_limit-d.new_today)));
+    deck.review_left = Math.max(0,Math.min(...path.map(d=>d.review_limit-d.reviewed_today)));
   }
   const ordered = [...ctx.cards].sort((a,b) => Number(!a.state) - Number(!b.state) ||
     a.due_at_ms - b.due_at_ms || a.uid.localeCompare(b.uid));

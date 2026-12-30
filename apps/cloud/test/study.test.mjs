@@ -146,3 +146,84 @@ test('an audio-only question in a later field survives Anki export and import', 
   assert.deepEqual((await copy.rpc('vault.state')).active_card.front_audio,['word.wav']);
   assert.equal(await (await copy.request('/media/word.wav')).text(),'speech');
 });
+
+test('first grades use only the new quota, subsequent grades only the review quota', async () => {
+  const {rpc} = client('quota-types');
+  const parent = await rpc('deck.create',{name:'Course'});
+  const {deck_uid} = await rpc('deck.create',{name:'Course::Unit'});
+  await rpc('deck.set_limits',{deck_uid:parent.deck_uid,new_limit:2,review_limit:1});
+  for (const word of ['One','Two']) await rpc('editor.save_note',{deck_uid,field_values:[word,'Answer']});
+  const {card_uid} = (await rpc('vault.state')).active_card;
+  const first = await rpc('review.commit',{card_uid,rating:1});
+  const usage = state => state.decks.map(d=>[d.new_today,d.reviewed_today,d.new_left,d.review_left]);
+  assert.deepEqual(usage(first),[[1,0,1,1],[1,0,1,1]]);
+  assert.equal(first.study_day.studied_today,1);
+  await rpc('browser.bulk',{action:'set_due',card_uids:[card_uid],days:0});
+  assert.equal((await rpc('vault.state')).active_card.card_uid,card_uid);
+  const second = await rpc('review.commit',{card_uid,rating:3});
+  assert.deepEqual(usage(second),[[1,1,1,0],[1,1,1,0]]);
+  assert.equal(second.study_day.studied_today,2);
+  assert.equal(second.active_card.state,'new');
+  const undo = await rpc('review.undo',{expected_event_uid:second.undo_event_uid});
+  assert.deepEqual(usage(undo),usage(first));
+});
+
+test('ordinary typed answers preserve punctuation, decode entities and ignore audio tags', async () => {
+  const {rpc} = client('typed-punctuation');
+  const {deck_uid} = await rpc('deck.create',{name:'Code'});
+  const type = (await rpc('vault.state')).note_types.find(t=>t.name==='Basic (type in the answer)');
+  const answer = 'C# & `x` * y';
+  await rpc('editor.save_note',{deck_uid,note_type_uid:type.uid,field_values:['Language','<b>C#</b> &amp; `x` * y']});
+  const card = (await rpc('vault.state')).active_card;
+  assert.equal(card.type_answer_expected,answer);
+  const graded = typed_answer => rpc('review.render',{card_uid:card.card_uid,typed_answer});
+  assert.equal((await graded(answer)).exact_match,true);
+  assert.equal((await graded('C & x y')).exact_match,false);
+  const preview = await rpc('editor.preview',{note_type_uid:type.uid,field_values:['Language','C# [sound:test.wav]']});
+  assert.equal(preview.type_answer_expected,'C#');
+});
+
+test('only cloze-filtered question fields create cards and appear in editor previews', async () => {
+  const {rpc} = client('cloze-fields');
+  const {deck_uid} = await rpc('deck.create',{name:'Science'});
+  const type = (await rpc('vault.state')).note_types.find(t=>t.kind==='cloze');
+  const note_type_uid = type.uid;
+  const field_values = ['{{c1::ATP}} and {{c3::ADP}}','Extra {{c2::other}}'];
+  const {note_uid,card_count} = await rpc('editor.save_note',{deck_uid,note_type_uid,field_values});
+  assert.equal(card_count,2);
+  assert.deepEqual((await rpc('editor.load_note',{note_uid})).cloze_ordinals,[1,3]);
+  const preview = qfmt => rpc('editor.preview',{note_type_uid,field_values,cloze_ordinal:2,qfmt});
+  const standard = await preview('{{cloze:Text}} {{Back Extra}}');
+  assert.deepEqual(standard.cloze_ordinals,[1,3]);
+  assert.equal(standard.active_cloze,1);
+  assert.deepEqual((await preview('{{type:cloze:Back Extra}}')).cloze_ordinals,[2]);
+  assert.deepEqual((await preview('{{Text}}')).cloze_ordinals,[1,2,3]);
+  await rpc('editor.save_template',{note_type_uid,qfmt:'{{cloze:Back Extra}}',afmt:'{{cloze:Text}}'});
+  const {rows} = await rpc('browser.query',{});
+  assert.deepEqual(rows.map(r=>r.ordinal),[2]);
+  assert.match(rows[0].title,/ATP/);
+});
+
+test('a deliberately cardless note cannot block template edits or resurrect its deleted card', async () => {
+  const {rpc} = client('cardless-template');
+  const {deck_uid} = await rpc('deck.create',{name:'Cards'});
+  const type = (await rpc('vault.state')).note_types.find(t=>t.name==='Basic');
+  const note_type_uid = type.uid;
+  for (const word of ['Removed','Kept']) {
+    await rpc('editor.save_note',{deck_uid,note_type_uid,field_values:[word,'Answer']});
+  }
+  const cards = (await rpc('browser.query',{})).rows;
+  const card_uid = cards.find(c=>c.title==='Removed').card_uid;
+  await rpc('browser.bulk',{action:'delete',card_uids:[card_uid]});
+  const update = await rpc('editor.save_template',{note_type_uid,expected_revision:type.revision,
+    qfmt:'<b>{{Front}}</b>',afmt:'{{Back}}',css:'.card { color: blue }'});
+  assert.ok(update.ok);
+  const current = await rpc('vault.state');
+  assert.equal(current.totals.notes,2);
+  assert.equal(current.totals.cards,1);
+  assert.notEqual(current.active_card.card_uid,card_uid);
+  assert.match(current.active_card.front_html,/Kept/);
+  assert.match(current.active_card.front_html,/<b>/);
+  assert.match(current.active_card.css,/blue/);
+  await rpc('editor.save_note',{deck_uid,note_type_uid,field_values:['','only back']},400);
+});

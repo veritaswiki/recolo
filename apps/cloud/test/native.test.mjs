@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { gunzipSync } from 'node:zlib';
+import { unzipSync, zipSync } from 'fflate';
+import initSqlJs from 'sql.js';
 import { packDirectoryToTarGz, prepareUploadedBackupPath } from '../../web/backup-archive.mjs';
 import { client } from './support.mjs';
 import { pack, unpack } from '../src/tar.mjs';
@@ -169,4 +171,63 @@ test('Blood restores a partial reset and grades the same typed clozes as the Wor
     assert.equal(cloud.exact_match,true);
     assert.equal(renders[i].exact_match,true);
   }
+});
+
+test('history-free Anki schedules initialize FSRS-7 memory like Blood',{skip:!bin},async t => {
+  const root = await mkdtemp(join(tmpdir(),'recolo-anki-schedule-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const source = client('anki-schedule-source');
+  const {deck_uid} = await source.rpc('deck.create',{name:'Imported'});
+  for (const name of ['Known','Suspended']) {
+    await source.rpc('editor.save_note',{deck_uid,field_values:[name,'Answer']});
+  }
+  const files = unzipSync(await source.bytes('/api/download/apkg'));
+  const SQL = await initSqlJs();
+  const db = new SQL.Database(files['collection.anki2']);
+  try {
+    db.run('UPDATE cards SET type=2, queue=2, reps=12, ivl=100, lapses=2');
+    db.run('UPDATE cards SET queue=-1, ivl=40000 WHERE id=(SELECT max(id) FROM cards)');
+    assert.equal(db.exec('SELECT count(*) FROM revlog')[0].values[0][0],0);
+    files['collection.anki2'] = db.export();
+  } finally { db.close(); }
+  const pkg = zipSync(files);
+  const path = join(root,'schedule.apkg'), dir = join(root,'native');
+  await writeFile(path,pkg);
+  const [,nativeCards] = native(dir,[['anki.import',{path}],['browser.query']]);
+  const {request,rpc,bytes} = client('anki-schedule');
+  const uploaded = await request('/api/upload/apkg',pkg);
+  assert.equal(uploaded.status,200);
+  assert.equal((await uploaded.json()).result.replayed_events,0);
+  const {rows} = await rpc('browser.query');
+  assert.equal(rows.length,2);
+  const backup = unpack(gunzipSync(await bytes('/api/download/backup')));
+  const snapshot = JSON.parse(new TextDecoder().decode(backup.get('records/snapshot.json')));
+  for (const row of rows) {
+    const original = nativeCards.rows.find(c=>c.suspended===row.suspended);
+    const card = snapshot.cards.find(c=>c.uid===row.card_uid);
+    const days = row.suspended ? 36500 : 100;
+    assert.equal(row.interval_days,days);
+    assert.equal(row.fsrs_s,original.fsrs_s);
+    assert.equal(row.fsrs_d,original.fsrs_d);
+    assert.equal(row.interval_days,original.interval_days);
+    assert.deepEqual([row.reps,row.lapses,card.fsrs_s,card.fsrs_s_fast,card.fsrs_d],[12,2,days,days,5]);
+    assert.equal(card.fsrs_due_at_ms,card.due_at_ms);
+    assert.equal(card.due_at_ms-card.last_review_ms,days*86400000);
+    assert.equal(card.due_day-card.last_review_day,days);
+  }
+  const card_uid = rows.find(c=>!c.suspended).card_uid;
+  const graded = await rpc('review.commit',{card_uid,rating:3});
+  assert.equal(graded.decks[0].reviewed_today,1);
+  assert.equal(graded.decks[0].new_today,0);
+  const next = await rpc('browser.card_detail',{card_uid});
+  assert.equal(next.reps,13);
+  assert.ok(next.interval_days>30, 'Good must retain the imported 100-day memory');
+  const nativeId = nativeCards.rows.find(c=>!c.suspended).card_uid;
+  const [,nativeNext] = native(dir,[['review.commit',{card_uid:nativeId,rating:3}],
+    ['browser.card_detail',{card_uid:nativeId}]]);
+  assert.ok(Math.abs(nativeNext.interval_days-next.interval_days)<0.1,
+    JSON.stringify([nativeNext.interval_days,next.interval_days]));
+  const prior = await rpc('review.undo',{expected_event_uid:graded.undo_event_uid});
+  assert.equal(prior.totals.events,0);
+  assert.equal((await rpc('browser.card_detail',{card_uid})).stability,100);
 });
