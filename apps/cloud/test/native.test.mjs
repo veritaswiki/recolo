@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join, dirname, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { gunzipSync } from 'node:zlib';
-import { packDirectoryToTarGz } from '../../web/backup-archive.mjs';
+import { packDirectoryToTarGz, prepareUploadedBackupPath } from '../../web/backup-archive.mjs';
 import { client } from './support.mjs';
 import { pack, unpack } from '../src/tar.mjs';
 import { context, freshVault, demoChime } from '../src/vault.mjs';
@@ -25,6 +25,13 @@ function native(dir,calls) {
     assert.equal(reply.ok,true,JSON.stringify(reply.error));
     return reply.result;
   });
+}
+
+async function extractBackup(bytes,dir) {
+  await mkdir(dir);
+  const path = join(dir,'download.tar.gz');
+  await writeFile(path,await bytes('/api/download/backup'));
+  return prepareUploadedBackupPath(path,dir);
 }
 
 test('native ⇄ Worker contracts, including backup checksums, cloze ordinals and FSRS-7',{skip:!bin},async t => {
@@ -71,13 +78,7 @@ test('native ⇄ Worker contracts, including backup checksums, cloze ordinals an
   assert.equal(await revision(),1);
   const card = restored.active_card;
   const graded = await rpc('review.commit',{card_uid:card.card_uid,expected_revision:card.revision,rating:3,duration_ms:4200});
-  const downloaded = unpack(gunzipSync(await bytes('/api/download/backup')));
-  const back = join(root,'from-cloud');
-  for (const [path,data] of downloaded) {
-    const file = join(back,path);
-    await mkdir(dirname(file),{recursive:true});
-    await writeFile(file,data);
-  }
+  const back = await extractBackup(bytes,join(root,'from-cloud'));
   const [restoredReport,again] = native(join(root,'destination'),[['backup.restore',{path:back}],['vault.state']]);
   assert.equal(restoredReport.events,seeded.events+1);
   assert.deepEqual(again.totals,graded.totals);
@@ -118,12 +119,7 @@ test('notes, ratings, retractions and media created in a new cloud vault restore
   const graded = await grade(first);
   const undone = await rpc('review.undo',{expected_event_uid:graded.undo_event_uid});
   const current = await grade(undone.active_card);
-  const back = join(root,'backup');
-  for (const [path,data] of unpack(gunzipSync(await bytes('/api/download/backup')))) {
-    const file = join(back,path);
-    await mkdir(dirname(file),{recursive:true});
-    await writeFile(file,data);
-  }
+  const back = await extractBackup(bytes,join(root,'backup'));
   const [restore,state,note] = native(join(root,'vault'),[
     ['backup.restore',{path:back}],['vault.state'],['editor.load_note',{note_uid}],
   ]);
@@ -133,4 +129,44 @@ test('notes, ratings, retractions and media created in a new cloud vault restore
   assert.deepEqual(note.cloze_ordinals,[1,2]);
   assert.deepEqual(note.field_values,field_values);
   assert.deepEqual(await readFile(join(root,'vault/media/test.wav')),Buffer.from(audio));
+});
+
+test('Blood restores a partial reset and grades the same typed clozes as the Worker',{skip:!bin},async t => {
+  const root = await mkdtemp(join(tmpdir(),'recolo-reset-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const {rpc,bytes} = client('reset-and-restore');
+  const {deck_uid} = await rpc('deck.create',{name:'Capital cities'});
+  const type = (await rpc('vault.state')).note_types.find(t=>t.kind==='cloze');
+  const format = '{{cloze:Text}}<br>{{type:cloze:Text}}';
+  await rpc('editor.save_template',{note_type_uid:type.uid,qfmt:format,afmt:format});
+  await rpc('editor.save_note',{deck_uid,note_type_uid:type.uid,field_values:[
+    'In {{c1::France::country}}, visit {{c2::Paris}} or {{c2::Nice}}.', '']});
+  const cards = (await rpc('browser.query',{})).rows;
+  const [first,second] = cards.sort((a,b)=>a.ordinal-b.ordinal);
+  const params = {card_uids:[first.card_uid]};
+  const grade = card => rpc('review.commit',{card_uid:card.card_uid,rating:3});
+  await grade(first);
+  await rpc('browser.bulk',{...params,action:'set_due',days:0});
+  await grade(first);
+  await grade(second);
+  await rpc('browser.bulk',{...params,action:'suspend'});
+  await rpc('browser.bulk',{...params,action:'reset'});
+  const current = await rpc('vault.state');
+  const back = await extractBackup(bytes,join(root,'backup'));
+  const checks = [{card_uid:first.card_uid,typed_answer:'France'},{card_uid:second.card_uid,typed_answer:'Paris, Nice'}];
+  const [,state,stats,forgotten,...renders] = native(join(root,'vault'),[
+    ['backup.restore',{path:back}],['vault.state'],['stats.report'],['browser.card_detail',{card_uid:first.card_uid}],
+    ...checks.map(p=>['review.render',p]),
+  ]);
+  assert.deepEqual(state.totals,current.totals);
+  assert.equal(state.totals.events,1);
+  assert.equal(stats.today.reviews,1);
+  assert.equal(forgotten.total_history,0);
+  assert.equal(forgotten.suspended,true);
+  for (const [i,p] of checks.entries()) {
+    const cloud = await rpc('review.render',p);
+    assert.equal(cloud.type_answer_expected,renders[i].type_answer_expected);
+    assert.equal(cloud.exact_match,true);
+    assert.equal(renders[i].exact_match,true);
+  }
 });

@@ -40,7 +40,8 @@ export async function downloadBackup(ctx,io) {
   await add(records[4],json(references(s,v.files)));
   for (const file of v.files) await add(file.path,await io.read(file),true);
   files.set('backup.json',json(index));
-  return new Response(pack(files),{headers:{
+  // Native restore inventories this directory even for a text-only vault.
+  return new Response(pack(files,['media']),{headers:{
     'Content-Type':'application/gzip',
     'Content-Disposition':`attachment; filename="recolo-backup-${ctx.iso(ctx.day)}.tar.gz"`,
   }});

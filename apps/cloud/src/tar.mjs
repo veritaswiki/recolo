@@ -12,7 +12,7 @@ const checksum = header => header.reduce((sum,b,i) => sum+(i >= 148 && i < 156 ?
 function header(name,size,type) {
   const buf = new Uint8Array(512);
   buf.set(utf8.encode(name));
-  buf.set(number(0o600,8),100);
+  buf.set(number(type === '5' ? 0o700 : 0o600,8),100);
   buf.set(number(0,8),108);
   buf.set(number(0,8),116);
   buf.set(number(size,12),124);
@@ -24,10 +24,14 @@ function header(name,size,type) {
   return buf;
 }
 
-export function pack(files) {
+export function pack(files, directories = []) {
   const chunks = [];
   function add(name,bytes,type) {
     chunks.push(header(name,bytes.length,type),bytes,new Uint8Array(padding(bytes.length)));
+  }
+  for (const dir of directories) {
+    check(validPath(dir) && utf8.encode(dir).length < 100);
+    add(dir+'/',new Uint8Array(0),'5');
   }
   let i = 0;
   for (const [path,data] of files) {
