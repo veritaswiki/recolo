@@ -1,7 +1,7 @@
 import { Problem, live, requireValue, integer, scheduleOf, strings, uid } from './vault.mjs';
 import { hash, utf8, text, limits, tooLarge } from './storage.mjs';
 import { pathKey, validPath } from './media.mjs';
-import { noteMedia } from './render.mjs';
+import { resolveNoteMedia } from './render.mjs';
 import { pack, unpack } from './tar.mjs';
 
 const records = ['snapshot.json','review_events.jsonl','event_retractions.jsonl','rwkv_manifest_ref.json','media/manifest.json'];
@@ -15,7 +15,11 @@ function references(s,files) {
   const available = new Set(files.map(f => f.path.normalize('NFC')));
   const refs = new Map();
   for (const n of s.notes) {
-    for (const path of noteMedia(n)) {
+    const {paths,media_refs_json} = resolveNoteMedia(n,available);
+    // Native restore also verifies the explicit list in the snapshot. Repair
+    // obsolete aliases in the archive without changing the source vault.
+    n.media_refs_json = media_refs_json;
+    for (const path of paths) {
       requireValue(available.has(path.normalize('NFC')),'Missing media file ' + path,'MISSING_MEDIA');
       if (!refs.has(path)) refs.set(path,[]);
       refs.get(path).push(n.uid);
@@ -31,12 +35,14 @@ export async function downloadBackup(ctx,io) {
     files.set(media ? path : 'records/' + path,data);
     (media ? index.media : index.records).push({path,bytes:data.length,sha256:await hash(data)});
   }
-  await add(records[0],json(s));
+  const snapshot = {...s,notes:s.notes.map(n => ({...n}))};
+  const manifest = references(snapshot,v.files);
+  await add(records[0],json(snapshot));
   await add(records[1],lines(v.events));
   await add(records[2],lines(v.retractions));
   await add(records[3],json({active_scheduler_kind:'fsrs7',model_sha256:null,manifest_sha256:null,
     feature_schema_sha256:null,converter_version:null,state_format_version:1}));
-  await add(records[4],json(references(s,v.files)));
+  await add(records[4],json(manifest));
   for (const file of v.files) await add(file.path,await io.read(file),true);
   files.set('backup.json',json(index));
   // Native restore inventories this directory even for a text-only vault.

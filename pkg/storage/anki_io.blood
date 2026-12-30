@@ -284,6 +284,18 @@ priv fn collect_field_media_names(field_html: str, mut seen: Map<str, bool>, mut
         }
     }
 
+    for raw in field_src_values(field_html) {
+        if recolo.domain.anki_media_filename_from_src(raw) is .Some(clean) {
+            if !seen.contains(clean) {
+                seen.insert(clean.clone(), true)
+                out.push(clean)
+            }
+        }
+    }
+}
+
+priv fn field_src_values(field_html: str) -> Vec<str> {
+    let sources: Vec<str> = Vec.new()
     let n = field_html.len()
     let i: u64 = 0
     while i + 4 < n {
@@ -323,23 +335,7 @@ priv fn collect_field_media_names(field_html: str, mut seen: Map<str, bool>, mut
                         }
                         if val_end > val_start {
                             let raw_v: view str = field_html[val_start..val_end]
-                            let cand = raw_v.to_owned().trim()
-                            let prefix = "recolo-asset://media/"
-                            let stripped = if cand.starts_with(prefix) {
-                                let tail: view str = cand[prefix.len()..cand.len()]
-                                tail.to_owned()
-                            } else {
-                                cand
-                            }
-                            match recolo.domain.sanitize_anki_media_filename(stripped) {
-                                .Some(clean) => {
-                                    if !seen.contains(clean) {
-                                        seen.insert(clean.clone(), true)
-                                        out.push(clean)
-                                    }
-                                }
-                                .None => ()
-                            }
+                            sources.push(raw_v.to_owned())
                         }
                         i = val_end
                         continue
@@ -349,6 +345,38 @@ priv fn collect_field_media_names(field_html: str, mut seen: Map<str, bool>, mut
         }
         i = i + 1
     }
+    sources
+}
+
+/// Older Anki imports recorded the HTML spelling of src in media_refs_json.
+/// Never discard an unrelated reference or a real file with that literal name.
+priv fn repair_escaped_media_refs(fields: [str], available: Map<str, bool>, mut refs: Vec<str>) -> bool {
+    let aliases: Map<str, str> = Map.new()
+    let prefix = "recolo-asset://media/"
+    for field in fields {
+        if !field.contains("&") { continue }
+        for raw in field_src_values(field) {
+            if !raw.contains("&") { continue }
+            let .Some(name) = recolo.domain.anki_media_filename_from_src(raw) else { continue }
+            if !available.contains(name) { continue }
+            let trimmed = raw.trim()
+            let old = if trimmed.starts_with(prefix) {
+                let tail: view str = trimmed[prefix.len()..trimmed.len()]
+                tail.to_owned()
+            } else { trimmed }
+            if !available.contains(old) {
+                aliases.insert("media/${old}", "media/${name}")
+            }
+        }
+    }
+    let changed = false
+    for i in 0u64..refs.len() {
+        if aliases.lookup(refs[i]) is .Some(path) {
+            refs[i] = path.clone()
+            changed = true
+        }
+    }
+    changed
 }
 
 priv fn list_anki_tables(mut db: bsqlite.Database) -> Map<str, bool>

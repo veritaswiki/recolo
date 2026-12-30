@@ -309,6 +309,26 @@ priv fn sync_records(records_dir: str, summary: ExportReport, checksum: bool) ->
     records
 }
 
+/// Repair only the captured snapshot so the manifest and its checksums use
+/// the same filenames as the media inventory. The source database is untouched.
+priv fn repair_snapshot_media_refs(mut notes: Vec<NoteRecord>, files: [str]) fails { std.json.Bad } {
+    let available: Map<str, bool> = Map.new()
+    for i in 0u64..notes.len() {
+        if !notes[i].media_refs_json.contains("&") { continue }
+        if available.is_empty() {
+            for rel in files {
+                let name: view str = rel[6u64..rel.len()]
+                available.insert(name.to_owned(), true)
+            }
+        }
+        let refs = decode_str_list_json(notes[i].media_refs_json)?
+        let fields = note_field_values(notes[i])
+        if repair_escaped_media_refs(fields.view_of(), available, mut refs) {
+            notes[i].media_refs_json = encode_str_list_json(refs.view_of())
+        }
+    }
+}
+
 /// The GUI sends only a captured snapshot, never its database handle.
 pub fn write_full_backup(
     move data: ExportReadData, vault_dir: str, destination: str,
@@ -320,14 +340,16 @@ pub fn write_full_backup(
     let stage = backup_stage(vault_dir, destination)?
     errdefer discard_stage(stage)
     let records_dir = std.path.join(stage, "records")
+    let source = std.path.join(vault_dir, "media")
+    let has_media = std.sys.Fs.exists(source)?
+    let files = if has_media { media_inventory(vault_dir)? } else { Vec.new() }
+    if !files.is_empty() { repair_snapshot_media_refs(mut data.notes, files.view_of())? }
     let summary = write_export(move data, records_dir, rwkv_ref)?
     let records = sync_records(records_dir, summary, true)?
     std.sys.Fs.make_dir_all(std.path.join(stage, "media"))?
     let media: Vec<BackupFile> = Vec.new()
     let bytes = 0u64
-    let source = std.path.join(vault_dir, "media")
-    if std.sys.Fs.exists(source)? {
-        let files = media_inventory(vault_dir)?
+    if has_media {
         for rel in files {
             let src = checked_file(vault_dir, rel)?
             let file = copy_staged_media_file(src, rel, std.path.join(stage, rel))?

@@ -41,11 +41,11 @@ function presetOperation(ctx,method,p) {
 
 function mediaCheck(ctx,p) {
   const refs = new Set();
-  for (const type of ctx.types.values()) for (const path of templateMedia(type.templates)) refs.add(path);
-  for (const note of ctx.s.notes) for (const path of noteMedia(note)) refs.add(path);
   const files = ctx.v.files;
-  const unused = files.filter(f => !refs.has(f.path));
   const paths = new Set(files.map(f => f.path));
+  for (const type of ctx.types.values()) for (const path of templateMedia(type.templates)) refs.add(path);
+  for (const note of ctx.s.notes) for (const path of noteMedia(note,paths)) refs.add(path);
+  const unused = files.filter(f => !refs.has(f.path));
   if (p.delete_unused === true) ctx.v.files = files.filter(f => refs.has(f.path));
   return {total_files_on_disk:ctx.v.files.length,total_bytes_on_disk:ctx.v.files.reduce((sum,f)=>sum+f.bytes,0),
     referenced_count:refs.size,missing_files:[...refs].filter(x=>!paths.has(x)),unused_files:p.delete_unused ? [] : unused.map(f=>f.path),

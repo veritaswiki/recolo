@@ -1904,8 +1904,12 @@ pub fn check_vault_media_health(
                 ref_list.push(mn.clone())
             }
         }
-        let mrefs: Vec<str> = try { decode_str_list_json(cell_str(rows, i, 4u64))? } catch {
+        let raw_refs = cell_str(rows, i, 4u64)
+        let mrefs: Vec<str> = try { decode_str_list_json(raw_refs)? } catch {
             std.json.Bad { .. } => Vec.new(),
+        }
+        if raw_refs.contains("&") {
+            let _ = repair_escaped_media_refs(fvals.view_of(), disk_set, mut mrefs)
         }
         for mr in mrefs {
             let stripped = if mr.starts_with("media/") {

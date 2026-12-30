@@ -654,7 +654,8 @@ def verify_cloud_review_updates(browser: Browser, base_url: str) -> dict[str, st
         rpc_http(base_url, "editor.save_note", {
             "deck_uid": deck["deck_uid"], "note_type_uid": note_type,
             # Stray closing tags in pasted HTML must not escape the disclosure.
-            "field_values": [question, "</div></div>Answer [sound:chime.wav]"],
+            "field_values": [question + ' <img data-src="skip.png" SRC = "diag&#114;am.png">',
+                             "</div></div>Answer [sound:chime.wav]"],
         })
     context = browser.new_context(viewport={"width": 1280, "height": 850}, timezone_id="UTC")
     page = context.new_page()
@@ -678,6 +679,10 @@ def verify_cloud_review_updates(browser: Browser, base_url: str) -> dict[str, st
         assert image.evaluate("async img => { await img.decode(); return img.naturalWidth; }") == 1
         assert image.get_attribute("src") == "/media/diagram.png"
         surface = page.locator("#review-card-surface")
+        field_image = surface.locator('img:not([alt="Diagram"])')
+        field_image.wait_for(state="visible")
+        assert field_image.get_attribute("src") == "/media/diagram.png"
+        assert field_image.evaluate("async img => { await img.decode(); return img.naturalWidth; }") == 1
         hint = surface.locator("details.recolo-hint")
         summary = hint.locator("summary")
         body = hint.locator(".recolo-hint-body")
@@ -711,7 +716,8 @@ def verify_cloud_review_updates(browser: Browser, base_url: str) -> dict[str, st
         summary.wait_for(state="visible")
         body.wait_for(state="hidden")
         tracker.assert_clean("template image, hint and cross-device review")
-        return {"template_image": "PASS", "collapsed_hint": "PASS", "cross_device_review": "PASS"}
+        return {"template_image": "PASS", "field_image_entity": "PASS",
+                "collapsed_hint": "PASS", "cross_device_review": "PASS"}
     finally:
         context.close()
 

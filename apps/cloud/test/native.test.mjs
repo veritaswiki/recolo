@@ -445,6 +445,61 @@ test('a template-only audio prompt restores and plays on the same sides in Blood
   assert.deepEqual(await copy.bytes('/media/prompt.wav'),audio);
 });
 
+test('escaped src attributes use the same filename in Anki, native and cloud backups',{skip:!bin},async t => {
+  const root = await mkdtemp(join(tmpdir(),'recolo-field-entities-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const source = client('native-entity-source');
+  const {deck_uid} = await source.rpc('deck.create',{name:'Figures'});
+  await source.rpc('editor.save_note',{deck_uid,field_values:['<img src="A&amp;B.png">','<img src="A&#x26;B.png">']});
+  const pkg = unzipSync(await source.bytes('/api/download/apkg'));
+  pkg.media = new TextEncoder().encode('{"0":"A&B.png"}');
+  pkg[0] = new TextEncoder().encode('diagram');
+  const apkg = join(root,'figures.apkg'), backup = join(root,'native-backup');
+  await writeFile(apkg,zipSync(pkg));
+  const [,audit] = native(join(root,'source'),[
+    ['anki.import',{path:apkg}],['media.check'],['backup.export',{path:backup}]]);
+  assert.deepEqual(audit.missing_files,[]);
+  assert.deepEqual(audit.unused_files,[]);
+  const copy = client('native-entities');
+  const archive = join(root,'native-backup.tar.gz');
+  await packDirectoryToTarGz(backup,archive);
+  assert.equal((await copy.request('/api/upload/backup',await readFile(archive))).status,200);
+  assert.deepEqual((await copy.rpc('media.check')).missing_files,[]);
+  const {card_uid} = (await copy.rpc('vault.state')).active_card;
+  const path = await extractBackup(copy.bytes,join(root,'return'));
+  const [,rendered,cleaned] = native(join(root,'restored'),[
+    ['backup.restore',{path}],['review.render',{card_uid}],['media.check',{delete_unused:true}]]);
+  assert.match(rendered.front_html,/src="recolo-asset:\/\/media\/A&amp;B\.png"/);
+  assert.equal(cleaned.deleted_unused,0);
+  assert.equal(await readFile(join(root,'restored/media/A&B.png'),'utf8'),'diagram');
+});
+
+test('native backup repairs legacy escaped references without changing the vault or masking literal files',{skip:!bin},async t => {
+  const root = await mkdtemp(join(tmpdir(),'recolo-legacy-src-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const dir = join(root,'source'), media = join(dir,'media');
+  const [{deck_uid}] = native(dir,[['deck.create',{name:'Old import'}]]);
+  // Older imports recorded the HTML spelling before extracting the files.
+  native(dir,[['editor.save_note',{deck_uid,field_values:['<img src="A&amp;B.png">','Original'],
+    media_refs:['media/A&amp;B.png']}]]);
+  await mkdir(media,{recursive:true});
+  await writeFile(join(media,'A&B.png'),'diagram');
+  const backup = join(root,'backup');
+  const [audit] = native(dir,[['media.check'],['backup.export',{path:backup}]]);
+  assert.deepEqual(audit.missing_files,[]);
+  assert.deepEqual(audit.unused_files,[]);
+  const refs = async path => JSON.parse(JSON.parse(await readFile(join(path,'records/snapshot.json'),'utf8')).notes[0].media_refs_json);
+  assert.deepEqual(await refs(backup),['media/A&B.png']);
+  const [,restored] = native(join(root,'copy'),[['backup.restore',{path:backup}],['media.check']]);
+  assert.deepEqual(restored.missing_files,[]);
+  await writeFile(join(media,'A&amp;B.png'),'separate file');
+  const both = join(root,'both');
+  const [kept] = native(dir,[['media.check',{delete_unused:true}],['backup.export',{path:both}]]);
+  assert.equal(kept.deleted_unused,0);
+  assert.deepEqual(await refs(both),['media/A&amp;B.png']);
+  assert.equal(await readFile(join(both,'media/A&amp;B.png'),'utf8'),'separate file');
+});
+
 test('literal template images remain referenced through native restore and scoped export',{skip:!bin},async t => {
   const root = await mkdtemp(join(tmpdir(),'recolo-template-image-'));
   t.after(()=>rm(root,{recursive:true,force:true}));

@@ -34,14 +34,21 @@ function mediaPath(name) {
 
 // Only rebuild known attributes. Never copy raw markup, event handlers,
 // external URLs or srcset from a template into a review or editor preview.
-const imageTag = /(<img(?=\s|\/?>)(?:[^<>"']|"[^"<]*"|'[^'<]*')*>)/gi;
-const imageAttr = /\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/gy;
-function templateImage(tag, refs) {
+const tagTail = String.raw`(?=\s|\/?>)(?:[^<>"']|"[^"<]*"|'[^'<]*')*>`;
+const imageTag = new RegExp(`(<img${tagTail})`,'gi');
+const mediaTag = new RegExp(`<(?:img|audio|video)${tagTail}`,'gi');
+const mediaAttr = /\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/gy;
+function mediaAttributes(tag) {
   const attrs = new Map();
-  for (const [,key,dq,sq,bare] of tag.slice(4).matchAll(imageAttr)) {
+  for (const [,key,dq,sq,bare] of tag.replace(/^<\w+/,'').matchAll(mediaAttr)) {
     const attr = key.toLowerCase();
     if (!attrs.has(attr)) attrs.set(attr,dq ?? sq ?? bare ?? '');
   }
+  return attrs;
+}
+
+function templateImage(tag, refs) {
+  const attrs = mediaAttributes(tag);
   const src = attrs.get('src');
   if (!src || src.includes('\\')) return '';
   const name = mediaName(md.utils.unescapeAll(src));
@@ -150,25 +157,40 @@ export function plain(value) {
     .replace(soundTag, '').replace(/<[^>]{1,1024}>|[*\x60#]/g, '').replace(/\s+/g, ' ').trim();
 }
 
-export function mediaRefs(fields) {
+function fieldMediaPath(src) {
+  let file = src.split(/[?#]/,1)[0].replace(mediaPrefix,'');
+  try { file = decodeURIComponent(file); } catch { return null; }
+  if (!file || /[:\\\x00-\x1f]/.test(file) || file.split('/').some(p => !p || p === '..' || p === '.')) return null;
+  return 'media/' + file;
+}
+
+function htmlMediaPath(tag, aliases) {
+  const src = mediaAttributes(tag).get('src');
+  if (!src || src.includes('\\')) return null;
+  // Decode the attribute once, before interpreting a '#' as a URL fragment.
+  const path = fieldMediaPath(md.utils.unescapeAll(src).trim());
+  if (path && aliases && src.includes('&')) {
+    const old = fieldMediaPath(src);
+    if (old && old !== path) aliases.set(old,path);
+  }
+  return path;
+}
+
+export function mediaRefs(fields, aliases) {
   const found = new Set();
   const audio = new Set();
   function add(path) {
-    let file = path.replace(mediaPrefix, '');
-    try { file = decodeURIComponent(file); } catch { return; }
-    if (file && !/[:\\\0]/.test(file) && !file.split('/').some(p => !p || p === '..' || p === '.')) found.add('media/' + file);
+    if (path) found.add(path);
   }
   function images(tokens) {
     for (const token of tokens) {
-      if (token.type === 'image') add(token.attrGet('src').split(/[?#]/,1)[0]);
+      if (token.type === 'image') add(fieldMediaPath(token.attrGet('src')));
       else if (token.children) images(token.children);
     }
   }
   for (const value of fields) {
     extractSounds(value,audio);
-    for (const m of value.matchAll(/<(?:img|audio|video)\b[^>]*?\bsrc=["']([^"']+)["']/gi)) {
-      add(m[1].split(/[?#]/,1)[0]);
-    }
+    for (const [tag] of value.matchAll(mediaTag)) add(htmlMediaPath(tag,aliases));
     // Parse the whole field: reference definitions may appear in later blocks.
     if (value.includes('![')) images(md.parse(markdownSource(value,new Set(),[]),{}));
   }
@@ -178,16 +200,41 @@ export function mediaRefs(fields) {
 
 // Native full backups validate both the explicit manifest and references
 // embedded in the fields, including notes retained for review history.
-export function noteMedia(note) {
-  const paths = JSON.parse(note.media_refs_json).map(p => p.startsWith('media/') ? p : 'media/' + p);
-  return new Set([...paths,...mediaRefs(JSON.parse(note.fields_json))]);
+export function resolveNoteMedia(note, available) {
+  const aliases = available && note.media_refs_json.includes('&') ? new Map() : null;
+  const fields = mediaRefs(JSON.parse(note.fields_json),aliases);
+  const stored = JSON.parse(note.media_refs_json);
+  let changed = false;
+  // Earlier imports stored the raw HTML spelling as well. Only replace a
+  // missing alias derived from this note when the decoded file actually exists.
+  if (aliases?.size) {
+    for (const [i,path] of stored.entries()) {
+      const actual = aliases.get(path);
+      if (actual && !available.has(path) && available.has(actual)) {
+        stored[i] = actual;
+        changed = true;
+      }
+    }
+  }
+  const paths = stored.map(p => p.startsWith('media/') ? p : 'media/' + p);
+  return {paths:new Set([...paths,...fields]),
+    media_refs_json:changed ? JSON.stringify([...new Set(stored)]) : note.media_refs_json};
+}
+
+export function noteMedia(note, available) {
+  return resolveNoteMedia(note,available).paths;
 }
 
 // Escape raw HTML first. Reintroduce only the small set of inert formatting
 // tags used by the built-in templates. Math delimiters must survive Markdown.
 function markdownSource(source, audio, formulas) {
   return extractSounds(source.replace(/[\uE000\uE001]/g, ''),audio)
-    .replace(/<img\b[^>]*?\bsrc=["']([^"']+)["'][^>]*>/gi, (_, path) => `![](${path.replace(/[()\s]/g, encodeURIComponent)})`)
+    .replace(imageTag, tag => {
+      const path = htmlMediaPath(tag);
+      if (!path) return '';
+      const url = path.split('/').map(part => encodeURIComponent(part.toWellFormed())).join('/');
+      return `![](/${url.replaceAll('(','%28').replaceAll(')','%29')})`;
+    })
     .replace(/\$\$[^$]+\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$[^\n$]+\$/g, match => {
       formulas.push(escape(match));
       return `\uE000${formulas.length-1}\uE001`;

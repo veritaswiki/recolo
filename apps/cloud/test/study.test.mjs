@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { gunzipSync } from 'node:zlib';
+import { unzipSync, zipSync } from 'fflate';
 import { unpack } from '../src/tar.mjs';
-import { noteMedia, render } from '../src/render.mjs';
+import { mediaRefs, noteMedia, render } from '../src/render.mjs';
 import { client } from './support.mjs';
 
 test('a selected sibling can use the unspent parent quota without changing global counts', async () => {
@@ -105,6 +106,70 @@ test('cleanup retains rendered Markdown images, including references and titled 
   const copy = client('images-restore');
   assert.equal((await copy.request('/api/upload/backup',await bytes('/api/download/backup'))).status,200);
   assert.deepEqual((await copy.rpc('media.check')).missing_files,[]);
+});
+
+test('HTML attachment attributes decode once before query, fragment and path handling',() => {
+  const fields = [
+    '<img src="A&amp;B.png"><img src="A&#38;B.png"><img src="A&#x26;B.png">',
+    '<img data-src="skip.png" SRC = "media/C&amp;D%20E.png?x=1&amp;y=2">',
+    "<audio src='recolo-asset://media/a&#38;b.ogg#play'></audio><video src=/media/v&amp;w.mp4></video>",
+    '<img src="A&amp;amp;B.png"> [sound:raw&amp;sound.wav]',
+    '<img src="https&#58;//example.org/file.png"><img src="..&#47;bad.png"><img src="a&#92;b.png">',
+    '![md](A&amp;B.png) <img src="A&amp;B.png">',
+  ];
+  assert.deepEqual(mediaRefs(fields),['media/A&B.png','media/C&D E.png','media/a&b.ogg',
+    'media/v&w.mp4','media/A&amp;B.png','media/raw&amp;sound.wav']);
+  const type = {note_type:{kind:'normal'},fields:[{name:'Front'}],templates:[{ord:0,qfmt:'{{Front}}',afmt:''}]};
+  const {front_html} = render(type,[fields[1]],'',[],0);
+  assert.match(front_html,/src="\/media\/C%26D%20E\.png"/);
+  assert.doesNotMatch(front_html,/skip\.png/);
+});
+
+test('legacy references are repaired only when the field and stored files confirm the alias',() => {
+  const note = {fields_json:JSON.stringify(['<img src="A&amp;B.png">','<img src="A&#38;B.png">']),
+    media_refs_json:JSON.stringify(['media/A&amp;B.png','media/A&','media/unrelated&amp;file.png'])};
+  const available = new Set(['media/A&B.png','media/unrelated&file.png']);
+  assert.deepEqual([...noteMedia(note,available)],['media/A&B.png','media/unrelated&amp;file.png']);
+  available.add('media/A&amp;B.png');
+  assert.deepEqual([...noteMedia(note,available)],['media/A&amp;B.png','media/A&B.png','media/unrelated&amp;file.png']);
+  assert.deepEqual([...noteMedia(note,new Set())],['media/A&amp;B.png','media/A&','media/unrelated&amp;file.png','media/A&B.png']);
+});
+
+test('imported entity-escaped field images survive cleanup, backup and scoped Anki export',async () => {
+  const source = client('html-media-source');
+  const {deck_uid} = await source.rpc('deck.create',{name:'Figures'});
+  const fields = ['<img src="A&amp;B.png">','<img src="A&#38;B.png">',''];
+  await source.rpc('editor.save_note',{deck_uid,field_values:fields});
+  const pkg = unzipSync(await source.bytes('/api/download/apkg'));
+  const bytes = s => new TextEncoder().encode(s);
+  pkg.media = bytes(JSON.stringify({0:'A&B.png',1:'unused.png'}));
+  pkg[0] = bytes('diagram');
+  pkg[1] = bytes('orphan');
+  const copy = client('html-media-import');
+  const imported = await copy.request('/api/upload/apkg',zipSync(pkg));
+  assert.equal(imported.status,200);
+  const {active_card} = await copy.rpc('vault.state');
+  assert.match(active_card.front_html,/src="\/media\/A%26B\.png"/);
+  const audit = await copy.rpc('media.check');
+  assert.deepEqual(audit.missing_files,[]);
+  assert.deepEqual(audit.unused_files,['media/unused.png']);
+  // Simulate the additional stale references recorded by older workers.
+  await copy.rpc('editor.save_note',{deck_uid:active_card.deck_uid,note_uid:active_card.note_uid,
+    field_values:fields,media_refs:['media/A&amp;B.png','media/A&']});
+  const cleaned = await copy.rpc('media.check',{delete_unused:true});
+  assert.deepEqual(cleaned.missing_files,[]);
+  assert.equal(cleaned.deleted_unused,1);
+  assert.equal(await (await copy.request('/media/A%26B.png')).text(),'diagram');
+  const backup = await copy.bytes('/api/download/backup');
+  const records = unpack(gunzipSync(backup));
+  const snapshot = JSON.parse(new TextDecoder().decode(records.get('records/snapshot.json')));
+  assert.deepEqual(JSON.parse(snapshot.notes[0].media_refs_json),['media/A&B.png']);
+  assert.deepEqual(JSON.parse(snapshot.notes[0].fields_json),fields);
+  const restored = client('html-media-backup');
+  assert.equal((await restored.request('/api/upload/backup',backup)).status,200);
+  const out = unzipSync(await restored.bytes('/api/download/apkg?deck_prefix=Figures'));
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(out.media)),{0:'A&B.png'});
+  assert.deepEqual(out[0],pkg[0]);
 });
 
 test('typed cloze expectations include only active answers, without hints or surrounding text', async () => {

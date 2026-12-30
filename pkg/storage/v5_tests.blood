@@ -1548,6 +1548,13 @@ test "v5: Wave 2 Search DSL, column sorting, note deck sync, bulk reset/set_due,
             ["<div class=\"box\">B-Tree</div> <img src=\"diagram.png\"> [sound:missing.mp3]", "Balanced search tree"],
         )
         assert mrefs == ["media/diagram.png"]
+        let names = extract_note_referenced_media_names([
+            "<img src=\"A&amp;B.png\"><img src='recolo-asset://media/A&#38;B.png'>",
+            "<img SRC = \"A&#x26;B.png\"><img src=\"A&amp;amp;B.png\">",
+            "<img src='..&#47;bad.png'><img src='https&#58;//example.org/bad.png'>",
+            "[sound:raw&amp;name.wav]",
+        ])
+        assert names == ["A&B.png", "A&amp;B.png", "raw&amp;name.wav"]
 
         let n1 = create_typed_note_with_cards(mut db, NewTypedNote {
             uid: .Some("nw2-1"),

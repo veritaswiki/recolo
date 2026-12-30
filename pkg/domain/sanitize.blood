@@ -1491,6 +1491,19 @@ priv fn san_sanitize_img_src(decoded_val: str) -> Option<str> {
     }
 }
 
+/// Resolve a raw HTML src attribute to the same local filename used by the renderer.
+/// The characters in a literal attachment name or a sound tag are already decoded.
+pub fn anki_media_filename_from_src(raw: str) -> Option<str> {
+    match san_sanitize_img_src(san_decode_html_entities(raw)) {
+        .Some(url) => {
+            let prefix = "recolo-asset://media/"
+            let name: view str = url[prefix.len()..url.len()]
+            .Some(name.to_owned())
+        }
+        .None => .None,
+    }
+}
+
 /// Validates an `a[href]` attribute value: allows ONLY same-document `#fragment` links.
 priv fn san_sanitize_anchor_href(decoded_val: str) -> Option<str> {
     let trimmed = san_trim_ascii_spaces(decoded_val)
