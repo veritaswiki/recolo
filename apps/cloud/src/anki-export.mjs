@@ -1,6 +1,6 @@
 import { zipSync } from 'fflate';
 import { utf8 } from './storage.mjs';
-import { inDeck } from './vault.mjs';
+import { inDeck, modelIds } from './vault.mjs';
 import { DAY } from './fsrs.mjs';
 import { noteMedia, plain, noteTypeMedia } from './render.mjs';
 
@@ -12,26 +12,6 @@ const schema = `
  CREATE TABLE cards(id INTEGER PRIMARY KEY,nid INTEGER,did INTEGER,ord INTEGER,mod INTEGER,usn INTEGER,type INTEGER,queue INTEGER,due INTEGER,ivl INTEGER,factor INTEGER,reps INTEGER,lapses INTEGER,left INTEGER,odue INTEGER,odid INTEGER,flags INTEGER,data TEXT);
  CREATE TABLE revlog(id INTEGER PRIMARY KEY,cid INTEGER,usn INTEGER,ease INTEGER,ivl INTEGER,lastIvl INTEGER,factor INTEGER,time INTEGER,type INTEGER);
  CREATE TABLE graves(usn INTEGER,oid INTEGER,type INTEGER);`;
-
-// Assign IDs across the vault before filtering by deck. Reserve imported
-// identities first so an earlier built-in cannot take the same ID.
-function modelIds(types) {
-  const ids = new Map(), used = new Set();
-  const ordered = [...types.keys()].sort();
-  for (const uid of ordered) {
-    const id = types.get(uid).note_type.anki_mid;
-    if (!Number.isSafeInteger(id) || id <= 0 || used.has(id)) continue;
-    ids.set(uid,id);
-    used.add(id);
-  }
-  let next = 1700000000000;
-  for (const uid of ordered) {
-    if (ids.has(uid)) continue;
-    while (used.has(next)) next++;
-    ids.set(uid,next++);
-  }
-  return ids;
-}
 
 function collection(db,ctx,prefix) {
   const seconds = Math.floor(ctx.now / 1000);

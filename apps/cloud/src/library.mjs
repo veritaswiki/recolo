@@ -1,4 +1,4 @@
-import { uid, checkRevision, findLive, inDeck, integer, live, requireValue, retractReviews, scheduleOf, strings } from './vault.mjs';
+import { uid, checkRevision, findLive, inDeck, integer, live, materializeModelIds, requireValue, retractReviews, scheduleOf, strings } from './vault.mjs';
 import { ordinals, mediaRefs, plain, render } from './render.mjs';
 import { DAY } from './fsrs.mjs';
 
@@ -174,7 +174,11 @@ export function saveNote(ctx, p) {
 }
 
 export function editorOperation(ctx, method, p) {
-  if (method === 'editor.save_note') return saveNote(ctx,p);
+  if (method === 'editor.save_note') {
+    const res = saveNote(ctx, p);
+    materializeModelIds(ctx.s.note_types);
+    return res;
+  }
   if (method === 'editor.check_duplicate') {
     const front = plain(String(p.front || '')).toLowerCase();
     const matches = [...ctx.notes.values()].filter(n => front && n.uid !== p.exclude_note_uid && plain(n.front_md).toLowerCase() === front);
@@ -218,6 +222,7 @@ export function editorOperation(ctx, method, p) {
     if (n.note_type_uid !== type.note_type.uid) continue;
     syncCards(ctx, n, type, cardOrdinals(old, JSON.parse(n.fields_json)), n.deck_uid);
   }
+  materializeModelIds(ctx.s.note_types);
   return {ok:true, revision: ctx.typeRev(type)};
 }
 

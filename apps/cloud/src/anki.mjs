@@ -1,7 +1,7 @@
 import initSqlJs from 'sql.js/dist/sql-asm.js';
 import { check, readPackage, modernModels } from './anki-codec.mjs';
 import { exportPackage } from './anki-export.mjs';
-import { context, counters, dayAt, effectiveEvents, Problem, strings, uid, requireValue } from './vault.mjs';
+import { allocateModelId, context, counters, dayAt, effectiveEvents, materializeModelIds, Problem, strings, uid, requireValue, validModelId } from './vault.mjs';
 import { ensureDeck, saveNote } from './library.mjs';
 import { replay } from './study.mjs';
 import { pathKey, validPath } from './media.mjs';
@@ -130,15 +130,28 @@ function readRows(SQL, input, modern) {
   } finally { db.close(); }
 }
 
-function resolveModel(ctx,id,m) {
+const BUILTIN_TYPE_UIDS = new Set([
+  '01900000-0000-7000-8000-000000000001',
+  '01900000-0000-7000-8000-000000000002',
+  '01900000-0000-7000-8000-000000000003',
+  '01900000-0000-7000-8000-000000000004',
+]);
+
+function hasExistingVaultState(ctx) {
+  return ctx.s.notes.length > 0 || ctx.s.note_types.some(
+    t => !BUILTIN_TYPE_UIDS.has(t.note_type.uid) || validModelId(t.note_type.anki_mid),
+  );
+}
+
+function resolveModel(ctx, id, m, claimedMids, reservedMids) {
   const kind = m.type === 1 ? 'cloze' : 'normal';
   const fields = m.flds.map(({name},ord) => ({ord,name,sticky:false,rtl:false,plain_text:false}));
   const templates = m.tmpls.map(({name,qfmt,afmt},ord) => ({ord,name,qfmt,afmt}));
   check(fields.length && fields.length <= 128 && templates.length && templates.length <= 100);
   strings([m.name,m.css || '',...fields.map(f=>f.name)],130);
   for (const t of templates) strings([t.name,t.qfmt,t.afmt]);
-  const validMid = Number.isSafeInteger(id) && id > 0 ? id : null;
-  const midClaimed = validMid != null && [...ctx.types.values()].some(t => t.note_type.anki_mid === validMid);
+  const validMid = validModelId(id) ? id : null;
+  const midClaimed = validMid != null && claimedMids.has(validMid);
   let match = null;
   for (const t of ctx.types.values()) {
     if (t.note_type.kind === kind && t.note_type.name === m.name && t.note_type.css === (m.css || '') &&
@@ -150,12 +163,19 @@ function resolveModel(ctx,id,m) {
   }
   if (match) {
     // A matching built-in may not yet have an external Anki identity.
-    if (match.note_type.anki_mid == null && validMid != null && !midClaimed) match.note_type.anki_mid = validMid;
+    if (!validModelId(match.note_type.anki_mid) && validMid != null && !midClaimed) {
+      match.note_type.anki_mid = validMid;
+      claimedMids.add(validMid);
+      reservedMids.add(validMid);
+    }
     return match;
   }
+  const assignedMid = validMid != null && !midClaimed ? validMid : allocateModelId(reservedMids);
+  claimedMids.add(assignedMid);
+  reservedMids.add(assignedMid);
   const note_type_uid = uid();
   const row = {note_type:{uid:note_type_uid,name:m.name,kind,css:m.css || '',sort_field_ord:0,
-    anki_mid:midClaimed ? null : validMid,updated_at_ms:ctx.stamp,deleted_at_ms:null},
+    anki_mid:assignedMid,updated_at_ms:ctx.stamp,deleted_at_ms:null},
     fields:fields.map(f=>({...f,note_type_uid})),templates:templates.map(t=>({...t,note_type_uid}))};
   ctx.s.note_types.push(row);
   ctx.types.set(note_type_uid,row);
@@ -212,24 +232,42 @@ async function load(ctx,io,pkg,content) {
     grouped.get(c[1]).push(c);
   }
   const known = new Set([...ctx.notes.values()].map(n => n.anki_guid || n.uid));
-  const resolved = new Map(), deckIds = new Map(), byCard = new Map();
+  const pending = [], incomingMids = new Set();
   let added = 0, skipped = 0, uploaded = 0;
+  for (const row of notes) {
+    const [id,guid,mid,tags,raw] = row;
+    if (guid && known.has(guid)) { skipped++; continue; }
+    if (!grouped.has(id)) continue;
+    check(models.has(mid) && typeof raw === 'string' && typeof tags === 'string' && typeof guid === 'string');
+    if (guid) known.add(guid);
+    if (validModelId(mid)) incomingMids.add(mid);
+    pending.push(row);
+  }
+  if (!pending.length) {
+    return {notes_imported:0,cards_imported:0,notes_skipped_duplicate:skipped,
+      media_files_imported:0,replayed_events:0};
+  }
+  if (hasExistingVaultState(ctx)) materializeModelIds(ctx.s.note_types);
+  const claimedMids = new Set(), reservedMids = new Set(incomingMids);
+  for (const t of ctx.types.values()) {
+    if (validModelId(t.note_type.anki_mid)) claimedMids.add(t.note_type.anki_mid);
+  }
+  for (const t of ctx.s.note_types) {
+    if (validModelId(t.note_type.anki_mid)) reservedMids.add(t.note_type.anki_mid);
+  }
+  const resolved = new Map(), deckIds = new Map(), byCard = new Map();
   function deck(id) {
     if (!deckIds.has(id)) deckIds.set(id,ensureDeck(ctx,decks.get(id) || 'Anki').uid);
     return deckIds.get(id);
   }
-  for (const [id,guid,mid,tags,raw] of notes) {
-    if (guid && known.has(guid)) { skipped++; continue; }
-    if (!grouped.has(id)) continue;
-    check(models.has(mid) && typeof raw === 'string' && typeof tags === 'string' && typeof guid === 'string');
-    if (!resolved.has(mid)) resolved.set(mid,resolveModel(ctx,mid,models.get(mid)));
+  for (const [id,guid,mid,tags,raw] of pending) {
+    if (!resolved.has(mid)) resolved.set(mid,resolveModel(ctx,mid,models.get(mid),claimedMids,reservedMids));
     const model = resolved.get(mid);
     const matches = grouped.get(id);
     const {note_uid} = saveNote(ctx,{deck_uid:deck(matches[0][2]),note_type_uid:model.note_type.uid,
       field_values:raw.split('\x1f'),tags:tags.split(/\s+/).filter(Boolean)});
     const note = ctx.notes.get(note_uid);
     note.anki_guid = guid || null;
-    if (guid) known.add(guid);
     if (Number.isSafeInteger(id) && id > 0 && id <= ctx.now) note.created_at_ms = id;
     const siblings = ctx.s.cards.filter(c=>c.note_uid===note_uid);
     const used = new Set();
@@ -256,6 +294,7 @@ async function load(ctx,io,pkg,content) {
     for (const c of siblings) if (!used.has(c)) c.deleted_at_ms = ctx.stamp;
     added++;
   }
+  if (added) materializeModelIds(ctx.s.note_types);
   const count = addHistory(ctx,byCard,history);
   if (added) {
     for (const [name,bytes] of pkg.media) {

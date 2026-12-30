@@ -130,53 +130,8 @@ priv struct AnkiExportSnapshot {
     events: Vec<ReviewEventRecord>,
 }
 
-/// Assigns deterministic, collision-free Anki model IDs across all live note types
-/// before `deck_prefix` filtering. Pass 1 reserves valid positive imported `anki_mid`
-/// values in `uid ASC` order; Pass 2 fills the rest from `1_700_000_000_000` upward,
-/// skipping any IDs already reserved.
 priv fn assign_export_model_ids(all_note_types: [NoteTypeBundle]) -> Map<str, i64> {
-    let uids: Vec<str> = Vec.with_capacity(all_note_types.len())
-    let raw_mids: Map<str, i64> = Map.new()
-    for b in all_note_types {
-        let uid = b.note_type.uid.clone()
-        if !raw_mids.contains(uid) {
-            uids.push(uid.clone())
-        }
-        let m = match b.note_type.anki_mid {
-            .Some(v) => if v > 0 { v } else { 0 },
-            .None => 0,
-        }
-        raw_mids.insert(uid, m)
-    }
-    uids.sort()
-
-    let ids: Map<str, i64> = Map.new()
-    let used_mids: Map<i64, bool> = Map.new()
-
-    for i in 0u64..uids.len() {
-        let uid = uids[i]
-        let m = raw_mids.lookup(uid) ?? 0
-        if m > 0 && !used_mids.contains(m) {
-            ids.insert(uid.clone(), m)
-            used_mids.insert(m, true)
-        }
-    }
-
-    let next_mid: i64 = 1_700_000_000_000
-    for i in 0u64..uids.len() {
-        let uid = uids[i]
-        if ids.contains(uid) {
-            continue
-        }
-        while used_mids.contains(next_mid) {
-            next_mid = next_mid + 1
-        }
-        ids.insert(uid.clone(), next_mid)
-        used_mids.insert(next_mid, true)
-        next_mid = next_mid + 1
-    }
-
-    ids
+    assign_export_model_ids_with_reserved(all_note_types, Map.new())
 }
 
 priv fn anki_cell_blob(rows: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> {
@@ -1372,19 +1327,141 @@ priv fn clamp_desired_retention(r: f32) -> f64 {
     v
 }
 
-priv fn find_note_type_by_anki_mid_in_tx(mut tx: bsqlite.Database, mid: i64) -> Option<(str, str)>
-    needs { std.sys.Fs }
-    fails { bsqlite.Error }
-{
-    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(mid)]
-    let rows = tx.query_params(
-        "SELECT uid, kind FROM note_types WHERE anki_mid = ? AND deleted_at_ms IS NULL ORDER BY id ASC",
-        p.view_of(),
-    )?
-    if rows.is_empty() {
-        return .None
+priv fn note_type_bundles_exact_match(a: NoteTypeBundle, b: NoteTypeBundle) -> bool {
+    if a.note_type.kind != b.note_type.kind
+        || a.note_type.name != b.note_type.name
+        || a.note_type.css != b.note_type.css
+        || a.note_type.sort_field_ord != b.note_type.sort_field_ord
+        || a.fields.len() != b.fields.len()
+        || a.templates.len() != b.templates.len()
+    {
+        return false
     }
-    .Some((cell_str(rows, 0, 0), cell_str(rows, 0, 1)))
+    let fi: u64 = 0u64
+    while fi < a.fields.len() {
+        let af = a.fields[fi]
+        let bf = b.fields[fi]
+        if af.ord != bf.ord
+            || af.name != bf.name
+            || af.sticky != bf.sticky
+            || af.rtl != bf.rtl
+            || af.plain_text != bf.plain_text
+        {
+            return false
+        }
+        fi = fi + 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < a.templates.len() {
+        let at = a.templates[ti]
+        let bt = b.templates[ti]
+        if at.ord != bt.ord
+            || at.name != bt.name
+            || at.qfmt != bt.qfmt
+            || at.afmt != bt.afmt
+        {
+            return false
+        }
+        ti = ti + 1u64
+    }
+    true
+}
+
+priv fn is_compatible_anki_model_update(existing: NoteTypeBundle, incoming: NoteTypeBundle) -> bool {
+    if existing.note_type.kind != incoming.note_type.kind
+        || existing.note_type.name != incoming.note_type.name
+        || existing.note_type.sort_field_ord != incoming.note_type.sort_field_ord
+        || incoming.fields.len() < existing.fields.len()
+        || incoming.templates.len() < existing.templates.len()
+    {
+        return false
+    }
+    if existing.note_type.css != incoming.note_type.css && !existing.note_type.css.trim().is_empty() {
+        return false
+    }
+    for ef in existing.fields {
+        let found = for inf in incoming.fields {
+            if inf.ord == ef.ord
+                && inf.name == ef.name
+                && inf.sticky == ef.sticky
+                && inf.rtl == ef.rtl
+                && inf.plain_text == ef.plain_text
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    for et in existing.templates {
+        let found = for intpl in incoming.templates {
+            if intpl.ord == et.ord
+                && intpl.name == et.name
+                && intpl.qfmt == et.qfmt
+                && intpl.afmt == et.afmt
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_exact_note_type_match(live_bundles: [NoteTypeBundle], incoming: NoteTypeBundle) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < live_bundles.len() {
+        if note_type_bundles_exact_match(live_bundles[i], incoming) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn with_bundle_identity(bundle: NoteTypeBundle, uid: str, anki_mid: Option<i64>) -> NoteTypeBundle {
+    let fields: Vec<NoteTypeFieldRecord> = Vec.with_capacity(bundle.fields.len())
+    for f in bundle.fields {
+        fields.push(NoteTypeFieldRecord {
+            note_type_uid: uid.clone(),
+            ord: f.ord,
+            name: f.name.clone(),
+            sticky: f.sticky,
+            rtl: f.rtl,
+            plain_text: f.plain_text,
+        })
+    }
+    let templates: Vec<NoteTypeTemplateRecord> = Vec.with_capacity(bundle.templates.len())
+    for t in bundle.templates {
+        templates.push(NoteTypeTemplateRecord {
+            note_type_uid: uid.clone(),
+            ord: t.ord,
+            name: t.name.clone(),
+            qfmt: t.qfmt.clone(),
+            afmt: t.afmt.clone(),
+        })
+    }
+    NoteTypeBundle {
+        note_type: NoteTypeRecord {
+            uid: uid.clone(),
+            name: bundle.note_type.name.clone(),
+            kind: bundle.note_type.kind.clone(),
+            css: bundle.note_type.css.clone(),
+            sort_field_ord: bundle.note_type.sort_field_ord,
+            anki_mid,
+            updated_at_ms: bundle.note_type.updated_at_ms,
+            deleted_at_ms: .None,
+        },
+        fields,
+        templates,
+    }
 }
 
 priv fn map_anki_rev_type_to_state_before(rev_type: i64) -> i64 {
@@ -1696,6 +1773,71 @@ pub fn import_anki_package(
         }
 
         // 2. Note types (`notetypes`, `fields`, `templates`): pre-group fields & templates by `ntid`.
+        let existing_guid_rows = tx.query(
+            "SELECT anki_guid, uid, note_kind FROM notes WHERE anki_guid IS NOT NULL AND deleted_at_ms IS NULL",
+        )?
+        let existing_guids: Map<str, (str, str)> = Map.new()
+        let egi: u64 = 0u64
+        while egi < existing_guid_rows.len() {
+            let g_val = cell_str(existing_guid_rows, egi, 0u64)
+            let u_val = cell_str(existing_guid_rows, egi, 1u64)
+            let k_raw = cell_str(existing_guid_rows, egi, 2u64)
+            let nt_k = if k_raw == "cloze" { "cloze" } else { "normal" }
+            if !g_val.is_empty() && !existing_guids.contains(g_val) {
+                existing_guids.insert(g_val, (u_val, nt_k))
+            }
+            egi = egi + 1u64
+        }
+
+        let needed_mids_for_new_notes: Map<i64, bool> = Map.new()
+        let seen_batch_guids: Map<str, bool> = Map.new()
+        for n in parsed.notes {
+            if !n.guid.is_empty() {
+                if existing_guids.contains(n.guid) || seen_batch_guids.contains(n.guid) {
+                    continue
+                }
+                seen_batch_guids.insert(n.guid.clone(), true)
+            }
+            needed_mids_for_new_notes.insert(n.mid, true)
+        }
+
+        if has_existing_vault_state_in_tx(mut tx)?
+            && !parsed.notetypes.is_empty()
+            && (parsed.notes.is_empty() || !needed_mids_for_new_notes.is_empty())
+        {
+            let _ = materialize_note_type_mids_in_tx(mut tx)?
+        }
+
+        let all_bundles = list_note_type_bundles(mut tx, true)?
+        let live_bundles: Vec<NoteTypeBundle> = Vec.with_capacity(all_bundles.len())
+        let live_by_mid: Map<i64, u64> = Map.new()
+        let claimed_mids: Map<i64, bool> = Map.new()
+        let reserved_mids: Map<i64, bool> = Map.new()
+        for b in all_bundles {
+            match b.note_type.anki_mid {
+                .Some(v) => if v > 0 { reserved_mids.insert(v, true) },
+                .None => (),
+            }
+            if b.note_type.deleted_at_ms is .None {
+                let idx = live_bundles.len()
+                match b.note_type.anki_mid {
+                    .Some(v) => if v > 0 {
+                        claimed_mids.insert(v, true)
+                        if !live_by_mid.contains(v) {
+                            live_by_mid.insert(v, idx)
+                        }
+                    },
+                    .None => (),
+                }
+                live_bundles.push(b.clone())
+            }
+        }
+        for nt in parsed.notetypes {
+            if nt.id > 0 && (parsed.notes.is_empty() || needed_mids_for_new_notes.contains(nt.id)) {
+                reserved_mids.insert(nt.id, true)
+            }
+        }
+
         let fields_by_ntid: Map<i64, Vec<u64>> = Map.new()
         let fi: u64 = 0u64
         while fi < parsed.fields.len() {
@@ -1718,14 +1860,14 @@ pub fn import_anki_package(
         let mid_to_nt: Map<i64, (str, str)> = Map.new()
         let note_type_count: u64 = 0
         for nt in parsed.notetypes {
+            let referenced_by_new_note = needed_mids_for_new_notes.contains(nt.id)
+            if !parsed.notes.is_empty() && !referenced_by_new_note {
+                continue
+            }
             let kind = if nt.config.kind == recolo.domain.ANKI_NOTETYPE_KIND_CLOZE {
                 "cloze"
             } else {
                 "normal"
-            }
-            let nt_uid = match find_note_type_by_anki_mid_in_tx(mut tx, nt.id)? {
-                .Some((existing_uid, _)) => existing_uid,
-                .None => uuid_gen.next_v7(now_ms, 2u64, nt.id),
             }
             let nt_name = if nt.name.trim().is_empty() { "Anki Note Type" } else { nt.name.trim() }
             let nt_upd = if nt.mtime_secs > 0 { nt.mtime_secs * 1000 } else { now_ms }
@@ -1738,7 +1880,7 @@ pub fn import_anki_package(
                     for idx in f_idxs {
                         let f = parsed.fields[idx]
                         nt_fields.push(NoteTypeFieldRecord {
-                            note_type_uid: nt_uid.clone(),
+                            note_type_uid: "",
                             ord: if f.ord < 0 { 0 } else { f.ord },
                             name: if f.name.trim().is_empty() { "Field ${f.ord}" } else { f.name.trim() },
                             sticky: f.config.sticky,
@@ -1751,7 +1893,7 @@ pub fn import_anki_package(
             }
             if nt_fields.is_empty() {
                 nt_fields.push(NoteTypeFieldRecord {
-                    note_type_uid: nt_uid.clone(),
+                    note_type_uid: "",
                     ord: 0,
                     name: "Front",
                 })
@@ -1764,7 +1906,7 @@ pub fn import_anki_package(
                     for idx in t_idxs {
                         let t = parsed.templates[idx]
                         nt_templates.push(NoteTypeTemplateRecord {
-                            note_type_uid: nt_uid.clone(),
+                            note_type_uid: "",
                             ord: if t.ord < 0 { 0 } else { t.ord },
                             name: if t.name.trim().is_empty() { "Card ${t.ord + 1}" } else { t.name.trim() },
                             qfmt: t.config.qfmt.clone(),
@@ -1776,7 +1918,7 @@ pub fn import_anki_package(
             }
             if nt_templates.is_empty() {
                 nt_templates.push(NoteTypeTemplateRecord {
-                    note_type_uid: nt_uid.clone(),
+                    note_type_uid: "",
                     ord: 0,
                     name: "Card 1",
                     qfmt: "{{Front}}",
@@ -1784,22 +1926,106 @@ pub fn import_anki_package(
                 })
             }
 
-            let bundle = NoteTypeBundle {
+            let incoming_bundle = NoteTypeBundle {
                 note_type: NoteTypeRecord {
-                    uid: nt_uid.clone(),
+                    uid: "",
                     name: nt_name,
                     kind: kind.clone(),
                     css: nt.config.css.clone(),
                     sort_field_ord: sort_ord,
-                    anki_mid: .Some(nt.id),
+                    anki_mid: if nt.id > 0 { .Some(nt.id) } else { .None },
                     updated_at_ms: nt_upd,
                     deleted_at_ms: .None,
                 },
                 fields: nt_fields,
                 templates: nt_templates,
             }
-            upsert_note_type_bundle_in_tx(mut tx, bundle)?
-            mid_to_nt.insert(nt.id, (nt_uid, kind))
+
+            // 1. Exact match first (prefer matching by MID when present, else scan live bundles).
+            let exact_idx: Option<u64> = if nt.id > 0 {
+                match live_by_mid.lookup(nt.id) {
+                    .Some(idx) => if note_type_bundles_exact_match(live_bundles[idx], incoming_bundle) {
+                        .Some(idx)
+                    } else {
+                        find_exact_note_type_match(live_bundles.view_of(), incoming_bundle)
+                    },
+                    .None => find_exact_note_type_match(live_bundles.view_of(), incoming_bundle),
+                }
+            } else {
+                find_exact_note_type_match(live_bundles.view_of(), incoming_bundle)
+            }
+            match exact_idx {
+                .Some(match_idx) => {
+                    let m_uid = live_bundles[match_idx].note_type.uid.clone()
+                    let m_kind = live_bundles[match_idx].note_type.kind.clone()
+                    let cur_mid = match live_bundles[match_idx].note_type.anki_mid {
+                        .Some(v) => v,
+                        .None => 0i64,
+                    }
+                    if cur_mid <= 0 && nt.id > 0 && !claimed_mids.contains(nt.id) {
+                        let p_mid: Vec<bsqlite.OwnedVal> = [
+                            bsqlite.OwnedVal.Int(nt.id),
+                            bsqlite.OwnedVal.text(m_uid),
+                        ]
+                        let _ = tx.exec_params("UPDATE note_types SET anki_mid = ? WHERE uid = ?", p_mid.view_of())?
+                        live_bundles[match_idx].note_type.anki_mid = .Some(nt.id)
+                        claimed_mids.insert(nt.id, true)
+                        reserved_mids.insert(nt.id, true)
+                        live_by_mid.insert(nt.id, match_idx)
+                        note_type_count = note_type_count + 1
+                    }
+                    mid_to_nt.insert(nt.id, (m_uid, m_kind))
+                    continue
+                }
+                .None => ()
+            }
+
+            // 2. Existing live MID check: never overwrite unreferenced or incompatible models.
+            if nt.id > 0 {
+                match live_by_mid.lookup(nt.id) {
+                    .Some(idx) => {
+                        if !referenced_by_new_note {
+                            continue
+                        }
+                        if is_compatible_anki_model_update(live_bundles[idx], incoming_bundle) {
+                            let existing_uid = live_bundles[idx].note_type.uid.clone()
+                            let updated = with_bundle_identity(incoming_bundle, existing_uid, .Some(nt.id))
+                            upsert_note_type_bundle_in_tx(mut tx, updated)?
+                            live_bundles[idx] = updated
+                            mid_to_nt.insert(nt.id, (existing_uid, kind.clone()))
+                            note_type_count = note_type_count + 1
+                            continue
+                        }
+                        let new_uid = uuid_gen.next_v7(now_ms, 2u64, nt.id)
+                        let new_mid = allocate_next_unused_mid(mut claimed_mids, mut reserved_mids)
+                        let created = with_bundle_identity(incoming_bundle, new_uid, .Some(new_mid))
+                        upsert_note_type_bundle_in_tx(mut tx, created)?
+                        let new_idx = live_bundles.len()
+                        live_bundles.push(created)
+                        live_by_mid.insert(new_mid, new_idx)
+                        mid_to_nt.insert(nt.id, (new_uid, kind.clone()))
+                        note_type_count = note_type_count + 1
+                        continue
+                    }
+                    .None => ()
+                }
+            }
+
+            // 3. Unclaimed MID: preserve valid incoming MID or allocate next unused slot.
+            let new_uid = uuid_gen.next_v7(now_ms, 2u64, nt.id)
+            let new_mid = if nt.id > 0 && !claimed_mids.contains(nt.id) {
+                claimed_mids.insert(nt.id, true)
+                reserved_mids.insert(nt.id, true)
+                nt.id
+            } else {
+                allocate_next_unused_mid(mut claimed_mids, mut reserved_mids)
+            }
+            let created = with_bundle_identity(incoming_bundle, new_uid, .Some(new_mid))
+            upsert_note_type_bundle_in_tx(mut tx, created)?
+            let new_idx = live_bundles.len()
+            live_bundles.push(created)
+            live_by_mid.insert(new_mid, new_idx)
+            mid_to_nt.insert(nt.id, (new_uid, kind))
             note_type_count = note_type_count + 1
         }
 
@@ -1864,22 +2090,6 @@ pub fn import_anki_package(
         }
 
         // 4. Notes (`notes`): single prepared statement for all imported notes, deduplicating by `anki_guid`.
-        let existing_guid_rows = tx.query(
-            "SELECT anki_guid, uid, note_kind FROM notes WHERE anki_guid IS NOT NULL AND deleted_at_ms IS NULL",
-        )?
-        let existing_guids: Map<str, (str, str)> = Map.new()
-        let egi: u64 = 0u64
-        while egi < existing_guid_rows.len() {
-            let g_val = cell_str(existing_guid_rows, egi, 0u64)
-            let u_val = cell_str(existing_guid_rows, egi, 1u64)
-            let k_raw = cell_str(existing_guid_rows, egi, 2u64)
-            let nt_k = if k_raw == "cloze" { "cloze" } else { "normal" }
-            if !g_val.is_empty() && !existing_guids.contains(g_val) {
-                existing_guids.insert(g_val, (u_val, nt_k))
-            }
-            egi = egi + 1u64
-        }
-
         let nid_to_note: Map<i64, (str, str)> = Map.new()
         let note_count: u64 = 0
         let notes_skipped_duplicate: u64 = 0u64
@@ -2475,6 +2685,10 @@ pub fn import_anki_package(
             if revlog_count > 0u64 {
                 replayed_events = rebuild_projections_in_tx(mut tx, tz_offset_s)?
             }
+        }
+
+        if note_count > 0u64 || note_type_count > 0u64 {
+            let _ = materialize_note_type_mids_in_tx(mut tx)?
         }
 
         // Advance vault HLC metadata past the highest imported HLC timestamp.

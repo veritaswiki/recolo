@@ -654,6 +654,10 @@ fn rpc_handle_editor_save_note(mut s: DesktopSession, params: std.json.Value) ->
             require_cards: true,
         })?,
     }
+    if note_uid_opt is .None {
+        s.note_types_loaded = false
+        s.cached_note_types = Vec.new()
+    }
     s.card_cache = ActiveCardCache {}
     s.record_write_commit()?
     std.json.encode<RpcEditorSaveNoteResult>(RpcEditorSaveNoteResult {

@@ -2,12 +2,59 @@ import { DAY, clamp } from './fsrs.mjs';
 import demo from '../demo.generated.json' with { type: 'json' };
 
 export const defaults = JSON.parse(demo.snapshot.presets[0].fsrs7_params_json);
+export const MODEL_ID_BASE = 1700000000000;
+export const validModelId = id => Number.isSafeInteger(id) && id > 0;
 export const uid = () => crypto.randomUUID();
 export const live = row => row.deleted_at_ms == null;
 export const inDeck = (path, prefix) => !prefix || path === prefix || path.startsWith(prefix + '::');
 export const dayISO = day => new Date(day * DAY).toISOString().slice(0, 10);
 export const dayAt = (ms, offset, rollover) => Math.floor((ms + offset * 1000 - rollover * 3600000) / DAY);
 export const cardStates = ['new', 'learning', 'review', 'relearning'];
+
+export function modelIds(types, extraReserved = null) {
+  const byUid = new Map();
+  const entries = types instanceof Map ? types.values() : types;
+  for (const t of entries) {
+    if (t && live(t.note_type) && !byUid.has(t.note_type.uid)) byUid.set(t.note_type.uid, t);
+  }
+  const ids = new Map(), used = new Set();
+  const ordered = [...byUid.keys()].sort();
+  for (const id of ordered) {
+    const mid = byUid.get(id).note_type.anki_mid;
+    if (!validModelId(mid) || used.has(mid)) continue;
+    ids.set(id, mid);
+    used.add(mid);
+  }
+  let next = MODEL_ID_BASE;
+  for (const id of ordered) {
+    if (ids.has(id)) continue;
+    while (used.has(next) || extraReserved?.has(next)) next++;
+    ids.set(id, next);
+    used.add(next++);
+  }
+  return ids;
+}
+
+export function allocateModelId(reserved) {
+  let next = MODEL_ID_BASE;
+  while (reserved.has(next)) next++;
+  reserved.add(next);
+  return next;
+}
+
+export function materializeModelIds(noteTypes) {
+  const liveMap = new Map(), deletedReserved = new Set();
+  for (const t of noteTypes) {
+    if (live(t.note_type)) liveMap.set(t.note_type.uid, t);
+    else if (validModelId(t.note_type.anki_mid)) deletedReserved.add(t.note_type.anki_mid);
+  }
+  const assigned = modelIds(liveMap, deletedReserved);
+  for (const [id, mid] of assigned) {
+    const nt = liveMap.get(id).note_type;
+    if (nt.anki_mid !== mid) nt.anki_mid = mid;
+  }
+  return assigned;
+}
 
 // The scheduling projection has no card identity, deck or suspension flags.
 // Only these fields can be restored from a history-free card's first grade.
@@ -64,6 +111,7 @@ export function freshVault(now, tz, withDemo = false) {
       }
     }
     value.files.push({path: 'media/chime.wav', key: null, bytes: atob(demo.chime).length});
+    materializeModelIds(s.note_types);
   } else {
     s.cards = [];
     s.decks = [];
@@ -71,6 +119,7 @@ export function freshVault(now, tz, withDemo = false) {
     s.daily_counters = [];
     s.presets[0].uid = uid();
     s.presets[0].updated_at_ms = now;
+    for (const t of s.note_types) t.note_type.anki_mid = null;
   }
   Object.assign(s.meta, {vault_uid: uid(), device_uid: uid(), epoch_day_utc: day - (withDemo ? demo.day : 0),
     hlc_last_ms: now, hlc_last_counter: 0});

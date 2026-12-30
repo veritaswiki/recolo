@@ -789,8 +789,17 @@ fn rpc_note_revision(note: recolo.storage.NoteRecord) -> str {
     recolo.domain.sha256_to_hex(std.crypto.sha256(std.json.encode<recolo.storage.NoteRecord>(note)))
 }
 
+fn normalize_note_type_bundle_for_revision(
+    bundle: recolo.storage.NoteTypeBundle,
+) -> recolo.storage.NoteTypeBundle {
+    let copy = bundle.clone()
+    copy.note_type.anki_mid = .None
+    copy
+}
+
 fn rpc_template_revision(bundle: recolo.storage.NoteTypeBundle) -> str {
-    recolo.domain.sha256_to_hex(std.crypto.sha256(std.json.encode<recolo.storage.NoteTypeBundle>(bundle)))
+    let normalized = normalize_note_type_bundle_for_revision(bundle)
+    recolo.domain.sha256_to_hex(std.crypto.sha256(std.json.encode<recolo.storage.NoteTypeBundle>(normalized)))
 }
 
 fn rpc_review_revision(
@@ -799,7 +808,10 @@ fn rpc_review_revision(
     let hash = std.crypto.Sha256.new()
     hash.update(std.json.encode<recolo.storage.CardRecord>(card))
     hash.update(std.json.encode<recolo.storage.NoteRecord>(note))
-    if bundle is .Some(b) { hash.update(std.json.encode<recolo.storage.NoteTypeBundle>(b)) }
+    if bundle is .Some(b) {
+        let normalized = normalize_note_type_bundle_for_revision(b)
+        hash.update(std.json.encode<recolo.storage.NoteTypeBundle>(normalized))
+    }
     recolo.domain.sha256_to_hex(hash.finish())
 }
 

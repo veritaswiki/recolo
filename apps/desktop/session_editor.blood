@@ -76,6 +76,10 @@ fn handle_save_typed_note(
     } else {
         recolo.ui.notice("笔记已保存，共 ${outcome.cards.len()} 张卡片。", "Saved note (${outcome.cards.len()} card(s)).")
     }
+    if editing_note_uid is .None {
+        s.note_types_loaded = false
+        s.cached_note_types = Vec.new()
+    }
     s.card_cache = ActiveCardCache {}
     s.record_write_commit()?
     refresh_ui_domains(mut s, RefreshMask.for_note_mutation(), false)?

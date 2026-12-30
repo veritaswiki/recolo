@@ -9,7 +9,7 @@ import { unzipSync, zipSync } from 'fflate';
 import initSqlJs from 'sql.js';
 import { packDirectoryToTarGz, prepareUploadedBackupPath } from '../../web/backup-archive.mjs';
 import { client } from './support.mjs';
-import { readPackage } from '../src/anki-codec.mjs';
+import { readPackage, modernModels } from '../src/anki-codec.mjs';
 import { pack, unpack } from '../src/tar.mjs';
 import { hash } from '../src/storage.mjs';
 import { context, freshVault, demoChime } from '../src/vault.mjs';
@@ -926,4 +926,787 @@ test('Anki export maps relearning cards to queue 1 with Unix-second due while ke
       labels.map((_,i)=>i+1),
     );
   }
+});
+
+test('persistent Anki model IDs survive same-vault collisions, reserved MIDs, upgrades and native updates',async t => {
+  const SQL = await initSqlJs();
+  function readModelsAndNoteMids(pkg) {
+    const input = readPackage(pkg);
+    const db = new SQL.Database(input.db);
+    try {
+      let modelMap;
+      if (input.modern) {
+        modelMap = Object.fromEntries(db.exec('SELECT name,id FROM notetypes')[0].values);
+      } else {
+        const data = JSON.parse(db.exec('SELECT models FROM col')[0].values[0][0]);
+        modelMap = Object.fromEntries(Object.values(data).map(m=>[m.name,m.id]));
+      }
+      const noteRows = db.exec('SELECT guid,mid,flds FROM notes');
+      const notes = noteRows.length ? noteRows[0].values.map(([guid,mid,flds])=>({guid,mid,flds})) : [];
+      return {models:modelMap,notes,modern:input.modern};
+    } finally { db.close(); }
+  }
+  function makeApkgFromModels(modelsList,notesList) {
+    const db = new SQL.Database();
+    try {
+      db.run(`
+        CREATE TABLE col(id INTEGER PRIMARY KEY,crt INTEGER,mod INTEGER,scm INTEGER,ver INTEGER,dty INTEGER,usn INTEGER,ls INTEGER,conf TEXT,models TEXT,decks TEXT,dconf TEXT,tags TEXT);
+        CREATE TABLE notes(id INTEGER PRIMARY KEY,guid TEXT,mid INTEGER,mod INTEGER,usn INTEGER,tags TEXT,flds TEXT,sfld TEXT,csum INTEGER,flags INTEGER,data TEXT);
+        CREATE TABLE cards(id INTEGER PRIMARY KEY,nid INTEGER,did INTEGER,ord INTEGER,mod INTEGER,usn INTEGER,type INTEGER,queue INTEGER,due INTEGER,ivl INTEGER,factor INTEGER,reps INTEGER,lapses INTEGER,left INTEGER,odue INTEGER,odid INTEGER,flags INTEGER,data TEXT);
+        CREATE TABLE revlog(id INTEGER PRIMARY KEY,cid INTEGER,usn INTEGER,ease INTEGER,ivl INTEGER,lastIvl INTEGER,factor INTEGER,time INTEGER,type INTEGER);
+        CREATE TABLE graves(usn INTEGER,oid INTEGER,type INTEGER);
+      `);
+      const nowS = Math.floor(Date.now()/1000);
+      const decks = {};
+      const deckIdByName = new Map();
+      for (const n of notesList) {
+        if (!deckIdByName.has(n.deck)) {
+          const did = deckIdByName.size + 1;
+          deckIdByName.set(n.deck,did);
+          decks[did] = {id:did,name:n.deck,mod:nowS,usn:0,desc:'',dyn:0,collapsed:false,conf:1,
+            extendNew:0,extendRev:0,newToday:[0,0],revToday:[0,0],lrnToday:[0,0],timeToday:[0,0]};
+        }
+      }
+      const modelsObj = {};
+      for (const m of modelsList) {
+        modelsObj[m.id] = {
+          id:m.id,name:m.name,type:m.kind==='cloze'?1:0,mod:nowS,usn:0,sortf:0,did:1,
+          css:m.css ?? '.card { font-family: Arial; font-size: 20px; }',
+          flds:m.fields.map((name,ord)=>({name,ord,sticky:false,rtl:false,font:'Arial',size:20,media:[]})),
+          tmpls:m.templates.map((tmpl,ord)=>({name:tmpl.name,ord,qfmt:tmpl.qfmt,afmt:tmpl.afmt,did:null,bqfmt:'',bafmt:''})),
+          tags:[],vers:[],latexPre:'',latexPost:'',req:m.templates.map((_,ord)=>[ord,'any',[0]]),
+        };
+      }
+      db.run('INSERT INTO col VALUES (1,?,?,?,11,0,0,0,?,?,?,?,?)',
+        [nowS,nowS*1000,nowS*1000,'{}',JSON.stringify(modelsObj),JSON.stringify(decks),'{}','{}']);
+      notesList.forEach((n,idx)=>{
+        const nid = 1000 + idx;
+        db.run('INSERT INTO notes VALUES (?,?,?,?,0,?,?,?,0,0,?)',
+          [nid,n.guid,n.mid,nowS,'  ',n.fields.join('\x1f'),n.fields[0],'']);
+        db.run('INSERT INTO cards VALUES (?,?,?,?,?,0,0,0,?,0,2500,0,0,0,0,0,0,?)',
+          [2000+idx,nid,deckIdByName.get(n.deck),0,nowS,idx+1,'']);
+      });
+      return zipSync({'collection.anki2':db.export(),media:new TextEncoder().encode('{}')});
+    } finally { db.close(); }
+  }
+  async function stripAnkiMidInBackup(rawTarGz) {
+    const files = unpack(gunzipSync(rawTarGz));
+    const snapshot = JSON.parse(new TextDecoder().decode(files.get('records/snapshot.json')));
+    for (const nt of snapshot.note_types) nt.note_type.anki_mid = null;
+    const snapBytes = new TextEncoder().encode(JSON.stringify(snapshot));
+    files.set('records/snapshot.json',snapBytes);
+    const index = JSON.parse(new TextDecoder().decode(files.get('backup.json')));
+    const snapEntry = index.records.find(r=>r.path==='snapshot.json');
+    snapEntry.bytes = snapBytes.length;
+    snapEntry.sha256 = await hash(snapBytes);
+    files.set('backup.json',new TextEncoder().encode(JSON.stringify(index)));
+    return new Uint8Array(await new Response(pack(files,['media'])).arrayBuffer());
+  }
+  function makeExternalClozeModel(id,name='External cloze') {
+    return {
+      id,name,kind:'cloze',fields:['Text','Back Extra'],
+      templates:[{name:'Cloze',qfmt:'{{cloze:Text}}',afmt:'{{cloze:Text}}<br>{{Back Extra}}'}],
+    };
+  }
+  function makeExternalVocabModel(id,name='External vocab') {
+    return {
+      id,name,kind:'normal',fields:['Word','Meaning'],
+      templates:[{name:'Card 1',qfmt:'{{Word}}',afmt:'{{FrontSide}}<hr id=answer>{{Meaning}}'}],
+    };
+  }
+  function assertNotesMatchModels(parsed,expectedByName) {
+    assert.deepEqual(parsed.models,expectedByName);
+    const known = new Set(Object.values(parsed.models));
+    for (const n of parsed.notes) assert.ok(known.has(n.mid),`note mid ${n.mid} not in ${JSON.stringify(parsed.models)}`);
+  }
+
+  // 1) Cloud same-vault collision + legal unconflicted MID reservation + read-only GET + idempotence + full backup restore.
+  const src = client('same-vault-models');
+  const types = (await src.rpc('vault.state')).note_types;
+  const qDeck = await src.rpc('deck.create',{name:'Questions'});
+  const gDeck = await src.rpc('deck.create',{name:'Gaps'});
+  const basicType = types.find(nt=>nt.name==='Basic');
+  const clozeType = types.find(nt=>nt.name==='Cloze');
+  await src.rpc('editor.save_note',{deck_uid:qDeck.deck_uid,note_type_uid:basicType.uid,field_values:['Original term','Answer']});
+  await src.rpc('editor.save_note',{deck_uid:gDeck.deck_uid,note_type_uid:clozeType.uid,field_values:['Fill {{c1::gap}}','Answer']});
+
+  const revBefore = await src.revision();
+  const allBeforePkg = await src.bytes('/api/download/apkg');
+  const basicBeforePkg = await src.bytes('/api/download/apkg?deck_prefix=Questions');
+  assert.equal(await src.revision(),revBefore,'GET /api/download/apkg must be read-only');
+  const allBefore = readModelsAndNoteMids(allBeforePkg).models;
+  const basicBefore = readModelsAndNoteMids(basicBeforePkg);
+  assert.equal(allBefore.Basic,1700000000000);
+  assert.deepEqual(basicBefore.models,{Basic:allBefore.Basic});
+  assert.equal(basicBefore.notes.length,1);
+  assert.equal(basicBefore.notes[0].mid,allBefore.Basic);
+
+  const reservedVocabMid = allBefore.Basic + types.length;
+  const collidingDualPkg = makeApkgFromModels(
+    [makeExternalClozeModel(allBefore.Basic),makeExternalVocabModel(reservedVocabMid)],
+    [
+      {guid:'ext-cloze-guid-1',mid:allBefore.Basic,deck:'External',fields:['Fill {{c1::external}}','Extra']},
+      {guid:'ext-vocab-guid-1',mid:reservedVocabMid,deck:'Vocab',fields:['Term','Meaning']},
+    ],
+  );
+  const imp1 = await src.request('/api/upload/apkg',collidingDualPkg);
+  assert.equal(imp1.status,200);
+  assert.equal((await imp1.json()).result.notes_imported,2);
+
+  const allAfterParsed = readModelsAndNoteMids(await src.bytes('/api/download/apkg'));
+  const allAfter = allAfterParsed.models;
+  assert.equal(allAfter.Basic,allBefore.Basic);
+  assert.equal(allAfter.Cloze,allBefore.Cloze);
+  assert.equal(allAfter['External vocab'],reservedVocabMid);
+  assert.ok(Number.isSafeInteger(allAfter['External cloze']) && allAfter['External cloze'] > 0);
+  assert.equal(new Set(Object.values(allAfter)).size,types.length+2);
+  assertNotesMatchModels(allAfterParsed,allAfter);
+
+  const qAfter = readModelsAndNoteMids(await src.bytes('/api/download/apkg?deck_prefix=Questions'));
+  const extAfterPkg = await src.bytes('/api/download/apkg?deck_prefix=External');
+  const extAfter = readModelsAndNoteMids(extAfterPkg);
+  const vocAfter = readModelsAndNoteMids(await src.bytes('/api/download/apkg?deck_prefix=Vocab'));
+  assertNotesMatchModels(qAfter,{Basic:allAfter.Basic});
+  assertNotesMatchModels(extAfter,{'External cloze':allAfter['External cloze']});
+  assertNotesMatchModels(vocAfter,{'External vocab':allAfter['External vocab']});
+
+  // Duplicate import of same colliding package -> 0 new, 2 skipped.
+  const dupRes = await src.request('/api/upload/apkg',collidingDualPkg);
+  assert.equal(dupRes.status,200);
+  const dupJson = (await dupRes.json()).result;
+  assert.equal(dupJson.notes_imported,0);
+  assert.equal(dupJson.notes_skipped_duplicate,2);
+
+  // Re-import External cloze with a fresh GUID still colliding on allBefore.Basic.
+  const collidingClozeFreshGuid = makeApkgFromModels(
+    [makeExternalClozeModel(allBefore.Basic)],
+    [{guid:'ext-cloze-guid-2',mid:allBefore.Basic,deck:'External',fields:['Fill {{c1::second}}','Extra 2']}],
+  );
+  const freshGuidRes = await src.request('/api/upload/apkg',collidingClozeFreshGuid);
+  assert.equal(freshGuidRes.status,200);
+  assert.equal((await src.rpc('vault.state')).note_types.length,types.length+2);
+  const afterFreshGuid = readModelsAndNoteMids(await src.bytes('/api/download/apkg')).models;
+  assert.equal(afterFreshGuid.Basic,allAfter.Basic);
+  assert.equal(afterFreshGuid['External cloze'],allAfter['External cloze']);
+
+  // Add another Basic note and import a second colliding model; all prior MIDs stay stable.
+  await src.rpc('editor.save_note',{deck_uid:qDeck.deck_uid,note_type_uid:basicType.uid,field_values:['Second term','Second answer']});
+  const secondCollidingPkg = makeApkgFromModels(
+    [makeExternalVocabModel(allBefore.Basic,'External second')],
+    [{guid:'ext-second-guid-1',mid:allBefore.Basic,deck:'Second',fields:['Second word','Second meaning']}],
+  );
+  assert.equal((await src.request('/api/upload/apkg',secondCollidingPkg)).status,200);
+  const afterSecond = readModelsAndNoteMids(await src.bytes('/api/download/apkg')).models;
+  assert.equal(afterSecond.Basic,allAfter.Basic);
+  assert.equal(afterSecond.Cloze,allAfter.Cloze);
+  assert.equal(afterSecond['External cloze'],allAfter['External cloze']);
+  assert.equal(afterSecond['External vocab'],allAfter['External vocab']);
+  assert.ok(Number.isSafeInteger(afterSecond['External second']) && afterSecond['External second'] > 0);
+  assert.equal(new Set(Object.values(afterSecond)).size,types.length+3);
+
+  // Full backup restore to a fresh cloud vault preserves all MIDs.
+  const fullBackupRaw = await src.bytes('/api/download/backup');
+  const cloudRestored = client('same-vault-models-restored');
+  assert.equal((await cloudRestored.request('/api/upload/backup',fullBackupRaw)).status,200);
+  const restoredModels = readModelsAndNoteMids(await cloudRestored.bytes('/api/download/apkg')).models;
+  assert.deepEqual(restoredModels,afterSecond);
+
+  // 2) Cloud legacy vault upgrade (all note_types have anki_mid: null).
+  const legacySrc = client('legacy-mid-source');
+  const lqDeck = await legacySrc.rpc('deck.create',{name:'Questions'});
+  const lBasic = (await legacySrc.rpc('vault.state')).note_types.find(nt=>nt.name==='Basic');
+  await legacySrc.rpc('editor.save_note',{deck_uid:lqDeck.deck_uid,note_type_uid:lBasic.uid,field_values:['Legacy term','Legacy answer']});
+  const legacyBackup = await stripAnkiMidInBackup(await legacySrc.bytes('/api/download/backup'));
+  const legacyCloud = client('legacy-mid-cloud');
+  assert.equal((await legacyCloud.request('/api/upload/backup',legacyBackup)).status,200);
+  const legacyRev = await legacyCloud.revision();
+  const legacyExport = readModelsAndNoteMids(await legacyCloud.bytes('/api/download/apkg')).models;
+  assert.equal(await legacyCloud.revision(),legacyRev,'legacy GET /api/download/apkg must be read-only');
+  assert.equal(legacyExport.Basic,1700000000000);
+  const legacyCollidingPkg = makeApkgFromModels(
+    [makeExternalClozeModel(1700000000000)],
+    [{guid:'legacy-ext-cloze-1',mid:1700000000000,deck:'External',fields:['Fill {{c1::legacy}}','Extra']}],
+  );
+  assert.equal((await legacyCloud.request('/api/upload/apkg',legacyCollidingPkg)).status,200);
+  const legacyAfter = readModelsAndNoteMids(await legacyCloud.bytes('/api/download/apkg')).models;
+  assert.equal(legacyAfter.Basic,1700000000000);
+  assert.ok(Number.isSafeInteger(legacyAfter['External cloze']) && legacyAfter['External cloze'] > 0);
+  assert.notEqual(legacyAfter['External cloze'],legacyAfter.Basic);
+
+  // 3) Native coverage (runs only when RECOLO_BIN is provided).
+  if (bin) {
+    const root = await mkdtemp(join(tmpdir(),'recolo-persist-mids-'));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+
+    const basicBeforePath = join(root,'cloud-basic-before.apkg');
+    const extAfterPath = join(root,'cloud-ext-after.apkg');
+    const rawCollidingPath = join(root,'raw-colliding.apkg');
+    const rawCollidingFreshPath = join(root,'raw-colliding-fresh.apkg');
+    const legalUpdatePath = join(root,'legal-update.apkg');
+    const legacyBackupPath = join(root,'legacy-backup');
+    const legacyCollidingPath = join(root,'legacy-colliding.apkg');
+    await writeFile(basicBeforePath,basicBeforePkg);
+    await writeFile(extAfterPath,extAfterPkg);
+    const rawCollidingPkg = makeApkgFromModels(
+      [makeExternalClozeModel(allBefore.Basic)],
+      [{guid:'native-raw-cloze-1',mid:allBefore.Basic,deck:'External',fields:['Fill {{c1::external}}','Extra']}],
+    );
+    const rawCollidingFreshPkg = makeApkgFromModels(
+      [makeExternalClozeModel(allBefore.Basic)],
+      [{guid:'native-raw-cloze-2',mid:allBefore.Basic,deck:'External',fields:['Fill {{c1::again}}','Extra 2']}],
+    );
+    const legalUpdatePkg = makeApkgFromModels(
+      [{
+        id:allBefore.Basic,name:'Basic',kind:'normal',fields:['Front','Back','Extra'],
+        css:'.card { color: teal; }',
+        templates:[{name:'Card 1',qfmt:'{{Front}}',afmt:'{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}{{#Extra}}<div class="extra">{{Extra}}</div>{{/Extra}}'}],
+      }],
+      [{guid:'native-legal-update-1',mid:allBefore.Basic,deck:'Questions',fields:['Updated term','Updated answer','']}],
+    );
+    await writeFile(rawCollidingPath,rawCollidingPkg);
+    await writeFile(rawCollidingFreshPath,rawCollidingFreshPkg);
+    await writeFile(legalUpdatePath,legalUpdatePkg);
+    await writeFile(legacyCollidingPath,legacyCollidingPkg);
+
+    // 3a) Independent native target imports cloud basicBefore then cloud extAfter.
+    const [,tBasic,,tAfterBasic,tAfterExt] = native(join(root,'native-target-clean'),[
+      ['anki.import',{path:basicBeforePath}],
+      ['vault.state',{deck_prefix:'Questions'}],
+      ['anki.import',{path:extAfterPath}],
+      ['vault.state',{deck_prefix:'Questions'}],
+      ['vault.state',{deck_prefix:'External'}],
+    ]);
+    assert.match(tBasic.active_card.front_html,/Original term/);
+    assert.equal(tAfterBasic.active_card.front_html,tBasic.active_card.front_html);
+    assert.match(tAfterExt.active_card.front_html,/Fill/);
+    assert.doesNotMatch(tAfterExt.active_card.front_html,/\bexternal\b/);
+
+    // 3b) Independent native target directly imports malicious colliding package (same GUID & fresh GUID).
+    const maliciousDir = join(root,'native-target-malicious');
+    const [,mInit,mBefore,,mAfterBasic,mAfterExt] = native(maliciousDir,[
+      ['anki.import',{path:basicBeforePath}],
+      ['vault.state'],
+      ['vault.state',{deck_prefix:'Questions'}],
+      ['anki.import',{path:rawCollidingPath}],
+      ['vault.state',{deck_prefix:'Questions'}],
+      ['vault.state',{deck_prefix:'External'}],
+    ]);
+    assert.match(mBefore.active_card.front_html,/Original term/);
+    assert.equal(mAfterBasic.active_card.front_html,mBefore.active_card.front_html);
+    assert.match(mAfterExt.active_card.front_html,/Fill/);
+    assert.doesNotMatch(mAfterExt.active_card.front_html,/\bexternal\b/);
+    const mBasicType = mInit.note_types.find(nt=>nt.name==='Basic');
+    const mAfterState = native(maliciousDir,[
+      ['anki.import',{path:rawCollidingPath}],
+      ['anki.import',{path:rawCollidingFreshPath}],
+      ['vault.state'],
+    ])[2];
+    assert.equal(mAfterState.note_types.length,mInit.note_types.length+1);
+    assert.deepEqual(mAfterState.note_types.find(nt=>nt.name==='Basic').fields,mBasicType.fields);
+    assert.deepEqual(mAfterState.note_types.find(nt=>nt.name==='Basic').templates,mBasicType.templates);
+
+    // 3c) Native legal same-model update updates CSS without creating a duplicate model.
+    const updateDir = join(root,'native-legal-update');
+    const [,uInit,,uAfter] = native(updateDir,[
+      ['anki.import',{path:basicBeforePath}],
+      ['vault.state'],
+      ['anki.import',{path:legalUpdatePath}],
+      ['vault.state'],
+    ]);
+    assert.equal(uAfter.note_types.length,uInit.note_types.length);
+    assert.equal(uAfter.note_types.find(nt=>nt.name==='Basic').css,'.card { color: teal; }');
+
+    // 3d) Native source vault same-vault collision + reopen + backup roundtrip to cloud & fresh native target.
+    const nSrc = join(root,'native-same-vault');
+    const [nInit,nqDeck] = native(nSrc,[['vault.state'],['deck.create',{name:'Questions'}]]);
+    const nBasicUid = nInit.note_types.find(nt=>nt.name==='Basic').uid;
+    const nBasicBeforePath = join(root,'native-basic-before.apkg');
+    native(nSrc,[
+      ['editor.save_note',{deck_uid:nqDeck.deck_uid,note_type_uid:nBasicUid,field_values:['Original term','Answer']}],
+      ['anki.export',{path:nBasicBeforePath,deck_prefix:'Questions'}],
+    ]);
+    const nBasicBefore = readModelsAndNoteMids(await readFile(nBasicBeforePath));
+    assert.equal(nBasicBefore.models.Basic,1700000000000);
+    // Reopen before importing colliding dual package.
+    const nDualPath = join(root,'native-dual-colliding.apkg');
+    await writeFile(nDualPath,makeApkgFromModels(
+      [makeExternalClozeModel(1700000000000),makeExternalVocabModel(1700000000003)],
+      [
+        {guid:'n-ext-cloze-1',mid:1700000000000,deck:'External',fields:['Fill {{c1::native}}','Extra']},
+        {guid:'n-ext-vocab-1',mid:1700000000003,deck:'Vocab',fields:['Term','Meaning']},
+      ],
+    ));
+    native(nSrc,[['anki.import',{path:nDualPath}]]);
+    // Reopen again before exporting.
+    const nAllPath = join(root,'native-all-after.apkg');
+    const nQPath = join(root,'native-q-after.apkg');
+    const nExtPath = join(root,'native-ext-after.apkg');
+    const nVocPath = join(root,'native-voc-after.apkg');
+    const nBackupDir = join(root,'native-same-vault-backup');
+    native(nSrc,[
+      ['anki.export',{path:nAllPath}],
+      ['anki.export',{path:nQPath,deck_prefix:'Questions'}],
+      ['anki.export',{path:nExtPath,deck_prefix:'External'}],
+      ['anki.export',{path:nVocPath,deck_prefix:'Vocab'}],
+      ['backup.export',{path:nBackupDir}],
+    ]);
+    const nAllAfter = readModelsAndNoteMids(await readFile(nAllPath));
+    assert.equal(nAllAfter.models.Basic,1700000000000);
+    assert.equal(nAllAfter.models['External vocab'],1700000000003);
+    assert.equal(nAllAfter.models['External cloze'],1700000000004);
+    assertNotesMatchModels(nAllAfter,nAllAfter.models);
+    assertNotesMatchModels(readModelsAndNoteMids(await readFile(nQPath)),{Basic:1700000000000});
+    assertNotesMatchModels(readModelsAndNoteMids(await readFile(nExtPath)),{'External cloze':1700000000004});
+    assertNotesMatchModels(readModelsAndNoteMids(await readFile(nVocPath)),{'External vocab':1700000000003});
+
+    const nBackupTgz = join(root,'native-same-vault.tar.gz');
+    await packDirectoryToTarGz(nBackupDir,nBackupTgz);
+    const cloudFromNative = client('native-same-vault-to-cloud');
+    assert.equal((await cloudFromNative.request('/api/upload/backup',await readFile(nBackupTgz))).status,200);
+    assert.deepEqual(readModelsAndNoteMids(await cloudFromNative.bytes('/api/download/apkg')).models,nAllAfter.models);
+
+    const [,rBefore,,rAfterBasic,rAfterExt] = native(join(root,'native-pair-target'),[
+      ['anki.import',{path:nBasicBeforePath}],
+      ['vault.state',{deck_prefix:'Questions'}],
+      ['anki.import',{path:nExtPath}],
+      ['vault.state',{deck_prefix:'Questions'}],
+      ['vault.state',{deck_prefix:'External'}],
+    ]);
+    assert.match(rBefore.active_card.front_html,/Original term/);
+    assert.equal(rAfterBasic.active_card.front_html,rBefore.active_card.front_html);
+    assert.match(rAfterExt.active_card.front_html,/Fill/);
+    assert.doesNotMatch(rAfterExt.active_card.front_html,/\bnative\b/);
+
+    // 3e) Native legacy vault upgrade (anki_mid: null backup -> reopen -> colliding import).
+    await mkdir(legacyBackupPath);
+    const legacyTgzPath = join(root,'legacy.tar.gz');
+    await writeFile(legacyTgzPath,legacyBackup);
+    const preparedLegacy = await prepareUploadedBackupPath(legacyTgzPath,legacyBackupPath);
+    const legacyNativeDir = join(root,'native-legacy');
+    native(legacyNativeDir,[['backup.restore',{path:preparedLegacy}]]);
+    const legacyNativeOut = join(root,'native-legacy-after.apkg');
+    native(legacyNativeDir,[
+      ['anki.import',{path:legacyCollidingPath}],
+      ['anki.export',{path:legacyNativeOut}],
+    ]);
+    const legacyNativeModels = readModelsAndNoteMids(await readFile(legacyNativeOut)).models;
+    assert.equal(legacyNativeModels.Basic,1700000000000);
+    assert.ok(Number.isSafeInteger(legacyNativeModels['External cloze']) && legacyNativeModels['External cloze'] > 0);
+    assert.notEqual(legacyNativeModels['External cloze'],legacyNativeModels.Basic);
+  }
+});
+
+test('Case B1: native import protects customized Basic from unreferenced models and duplicate-GUID packages',{skip:!bin},async t => {
+  const root = await mkdtemp(join(tmpdir(),'recolo-b1-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const SQL = await initSqlJs();
+  function readAllModels(pkg) {
+    const input = readPackage(pkg);
+    const db = new SQL.Database(input.db);
+    try {
+      if (input.modern) {
+        const rows = sql => {
+          const res = db.exec(sql);
+          return res.length ? res[0].values : [];
+        };
+        return [...modernModels(rows).models.entries()].map(([id,m])=>({id,...m}));
+      }
+      const models = JSON.parse(db.exec('SELECT models FROM col')[0].values[0][0]);
+      return Object.values(models);
+    } finally { db.close(); }
+  }
+  function makeLegacyApkg({modelsList,notesList}) {
+    const db = new SQL.Database();
+    try {
+      db.run(`
+        CREATE TABLE col(id INTEGER PRIMARY KEY,crt INTEGER,mod INTEGER,scm INTEGER,ver INTEGER,dty INTEGER,usn INTEGER,ls INTEGER,conf TEXT,models TEXT,decks TEXT,dconf TEXT,tags TEXT);
+        CREATE TABLE notes(id INTEGER PRIMARY KEY,guid TEXT,mid INTEGER,mod INTEGER,usn INTEGER,tags TEXT,flds TEXT,sfld TEXT,csum INTEGER,flags INTEGER,data TEXT);
+        CREATE TABLE cards(id INTEGER PRIMARY KEY,nid INTEGER,did INTEGER,ord INTEGER,mod INTEGER,usn INTEGER,type INTEGER,queue INTEGER,due INTEGER,ivl INTEGER,factor INTEGER,reps INTEGER,lapses INTEGER,left INTEGER,odue INTEGER,odid INTEGER,flags INTEGER,data TEXT);
+        CREATE TABLE revlog(id INTEGER PRIMARY KEY,cid INTEGER,usn INTEGER,ease INTEGER,ivl INTEGER,lastIvl INTEGER,factor INTEGER,time INTEGER,type INTEGER);
+        CREATE TABLE graves(usn INTEGER,oid INTEGER,type INTEGER);
+      `);
+      const nowS = Math.floor(Date.now()/1000);
+      const decks = {};
+      const didMap = new Map();
+      for (const n of notesList) {
+        if (!didMap.has(n.deck)) {
+          const did = didMap.size + 1;
+          didMap.set(n.deck,did);
+          decks[did] = {id:did,name:n.deck,mod:nowS,usn:0,desc:'',dyn:0,collapsed:false,conf:1,
+            extendNew:0,extendRev:0,newToday:[0,0],revToday:[0,0],lrnToday:[0,0],timeToday:[0,0]};
+        }
+      }
+      const models = {};
+      for (const m of modelsList) {
+        models[m.id] = {
+          id:m.id,name:m.name,type:m.kind==='cloze'?1:0,mod:nowS,usn:0,sortf:0,did:1,css:m.css,
+          flds:m.fields.map((name,ord)=>({name,ord,sticky:false,rtl:false,font:'Arial',size:20,media:[]})),
+          tmpls:m.templates.map((tm,ord)=>({name:tm.name,ord,qfmt:tm.qfmt,afmt:tm.afmt,did:null,bqfmt:'',bafmt:''})),
+          tags:[],vers:[],latexPre:'',latexPost:'',req:m.templates.map((_,ord)=>[ord,'any',[0]]),
+        };
+      }
+      db.run('INSERT INTO col VALUES (1,?,?,?,11,0,0,0,?,?,?,?,?)',
+        [nowS,nowS*1000,nowS*1000,'{}',JSON.stringify(models),JSON.stringify(decks),'{}','{}']);
+      notesList.forEach((n,idx)=>{
+        const nid = 1000 + idx;
+        db.run('INSERT INTO notes VALUES (?,?,?,?,0,?,?,?,0,0,?)',[nid,n.guid,n.mid,nowS,'  ',n.flds,n.flds.split('\x1f')[0],'']);
+        db.run('INSERT INTO cards VALUES (?,?,?,?,?,0,0,0,?,0,2500,0,0,0,0,0,0,?)',[2000+idx,nid,didMap.get(n.deck),0,nowS,idx+1,'']);
+      });
+      return zipSync({'collection.anki2':db.export(),media:new TextEncoder().encode('{}')});
+    } finally { db.close(); }
+  }
+  const localQfmt = "<div class='local-front'>{{Front}}</div>";
+  const localAfmt = "{{FrontSide}}<hr class='local-back'>{{Back}}";
+  const localCss = '.local-front { color: navy; }';
+
+  const dirA = join(root,'vault-a');
+  const [initA] = native(dirA,[['vault.state']]);
+  const basicA = initA.note_types.find(nt=>nt.name==='Basic');
+  const defaultQfmt = basicA.templates[0].qfmt;
+  const defaultAfmt = basicA.templates[0].afmt;
+  const seedBasicModel = {
+    id:1700000000000,name:'Basic',kind:'normal',css:'',
+    fields:['Front','Back','Extra'],
+    templates:[{name:'Card 1',qfmt:defaultQfmt,afmt:defaultAfmt}],
+  };
+  const importedGuid = 'b1-imported-basic-1';
+  const importedFlds = 'Original local Q\x1fOriginal local A\x1f';
+  const seedBasicPath = join(root,'seed-basic.apkg');
+  await writeFile(seedBasicPath,makeLegacyApkg({
+    modelsList:[seedBasicModel],
+    notesList:[{guid:importedGuid,mid:1700000000000,deck:'Local',flds:importedFlds}],
+  }));
+  const [,stateABefore] = native(dirA,[
+    ['anki.import',{path:seedBasicPath}],
+    ['editor.save_template',{note_type_uid:basicA.uid,qfmt:localQfmt,afmt:localAfmt,css:localCss}],
+  ]);
+  const localBasicExp = join(root,'local-basic.apkg');
+  const [localViewBefore] = native(dirA,[
+    ['vault.state',{deck_prefix:'Local'}],
+    ['anki.export',{path:localBasicExp,deck_prefix:'Local'}],
+  ]);
+  const basicModelBefore = readAllModels(await readFile(localBasicExp)).find(m=>m.name==='Basic');
+  assert.equal(basicModelBefore.id,1700000000000);
+  const localFrontBefore = localViewBefore.active_card.front_html;
+  const localBackBefore = localViewBefore.active_card.back_html;
+  assert.match(localFrontBefore,/local-front/);
+  assert.match(localBackBefore,/local-back/);
+  assert.equal(typeof stateABefore.revision,'string');
+
+  // Full APKG with a Cloze note plus an UNREFERENCED default Basic (1700000000000).
+  const unrefDefaultBasicModel = seedBasicModel;
+  const remoteClozeModel = {
+    id:1700000000002,name:'Cloze',kind:'cloze',css:'',
+    fields:['Text','Back Extra'],
+    templates:[{name:'Cloze',qfmt:'{{cloze:Text}}',afmt:'{{cloze:Text}}<br>{{Back Extra}}'}],
+  };
+  const fullBPath = join(root,'full-b.apkg');
+  await writeFile(fullBPath,makeLegacyApkg({
+    modelsList:[unrefDefaultBasicModel,remoteClozeModel],
+    notesList:[{guid:'b1-remote-cloze-1',mid:1700000000002,deck:'RemoteCloze',flds:'Cloze {{c1::only}}\x1f'}],
+  }));
+
+  const localAfterBExp = join(root,'local-after-b.apkg');
+  const [,stateAAfterB,localViewAfterB,clozeViewAfterB] = native(dirA,[
+    ['anki.import',{path:fullBPath}],
+    ['vault.state'],
+    ['vault.state',{deck_prefix:'Local'}],
+    ['vault.state',{deck_prefix:'RemoteCloze'}],
+    ['anki.export',{path:localAfterBExp,deck_prefix:'Local'}],
+  ]);
+  const basicAfterB = stateAAfterB.note_types.find(nt=>nt.name==='Basic');
+  assert.equal(basicAfterB.css,localCss);
+  assert.equal(basicAfterB.templates[0].qfmt,localQfmt);
+  assert.equal(basicAfterB.templates[0].afmt,localAfmt);
+  assert.equal(readAllModels(await readFile(localAfterBExp)).find(m=>m.name==='Basic').id,1700000000000);
+  assert.equal(localViewAfterB.active_card.front_html,localFrontBefore);
+  assert.equal(localViewAfterB.active_card.back_html,localBackBefore);
+  assert.match(clozeViewAfterB.active_card.front_html,/Cloze/);
+  assert.doesNotMatch(clozeViewAfterB.active_card.front_html,/\bonly\b/);
+
+  // Duplicate-GUID-only package (0 new notes) carrying default Basic (1700000000000, empty CSS).
+  const dupPkgPath = join(root,'dup-guid-default-basic.apkg');
+  await writeFile(dupPkgPath,makeLegacyApkg({
+    modelsList:[unrefDefaultBasicModel],
+    notesList:[{guid:importedGuid,mid:1700000000000,deck:'Local',flds:importedFlds}],
+  }));
+
+  const localAfterDupExp = join(root,'local-after-dup.apkg');
+  const [dupImportRes,stateAAfterDup,localViewAfterDup] = native(dirA,[
+    ['anki.import',{path:dupPkgPath}],
+    ['vault.state'],
+    ['vault.state',{deck_prefix:'Local'}],
+    ['anki.export',{path:localAfterDupExp,deck_prefix:'Local'}],
+  ]);
+  assert.equal(dupImportRes.notes_imported,0);
+  assert.equal(dupImportRes.notes_skipped_duplicate,1);
+  assert.equal(stateAAfterDup.note_types.length,stateAAfterB.note_types.length);
+  const basicAfterDup = stateAAfterDup.note_types.find(nt=>nt.name==='Basic');
+  assert.equal(basicAfterDup.css,localCss);
+  assert.equal(basicAfterDup.templates[0].qfmt,localQfmt);
+  assert.equal(basicAfterDup.templates[0].afmt,localAfmt);
+  assert.equal(readAllModels(await readFile(localAfterDupExp)).find(m=>m.name==='Basic').id,1700000000000);
+  assert.equal(localViewAfterDup.active_card.front_html,localFrontBefore);
+  assert.equal(localViewAfterDup.active_card.back_html,localBackBefore);
+});
+
+test('Case B2: native import isolates same-name same-field Basic models with divergent templates bidirectionally',{skip:!bin},async t => {
+  const root = await mkdtemp(join(tmpdir(),'recolo-b2-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const SQL = await initSqlJs();
+  function readExportInfo(pkg) {
+    const input = readPackage(pkg);
+    const db = new SQL.Database(input.db);
+    try {
+      let models;
+      if (input.modern) {
+        const rows = sql => {
+          const res = db.exec(sql);
+          return res.length ? res[0].values : [];
+        };
+        models = [...modernModels(rows).models.entries()].map(([id,m])=>({id,...m}));
+      } else {
+        models = Object.values(JSON.parse(db.exec('SELECT models FROM col')[0].values[0][0]));
+      }
+      const notesRes = db.exec('SELECT guid,mid,flds FROM notes');
+      const notes = notesRes.length ? notesRes[0].values : [];
+      return {models,notes};
+    } finally { db.close(); }
+  }
+  function makeBasicPkg({guid,deck,front,back,qfmt,afmt,css,mid=1700000000000}) {
+    const db = new SQL.Database();
+    try {
+      db.run(`
+        CREATE TABLE col(id INTEGER PRIMARY KEY,crt INTEGER,mod INTEGER,scm INTEGER,ver INTEGER,dty INTEGER,usn INTEGER,ls INTEGER,conf TEXT,models TEXT,decks TEXT,dconf TEXT,tags TEXT);
+        CREATE TABLE notes(id INTEGER PRIMARY KEY,guid TEXT,mid INTEGER,mod INTEGER,usn INTEGER,tags TEXT,flds TEXT,sfld TEXT,csum INTEGER,flags INTEGER,data TEXT);
+        CREATE TABLE cards(id INTEGER PRIMARY KEY,nid INTEGER,did INTEGER,ord INTEGER,mod INTEGER,usn INTEGER,type INTEGER,queue INTEGER,due INTEGER,ivl INTEGER,factor INTEGER,reps INTEGER,lapses INTEGER,left INTEGER,odue INTEGER,odid INTEGER,flags INTEGER,data TEXT);
+        CREATE TABLE revlog(id INTEGER PRIMARY KEY,cid INTEGER,usn INTEGER,ease INTEGER,ivl INTEGER,lastIvl INTEGER,factor INTEGER,time INTEGER,type INTEGER);
+        CREATE TABLE graves(usn INTEGER,oid INTEGER,type INTEGER);
+      `);
+      const nowS = Math.floor(Date.now()/1000);
+      const decks = {1:{id:1,name:deck,mod:nowS,usn:0,desc:'',dyn:0,collapsed:false,conf:1,
+        extendNew:0,extendRev:0,newToday:[0,0],revToday:[0,0],lrnToday:[0,0],timeToday:[0,0]}};
+      const models = {[mid]:{
+        id:mid,name:'Basic',type:0,mod:nowS,usn:0,sortf:0,did:1,css,
+        flds:[
+          {name:'Front',ord:0,sticky:false,rtl:false,font:'Arial',size:20,media:[]},
+          {name:'Back',ord:1,sticky:false,rtl:false,font:'Arial',size:20,media:[]},
+          {name:'Extra',ord:2,sticky:false,rtl:false,font:'Arial',size:20,media:[]},
+        ],
+        tmpls:[{name:'Card 1',ord:0,qfmt,afmt,did:null,bqfmt:'',bafmt:''}],
+        tags:[],vers:[],latexPre:'',latexPost:'',req:[[0,'any',[0]]],
+      }};
+      db.run('INSERT INTO col VALUES (1,?,?,?,11,0,0,0,?,?,?,?,?)',
+        [nowS,nowS*1000,nowS*1000,'{}',JSON.stringify(models),JSON.stringify(decks),'{}','{}']);
+      db.run('INSERT INTO notes VALUES (1001,?,?,?,0,?,?,?,0,0,?)',[guid,mid,nowS,'  ',[front,back,''].join('\x1f'),front,'']);
+      db.run('INSERT INTO cards VALUES (2001,1001,1,0,?,0,0,0,1,0,2500,0,0,0,0,0,0,?)',[nowS,'']);
+      return zipSync({'collection.anki2':db.export(),media:new TextEncoder().encode('{}')});
+    } finally { db.close(); }
+  }
+
+  const localQfmt = "<div class='local-front'>{{Front}}</div>";
+  const localAfmt = "{{FrontSide}}<hr class='local-back'>{{Back}}";
+  const localCss = '.local-front { color: navy; }';
+  const foreignQfmt = "<div class='foreign-front'>{{Front}}</div>";
+  const foreignAfmt = "{{FrontSide}}<hr class='foreign-back'>{{Back}}";
+  const foreignCss = '.foreign-front { color: crimson; }';
+
+  // Order 1: local custom first -> import foreign default Basic (new GUID, MID 1700000000000).
+  const dir1 = join(root,'order1');
+  const [init1,deck1] = native(dir1,[['vault.state'],['deck.create',{name:'Local'}]]);
+  const basic1 = init1.note_types.find(nt=>nt.name==='Basic');
+  const defaultQfmt = basic1.templates[0].qfmt;
+  const defaultAfmt = basic1.templates[0].afmt;
+  native(dir1,[
+    ['editor.save_note',{deck_uid:deck1.deck_uid,note_type_uid:basic1.uid,field_values:['Local term','Local ans','']}],
+    ['editor.save_template',{note_type_uid:basic1.uid,qfmt:localQfmt,afmt:localAfmt,css:localCss}],
+  ]);
+  const fDef1 = join(root,'foreign-default-1.apkg');
+  const fDef2 = join(root,'foreign-default-2.apkg');
+  await writeFile(fDef1,makeBasicPkg({guid:'b2-def-1',deck:'Foreign',front:'Default term',back:'Default ans',qfmt:defaultQfmt,afmt:defaultAfmt,css:''}));
+  await writeFile(fDef2,makeBasicPkg({guid:'b2-def-2',deck:'Foreign',front:'Default term 2',back:'Default ans 2',qfmt:defaultQfmt,afmt:defaultAfmt,css:''}));
+
+  const o1All = join(root,'o1-all.apkg'), o1Local = join(root,'o1-local.apkg'), o1Foreign = join(root,'o1-foreign.apkg'), o1Backup = join(root,'o1-backup');
+  const [,o1State,o1LocalView,o1ForeignView] = native(dir1,[
+    ['anki.import',{path:fDef1}],
+    ['vault.state'],
+    ['vault.state',{deck_prefix:'Local'}],
+    ['vault.state',{deck_prefix:'Foreign'}],
+    ['anki.export',{path:o1All}],
+    ['anki.export',{path:o1Local,deck_prefix:'Local'}],
+    ['anki.export',{path:o1Foreign,deck_prefix:'Foreign'}],
+    ['backup.export',{path:o1Backup}],
+  ]);
+  assert.equal(o1State.note_types.length,init1.note_types.length+1);
+  assert.match(o1LocalView.active_card.front_html,/local-front/);
+  assert.match(o1LocalView.active_card.back_html,/local-back/);
+  assert.doesNotMatch(o1ForeignView.active_card.front_html,/local-front/);
+  assert.match(o1ForeignView.active_card.front_html,/Default term/);
+  const o1LocalInfo = readExportInfo(await readFile(o1Local));
+  const o1ForeignInfo = readExportInfo(await readFile(o1Foreign));
+  assert.equal(o1LocalInfo.models[0].id,1700000000000);
+  assert.equal(o1LocalInfo.models[0].css,localCss);
+  assert.equal(o1LocalInfo.models[0].tmpls[0].qfmt,localQfmt);
+  assert.equal(o1ForeignInfo.models[0].css,'');
+  assert.equal(o1ForeignInfo.models[0].tmpls[0].qfmt,defaultQfmt);
+  assert.notEqual(o1ForeignInfo.models[0].id,1700000000000);
+  assert.ok(Number.isSafeInteger(o1ForeignInfo.models[0].id) && o1ForeignInfo.models[0].id > 0);
+  const o1AllInfo = readExportInfo(await readFile(o1All));
+  const o1Ids = new Set(o1AllInfo.models.map(m=>m.id));
+  assert.equal(o1Ids.size,o1State.note_types.length);
+  for (const [,mid] of o1AllInfo.notes) assert.ok(o1Ids.has(mid));
+
+  // Duplicate and fresh-GUID re-imports add 0 models.
+  const [, ,o1StateDup] = native(dir1,[
+    ['anki.import',{path:fDef1}],
+    ['anki.import',{path:fDef2}],
+    ['vault.state'],
+  ]);
+  assert.equal(o1StateDup.note_types.length,o1State.note_types.length);
+
+  // Full backup restore preserves both models and MIDs.
+  const o1RestoreAll = join(root,'o1-restore-all.apkg');
+  native(join(root,'order1-restored'),[['backup.restore',{path:o1Backup}],['anki.export',{path:o1RestoreAll}]]);
+  assert.deepEqual(
+    readExportInfo(await readFile(o1RestoreAll)).models.map(m=>m.id).sort((a,b)=>a-b),
+    o1AllInfo.models.map(m=>m.id).sort((a,b)=>a-b),
+  );
+
+  // Order 2: local default first -> import foreign custom Basic (new GUID, MID 1700000000000).
+  const dir2 = join(root,'order2');
+  const [init2,deck2] = native(dir2,[['vault.state'],['deck.create',{name:'Local'}]]);
+  const basic2 = init2.note_types.find(nt=>nt.name==='Basic');
+  native(dir2,[
+    ['editor.save_note',{deck_uid:deck2.deck_uid,note_type_uid:basic2.uid,field_values:['Default local Q','Default local A','']}],
+  ]);
+  const fCust1 = join(root,'foreign-custom-1.apkg');
+  const fCust2 = join(root,'foreign-custom-2.apkg');
+  await writeFile(fCust1,makeBasicPkg({guid:'b2-cust-1',deck:'Foreign',front:'Custom Q',back:'Custom A',qfmt:foreignQfmt,afmt:foreignAfmt,css:foreignCss}));
+  await writeFile(fCust2,makeBasicPkg({guid:'b2-cust-2',deck:'Foreign',front:'Custom Q 2',back:'Custom A 2',qfmt:foreignQfmt,afmt:foreignAfmt,css:foreignCss}));
+
+  const o2Local = join(root,'o2-local.apkg'), o2Foreign = join(root,'o2-foreign.apkg');
+  const [,o2State,o2LocalView,o2ForeignView] = native(dir2,[
+    ['anki.import',{path:fCust1}],
+    ['vault.state'],
+    ['vault.state',{deck_prefix:'Local'}],
+    ['vault.state',{deck_prefix:'Foreign'}],
+    ['anki.export',{path:o2Local,deck_prefix:'Local'}],
+    ['anki.export',{path:o2Foreign,deck_prefix:'Foreign'}],
+  ]);
+  assert.equal(o2State.note_types.length,init2.note_types.length+1);
+  assert.doesNotMatch(o2LocalView.active_card.front_html,/foreign-front/);
+  assert.match(o2LocalView.active_card.front_html,/Default local Q/);
+  assert.match(o2ForeignView.active_card.front_html,/foreign-front/);
+  assert.match(o2ForeignView.active_card.back_html,/foreign-back/);
+  const o2LocalInfo = readExportInfo(await readFile(o2Local));
+  const o2ForeignInfo = readExportInfo(await readFile(o2Foreign));
+  assert.equal(o2LocalInfo.models[0].id,1700000000000);
+  assert.equal(o2LocalInfo.models[0].css,'');
+  assert.equal(o2LocalInfo.models[0].tmpls[0].qfmt,defaultQfmt);
+  assert.equal(o2ForeignInfo.models[0].css,foreignCss);
+  assert.equal(o2ForeignInfo.models[0].tmpls[0].qfmt,foreignQfmt);
+  assert.notEqual(o2ForeignInfo.models[0].id,1700000000000);
+
+  const [,,o2StateDup] = native(dir2,[
+    ['anki.import',{path:fCust1}],
+    ['anki.import',{path:fCust2}],
+    ['vault.state'],
+  ]);
+  assert.equal(o2StateDup.note_types.length,o2State.note_types.length);
+});
+
+test('Case B3: native import protects non-empty local custom CSS from default empty-CSS model',{skip:!bin},async t => {
+  const root = await mkdtemp(join(tmpdir(),'recolo-b3-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const SQL = await initSqlJs();
+  function readExportInfo(pkg) {
+    const input = readPackage(pkg);
+    const db = new SQL.Database(input.db);
+    try {
+      if (input.modern) {
+        const rows = sql => {
+          const res = db.exec(sql);
+          return res.length ? res[0].values : [];
+        };
+        return [...modernModels(rows).models.entries()].map(([id,m])=>({id,...m}));
+      }
+      return Object.values(JSON.parse(db.exec('SELECT models FROM col')[0].values[0][0]));
+    } finally { db.close(); }
+  }
+  const dirE = join(root,'vault-e');
+  const [initE,deckE] = native(dirE,[['vault.state'],['deck.create',{name:'Local'}]]);
+  const basicE = initE.note_types.find(nt=>nt.name==='Basic');
+  const defaultQfmt = basicE.templates[0].qfmt;
+  const defaultAfmt = basicE.templates[0].afmt;
+  const customCss = '.card { color: navy; }';
+  native(dirE,[
+    ['editor.save_note',{deck_uid:deckE.deck_uid,note_type_uid:basicE.uid,field_values:['Styled Q','Styled A','']}],
+    ['editor.save_template',{note_type_uid:basicE.uid,qfmt:defaultQfmt,afmt:defaultAfmt,css:customCss}],
+  ]);
+  function makeDefaultBasicPkg(guid,front,back) {
+    const db = new SQL.Database();
+    try {
+      db.run(`
+        CREATE TABLE col(id INTEGER PRIMARY KEY,crt INTEGER,mod INTEGER,scm INTEGER,ver INTEGER,dty INTEGER,usn INTEGER,ls INTEGER,conf TEXT,models TEXT,decks TEXT,dconf TEXT,tags TEXT);
+        CREATE TABLE notes(id INTEGER PRIMARY KEY,guid TEXT,mid INTEGER,mod INTEGER,usn INTEGER,tags TEXT,flds TEXT,sfld TEXT,csum INTEGER,flags INTEGER,data TEXT);
+        CREATE TABLE cards(id INTEGER PRIMARY KEY,nid INTEGER,did INTEGER,ord INTEGER,mod INTEGER,usn INTEGER,type INTEGER,queue INTEGER,due INTEGER,ivl INTEGER,factor INTEGER,reps INTEGER,lapses INTEGER,left INTEGER,odue INTEGER,odid INTEGER,flags INTEGER,data TEXT);
+        CREATE TABLE revlog(id INTEGER PRIMARY KEY,cid INTEGER,usn INTEGER,ease INTEGER,ivl INTEGER,lastIvl INTEGER,factor INTEGER,time INTEGER,type INTEGER);
+        CREATE TABLE graves(usn INTEGER,oid INTEGER,type INTEGER);
+      `);
+      const nowS = Math.floor(Date.now()/1000);
+      const decks = {1:{id:1,name:'Foreign',mod:nowS,usn:0,desc:'',dyn:0,collapsed:false,conf:1,
+        extendNew:0,extendRev:0,newToday:[0,0],revToday:[0,0],lrnToday:[0,0],timeToday:[0,0]}};
+      const models = {1700000000000:{
+        id:1700000000000,name:'Basic',type:0,mod:nowS,usn:0,sortf:0,did:1,css:'',
+        flds:[
+          {name:'Front',ord:0,sticky:false,rtl:false,font:'Arial',size:20,media:[]},
+          {name:'Back',ord:1,sticky:false,rtl:false,font:'Arial',size:20,media:[]},
+          {name:'Extra',ord:2,sticky:false,rtl:false,font:'Arial',size:20,media:[]},
+        ],
+        tmpls:[{name:'Card 1',ord:0,qfmt:defaultQfmt,afmt:defaultAfmt,did:null,bqfmt:'',bafmt:''}],
+        tags:[],vers:[],latexPre:'',latexPost:'',req:[[0,'any',[0]]],
+      }};
+      db.run('INSERT INTO col VALUES (1,?,?,?,11,0,0,0,?,?,?,?,?)',
+        [nowS,nowS*1000,nowS*1000,'{}',JSON.stringify(models),JSON.stringify(decks),'{}','{}']);
+      db.run('INSERT INTO notes VALUES (1001,?,1700000000000,?,0,?,?,?,0,0,?)',[guid,nowS,'  ',[front,back,''].join('\x1f'),front,'']);
+      db.run('INSERT INTO cards VALUES (2001,1001,1,0,?,0,0,0,1,0,2500,0,0,0,0,0,0,?)',[nowS,'']);
+      return zipSync({'collection.anki2':db.export(),media:new TextEncoder().encode('{}')});
+    } finally { db.close(); }
+  }
+  const f1 = join(root,'empty-css-1.apkg'), f2 = join(root,'empty-css-2.apkg');
+  await writeFile(f1,makeDefaultBasicPkg('b3-guid-1','Plain Q','Plain A'));
+  await writeFile(f2,makeDefaultBasicPkg('b3-guid-2','Plain Q 2','Plain A 2'));
+
+  const localExp = join(root,'e-local.apkg'), foreignExp = join(root,'e-foreign.apkg');
+  const [,stateAfter] = native(dirE,[
+    ['anki.import',{path:f1}],
+    ['vault.state'],
+    ['anki.export',{path:localExp,deck_prefix:'Local'}],
+    ['anki.export',{path:foreignExp,deck_prefix:'Foreign'}],
+  ]);
+  assert.equal(stateAfter.note_types.length,initE.note_types.length+1);
+  const localModels = readExportInfo(await readFile(localExp));
+  const foreignModels = readExportInfo(await readFile(foreignExp));
+  assert.equal(localModels[0].id,1700000000000);
+  assert.equal(localModels[0].css,customCss);
+  assert.equal(foreignModels[0].css,'');
+  assert.notEqual(foreignModels[0].id,1700000000000);
+
+  const [,,stateDup] = native(dirE,[
+    ['anki.import',{path:f1}],
+    ['anki.import',{path:f2}],
+    ['vault.state'],
+  ]);
+  assert.equal(stateDup.note_types.length,stateAfter.note_types.length);
+});
+
+test('Case B4: freshVault clears demo anki_mid only for empty vaults',() => {
+  const emptyVault = freshVault(Date.now(),0,false);
+  for (const nt of emptyVault.snapshot.note_types) {
+    assert.equal(nt.note_type.anki_mid,null,nt.note_type.name);
+  }
+  const demoVault = freshVault(Date.now(),0,true);
+  const mids = demoVault.snapshot.note_types.map(nt=>nt.note_type.anki_mid);
+  for (const mid of mids) assert.ok(Number.isSafeInteger(mid) && mid > 0,String(mid));
+  assert.equal(new Set(mids).size,mids.length);
 });
