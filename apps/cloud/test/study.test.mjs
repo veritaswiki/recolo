@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { gunzipSync } from 'node:zlib';
 import { unpack } from '../src/tar.mjs';
-import { noteMedia } from '../src/render.mjs';
+import { noteMedia, render } from '../src/render.mjs';
 import { client } from './support.mjs';
 
 test('a selected sibling can use the unspent parent quota without changing global counts', async () => {
@@ -145,6 +145,45 @@ test('an audio-only question in a later field survives Anki export and import', 
   assert.equal((await imported.json()).result.cards_imported,1);
   assert.deepEqual((await copy.rpc('vault.state')).active_card.front_audio,['word.wav']);
   assert.equal(await (await copy.request('/media/word.wav')).text(),'speech');
+});
+
+test('hint fields stay collapsed, including rich text and recordings on either side',async () => {
+  const {rpc} = client('hint-fields');
+  const {uid:note_type_uid} = (await rpc('vault.state')).note_types.find(t=>t.name==='Basic');
+  const qfmt = '{{Front}} {{HiNt:back}} {{hint:Missing}} {{hint:Deck}}';
+  const afmt = '{{FrontSide}}<hr>{{hint:Back}}';
+  const preview = back => rpc('editor.preview',{note_type_uid,qfmt,afmt,field_values:[
+    'Question [sound:prompt.wav]',back]});
+  const card = await preview('**Paris** [sound:clue one.wav] [sound:clue one.wav] [sound:../bad.wav]');
+  assert.deepEqual(card.front_audio,['prompt.wav']);
+  assert.deepEqual(card.back_audio,[]);
+  for (const [html,count] of [[card.front_html,1],[card.back_html,2]]) {
+    const hints = html.match(/<details class="recolo-hint">[\s\S]*?<\/details>/g);
+    assert.equal(hints?.length,count);
+    assert.match(hints[0],/<summary>Show Back<\/summary><div class="recolo-hint-body">/);
+    assert.match(hints[0],/<strong>Paris<\/strong>/);
+    assert.equal(hints[0].match(/<audio src="\/media\/clue%20one.wav"/g)?.length,1);
+    assert.doesNotMatch(html.replaceAll(hints[0],''),/Paris|clue|details|\[sound:|bad.wav/);
+  }
+  for (const back of ['',' \t\n ']) {
+    const empty = await preview(back);
+    assert.doesNotMatch(empty.front_html+empty.back_html,/details|summary/);
+  }
+  const hidden = await rpc('editor.preview',{note_type_uid,
+    qfmt:'{{^Front}}{{hint:Back}}{{/Front}}{{Front}}',field_values:['Question','Hidden']});
+  assert.doesNotMatch(hidden.front_html,/details|Hidden/);
+});
+
+test('hint labels and bodies cannot inject summary or details markup',() => {
+  const type = {note_type:{kind:'normal'},fields:[{name:'A & <B>'}],
+    templates:[{ord:0,qfmt:'{{hint:A & <B>}}',afmt:''}]};
+  const {front_html} = render(type,[
+    '</details><script>bad()</script></div></DIV><div class="clue"><b>Safe</b></div>'],'',[],0);
+  assert.match(front_html,/<summary>Show A &amp; &lt;B&gt;<\/summary>/);
+  assert.doesNotMatch(front_html,/<script>/);
+  assert.equal(front_html.match(/<\/details>/g)?.length,1);
+  assert.equal(front_html.match(/<\/div>/gi)?.length,3);
+  assert.match(front_html,/<div class="clue"><b>Safe<\/b><\/div>/);
 });
 
 test('literal template audio follows visible sections and field order independently on each side',async () => {

@@ -378,6 +378,33 @@ test('backup restore rejects duplicate native keys even on deleted rows before r
   assert.equal((await rpc('vault.state')).active_card.deck_uid,deck_uid);
 });
 
+test('optional hints survive native backup restore and Anki reimport without revealing answers',{skip:!bin},async t => {
+  const root = await mkdtemp(join(tmpdir(),'recolo-hints-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const {rpc,bytes} = client('native-hints');
+  const {deck_uid} = await rpc('deck.create',{name:'Hints'});
+  const {uid:note_type_uid} = (await rpc('vault.state')).note_types.find(t=>t.name==='Basic');
+  await rpc('editor.save_template',{note_type_uid,qfmt:'{{Front}} {{hint:Back}}',afmt:'{{FrontSide}}<hr>{{Back}}'});
+  await rpc('editor.save_note',{deck_uid,note_type_uid,field_values:['Capital of France','Paris']});
+  const {card_uid} = (await rpc('vault.state')).active_card;
+  function check({front_html,back_html}) {
+    assert.match(front_html,/Capital of France/);
+    assert.match(front_html,/<details class="recolo-hint"><summary>Show Back<\/summary>[\s\S]*?Paris[\s\S]*?<\/details>/);
+    const withoutHints = html => html.replace(/<details\b[\s\S]*?<\/details>/g,'');
+    assert.doesNotMatch(withoutHints(front_html),/Paris/);
+    assert.match(withoutHints(back_html),/Paris/);
+  }
+  check(await rpc('review.render',{card_uid}));
+  const path = await extractBackup(bytes,join(root,'backup'));
+  const apkg = join(root,'hints.apkg');
+  const [,restored] = native(join(root,'vault'),[
+    ['backup.restore',{path}],['review.render',{card_uid}],['anki.export',{path:apkg,deck_prefix:'Hints'}]]);
+  check(restored);
+  const copy = client('hints-anki');
+  assert.equal((await copy.request('/api/upload/apkg',await readFile(apkg))).status,200);
+  check((await copy.rpc('vault.state')).active_card);
+});
+
 test('a template-only audio prompt restores and plays on the same sides in Blood and the Worker',{skip:!bin},async t => {
   const root = await mkdtemp(join(tmpdir(),'recolo-template-audio-'));
   t.after(()=>rm(root,{recursive:true,force:true}));

@@ -438,9 +438,17 @@ def verify_concurrent_edits(browser: Browser, base_url: str) -> dict[str, str]:
             const text = document.querySelector('#editor-preview-surface')?.textContent || '';
             return text.includes('有内容 同步验证') && !text.includes('无内容') && !text.includes('{{');
         }""")
+        surface = first.locator("#editor-preview-surface")
+        first.locator("#editor-qfmt").fill(qfmt + " {{hint:Back}}")
+        hint = surface.locator("details.recolo-hint")
+        hint.locator("summary").wait_for(state="visible")
+        assert not hint.locator(".recolo-hint-body").is_visible()
+        hint.locator("summary").click()
+        assert hint.locator(".recolo-hint-body").inner_text().strip() == "答案"
+        first.locator("#editor-qfmt").fill(qfmt)
+        hint.wait_for(state="detached")
         # Change only the audio. A preview keyed solely by the resulting HTML
         # would retain the previous controls or fail to show a player at all.
-        surface = first.locator("#editor-preview-surface")
         afmt = first.locator("#editor-afmt").input_value()
         first.locator("#editor-qfmt").fill("[sound:chime.wav]" + qfmt)
         surface.locator(".rc-audio-play").wait_for(state="visible")
@@ -639,12 +647,14 @@ def verify_cloud_review_updates(browser: Browser, base_url: str) -> dict[str, st
     deck, _, _ = rpc_http(base_url, "deck.create", {"name": "跨设备复习"})
     note_type = "01900000-0000-7000-8000-000000000001"
     rpc_http(base_url, "editor.save_template", {
-        "note_type_uid": note_type, "qfmt": '<img src="diagram.png" alt="Diagram"> {{Front}}',
+        "note_type_uid": note_type, "qfmt": '<img src="diagram.png" alt="Diagram"> {{Front}} {{hint:Back}}',
         "afmt": "{{FrontSide}}<hr>{{Back}}",
     })
     for question in ["First", "Second"]:
         rpc_http(base_url, "editor.save_note", {
-            "deck_uid": deck["deck_uid"], "note_type_uid": note_type, "field_values": [question, "Answer"],
+            "deck_uid": deck["deck_uid"], "note_type_uid": note_type,
+            # Stray closing tags in pasted HTML must not escape the disclosure.
+            "field_values": [question, "</div></div>Answer [sound:chime.wav]"],
         })
     context = browser.new_context(viewport={"width": 1280, "height": 850}, timezone_id="UTC")
     page = context.new_page()
@@ -654,11 +664,38 @@ def verify_cloud_review_updates(browser: Browser, base_url: str) -> dict[str, st
     try:
         page.goto(base_url, wait_until="domcontentloaded")
         page.wait_for_function("() => window.__RECOLO__?.store.get().vault?.totals")
+        page.evaluate("""() => {
+            window.playedClips = [];
+            const play = HTMLMediaElement.prototype.play;
+            HTMLMediaElement.prototype.play = function() {
+                window.playedClips.push(this);
+                return play.call(this);
+            };
+        }""")
         page.evaluate("path => window.__RECOLO__.actions.startStudy(path)", deck["full_path"])
         image = page.locator('#review-card-surface img[alt="Diagram"]')
         image.wait_for(state="visible")
         assert image.evaluate("async img => { await img.decode(); return img.naturalWidth; }") == 1
         assert image.get_attribute("src") == "/media/diagram.png"
+        surface = page.locator("#review-card-surface")
+        hint = surface.locator("details.recolo-hint")
+        summary = hint.locator("summary")
+        body = hint.locator(".recolo-hint-body")
+        summary.wait_for(state="visible")
+        assert not body.is_visible() and not surface.locator(".rc-audio-play").is_visible()
+        page.keyboard.press("r")
+        assert page.evaluate("() => window.playedClips.length") == 0
+        summary.press("Enter")
+        body.wait_for(state="visible")
+        assert "Answer" in body.inner_text()
+        body.locator(".rc-audio-play").press("Enter")
+        page.wait_for_function("() => window.playedClips.length === 1")
+        summary.press("Space")
+        body.wait_for(state="hidden")
+        page.wait_for_function("() => window.playedClips[0].paused")
+        assert not page.evaluate("() => window.__RECOLO__.store.get().review.revealed")
+        summary.click()
+        body.wait_for(state="visible")
         card = page.evaluate("() => window.__RECOLO__.store.get().vault.active_card")
         graded, _, _ = rpc_http(base_url, "review.commit", {
             "card_uid": card["card_uid"], "expected_revision": card["revision"],
@@ -671,8 +708,10 @@ def verify_cloud_review_updates(browser: Browser, base_url: str) -> dict[str, st
         }""")
         page.wait_for_function("uid => window.__RECOLO__.store.get().vault.active_card?.card_uid === uid",
                                arg=graded["active_card"]["card_uid"])
-        tracker.assert_clean("template image and cross-device review")
-        return {"template_image": "PASS", "cross_device_review": "PASS"}
+        summary.wait_for(state="visible")
+        body.wait_for(state="hidden")
+        tracker.assert_clean("template image, hint and cross-device review")
+        return {"template_image": "PASS", "collapsed_hint": "PASS", "cross_device_review": "PASS"}
     finally:
         context.close()
 

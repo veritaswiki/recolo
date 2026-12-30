@@ -212,10 +212,31 @@ function templateFormatting(text) {
     (_, tag, attr, value) => attr ? `<${tag} ${attr}="${value}">` : `<${tag}>`);
 }
 
+function renderHint(name, html, clips) {
+  // Unmatched </div> tags in pasted fields can close the card wrapper and
+  // move the rest of the hint outside <details> during HTML parsing.
+  let depth = 0;
+  html = html.replace(/<(\/?)div(?: class="[\w -]+")?>/gi,(tag,close) => {
+    if (close && !depth) return '';
+    depth += close ? -1 : 1;
+    return tag;
+  });
+  html += '</div>'.repeat(depth);
+  // Keep these recordings in the disclosure, outside the side's autoplay list.
+  for (const clip of clips) {
+    const file = encodeURIComponent(mediaPath(clip).slice(6).toWellFormed());
+    html += `<audio src="/media/${file}"></audio>`;
+  }
+  if (!html.trim()) return '';
+  return `<details class="recolo-hint"><summary>Show ${escape(name)}</summary>` +
+    `<div class="recolo-hint-body">${html}</div></details>`;
+}
+
 export function render(type, fields, deck, tags, ordinal, options = {}) {
   const isCloze = type.note_type.kind === 'cloze';
   const template = type.templates.find(t => t.ord === (isCloze ? 0 : ordinal)) || type.templates[0];
-  const data = new Map(type.fields.map((f,i) => [f.name, fields[i] || '']));
+  const values = new Map(type.fields.map((f,i) => [f.name, fields[i] || '']));
+  const data = new Map(values);
   data.set('Deck', deck);
   data.set('Subdeck', deck.split('::').at(-1));
   data.set('Type', type.note_type.name);
@@ -245,21 +266,26 @@ export function render(type, fields, deck, tags, ordinal, options = {}) {
       }
       if (!visible.at(-1)) continue;
       const {name,filters} = fieldTag(key,type);
-      let value = data.get(name) || '';
+      const hint = filters.includes('hint');
+      let value = (hint ? values : data).get(name) || '';
       remaining -= value.length;
       requireValue(remaining >= 0, 'Rendered card too large');
-      if (name === 'FrontSide') { result += value; continue; }
+      if (hint && !value.trim()) continue;
+      if (!hint && name === 'FrontSide') { result += value; continue; }
+      const clips = hint ? new Set() : audio;
+      let html = '';
       if (filters.includes('type')) {
         expected = filters.includes('cloze')
           ? clozeField(value,ordinal).answers.map(answerText).filter(Boolean).join(', ')
           : answerText(value);
-        if (back) result += `<div class="recolo-type-diff">${escape(expected)}</div>`;
+        if (back) html = `<div class="recolo-type-diff">${escape(expected)}</div>`;
       } else if (filters.includes('cloze')) {
         value = clozeField(value,ordinal,back).text;
-        result += richText(value, audio).replaceAll('\uE002', '<span class="cloze">').replaceAll('\uE003', '</span>');
+        html = richText(value, clips).replaceAll('\uE002', '<span class="cloze">').replaceAll('\uE003', '</span>');
       } else {
-        result += richText(filters.includes('text') ? plain(value) : value, audio);
+        html = richText(filters.includes('text') ? plain(value) : value, clips);
       }
+      result += hint ? renderHint(name,html,clips) : html;
     }
     requireValue(result.length < 500000, 'Rendered card too large');
     return result;

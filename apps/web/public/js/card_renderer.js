@@ -386,7 +386,7 @@ function formatClock(secs, { subSecond = false, isDuration = false } = {}) {
   return `${m}:${s < 10 ? '0' : ''}${s}`;
 }
 
-function buildAudioPlayers(audioItems, lang, vaultMediaBase) {
+function buildAudioPlayers(audioItems, lang, vaultMediaBase, preload = 'metadata') {
   const list = document.createElement('div');
   list.className = 'rc-audio-list';
 
@@ -400,7 +400,7 @@ function buildAudioPlayers(audioItems, lang, vaultMediaBase) {
     const displayLabel = (typeof item === 'object' && item?.name) ? item.name : audioDisplayName(rawPath);
 
     const audio = new Audio();
-    audio.preload = 'metadata';
+    audio.preload = preload;
     audio.src = src;
 
     const pill = document.createElement('div');
@@ -584,6 +584,7 @@ function sanitizeAndRewriteDom(fragment, vaultMediaBase) {
 
   /** @type {string[]} */
   const extractedAudio = [];
+  const hintAudio = new Map();
 
   const all = fragment.querySelectorAll('*');
   for (const el of all) {
@@ -616,7 +617,11 @@ function sanitizeAndRewriteDom(fragment, vaultMediaBase) {
       }
     } else if (tag === 'AUDIO') {
       const rawSrc = el.getAttribute('src') || el.querySelector('source')?.getAttribute('src') || '';
-      if (rawSrc) extractedAudio.push(rawSrc);
+      const hint = el.closest('details.recolo-hint');
+      if (rawSrc && hint) {
+        if (!hintAudio.has(hint)) hintAudio.set(hint, new Set());
+        hintAudio.get(hint).add(rawSrc);
+      } else if (rawSrc) extractedAudio.push(rawSrc);
       el.remove();
     } else if (tag === 'A') {
       el.setAttribute('rel', 'noopener noreferrer');
@@ -626,7 +631,7 @@ function sanitizeAndRewriteDom(fragment, vaultMediaBase) {
     }
   }
 
-  return extractedAudio;
+  return { extractedAudio, hintAudio };
 }
 
 /* --------------------------------------------------------------------------
@@ -723,7 +728,7 @@ export function renderCardInto(containerEl, options = {}) {
 
   const tpl = document.createElement('template');
   tpl.innerHTML = String(html || '');
-  const embeddedAudio = sanitizeAndRewriteDom(tpl.content, vaultMediaBase);
+  const { extractedAudio, hintAudio } = sanitizeAndRewriteDom(tpl.content, vaultMediaBase);
   scope.appendChild(tpl.content);
 
   // 3. Offline KaTeX math typesetting
@@ -734,7 +739,7 @@ export function renderCardInto(containerEl, options = {}) {
   // 4. Deduplicated custom audio player pills
   const mergedAudio = [];
   const seenAudio = new Set();
-  for (const entry of [...(Array.isArray(audio) ? audio : []), ...embeddedAudio]) {
+  for (const entry of [...(Array.isArray(audio) ? audio : []), ...extractedAudio]) {
     const key = typeof entry === 'string' ? entry : (entry?.src || entry?.path || '');
     const norm = normalizeMediaUrl(key, vaultMediaBase);
     if (!norm || seenAudio.has(norm)) continue;
@@ -742,25 +747,32 @@ export function renderCardInto(containerEl, options = {}) {
     mergedAudio.push(entry);
   }
 
-  let firstController = null;
-  if (mergedAudio.length > 0) {
-    const { list, controllers } = buildAudioPlayers(mergedAudio, lang, vaultMediaBase);
-    if (controllers.length > 0) {
-      firstController = controllers[0];
-      mountedControllerSets.add(controllers);
-      surface.appendChild(list);
-      surfaceAudioRegistry.set(containerEl, {
-        stopAll: () => {
-          for (const c of controllers) c.stop();
-          mountedControllerSets.delete(controllers);
-        },
-        replayFirst: () => {
-          if (!controllers[0]) return false;
-          controllers[0].replay();
-          return true;
-        },
-      });
-    }
+  const { list, controllers } = buildAudioPlayers(mergedAudio, lang, vaultMediaBase);
+  // Autoplay and the R shortcut only target recordings from the visible side.
+  const firstController = controllers[0];
+  if (firstController) surface.appendChild(list);
+  for (const [hint, paths] of hintAudio) {
+    const clips = buildAudioPlayers(paths, lang, vaultMediaBase, 'none');
+    if (!clips.controllers.length) continue;
+    (hint.querySelector('.recolo-hint-body') || hint).appendChild(clips.list);
+    hint.addEventListener('toggle', () => {
+      if (!hint.open) for (const clip of clips.controllers) clip.stop();
+    });
+    controllers.push(...clips.controllers);
+  }
+  if (controllers.length) {
+    mountedControllerSets.add(controllers);
+    surfaceAudioRegistry.set(containerEl, {
+      stopAll: () => {
+        for (const c of controllers) c.stop();
+        mountedControllerSets.delete(controllers);
+      },
+      replayFirst: () => {
+        if (!firstController) return false;
+        firstController.replay();
+        return true;
+      },
+    });
   }
 
   containerEl.replaceChildren(surface);

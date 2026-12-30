@@ -1739,6 +1739,8 @@ function wireGlobalKeyboard() {
 
       if (!state.review.revealed) {
         if (ev.code === 'Space' || ev.key === ' ' || ev.key === 'Enter') {
+          // Let the focused hint disclosure or its media controls handle activation.
+          if (ev.target instanceof Element && ev.target.closest('details.recolo-hint')) return;
           ev.preventDefault();
           actions.revealAnswer();
           return;
