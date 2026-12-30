@@ -440,6 +440,8 @@ struct RpcEditorPreviewResult {
     active_cloze: u32,
     front_html: str,
     back_html: str,
+    front_audio: Vec<str>,
+    back_audio: Vec<str>,
     css: str,
     cloze_ordinals: Vec<u32>,
 }

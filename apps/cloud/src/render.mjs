@@ -4,6 +4,39 @@ import { requireValue } from './vault.mjs';
 const md = new MarkdownIt({ html: false, linkify: false, breaks: true, maxNesting: 24 });
 const escape = md.utils.escapeHtml;
 const templateTag = /(\{\{[^{}]{1,150}\}\})/g;
+const soundTag = /\[sound:([^\[\]\r\n]*)\]/gi;
+const mediaPrefix = /^(?:recolo-asset:\/\/|\.?\/)?media\//;
+const utf8 = new TextEncoder();
+
+// Match the native renderer's flat Anki filenames. Strip complete invalid
+// tags, but leave an unfinished tag as text and never swallow the next tag.
+function extractSounds(text, audio) {
+  return text.replace(soundTag, (_, raw) => {
+    const name = raw.trim().replace(mediaPrefix,'');
+    if (name && name !== '.' && !name.includes('..') && !/[\x00-\x1f\x7f]/.test(raw) && !/[/\\:?#<>"|*]/.test(name) &&
+        !/%(?:[01][\da-f]|7f|2[ef]|5c|3a)/i.test(name) && utf8.encode(name).length <= 255) audio.add(name);
+    return '';
+  });
+}
+
+// The browser decodes escaped filenames when building the /media/ URL.
+function soundPath(name) {
+  try { return 'media/' + decodeURIComponent(name); }
+  catch { return 'media/' + name; }
+}
+
+// A conditional branch can be inactive today and play on a later card.
+// Keep its literal recordings even when the template has no notes yet.
+export function templateMedia(templates) {
+  const audio = new Set();
+  for (const {qfmt,afmt} of templates) {
+    for (const format of [qfmt,afmt]) {
+      const tokens = format.split(templateTag);
+      for (let i=0; i<tokens.length; i+=2) extractSounds(tokens[i],audio);
+    }
+  }
+  return [...audio].map(soundPath);
+}
 
 // Parse whole deletions before splitting off their hints. Nested answers are
 // unwrapped for an active parent and retained when studying a child instead.
@@ -43,7 +76,7 @@ function clozeField(value, active, back = false) {
 
 // Unlike search keys, typed answers keep punctuation, including C# and code.
 function answerText(answer) {
-  const text = answer.replace(/<br\s*\/?>/gi,' ').replace(/<\/?[a-z][^>]{0,1024}>|\[sound:[^\]]+\]/gi,'');
+  const text = answer.replace(/<br\s*\/?>/gi,' ').replace(/<\/?[a-z][^>]{0,1024}>/gi,'').replace(soundTag,'');
   return md.utils.unescapeAll(text).replace(/\s+/g,' ').trim();
 }
 
@@ -73,13 +106,14 @@ export function ordinals(fields, type, previewQuestion) {
 }
 export function plain(value) {
   return clozeField(value).text
-    .replace(/<[^>]{1,1024}>|\[sound:[^\]]+\]|[*\x60#]/g, '').replace(/\s+/g, ' ').trim();
+    .replace(soundTag, '').replace(/<[^>]{1,1024}>|[*\x60#]/g, '').replace(/\s+/g, ' ').trim();
 }
 
 export function mediaRefs(fields) {
   const found = new Set();
+  const audio = new Set();
   function add(path) {
-    let file = path.replace(/^(?:recolo-asset:\/\/|\.?\/)?media\//, '');
+    let file = path.replace(mediaPrefix, '');
     try { file = decodeURIComponent(file); } catch { return; }
     if (file && !/[:\\\0]/.test(file) && !file.split('/').some(p => !p || p === '..' || p === '.')) found.add('media/' + file);
   }
@@ -90,12 +124,14 @@ export function mediaRefs(fields) {
     }
   }
   for (const value of fields) {
-    for (const m of value.matchAll(/\[sound:([^\]]+)\]|<(?:img|audio|video)\b[^>]*?\bsrc=["']([^"']+)["']/gi)) {
-      add(m[1] || m[2].split(/[?#]/,1)[0]);
+    extractSounds(value,audio);
+    for (const m of value.matchAll(/<(?:img|audio|video)\b[^>]*?\bsrc=["']([^"']+)["']/gi)) {
+      add(m[1].split(/[?#]/,1)[0]);
     }
     // Parse the whole field: reference definitions may appear in later blocks.
     if (value.includes('![')) images(md.parse(markdownSource(value,new Set(),[]),{}));
   }
+  for (const name of audio) found.add(soundPath(name));
   return [...found];
 }
 
@@ -109,8 +145,7 @@ export function noteMedia(note) {
 // Escape raw HTML first. Reintroduce only the small set of inert formatting
 // tags used by the built-in templates. Math delimiters must survive Markdown.
 function markdownSource(source, audio, formulas) {
-  return source.replace(/[\uE000\uE001]/g, '')
-    .replace(/\[sound:([^\]]+)\]/gi, (_, name) => { audio.add(name); return ''; })
+  return extractSounds(source.replace(/[\uE000\uE001]/g, ''),audio)
     .replace(/<img\b[^>]*?\bsrc=["']([^"']+)["'][^>]*>/gi, (_, path) => `![](${path.replace(/[()\s]/g, encodeURIComponent)})`)
     .replace(/\$\$[^$]+\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$[^\n$]+\$/g, match => {
       formulas.push(escape(match));
@@ -150,7 +185,7 @@ export function render(type, fields, deck, tags, ordinal, options = {}) {
     requireValue(tokens.length < 2000, 'Template too complex');
     for (const token of tokens) {
       if (!token.startsWith('{{') || !token.endsWith('}}')) {
-        if (visible.at(-1)) result += templateText(token);
+        if (visible.at(-1)) result += templateText(extractSounds(token,audio));
         continue;
       }
       const key = token.slice(2,-2).trim();

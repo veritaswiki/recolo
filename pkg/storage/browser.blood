@@ -1841,7 +1841,7 @@ pub struct VaultMediaHealth {
     pub unused_files: Vec<str>,
 }
 
-/// Audits `<vault_dir>/media/` against all media filenames referenced by live notes in `db`,
+/// Audits `<vault_dir>/media/` against filenames referenced by live notes and templates in `db`,
 /// reporting missing referenced media and unreferenced files on disk.
 pub fn check_vault_media_health(
     mut db: bsqlite.Database,
@@ -1885,6 +1885,8 @@ pub fn check_vault_media_health(
     )?
     let ref_set: Map<str, bool> = Map.new()
     let ref_list: Vec<str> = Vec.new()
+    let types = list_note_type_bundles(mut db, false)?
+    collect_template_sounds(types.view_of(), mut ref_set, mut ref_list)
     let i: u64 = 0u64
     while i < rows.len() {
         let fvals: Vec<str> = try { decode_str_list_json(cell_str(rows, i, 3u64))? } catch {

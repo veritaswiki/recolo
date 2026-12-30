@@ -1054,8 +1054,10 @@ export function renderEditorView(containerEl, state, actions) {
   // Only display the native renderer's result, including for unsaved templates.
   const frontHtml = ed.preview?.front_html || '';
   const backHtml = ed.preview?.back_html || '';
+  const frontAudio = ed.preview?.front_audio ?? [];
+  const backAudio = ed.preview?.back_audio ?? [];
   const css = ed.preview?.css ?? nt?.css ?? '';
-  const previewRenderSig = JSON.stringify([hasAnyContent, ed.previewSide, lang, frontHtml, backHtml, css]);
+  const previewRenderSig = JSON.stringify([hasAnyContent, ed.previewSide, lang, frontHtml, backHtml, frontAudio, backAudio, css]);
   if (previewRenderSig !== lastPreviewRenderSig) {
     lastPreviewRenderSig = previewRenderSig;
     const surfaceEl = pageEl.querySelector('#editor-preview-surface');
@@ -1066,7 +1068,7 @@ export function renderEditorView(containerEl, state, actions) {
       if (prevBothFront) stopCardAudio(prevBothFront);
       if (prevBothBack) stopCardAudio(prevBothBack);
 
-      if (!hasAnyContent && !frontHtml && !backHtml) {
+      if (!hasAnyContent && !frontHtml && !backHtml && !frontAudio.length && !backAudio.length) {
         surfaceEl.innerHTML = `<div style="padding:36px 16px;text-align:center;color:var(--ink-subtle);font-size:13.5px;">${escapeHtml(pick(lang, '在左侧输入内容后，此处将实时渲染卡片效果（支持 Markdown、KaTeX 公式、注音、图片与语音）', 'Type in the fields on the left to preview live card rendering (Markdown, KaTeX math, furigana, images & audio).'))}</div>`;
       } else if (ed.previewSide === 'both') {
         surfaceEl.innerHTML = `
@@ -1081,14 +1083,14 @@ export function renderEditorView(containerEl, state, actions) {
             </div>
           </div>
         `;
-        renderCardInto(surfaceEl.querySelector('[data-preview-both-front]'), { html: frontHtml, css, audio: [], lang, side: 'front' });
-        renderCardInto(surfaceEl.querySelector('[data-preview-both-back]'), { html: backHtml, css, audio: [], lang, side: 'back' });
+        renderCardInto(surfaceEl.querySelector('[data-preview-both-front]'), { html: frontHtml, css, audio: frontAudio, lang, side: 'front' });
+        renderCardInto(surfaceEl.querySelector('[data-preview-both-back]'), { html: backHtml, css, audio: backAudio, lang, side: 'back' });
       } else {
         const html = ed.previewSide === 'back' ? backHtml : frontHtml;
         renderCardInto(surfaceEl, {
           html,
           css,
-          audio: [],
+          audio: ed.previewSide === 'back' ? backAudio : frontAudio,
           lang,
           side: ed.previewSide === 'back' ? 'back' : 'front',
         });

@@ -3028,6 +3028,7 @@ priv fn populate_anki_export_db(
 priv fn collect_export_media_files(
     vault_dir: str,
     notes: [NoteRecord],
+    note_types: [NoteTypeBundle],
 ) -> Vec<recolo.domain.AnkiMediaFile>
     needs { std.sys.Fs }
     fails { std.sys.IoError }
@@ -3057,6 +3058,13 @@ priv fn collect_export_media_files(
     let matched: Map<str, bool> = Map.new()
     let names: Vec<str> = Vec.with_capacity(existing_count)
     let tmp_names: Vec<str> = Vec.new()
+    collect_template_sounds(note_types, mut seen, mut tmp_names)
+    for name in tmp_names {
+        if existing_files.contains(name) {
+            matched.insert(name.clone(), true)
+            names.push(name.clone())
+        }
+    }
     for n in notes {
         if n.media_refs_json != "[]" && !n.media_refs_json.is_empty() {
             let refs: Vec<str> = try { decode_str_list_json(n.media_refs_json)? } catch {
@@ -3252,7 +3260,7 @@ pub fn export_anki_package(
 
     // 4. Gather referenced media files (if enabled) and pack Zstd + ZIP package.
     let media_files: Vec<recolo.domain.AnkiMediaFile> = if options.include_media {
-        collect_export_media_files(vault_dir, snap.notes.view_of())?
+        collect_export_media_files(vault_dir, snap.notes.view_of(), snap.note_types.view_of())?
     } else {
         Vec.new()
     }

@@ -222,6 +222,14 @@ test "RPC full lifecycle: demo.seed, decks, editor, review, browser, stats, sett
         assert preview.get("cloze_ordinals")?.len() == 2u64
         assert (preview.get("front_html")?.as_str() ?? "").contains("recolo-cloze")
 
+        let sounds = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":150,\"method\":\"editor.preview\",\"params\":{\"note_type_uid\":\"01900000-0000-7000-8000-000000000001\",\"field_values\":[\"Question\",\"Answer\"],\"qfmt\":\"[sound:prompt.wav] {{Front}}\",\"afmt\":\"{{FrontSide}} [sound:answer.wav] {{Back}}\"}}",
+        )?
+        assert sounds.get("front_audio")?.at(0u64)?.as_str() == .Some("prompt.wav")
+        assert sounds.get("back_audio")?.len() == 1u64
+        assert sounds.get("back_audio")?.at(0u64)?.as_str() == .Some("answer.wav")
+
         // 6. Browser query + card_detail + type-answer review.render + bulk ops.
         let bq_jp = rpc_test_ok_result(
             mut srv,

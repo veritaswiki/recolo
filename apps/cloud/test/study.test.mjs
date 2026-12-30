@@ -147,6 +147,73 @@ test('an audio-only question in a later field survives Anki export and import', 
   assert.equal(await (await copy.request('/media/word.wav')).text(),'speech');
 });
 
+test('literal template audio follows visible sections and field order independently on each side',async () => {
+  const {rpc} = client('template-sides');
+  const {uid:note_type_uid} = (await rpc('vault.state')).note_types.find(t=>t.name==='Basic');
+  const qfmt = '<b>[sound:prompt.wav]{{Front}}</b>[SOUND: prompt.wav ]' +
+    '{{#Back}}[sound:hint.ogg]{{/Back}}{{^Back}}[sound:fallback.ogg]{{/Back}}';
+  const afmt = '{{FrontSide}}<hr>[sound:answer.wav]{{Back}}[sound:answer.wav]';
+  const preview = back => rpc('editor.preview',{note_type_uid,qfmt,afmt,field_values:[
+    'Question [sound:field.wav] [sound:prompt.wav]',back]});
+  const full = await preview('Answer [sound:other.wav]');
+  assert.deepEqual(full.front_audio,['prompt.wav','field.wav','hint.ogg']);
+  assert.deepEqual(full.back_audio,['answer.wav','other.wav']);
+  assert.match(full.front_html,/<b>.*Question/);
+  assert.match(full.back_html,/Question[\s\S]*Answer/);
+  assert.doesNotMatch(full.front_html+full.back_html,/\[sound:/i);
+  const empty = await preview('');
+  assert.deepEqual(empty.front_audio,['prompt.wav','field.wav','fallback.ogg']);
+  assert.deepEqual(empty.back_audio,['answer.wav']);
+});
+
+test('incomplete audio tags stay visible and invalid filenames cannot become players or media references',async () => {
+  const {rpc} = client('template-filenames');
+  const {uid:note_type_uid} = (await rpc('vault.state')).note_types.find(t=>t.name==='Basic');
+  const qfmt = '[sound:unfinished [sound:音.wav] [sound:../bad.wav] [sound:bad%2Ffile.wav]' +
+    '[sound:https://example.org/a.wav] [sound:] [sound:/media/voice%20one.wav] {{Front}}';
+  await rpc('editor.save_template',{note_type_uid,qfmt,afmt:'{{FrontSide}}'});
+  const preview = await rpc('editor.preview',{note_type_uid,field_values:['[sound:音.wav]','']});
+  assert.deepEqual(preview.front_audio,['音.wav','voice%20one.wav']);
+  assert.deepEqual(preview.back_audio,[]);
+  assert.match(preview.front_html,/\[sound:unfinished /);
+  assert.doesNotMatch(preview.front_html,/bad|example\.org|voice%20one/);
+  assert.deepEqual((await rpc('media.check')).missing_files,['media/音.wav','media/voice one.wav']);
+});
+
+test('template recordings survive cleanup and travel only with the exported note types',async () => {
+  const {rpc,request,bytes} = client('template-assets');
+  const types = (await rpc('vault.state')).note_types;
+  const basic = types.find(t=>t.name==='Basic').uid;
+  const typed = types.find(t=>t.name==='Basic (type in the answer)').uid;
+  for (const name of ['prompt.wav','answer.wav','optional.wav','other.wav','orphan.wav']) {
+    assert.equal((await request('/api/upload/media',name,{'X-Filename':name})).status,200);
+  }
+  await rpc('editor.save_template',{note_type_uid:basic,qfmt:'[sound:prompt.wav] {{Front}}',
+    afmt:'{{FrontSide}}[sound:answer.wav]{{Back}}{{^Back}}[sound:optional.wav]{{/Back}}'});
+  await rpc('editor.save_template',{note_type_uid:typed,qfmt:'[sound:other.wav] {{Front}}',afmt:'{{Back}}'});
+  assert.deepEqual((await rpc('media.check')).unused_files,['media/orphan.wav']);
+  for (const [name,note_type_uid] of [['Selected',basic],['Other',typed]]) {
+    const {deck_uid} = await rpc('deck.create',{name});
+    await rpc('editor.save_note',{deck_uid,note_type_uid,field_values:['Question','Answer']});
+  }
+  assert.equal((await rpc('media.check',{delete_unused:true})).deleted_unused,1);
+  const copy = client('template-import');
+  const response = await copy.request('/api/upload/apkg',await bytes('/api/download/apkg?deck_prefix=Selected'));
+  assert.equal(response.status,200);
+  assert.equal((await response.json()).result.media_files_imported,3);
+  const card = (await copy.rpc('vault.state')).active_card;
+  assert.deepEqual(card.front_audio,['prompt.wav']);
+  assert.deepEqual(card.back_audio,['answer.wav']);
+  for (const name of ['prompt.wav','answer.wav','optional.wav']) {
+    assert.equal(await (await copy.request('/media/'+name)).text(),name);
+  }
+  assert.equal((await copy.request('/media/other.wav')).status,404);
+  assert.deepEqual((await copy.rpc('media.check')).missing_files,[]);
+  assert.equal((await copy.rpc('media.check',{delete_unused:true})).deleted_unused,0);
+  await rpc('editor.save_template',{note_type_uid:basic,qfmt:'{{Front}}',afmt:'{{Back}}'});
+  assert.deepEqual((await rpc('media.check')).unused_files.sort(),['media/answer.wav','media/optional.wav','media/prompt.wav']);
+});
+
 test('first grades use only the new quota, subsequent grades only the review quota', async () => {
   const {rpc} = client('quota-types');
   const parent = await rpc('deck.create',{name:'Course'});

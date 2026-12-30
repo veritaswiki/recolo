@@ -565,6 +565,8 @@ fn rpc_handle_editor_preview(mut s: DesktopSession, params: std.json.Value) -> s
         active_cloze,
         front_html: rendered.front_html,
         back_html: rendered.back_html,
+        front_audio: rendered.front_sounds,
+        back_audio: rendered.back_sounds,
         css,
         cloze_ordinals,
     })

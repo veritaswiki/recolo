@@ -940,6 +940,24 @@ priv fn collect_markdown_media_names(field_md: str, mut seen: Map<str, bool>, mu
     }
 }
 
+/// Keep literal recordings from both sides, including sections that are
+/// currently hidden. A filename containing a field expression is not literal.
+priv fn collect_template_sounds(bundles: [NoteTypeBundle], mut seen: Map<str, bool>, mut out: Vec<str>) {
+    for bundle in bundles {
+        for t in bundle.templates {
+            for format in [t.qfmt.clone(), t.afmt.clone()] {
+                let sounds = recolo.domain.extract_sound_tags(format)
+                for name in sounds.sound_files {
+                    if !name.contains("{{") && !seen.contains(name) {
+                        seen.insert(name.clone(), true)
+                        out.push(name.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Extracts all candidate media basenames referenced in `fields` via `[sound:...]`, HTML
 /// `src="..."` attributes, or Markdown `![alt](filename)` syntax.
 pub fn extract_note_referenced_media_names(fields: [str]) -> Vec<str> {

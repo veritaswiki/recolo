@@ -377,3 +377,43 @@ test('backup restore rejects duplicate native keys even on deleted rows before r
   }
   assert.equal((await rpc('vault.state')).active_card.deck_uid,deck_uid);
 });
+
+test('a template-only audio prompt restores and plays on the same sides in Blood and the Worker',{skip:!bin},async t => {
+  const root = await mkdtemp(join(tmpdir(),'recolo-template-audio-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const {rpc,request,bytes} = client('native-template-sounds');
+  const {deck_uid} = await rpc('deck.create',{name:'Dictation'});
+  const {uid:note_type_uid} = (await rpc('vault.state')).note_types.find(t=>t.name==='Basic');
+  const audio = demoChime();
+  for (const name of ['prompt.wav','answer.wav','field.wav']) {
+    assert.equal((await request('/api/upload/media',audio,{'X-Filename':name})).status,200);
+  }
+  await rpc('editor.save_template',{note_type_uid,
+    qfmt:'{{#Back}}[SOUND: prompt.wav ]{{/Back}}[sound:prompt.wav][sound:../bad.wav]{{Front}}',
+    afmt:'{{FrontSide}}<hr>[sound:answer.wav]{{Back}}[sound:field.wav][sound:https://example.org/no.wav]'});
+  await rpc('editor.save_note',{deck_uid,note_type_uid,field_values:['','Answer [sound:field.wav]']});
+  const {card_uid} = (await rpc('vault.state')).active_card;
+  const rendered = await rpc('review.render',{card_uid});
+  assert.deepEqual(rendered.front_audio,['prompt.wav']);
+  assert.deepEqual(rendered.back_audio,['answer.wav','field.wav']);
+  assert.doesNotMatch(rendered.front_html+rendered.back_html,/\[sound:/i);
+  assert.deepEqual((await rpc('media.check')).missing_files,[]);
+  const path = await extractBackup(bytes,join(root,'backup'));
+  const apkg = join(root,'dictation.apkg');
+  const [report,restored,health,exported] = native(join(root,'vault'),[
+    ['backup.restore',{path}],['review.render',{card_uid}],['media.check'],
+    ['anki.export',{path:apkg,deck_prefix:'Dictation'}]]);
+  assert.equal(report.files,3);
+  assert.deepEqual(restored.front_audio,rendered.front_audio);
+  assert.deepEqual(restored.back_audio,rendered.back_audio);
+  assert.deepEqual(await readFile(join(root,'vault/media/prompt.wav')),Buffer.from(audio));
+  assert.deepEqual(health.unused_files,[]);
+  assert.equal(exported.media_files_exported,3);
+  const copy = client('template-sounds-back');
+  const imported = await copy.request('/api/upload/apkg',await readFile(apkg));
+  assert.equal(imported.status,200);
+  const back = (await copy.rpc('vault.state')).active_card;
+  assert.deepEqual(back.front_audio,rendered.front_audio);
+  assert.deepEqual(back.back_audio,rendered.back_audio);
+  assert.deepEqual(await copy.bytes('/media/prompt.wav'),audio);
+});

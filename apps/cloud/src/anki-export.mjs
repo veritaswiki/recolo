@@ -2,7 +2,7 @@ import { zipSync } from 'fflate';
 import { utf8 } from './storage.mjs';
 import { inDeck } from './vault.mjs';
 import { DAY } from './fsrs.mjs';
-import { noteMedia, plain } from './render.mjs';
+import { noteMedia, plain, templateMedia } from './render.mjs';
 
 // Portable Anki schema 11. The native importer and legacy Anki releases can
 // both read this representation. Use full Recolo backups for exact memory.
@@ -19,6 +19,7 @@ function collection(db,ctx,prefix) {
   const decks = {}, models = {}, refs = new Set();
   const cards = ctx.cards.filter(c => inDeck(ctx.decks.get(c.deck_uid).full_path,prefix));
   const notes = new Set(cards.map(c => c.note_uid));
+  const usedTypes = new Set([...notes].map(id => ctx.notes.get(id).note_type_uid));
   for (const d of ctx.decks.values()) {
     if (!inDeck(d.full_path,prefix) && !inDeck(prefix,d.full_path)) continue;
     const id = deckIds.size + 1;
@@ -27,6 +28,8 @@ function collection(db,ctx,prefix) {
       extendNew:0,extendRev:0,newToday:[0,0],revToday:[0,0],lrnToday:[0,0],timeToday:[0,0]};
   }
   for (const {note_type:t,fields,templates} of ctx.types.values()) {
+    if (prefix && !usedTypes.has(t.uid)) continue;
+    for (const path of templateMedia(templates)) refs.add(path);
     const id = 1700000000000 + typeIds.size;
     typeIds.set(t.uid,id);
     models[id] = {id,name:t.name,type:Number(t.kind==='cloze'),mod:seconds,usn:0,sortf:t.sort_field_ord,did:1,css:t.css,

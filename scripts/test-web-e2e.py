@@ -438,6 +438,28 @@ def verify_concurrent_edits(browser: Browser, base_url: str) -> dict[str, str]:
             const text = document.querySelector('#editor-preview-surface')?.textContent || '';
             return text.includes('有内容 同步验证') && !text.includes('无内容') && !text.includes('{{');
         }""")
+        # Change only the audio. A preview keyed solely by the resulting HTML
+        # would retain the previous controls or fail to show a player at all.
+        surface = first.locator("#editor-preview-surface")
+        afmt = first.locator("#editor-afmt").input_value()
+        first.locator("#editor-qfmt").fill("[sound:chime.wav]" + qfmt)
+        surface.locator(".rc-audio-play").wait_for(state="visible")
+        assert surface.locator(".rc-audio-name").all_text_contents() == ["chime.wav"]
+        assert "[sound:" not in surface.inner_text()
+        first.locator('[data-preview-side="both"]').click()
+        surface.locator("[data-preview-both-front] .rc-audio-play").wait_for(state="visible")
+        assert surface.locator("[data-preview-both-back] .rc-audio-play").count() == 0
+        first.locator("#editor-afmt").fill(afmt + "[sound:chime.wav]")
+        surface.locator("[data-preview-both-back] .rc-audio-play").wait_for(state="visible")
+        assert surface.locator(".rc-audio-name").all_text_contents() == ["chime.wav", "chime.wav"]
+        first.locator('[data-preview-side="back"]').click()
+        surface.locator(':scope > [data-side="back"] .rc-audio-play').wait_for(state="visible")
+        first.locator("#editor-afmt").fill(afmt)
+        first.locator("#editor-qfmt").fill(qfmt)
+        surface.locator(".rc-audio-play").wait_for(state="detached")
+        first.locator('[data-preview-side="front"]').click()
+        surface.locator(':scope > [data-side="front"]').wait_for(state="visible")
+        surface.locator(".rc-audio-play").wait_for(state="detached")
         first.locator("#editor-notetype").select_option("01900000-0000-7000-8000-000000000003")
         first.locator('#modal-root [data-action="cancel"]').click()
         assert first.locator("#editor-qfmt").input_value() == qfmt
@@ -510,7 +532,8 @@ def verify_concurrent_edits(browser: Browser, base_url: str) -> dict[str, str]:
         assert after["totals"]["events"] == events_before + 1
         assert conflicts == ["STALE_NOTE", "STALE_REVIEW"], conflicts
         assert not failures, failures
-        return {"editor_save_race": "PASS", "template_preview": "PASS", "multi_tab_conflicts": "PASS"}
+        return {"editor_save_race": "PASS", "template_preview": "PASS", "template_audio": "PASS",
+                "multi_tab_conflicts": "PASS"}
     finally:
         context.close()
 
