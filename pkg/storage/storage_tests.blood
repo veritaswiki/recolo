@@ -617,6 +617,28 @@ test "deterministic E_eff rebuild: normal order, latest+middle retraction, and o
         let dc_ooo = list_daily_counters(mut db_ooo)?
         assert dc_norm == dc_ret
         assert dc_norm == dc_ooo
+
+        // Deleting the first of two consecutive failures changes the second
+        // from a relearning step into a lapse. Its recorded interval is stale.
+        let failure = CommitReviewRequest {
+            card_uid: "card-r1",
+            rating: .Again,
+            duration_ms: 1_500,
+            reviewed_at_ms: base_ms + 5 * day_ms,
+            event_uid: .Some("ev-09"),
+        }
+        let expected = commit_review(mut db_norm, failure)?
+        let _ = commit_review(mut db_ret, CommitReviewRequest {
+            card_uid: "card-r1",
+            rating: .Again,
+            duration_ms: 1_000,
+            reviewed_at_ms: base_ms + 4 * day_ms,
+            event_uid: .Some("ev-08"),
+        })?
+        let repeated = commit_review(mut db_ret, failure)?
+        assert repeated.event.state_before == recolo.domain.CardState.Relearning.to_i64()
+        let _ = retract_review_event(mut db_ret, "ev-08", "user_delete", base_ms + 6 * day_ms, 0, .Some("ret-08"))?
+        assert get_card(mut db_ret, "card-r1")? == .Some(expected.card)
     }
 }
 

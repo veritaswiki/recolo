@@ -20,16 +20,18 @@ function mediaName(raw) {
 // never swallow the next tag.
 function extractSounds(text, audio) {
   return text.replace(soundTag, (_, raw) => {
-    const name = mediaName(raw);
+    // Anki sound tags contain filenames. Only explicit Web media URLs
+    // carry URL escapes, and the audio list always holds actual filenames.
+    let name = mediaName(raw);
+    if (name && mediaPrefix.test(raw.trim())) name = mediaName(decodeUrlName(name));
     if (name) audio.add(name);
     return '';
   });
 }
 
-// The browser decodes escaped filenames when building the /media/ URL.
-function mediaPath(name) {
-  try { return 'media/' + decodeURIComponent(name); }
-  catch { return 'media/' + name; }
+function decodeUrlName(name) {
+  try { return decodeURIComponent(name); }
+  catch { return name; }
 }
 
 // Only rebuild known attributes. Never copy raw markup, event handlers,
@@ -53,7 +55,7 @@ function templateImage(tag, refs) {
   if (!src || src.includes('\\')) return '';
   const name = mediaName(md.utils.unescapeAll(src));
   if (!name) return '';
-  const path = mediaPath(name);
+  const path = 'media/' + decodeUrlName(name);
   if (refs) {
     refs.add(path);
     return '';
@@ -82,7 +84,7 @@ export function templateMedia(templates) {
       }
     }
   }
-  for (const name of audio) refs.add(mediaPath(name));
+  for (const name of audio) refs.add('media/' + name);
   return [...refs];
 }
 
@@ -194,19 +196,26 @@ export function mediaRefs(fields, aliases) {
     // Parse the whole field: reference definitions may appear in later blocks.
     if (value.includes('![')) images(md.parse(markdownSource(value,new Set(),[]),{}));
   }
-  for (const name of audio) found.add(mediaPath(name));
+  for (const name of audio) {
+    const path = 'media/' + name;
+    found.add(path);
+    if (aliases && name.includes('%')) {
+      const old = 'media/' + decodeUrlName(name);
+      if (old !== path) aliases.set(old,path);
+    }
+  }
   return [...found];
 }
 
 // Native full backups validate both the explicit manifest and references
 // embedded in the fields, including notes retained for review history.
 export function resolveNoteMedia(note, available) {
-  const aliases = available && note.media_refs_json.includes('&') ? new Map() : null;
+  const aliases = available && (note.media_refs_json.includes('&') || note.fields_json.includes('%')) ? new Map() : null;
   const fields = mediaRefs(JSON.parse(note.fields_json),aliases);
   const stored = JSON.parse(note.media_refs_json);
   let changed = false;
-  // Earlier imports stored the raw HTML spelling as well. Only replace a
-  // missing alias derived from this note when the decoded file actually exists.
+  // Earlier imports stored escaped HTML attributes or URL-decoded sound
+  // filenames. Repair only a missing alias when the real file exists.
   if (aliases?.size) {
     for (const [i,path] of stored.entries()) {
       const actual = aliases.get(path);
@@ -271,7 +280,7 @@ function renderHint(name, html, clips) {
   html += '</div>'.repeat(depth);
   // Keep these recordings in the disclosure, outside the side's autoplay list.
   for (const clip of clips) {
-    const file = encodeURIComponent(mediaPath(clip).slice(6).toWellFormed());
+    const file = encodeURIComponent(clip.toWellFormed());
     html += `<audio src="/media/${file}"></audio>`;
   }
   if (!html.trim()) return '';

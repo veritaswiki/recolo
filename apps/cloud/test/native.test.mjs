@@ -9,6 +9,7 @@ import { unzipSync, zipSync } from 'fflate';
 import initSqlJs from 'sql.js';
 import { packDirectoryToTarGz, prepareUploadedBackupPath } from '../../web/backup-archive.mjs';
 import { client } from './support.mjs';
+import { readPackage } from '../src/anki-codec.mjs';
 import { pack, unpack } from '../src/tar.mjs';
 import { hash } from '../src/storage.mjs';
 import { context, freshVault, demoChime } from '../src/vault.mjs';
@@ -172,6 +173,78 @@ test('Blood restores a partial reset and grades the same typed clozes as the Wor
     assert.equal(cloud.exact_match,true);
     assert.equal(renders[i].exact_match,true);
   }
+});
+
+test('Anki revlog types determine learning, review and relearning history across days',async t => {
+  const source = client('history-types-source');
+  const {deck_uid} = await source.rpc('deck.create',{name:'Multi-step'});
+  await source.rpc('editor.save_note',{deck_uid,field_values:['Prompt','Answer']});
+  const files = unzipSync(await source.bytes('/api/download/apkg'));
+  const SQL = await initSqlJs();
+  const db = new SQL.Database(files['collection.anki2']);
+  const day = 86400000;
+  const start = (Math.floor(Date.now()/day)-10)*day + day/2;
+  // The first Good does not graduate a multi-step learner. Type 4 is a
+  // manual change, even if the source database contains a nonzero ease.
+  const rows = [[0,3],[0,1],[1,1],[2,3],[2,1],[3,3],[4,2]];
+  try {
+    for (const [i,[type,ease]] of rows.entries()) {
+      db.run('INSERT INTO revlog SELECT ?,id,0,?,1,1,2500,1000,? FROM cards',[start+i*day,ease,type]);
+    }
+    files['collection.anki2'] = db.export();
+  } finally { db.close(); }
+  const pkg = zipSync(files);
+  const {request,bytes,rpc} = client('history-types');
+  const imported = await request('/api/upload/apkg',pkg);
+  assert.equal(imported.status,200);
+  assert.equal((await imported.json()).result.replayed_events,6);
+  const backup = unpack(gunzipSync(await bytes('/api/download/backup')));
+  const events = new TextDecoder().decode(backup.get('records/review_events.jsonl')).trim().split('\n').map(s=>JSON.parse(s));
+  assert.deepEqual(events.map(e=>e.state_before),[0,1,2,3,3,2]);
+  assert.deepEqual(events.map(e=>e.is_first_review),[true,false,false,false,false,false]);
+  assert.deepEqual(events.map(e=>e.elapsed_days),[null,1,1,1,1,1]);
+  const [card] = JSON.parse(new TextDecoder().decode(backup.get('records/snapshot.json'))).cards;
+  assert.equal(card.lapses,1);
+  const report = await rpc('stats.report');
+  assert.deepEqual(report.true_retention.find(r=>r.key==='all_time').all,{passed:1,total:2,pct:50});
+  function exportedGrades(data) {
+    const exported = new SQL.Database(readPackage(data).db);
+    try {
+      return exported.exec('SELECT type,ease FROM revlog ORDER BY id')[0].values;
+    } finally { exported.close(); }
+  }
+  const grades = exportedGrades(await bytes('/api/download/apkg'));
+  assert.deepEqual(grades,[[0,3],[0,1],[1,1],[2,3],[2,1],[1,3]]);
+
+  // Restore and undo both replay the events from scratch. Walk back to
+  // the failed learning step, checking every intervening transition.
+  const detail = ['browser.card_detail',{card_uid:card.uid}];
+  const steps = [detail];
+  for (const e of events.slice(2).reverse()) steps.push(['review.undo',{expected_event_uid:e.event_uid}],detail);
+  const expected = [[6,'review',1],[5,'relearning',1],[4,'review',1],[3,'relearning',1],[2,'learning',0]];
+  const summarize = results => results.filter((_,i)=>steps[i]===detail).map(c=>[c.reps,c.state,c.lapses]);
+  if (bin) {
+    const root = await mkdtemp(join(tmpdir(),'recolo-revlog-types-'));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    const path = join(root,'steps.apkg'), dest = join(root,'native-backup'), output = join(root,'reexport.apkg');
+    await writeFile(path,pkg);
+    const [,stats] = native(join(root,'vault'),[
+      ['anki.import',{path}],['stats.report'],['backup.export',{path:dest}],
+      ['anki.export',{path:output,include_scheduling:true}]]);
+    const raw = await readFile(join(dest,'records/review_events.jsonl'),'utf8');
+    assert.deepEqual(raw.trim().split('\n').map(s=>JSON.parse(s).state_before),events.map(e=>e.state_before));
+    assert.deepEqual(stats.true_retention,report.true_retention);
+    const snapshot = JSON.parse(await readFile(join(dest,'records/snapshot.json'),'utf8'));
+    assert.equal(snapshot.cards[0].lapses,card.lapses);
+    assert.deepEqual(exportedGrades(await readFile(output)),grades);
+
+    const saved = await extractBackup(bytes,join(root,'cloud-backup'));
+    const [, ...restored] = native(join(root,'restored'),[['backup.restore',{path:saved}],...steps]);
+    assert.deepEqual(summarize(restored),expected);
+  }
+  const results = [];
+  for (const step of steps) results.push(await rpc(...step));
+  assert.deepEqual(summarize(results),expected);
 });
 
 test('history-free Anki schedules initialize FSRS-7 memory like Blood',{skip:!bin},async t => {
@@ -403,6 +476,48 @@ test('optional hints survive native backup restore and Anki reimport without rev
   const copy = client('hints-anki');
   assert.equal((await copy.request('/api/upload/apkg',await readFile(apkg))).status,200);
   check((await copy.rpc('vault.state')).active_card);
+});
+
+test('literal percent signs in Anki sound filenames survive cleanup, backup and export',async t => {
+  const source = client('percent-audio-source');
+  const {deck_uid} = await source.rpc('deck.create',{name:'Sounds'});
+  const {uid:note_type_uid} = (await source.rpc('vault.state')).note_types.find(t=>t.name==='Basic');
+  await source.rpc('editor.save_template',{note_type_uid,
+    qfmt:'[sound:prompt%20one.wav] {{Front}} {{hint:Back}}',afmt:'{{FrontSide}}<hr>{{Back}}'});
+  await source.rpc('editor.save_note',{deck_uid,note_type_uid,
+    field_values:['[sound:clip%20one.wav][sound:clip one.wav]','[sound:hint%20one.wav]']});
+  const files = unzipSync(await source.bytes('/api/download/apkg'));
+  const names = ['clip%20one.wav','clip one.wav','prompt%20one.wav','hint%20one.wav'];
+  files.media = new TextEncoder().encode(JSON.stringify({...names,4:'unused.wav'}));
+  for (const [i,name] of [...names,'unused.wav'].entries()) files[i] = new TextEncoder().encode(name);
+  const {request,rpc,bytes} = client('percent-audio-import');
+  assert.equal((await request('/api/upload/apkg',zipSync(files))).status,200);
+  const before = await rpc('media.check');
+  assert.deepEqual(before.missing_files,[]);
+  assert.deepEqual(before.unused_files,['media/unused.wav']);
+  assert.equal((await rpc('media.check',{delete_unused:true})).deleted_unused,1);
+  const card = (await rpc('vault.state')).active_card;
+  assert.deepEqual(card.front_audio,['prompt%20one.wav','clip%20one.wav','clip one.wav']);
+  assert.deepEqual(card.back_audio,['hint%20one.wav']);
+  assert.match(card.front_html,/<audio src="\/media\/hint%2520one\.wav"/);
+  for (const name of names) assert.equal(await (await request('/media/'+encodeURIComponent(name))).text(),name);
+  const returned = unzipSync(await bytes('/api/download/apkg?deck_prefix=Sounds'));
+  const manifest = JSON.parse(new TextDecoder().decode(returned.media));
+  assert.deepEqual(Object.values(manifest).sort(),[...names].sort());
+  for (const [i,name] of Object.entries(manifest)) assert.equal(new TextDecoder().decode(returned[i]),name);
+  const copy = client('percent-audio-backup');
+  assert.equal((await copy.request('/api/upload/backup',await bytes('/api/download/backup'))).status,200);
+  assert.deepEqual((await copy.rpc('media.check')).missing_files,[]);
+  if (bin) {
+    const root = await mkdtemp(join(tmpdir(),'recolo-percent-audio-'));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    const path = await extractBackup(bytes,join(root,'backup'));
+    const [,rendered,cleaned] = native(join(root,'vault'),[
+      ['backup.restore',{path}],['review.render',{card_uid:card.card_uid}],['media.check',{delete_unused:true}]]);
+    assert.deepEqual(new Set([...rendered.front_audio,...rendered.back_audio]),new Set(names));
+    assert.equal(cleaned.deleted_unused,0);
+    for (const name of names) assert.equal(await readFile(join(root,'vault/media',name),'utf8'),name);
+  }
 });
 
 test('a template-only audio prompt restores and plays on the same sides in Blood and the Worker',{skip:!bin},async t => {

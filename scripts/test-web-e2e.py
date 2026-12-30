@@ -19,6 +19,7 @@ import os
 import shutil
 import signal
 import socket
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -633,6 +634,63 @@ def verify_cloud_start(browser: Browser, base_url: str) -> None:
         with tarfile.open(download.value.path(), mode="r:gz") as archive:
             assert {"backup.json", "records/snapshot.json", "media/chime.wav"}.issubset(archive.getnames())
         tracker.assert_clean("first cloud visit")
+    finally:
+        context.close()
+
+
+def verify_sound_filenames(browser: Browser, base_url: str) -> dict[str, str]:
+    """Import two distinct Anki filenames that would collide if decoded as URLs."""
+    names = ["clip%20one.wav", "clip one.wav"]
+    deck = "Percent sounds"
+    model = {"name": "Percent audio", "type": 0, "flds": [{"name": "Front"}, {"name": "Back"}],
+             "tmpls": [{"name": "Listen", "qfmt": "{{Front}}", "afmt": "{{Back}}"}]}
+    status, _, wav, _ = http_request(f"{base_url}/media/chime.wav")
+    assert status == 200
+    package = io.BytesIO()
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "collection.anki2"
+        db = sqlite3.connect(path)
+        try:
+            db.executescript("""
+                CREATE TABLE col (models, decks, dconf);
+                CREATE TABLE notes (id, guid, mid, mod, tags, flds);
+                CREATE TABLE cards (id, nid, did, ord, mod, type, queue, due, ivl, reps, lapses);
+                INSERT INTO cards VALUES (2,1,3,0,0,0,0,1,0,0,0);
+            """)
+            db.execute("INSERT INTO col VALUES (?,?,'{}')", (json.dumps({4: model}), json.dumps({3: {"name": deck}})))
+            sounds = "".join(f"[sound:{name}]" for name in names)
+            db.execute("INSERT INTO notes VALUES (1,'percent-sounds',4,0,'',?)", (sounds + "\x1fAnswer",))
+            db.commit()
+        finally:
+            db.close()
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.write(path, path.name)
+            archive.writestr("media", json.dumps(dict(enumerate(names))))
+            for i in range(len(names)):
+                archive.writestr(str(i), wav)
+    status, _, raw, _ = http_request(f"{base_url}/api/upload/apkg", method="POST", body=package.getvalue(),
+                                     headers={"Content-Type": "application/octet-stream", "X-Filename": "sounds.apkg"})
+    assert status == 200 and json.loads(raw)["result"]["media_files_imported"] == 2, raw[:240]
+    context = browser.new_context()
+    page = context.new_page()
+    page.set_default_timeout(12_000)
+    tracker = SessionTracker(base_url)
+    tracker.attach(page)
+    try:
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.wait_for_function("() => window.__RECOLO__?.store.get().vault?.totals")
+        page.evaluate("path => window.__RECOLO__.actions.startStudy(path)", deck)
+        surface = page.locator("#review-card-surface")
+        surface.locator(".rc-audio-play").first.wait_for(state="visible")
+        assert surface.locator(".rc-audio-name").all_text_contents() == names
+        for i in range(len(names)):
+            surface.locator(".rc-audio-play").nth(i).click()
+        page.wait_for_function("""() => ['/media/clip%2520one.wav', '/media/clip%20one.wav'].every(
+            path => performance.getEntriesByName(location.origin + path).length > 0)""")
+        paths = {url.removeprefix(base_url) for url, code in tracker.media_hits if code in (200, 206)}
+        assert {"/media/clip%2520one.wav", "/media/clip%20one.wav"} <= paths, paths
+        tracker.assert_clean("Anki sound filenames")
+        return {"sound_filenames": "PASS"}
     finally:
         context.close()
 
@@ -1545,6 +1603,7 @@ def main() -> int:
                 )
                 eng_report["checks"].update(verify_concurrent_edits(browser, server.base_url))
                 eng_report["checks"].update(verify_card_management(browser, server.base_url))
+                eng_report["checks"].update(verify_sound_filenames(browser, server.base_url))
                 if args.cloud:
                     eng_report["checks"]["private_vault_first_visit"] = "PASS"
                     eng_report["checks"].update(verify_cloud_review_updates(browser, server.base_url))

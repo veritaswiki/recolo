@@ -108,6 +108,14 @@ priv fn project_card_with_fsrs7(
     } else {
         let prev_ms = card.last_review_ms ?? ev.reviewed_at_ms
         let dt_ms = if ev.reviewed_at_ms > prev_ms { ev.reviewed_at_ms - prev_ms } else { 0 }
+        // Anki can have more than one learning or relearning step. Prefer
+        // the recorded state when the original interval still matches.
+        // A middle retraction or merge can change the preceding review.
+        if dt_ms > 0 && ev.elapsed_seconds is .Some(original_s)
+            && round_nonneg_f64_to_i64(original_s * 1000.0) == dt_ms
+        {
+            prev_state_enum = recolo.domain.CardState.from_i64(ev.state_before) ?? prev_state_enum
+        }
         elapsed_s_f64 = dt_ms.to_f64() / 1000.0
         elapsed_d_f64 = elapsed_s_f64 / 86_400.0
         recolo.sched.ElapsedKind.subsequent_seconds(elapsed_s_f64.to_f32())?

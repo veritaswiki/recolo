@@ -3,7 +3,7 @@ import { check, readPackage, modernModels } from './anki-codec.mjs';
 import { exportPackage } from './anki-export.mjs';
 import { context, counters, dayAt, effectiveEvents, Problem, strings, uid, requireValue } from './vault.mjs';
 import { ensureDeck, saveNote } from './library.mjs';
-import { nextState, replay } from './study.mjs';
+import { replay } from './study.mjs';
 import { pathKey, validPath } from './media.mjs';
 import { limits, hash, tooLarge } from './storage.mjs';
 import { DAY } from './fsrs.mjs';
@@ -35,7 +35,8 @@ function readRows(SQL, input, modern) {
     return {...metadata,
       notes:rows('SELECT id,guid,mid,tags,flds FROM notes ORDER BY id',1500),
       cards:rows('SELECT id,nid,did,ord,type,queue,ivl,reps,lapses FROM cards ORDER BY id',3000),
-      history:names.has('revlog') ? rows('SELECT id,cid,ease,time FROM revlog WHERE ease BETWEEN 1 AND 4 ORDER BY id',6000) : []};
+      // Manual rescheduling (type 4) is not a grade, even with nonzero ease.
+      history:names.has('revlog') ? rows('SELECT id,cid,ease,time,type FROM revlog WHERE ease BETWEEN 1 AND 4 AND type != 4 ORDER BY id',6000) : []};
   } finally { db.close(); }
 }
 
@@ -60,10 +61,18 @@ function resolveModel(ctx,id,m) {
   return row;
 }
 
+// Match Blood's map_anki_rev_type_to_state_before. A previous Good may
+// still lead to another learning step in the source deck.
+function reviewState(type) {
+  if (type === 0) return 1;
+  if (type === 2) return 3;
+  return 2;
+}
+
 function addHistory(ctx,byCard,history) {
   const last = new Map();
   let imported = 0;
-  for (const [ms,id,rating,duration] of history) {
+  for (const [ms,id,rating,duration,type] of history) {
     const c = byCard.get(id);
     if (!c) continue;
     check(Number.isSafeInteger(ms) && ms >= 0 && ms < 8640000000000000 && Number.isSafeInteger(duration) && duration >= 0);
@@ -72,7 +81,7 @@ function addHistory(ctx,byCard,history) {
     const e = {event_uid:uid(),device_uid:ctx.s.meta.device_uid,hlc_ms:ms,hlc_counter:0,
       card_uid:c.uid,note_uid:c.note_uid,deck_uid:c.deck_uid,preset_uid:ctx.preset(c).uid,
       reviewed_at_ms:ms,day_offset:ctx.getDay(ms),duration_ms:duration,rating,
-      state_before:prior ? nextState(prior) : 0,is_first_review:!prior,elapsed_seconds:prior ? elapsed*86400 : null,
+      state_before:prior ? reviewState(type) : 0,is_first_review:!prior,elapsed_seconds:prior ? elapsed*86400 : null,
       elapsed_days:elapsed,scheduler_kind:'fsrs7',model_sha256:null,feature_schema_ver:1};
     ctx.v.events.push(e);
     last.set(id,e);

@@ -37,7 +37,7 @@ function escapeHtml(str) {
     .replaceAll("'", '&#39;');
 }
 
-function normalizeMediaUrl(raw, vaultMediaBase = '/media/') {
+function normalizeMediaUrl(raw, vaultMediaBase = '/media/', literalFilename = false) {
   const s = String(raw || '').trim();
   if (!s) return '';
   if (/^(https?:|data:|blob:|\/media\/|\/katex\/)/i.test(s)) return s;
@@ -60,14 +60,15 @@ function normalizeMediaUrl(raw, vaultMediaBase = '/media/') {
   }
   // Reject dangerous schemes (`javascript:`, `vbscript:`, etc.)
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return '';
-  return `${base}${encodeMediaPath(s)}`;
+  return `${base}${encodeMediaPath(s, literalFilename)}`;
 }
 
-function encodeMediaPath(rel) {
+function encodeMediaPath(rel, literalFilename = false) {
   return rel
     .split('/')
     .filter((seg) => seg && seg !== '.' && seg !== '..')
     .map((seg) => {
+      if (literalFilename) return encodeURIComponent(seg.toWellFormed());
       try {
         return encodeURIComponent(decodeURIComponent(seg));
       } catch (_err) {
@@ -392,12 +393,16 @@ function buildAudioPlayers(audioItems, lang, vaultMediaBase, preload = 'metadata
 
   /** @type {Array<{ audio: HTMLAudioElement, replay: () => void, stop: () => void }>} */
   const controllers = [];
+  const seen = new Set();
 
   for (const item of audioItems) {
     const rawPath = typeof item === 'string' ? item : (item?.src || item?.path || item?.file || '');
-    const src = normalizeMediaUrl(rawPath, vaultMediaBase);
-    if (!src) continue;
-    const displayLabel = (typeof item === 'object' && item?.name) ? item.name : audioDisplayName(rawPath);
+    // RPC strings are literal filenames, whereas embedded src attributes
+    // are URLs. Deduplicate after encoding so "%20" and a space stay distinct.
+    const src = normalizeMediaUrl(rawPath, vaultMediaBase, typeof item === 'string');
+    if (!src || seen.has(src)) continue;
+    seen.add(src);
+    const displayLabel = item?.name || audioDisplayName(src);
 
     const audio = new Audio();
     audio.preload = preload;
@@ -737,22 +742,13 @@ export function renderCardInto(containerEl, options = {}) {
   surface.appendChild(scope);
 
   // 4. Deduplicated custom audio player pills
-  const mergedAudio = [];
-  const seenAudio = new Set();
-  for (const entry of [...(Array.isArray(audio) ? audio : []), ...extractedAudio]) {
-    const key = typeof entry === 'string' ? entry : (entry?.src || entry?.path || '');
-    const norm = normalizeMediaUrl(key, vaultMediaBase);
-    if (!norm || seenAudio.has(norm)) continue;
-    seenAudio.add(norm);
-    mergedAudio.push(entry);
-  }
-
+  const mergedAudio = [...(Array.isArray(audio) ? audio : []), ...extractedAudio.map(src => ({ src }))];
   const { list, controllers } = buildAudioPlayers(mergedAudio, lang, vaultMediaBase);
   // Autoplay and the R shortcut only target recordings from the visible side.
   const firstController = controllers[0];
   if (firstController) surface.appendChild(list);
   for (const [hint, paths] of hintAudio) {
-    const clips = buildAudioPlayers(paths, lang, vaultMediaBase, 'none');
+    const clips = buildAudioPlayers(Array.from(paths, src => ({ src })), lang, vaultMediaBase, 'none');
     if (!clips.controllers.length) continue;
     (hint.querySelector('.recolo-hint-body') || hint).appendChild(clips.list);
     hint.addEventListener('toggle', () => {

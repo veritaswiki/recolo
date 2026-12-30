@@ -277,11 +277,24 @@ test('incomplete audio tags stay visible and invalid filenames cannot become pla
     '[sound:https://example.org/a.wav] [sound:] [sound:/media/voice%20one.wav] {{Front}}';
   await rpc('editor.save_template',{note_type_uid,qfmt,afmt:'{{FrontSide}}'});
   const preview = await rpc('editor.preview',{note_type_uid,field_values:['[sound:音.wav]','']});
-  assert.deepEqual(preview.front_audio,['音.wav','voice%20one.wav']);
+  assert.deepEqual(preview.front_audio,['音.wav','voice one.wav']);
   assert.deepEqual(preview.back_audio,[]);
   assert.match(preview.front_html,/\[sound:unfinished /);
   assert.doesNotMatch(preview.front_html,/bad|example\.org|voice%20one/);
   assert.deepEqual((await rpc('media.check')).missing_files,['media/音.wav','media/voice one.wav']);
+});
+
+test('sound tags refer to filenames, while HTML and Markdown media use URLs',() => {
+  assert.deepEqual(mediaRefs(['[sound:clip%20one.wav] [sound:clip one.wav] [sound:clip%25.wav]',
+    '<img src="pic%20one.png"> ![page](/media/page%20two.png)']),
+    ['media/pic one.png','media/page two.png','media/clip%20one.wav','media/clip one.wav','media/clip%25.wav']);
+  // Stale names saved by older imports must not block backup or cleanup.
+  const note = {fields_json:JSON.stringify(['[sound:clip%20one.wav]']),
+    media_refs_json:JSON.stringify(['media/clip one.wav','media/other.wav'])};
+  const available = new Set(['media/clip%20one.wav','media/other.wav']);
+  assert.deepEqual([...noteMedia(note,available)],['media/clip%20one.wav','media/other.wav']);
+  available.add('media/clip one.wav');
+  assert.deepEqual([...noteMedia(note,available)],['media/clip one.wav','media/other.wav','media/clip%20one.wav']);
 });
 
 test('template recordings survive cleanup and travel only with the exported note types',async () => {
