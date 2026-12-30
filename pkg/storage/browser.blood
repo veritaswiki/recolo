@@ -1556,6 +1556,9 @@ pub fn bulk_reset_cards(
                 retracted_events = retracted_events + 1u64
             }
         }
+        for uid in unique_uids {
+            delete_card_schedule_baseline_in_tx(mut tx, uid)?
+        }
         if retracted_events > 0u64 {
             set_meta(mut tx, "hlc_last_ms", "${cur_hlc.ms}")?
             set_meta(mut tx, "hlc_last_counter", "${cur_hlc.counter}")?

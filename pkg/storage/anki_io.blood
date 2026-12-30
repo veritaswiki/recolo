@@ -123,10 +123,60 @@ priv struct AnkiExportSnapshot {
     meta: VaultMeta,
     presets: Vec<PresetRecord>,
     note_types: Vec<NoteTypeBundle>,
+    note_type_mids: Map<str, i64>,
     decks: Vec<DeckRecord>,
     notes: Vec<NoteRecord>,
     cards: Vec<CardRecord>,
     events: Vec<ReviewEventRecord>,
+}
+
+/// Assigns deterministic, collision-free Anki model IDs across all live note types
+/// before `deck_prefix` filtering. Pass 1 reserves valid positive imported `anki_mid`
+/// values in `uid ASC` order; Pass 2 fills the rest from `1_700_000_000_000` upward,
+/// skipping any IDs already reserved.
+priv fn assign_export_model_ids(all_note_types: [NoteTypeBundle]) -> Map<str, i64> {
+    let uids: Vec<str> = Vec.with_capacity(all_note_types.len())
+    let raw_mids: Map<str, i64> = Map.new()
+    for b in all_note_types {
+        let uid = b.note_type.uid.clone()
+        if !raw_mids.contains(uid) {
+            uids.push(uid.clone())
+        }
+        let m = match b.note_type.anki_mid {
+            .Some(v) => if v > 0 { v } else { 0 },
+            .None => 0,
+        }
+        raw_mids.insert(uid, m)
+    }
+    uids.sort()
+
+    let ids: Map<str, i64> = Map.new()
+    let used_mids: Map<i64, bool> = Map.new()
+
+    for i in 0u64..uids.len() {
+        let uid = uids[i]
+        let m = raw_mids.lookup(uid) ?? 0
+        if m > 0 && !used_mids.contains(m) {
+            ids.insert(uid.clone(), m)
+            used_mids.insert(m, true)
+        }
+    }
+
+    let next_mid: i64 = 1_700_000_000_000
+    for i in 0u64..uids.len() {
+        let uid = uids[i]
+        if ids.contains(uid) {
+            continue
+        }
+        while used_mids.contains(next_mid) {
+            next_mid = next_mid + 1
+        }
+        ids.insert(uid.clone(), next_mid)
+        used_mids.insert(next_mid, true)
+        next_mid = next_mid + 1
+    }
+
+    ids
 }
 
 priv fn anki_cell_blob(rows: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> {
@@ -2732,30 +2782,39 @@ priv fn populate_anki_export_db(
         // 2. `notetypes`, `fields`, `templates`.
         let nt_uid_to_info: Map<str, (i64, str, i64)> = Map.new()
         let used_mids: Map<i64, bool> = Map.new()
+        for b in snap.note_types {
+            match snap.note_type_mids.lookup(b.note_type.uid) {
+                .Some(assigned) => if assigned > 0 {
+                    used_mids.insert(assigned, true)
+                },
+                .None => ()
+            }
+        }
         let next_mid: i64 = 1_700_000_000_000
         let nt_count: u64 = 0
         for b in snap.note_types {
-            let mid = match b.note_type.anki_mid {
-                .Some(m) => if m > 0 && !used_mids.contains(m) {
-                    m
+            let mid = match snap.note_type_mids.lookup(b.note_type.uid) {
+                .Some(assigned) => if assigned > 0 {
+                    assigned
                 } else {
                     while used_mids.contains(next_mid) {
                         next_mid = next_mid + 1
                     }
-                    let assigned = next_mid
+                    let fallback = next_mid
                     next_mid = next_mid + 1
-                    assigned
+                    used_mids.insert(fallback, true)
+                    fallback
                 },
                 .None => {
                     while used_mids.contains(next_mid) {
                         next_mid = next_mid + 1
                     }
-                    let assigned = next_mid
+                    let fallback = next_mid
                     next_mid = next_mid + 1
-                    assigned
+                    used_mids.insert(fallback, true)
+                    fallback
                 }
             }
-            used_mids.insert(mid, true)
 
             let kind_i32 = if b.note_type.kind == "cloze" {
                 recolo.domain.ANKI_NOTETYPE_KIND_CLOZE
@@ -3175,6 +3234,7 @@ pub fn export_anki_package(
         let meta = read_vault_meta(mut tx)?
         let all_presets = list_presets(mut tx, false)?
         let all_note_types = list_note_type_bundles(mut tx, false)?
+        let note_type_mids = assign_export_model_ids(all_note_types.view_of())
         let all_decks = list_decks(mut tx, false)?
         let all_notes = list_notes(mut tx, false)?
         let all_cards = list_cards(mut tx, false)?
@@ -3243,6 +3303,7 @@ pub fn export_anki_package(
             meta,
             presets: all_presets,
             note_types,
+            note_type_mids,
             decks,
             notes,
             cards,

@@ -73,6 +73,51 @@ pub struct EventRetractionRecord {
     pub created_at_ms: i64,
 }
 
+/// Persisted pre-history scheduling baseline for a card imported without revlogs (`card_schedule_baselines`).
+@derive(Eq, Show)
+pub struct CardScheduleBaseline {
+    pub card_uid: str,
+    pub state: i64,
+    pub due_at_ms: i64,
+    pub due_day: i64,
+    pub first_review_day: Option<i64>,
+    pub last_review_ms: i64,
+    pub last_review_day: i64,
+    pub cum_elapsed_days: f64,
+    pub cum_elapsed_seconds: f64,
+    pub last_global_new_seen: i64,
+    pub last_global_rev_seen: i64,
+    pub review_count: i64,
+    pub lapses: i64,
+    pub fsrs_s: f64,
+    pub fsrs_s_fast: f64,
+    pub fsrs_d: f64,
+    pub fsrs_due_at_ms: i64,
+}
+
+/// JSON baseline payload attached to the first effective review event of a history-free card in `review_events.jsonl`.
+@derive(Eq, Show, std.Json)
+pub struct ReviewBaselineJson {
+    pub state: i64,
+    pub fsrs_s: f64,
+    pub fsrs_s_fast: f64,
+    pub fsrs_d: f64,
+    pub fsrs_due_at_ms: i64,
+    pub due_at_ms: i64,
+    pub due_day: i64,
+    pub review_count: i64,
+    pub lapses: i64,
+    pub last_review_ms: i64,
+    pub last_review_day: i64,
+    pub first_review_day: Option<i64>,
+    pub last_global_new_seen: i64,
+    pub last_global_rev_seen: i64,
+    pub cum_elapsed_days: f64,
+    pub cum_elapsed_seconds: f64,
+}
+
+priv const MAX_SAFE_BASELINE_MS: i64 = 8_640_000_000_000_000
+
 /// Generates a per-connection `SipKey` from `std.sys.Random` for HashDoS-hardened `bsqlite` opens.
 pub fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { std.os.Errno } {
     let bytes = std.sys.Random.bytes(16)?
@@ -471,6 +516,26 @@ CREATE TABLE IF NOT EXISTS card_rwkv_curve (
     updated_at_ms       INTEGER NOT NULL
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS card_schedule_baselines (
+    card_uid              TEXT PRIMARY KEY REFERENCES cards(uid),
+    state                 INTEGER NOT NULL CHECK (state BETWEEN 0 AND 3),
+    due_at_ms             INTEGER NOT NULL,
+    due_day               INTEGER NOT NULL,
+    first_review_day      INTEGER,
+    last_review_ms        INTEGER NOT NULL,
+    last_review_day       INTEGER NOT NULL,
+    cum_elapsed_days      REAL NOT NULL DEFAULT 0.0,
+    cum_elapsed_seconds   REAL NOT NULL DEFAULT 0.0,
+    last_global_new_seen  INTEGER NOT NULL DEFAULT 0,
+    last_global_rev_seen  INTEGER NOT NULL DEFAULT 0,
+    review_count          INTEGER NOT NULL CHECK (review_count >= 1),
+    lapses                INTEGER NOT NULL CHECK (lapses >= 0),
+    fsrs_s                REAL NOT NULL CHECK (fsrs_s > 0.0),
+    fsrs_s_fast           REAL NOT NULL CHECK (fsrs_s_fast > 0.0),
+    fsrs_d                REAL NOT NULL CHECK (fsrs_d >= 1.0 AND fsrs_d <= 10.0),
+    fsrs_due_at_ms        INTEGER NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS daily_counters (
     day_offset            INTEGER PRIMARY KEY,
     new_cards_today       INTEGER NOT NULL DEFAULT 0,
@@ -523,9 +588,9 @@ SELECT
         'idx_cards_state_flags', 'idx_cards_due_queue', 'idx_notes_created',
         'idx_review_events_history', 'idx_review_events_study_day', 'idx_review_events_rating_time'
     )),
-    (SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'note_types')
+    (SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('note_types', 'card_schedule_baselines'))
 "#)?
-        if !chk.is_empty() && cell_i64(chk, 0, 0) == 6 && cell_i64(chk, 0, 1) == 1 {
+        if !chk.is_empty() && cell_i64(chk, 0, 0) == 6 && cell_i64(chk, 0, 1) == 2 {
             let nt_chk = db.query(
                 "SELECT COUNT(*) FROM note_types WHERE uid IN ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000002')",
             )?
@@ -568,6 +633,26 @@ CREATE TABLE IF NOT EXISTS note_type_templates (
     qfmt            TEXT NOT NULL,
     afmt            TEXT NOT NULL,
     UNIQUE(note_type_uid, ord)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS card_schedule_baselines (
+    card_uid              TEXT PRIMARY KEY REFERENCES cards(uid),
+    state                 INTEGER NOT NULL CHECK (state BETWEEN 0 AND 3),
+    due_at_ms             INTEGER NOT NULL,
+    due_day               INTEGER NOT NULL,
+    first_review_day      INTEGER,
+    last_review_ms        INTEGER NOT NULL,
+    last_review_day       INTEGER NOT NULL,
+    cum_elapsed_days      REAL NOT NULL DEFAULT 0.0,
+    cum_elapsed_seconds   REAL NOT NULL DEFAULT 0.0,
+    last_global_new_seen  INTEGER NOT NULL DEFAULT 0,
+    last_global_rev_seen  INTEGER NOT NULL DEFAULT 0,
+    review_count          INTEGER NOT NULL CHECK (review_count >= 1),
+    lapses                INTEGER NOT NULL CHECK (lapses >= 0),
+    fsrs_s                REAL NOT NULL CHECK (fsrs_s > 0.0),
+    fsrs_s_fast           REAL NOT NULL CHECK (fsrs_s_fast > 0.0),
+    fsrs_d                REAL NOT NULL CHECK (fsrs_d >= 1.0 AND fsrs_d <= 10.0),
+    fsrs_due_at_ms        INTEGER NOT NULL
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_notes_created
@@ -1087,4 +1172,267 @@ pub fn count_effective_events(mut db: bsqlite.Database) -> i64
         )"#,
     )?
     if rows.is_empty() { 0 } else { cell_i64(rows, 0, 0) }
+}
+
+priv fn row_to_card_schedule_baseline(rows: bsqlite.RowSet, row: u64) -> CardScheduleBaseline {
+    CardScheduleBaseline {
+        card_uid: cell_str(rows, row, 0),
+        state: cell_i64(rows, row, 1),
+        due_at_ms: cell_i64(rows, row, 2),
+        due_day: cell_i64(rows, row, 3),
+        first_review_day: cell_opt_i64(rows, row, 4),
+        last_review_ms: cell_i64(rows, row, 5),
+        last_review_day: cell_i64(rows, row, 6),
+        cum_elapsed_days: cell_f64(rows, row, 7),
+        cum_elapsed_seconds: cell_f64(rows, row, 8),
+        last_global_new_seen: cell_i64(rows, row, 9),
+        last_global_rev_seen: cell_i64(rows, row, 10),
+        review_count: cell_i64(rows, row, 11),
+        lapses: cell_i64(rows, row, 12),
+        fsrs_s: cell_f64(rows, row, 13),
+        fsrs_s_fast: cell_f64(rows, row, 14),
+        fsrs_d: cell_f64(rows, row, 15),
+        fsrs_due_at_ms: cell_i64(rows, row, 16),
+    }
+}
+
+/// Reads the persisted pre-history scheduling baseline for `card_uid`, if any.
+pub fn get_card_schedule_baseline(
+    mut db: bsqlite.Database,
+    card_uid: str,
+) -> Option<CardScheduleBaseline>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(card_uid)]
+    let rows = db.query_params(
+        r#"SELECT
+            card_uid, state, due_at_ms, due_day,
+            first_review_day, last_review_ms, last_review_day,
+            cum_elapsed_days, cum_elapsed_seconds,
+            last_global_new_seen, last_global_rev_seen,
+            review_count, lapses,
+            fsrs_s, fsrs_s_fast, fsrs_d, fsrs_due_at_ms
+           FROM card_schedule_baselines
+           WHERE card_uid = ?"#,
+        params.view_of(),
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(row_to_card_schedule_baseline(rows, 0))
+}
+
+/// Lists all persisted pre-history scheduling baselines ordered by `card_uid ASC`.
+pub fn list_card_schedule_baselines(mut db: bsqlite.Database) -> Vec<CardScheduleBaseline>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = db.query(
+        r#"SELECT
+            card_uid, state, due_at_ms, due_day,
+            first_review_day, last_review_ms, last_review_day,
+            cum_elapsed_days, cum_elapsed_seconds,
+            last_global_new_seen, last_global_rev_seen,
+            review_count, lapses,
+            fsrs_s, fsrs_s_fast, fsrs_d, fsrs_due_at_ms
+           FROM card_schedule_baselines
+           ORDER BY card_uid ASC"#,
+    )?
+    let out: Vec<CardScheduleBaseline> = Vec.with_capacity(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        out.push(row_to_card_schedule_baseline(rows, i))
+        i = i + 1u64
+    }
+    out
+}
+
+/// Upserts a card's pre-history scheduling baseline inside an active transaction.
+pub fn upsert_card_schedule_baseline_in_tx(
+    mut tx: bsqlite.Database,
+    base: CardScheduleBaseline,
+)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(base.card_uid),
+        bsqlite.OwnedVal.Int(base.state),
+        bsqlite.OwnedVal.Int(base.due_at_ms),
+        bsqlite.OwnedVal.Int(base.due_day),
+        opt_i64_param(base.first_review_day),
+        bsqlite.OwnedVal.Int(base.last_review_ms),
+        bsqlite.OwnedVal.Int(base.last_review_day),
+        bsqlite.OwnedVal.Real(base.cum_elapsed_days),
+        bsqlite.OwnedVal.Real(base.cum_elapsed_seconds),
+        bsqlite.OwnedVal.Int(base.last_global_new_seen),
+        bsqlite.OwnedVal.Int(base.last_global_rev_seen),
+        bsqlite.OwnedVal.Int(base.review_count),
+        bsqlite.OwnedVal.Int(base.lapses),
+        bsqlite.OwnedVal.Real(base.fsrs_s),
+        bsqlite.OwnedVal.Real(base.fsrs_s_fast),
+        bsqlite.OwnedVal.Real(base.fsrs_d),
+        bsqlite.OwnedVal.Int(base.fsrs_due_at_ms),
+    ]
+    let _ = tx.exec_params(
+        r#"INSERT INTO card_schedule_baselines (
+            card_uid, state, due_at_ms, due_day,
+            first_review_day, last_review_ms, last_review_day,
+            cum_elapsed_days, cum_elapsed_seconds,
+            last_global_new_seen, last_global_rev_seen,
+            review_count, lapses,
+            fsrs_s, fsrs_s_fast, fsrs_d, fsrs_due_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(card_uid) DO UPDATE SET
+               state = excluded.state,
+               due_at_ms = excluded.due_at_ms,
+               due_day = excluded.due_day,
+               first_review_day = excluded.first_review_day,
+               last_review_ms = excluded.last_review_ms,
+               last_review_day = excluded.last_review_day,
+               cum_elapsed_days = excluded.cum_elapsed_days,
+               cum_elapsed_seconds = excluded.cum_elapsed_seconds,
+               last_global_new_seen = excluded.last_global_new_seen,
+               last_global_rev_seen = excluded.last_global_rev_seen,
+               review_count = excluded.review_count,
+               lapses = excluded.lapses,
+               fsrs_s = excluded.fsrs_s,
+               fsrs_s_fast = excluded.fsrs_s_fast,
+               fsrs_d = excluded.fsrs_d,
+               fsrs_due_at_ms = excluded.fsrs_due_at_ms"#,
+        params.view_of(),
+    )?
+}
+
+/// Deletes any persisted pre-history scheduling baseline for `card_uid` inside an active transaction.
+pub fn delete_card_schedule_baseline_in_tx(mut tx: bsqlite.Database, card_uid: str)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(card_uid)]
+    let _ = tx.exec_params(
+        "DELETE FROM card_schedule_baselines WHERE card_uid = ?",
+        params.view_of(),
+    )?
+}
+
+/// Applies the 16 scheduling projection fields of `base` onto `card`, preserving identity and metadata.
+pub fn apply_baseline_to_card(card: CardRecord, base: CardScheduleBaseline) -> CardRecord {
+    CardRecord {
+        uid: card.uid.clone(),
+        note_uid: card.note_uid.clone(),
+        deck_uid: card.deck_uid.clone(),
+        ordinal: card.ordinal,
+        state: base.state,
+        due_at_ms: base.due_at_ms,
+        due_day: base.due_day,
+        first_review_day: base.first_review_day,
+        last_review_ms: .Some(base.last_review_ms),
+        last_review_day: .Some(base.last_review_day),
+        cum_elapsed_days: base.cum_elapsed_days,
+        cum_elapsed_seconds: base.cum_elapsed_seconds,
+        last_global_new_seen: base.last_global_new_seen,
+        last_global_rev_seen: base.last_global_rev_seen,
+        review_count: base.review_count,
+        lapses: base.lapses,
+        suspended: card.suspended,
+        buried_until_day: card.buried_until_day,
+        fsrs_s: .Some(base.fsrs_s),
+        fsrs_s_fast: .Some(base.fsrs_s_fast),
+        fsrs_d: .Some(base.fsrs_d),
+        fsrs_due_at_ms: base.fsrs_due_at_ms,
+        rwkv_due_at_ms: card.rwkv_due_at_ms,
+        updated_at_ms: card.updated_at_ms,
+        deleted_at_ms: card.deleted_at_ms,
+    }
+}
+
+/// Extracts a valid `CardScheduleBaseline` from a `CardRecord` carrying a history-free schedule.
+priv fn baseline_from_card(card: CardRecord) -> Option<CardScheduleBaseline> {
+    if card.review_count < 1 || card.lapses < 0 || card.state < 0 || card.state > 3 {
+        return .None
+    }
+    if card.due_at_ms < 0 || card.due_at_ms > MAX_SAFE_BASELINE_MS
+        || card.fsrs_due_at_ms < 0 || card.fsrs_due_at_ms > MAX_SAFE_BASELINE_MS
+    {
+        return .None
+    }
+    if !std.f64.is_finite(card.cum_elapsed_days) || !std.f64.is_finite(card.cum_elapsed_seconds) {
+        return .None
+    }
+    match (card.fsrs_s, card.fsrs_s_fast, card.fsrs_d, card.last_review_ms, card.last_review_day) {
+        (.Some(s), .Some(sf), .Some(d), .Some(lm), .Some(ld)) => {
+            if !std.f64.is_finite(s) || !(s > 0.0)
+                || !std.f64.is_finite(sf) || !(sf > 0.0)
+                || !std.f64.is_finite(d) || !(d >= 1.0 && d <= 10.0)
+                || lm < 0 || lm > MAX_SAFE_BASELINE_MS
+            {
+                return .None
+            }
+            .Some(CardScheduleBaseline {
+                card_uid: card.uid.clone(),
+                state: card.state,
+                due_at_ms: card.due_at_ms,
+                due_day: card.due_day,
+                first_review_day: card.first_review_day,
+                last_review_ms: lm,
+                last_review_day: ld,
+                cum_elapsed_days: card.cum_elapsed_days,
+                cum_elapsed_seconds: card.cum_elapsed_seconds,
+                last_global_new_seen: card.last_global_new_seen,
+                last_global_rev_seen: card.last_global_rev_seen,
+                review_count: card.review_count,
+                lapses: card.lapses,
+                fsrs_s: s,
+                fsrs_s_fast: sf,
+                fsrs_d: d,
+                fsrs_due_at_ms: card.fsrs_due_at_ms,
+            })
+        }
+        _ => .None,
+    }
+}
+
+priv fn baseline_to_json(base: CardScheduleBaseline) -> ReviewBaselineJson {
+    ReviewBaselineJson {
+        state: base.state,
+        fsrs_s: base.fsrs_s,
+        fsrs_s_fast: base.fsrs_s_fast,
+        fsrs_d: base.fsrs_d,
+        fsrs_due_at_ms: base.fsrs_due_at_ms,
+        due_at_ms: base.due_at_ms,
+        due_day: base.due_day,
+        review_count: base.review_count,
+        lapses: base.lapses,
+        last_review_ms: base.last_review_ms,
+        last_review_day: base.last_review_day,
+        first_review_day: base.first_review_day,
+        last_global_new_seen: base.last_global_new_seen,
+        last_global_rev_seen: base.last_global_rev_seen,
+        cum_elapsed_days: base.cum_elapsed_days,
+        cum_elapsed_seconds: base.cum_elapsed_seconds,
+    }
+}
+
+priv fn baseline_from_json(card_uid: str, j: ReviewBaselineJson) -> CardScheduleBaseline {
+    CardScheduleBaseline {
+        card_uid: card_uid.clone(),
+        state: j.state,
+        due_at_ms: j.due_at_ms,
+        due_day: j.due_day,
+        first_review_day: j.first_review_day,
+        last_review_ms: j.last_review_ms,
+        last_review_day: j.last_review_day,
+        cum_elapsed_days: j.cum_elapsed_days,
+        cum_elapsed_seconds: j.cum_elapsed_seconds,
+        last_global_new_seen: j.last_global_new_seen,
+        last_global_rev_seen: j.last_global_rev_seen,
+        review_count: j.review_count,
+        lapses: j.lapses,
+        fsrs_s: j.fsrs_s,
+        fsrs_s_fast: j.fsrs_s_fast,
+        fsrs_d: j.fsrs_d,
+        fsrs_due_at_ms: j.fsrs_due_at_ms,
+    }
 }

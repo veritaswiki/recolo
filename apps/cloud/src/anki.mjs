@@ -47,14 +47,25 @@ function resolveModel(ctx,id,m) {
   check(fields.length && fields.length <= 128 && templates.length && templates.length <= 100);
   strings([m.name,m.css || '',...fields.map(f=>f.name)],130);
   for (const t of templates) strings([t.name,t.qfmt,t.afmt]);
+  const validMid = Number.isSafeInteger(id) && id > 0 ? id : null;
+  const midClaimed = validMid != null && [...ctx.types.values()].some(t => t.note_type.anki_mid === validMid);
+  let match = null;
   for (const t of ctx.types.values()) {
     if (t.note_type.kind === kind && t.note_type.name === m.name && t.note_type.css === (m.css || '') &&
         t.fields.length === fields.length && t.fields.every((f,i)=>fields[i].name === f.name) &&
-        t.templates.length === templates.length && t.templates.every((f,i)=>templates[i].qfmt === f.qfmt && templates[i].afmt === f.afmt)) return t;
+        t.templates.length === templates.length && t.templates.every((f,i)=>templates[i].qfmt === f.qfmt && templates[i].afmt === f.afmt)) {
+      if (validMid != null && t.note_type.anki_mid === validMid) return t;
+      if (!match) match = t;
+    }
+  }
+  if (match) {
+    // A matching built-in may not yet have an external Anki identity.
+    if (match.note_type.anki_mid == null && validMid != null && !midClaimed) match.note_type.anki_mid = validMid;
+    return match;
   }
   const note_type_uid = uid();
-  const row = {note_type:{uid:note_type_uid,name:m.name,kind,css:m.css || '',sort_field_ord:0,anki_mid:id,
-    updated_at_ms:ctx.stamp,deleted_at_ms:null},
+  const row = {note_type:{uid:note_type_uid,name:m.name,kind,css:m.css || '',sort_field_ord:0,
+    anki_mid:midClaimed ? null : validMid,updated_at_ms:ctx.stamp,deleted_at_ms:null},
     fields:fields.map(f=>({...f,note_type_uid})),templates:templates.map(t=>({...t,note_type_uid}))};
   ctx.s.note_types.push(row);
   ctx.types.set(note_type_uid,row);

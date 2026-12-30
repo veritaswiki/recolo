@@ -175,6 +175,157 @@ test('Blood restores a partial reset and grades the same typed clozes as the Wor
   }
 });
 
+test('CSS-only note type media survive cleanup, scoped exports and native migration',async t => {
+  const {rpc,bytes,request} = client('css-assets');
+  const types = (await rpc('vault.state')).note_types;
+  const basic = types.find(t=>t.name==='Basic').uid;
+  const other = types.find(t=>t.name.startsWith('Basic (type')).uid;
+  const css = `/* url('/media/unused.png') */
+    .card { background: url('/media/paper.png?version=2#layer') center }
+    @media (max-width: 600px) { .card { background: URL( "./media/narrow.png" ) } }
+    .card::after { content:"url(/media/unused.png)"; mask: url(mark.png) }
+    .card { --ignore: url(https://example.org/ignore.png); --icon: url(#local) }`;
+  for (const name of ['paper.png','narrow.png','mark.png','other.png','unused.png']) {
+    const data = new TextEncoder().encode(name);
+    assert.equal((await request('/api/upload/media',data,{'X-Filename':name})).status,200);
+  }
+  for (const [name,note_type_uid,style] of [['Paper',basic,css],['Other',other,'.card{background:url(/media/other.png)}']]) {
+    const {deck_uid} = await rpc('deck.create',{name});
+    await rpc('editor.save_template',{note_type_uid,qfmt:'{{Front}}',afmt:'{{Back}}',css:style});
+    await rpc('editor.save_note',{deck_uid,note_type_uid,field_values:[name,'Answer']});
+  }
+  const before = await rpc('media.check');
+  assert.deepEqual(before.missing_files,[]);
+  assert.deepEqual(before.unused_files,['media/unused.png']);
+  assert.equal((await rpc('media.check',{delete_unused:true})).deleted_unused,1);
+  const names = entries => entries.map(([name])=>name).sort();
+  const expected = ['mark.png','narrow.png','paper.png'];
+  const scoped = await bytes('/api/download/apkg?deck_prefix=Paper');
+  assert.deepEqual(names(readPackage(scoped).media),expected);
+  const copy = client('css-assets-copy');
+  assert.equal((await copy.request('/api/upload/apkg',scoped)).status,200);
+  assert.deepEqual((await copy.rpc('media.check')).missing_files,[]);
+  assert.equal((await copy.rpc('media.check',{delete_unused:true})).deleted_unused,0);
+  if (bin) {
+    const root = await mkdtemp(join(tmpdir(),'recolo-css-'));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    const path = await extractBackup(bytes,join(root,'cloud'));
+    const output = join(root,'paper.apkg');
+    const [,health] = native(join(root,'vault'),[
+      ['backup.restore',{path}],['media.check',{delete_unused:true}],
+      ['anki.export',{path:output,deck_prefix:'Paper'}]]);
+    assert.equal(health.deleted_unused,0);
+    assert.deepEqual(names(readPackage(await readFile(output)).media),expected);
+  }
+  await rpc('editor.save_template',{note_type_uid:basic,qfmt:'{{Front}}',afmt:'{{Back}}',css:''});
+  assert.deepEqual((await rpc('media.check')).unused_files.sort(),expected.map(n=>'media/'+n));
+});
+
+test('separate deck exports keep distinct, repeatable Anki model IDs and preserve imported IDs',async t => {
+  const {rpc,bytes} = client('scoped-models');
+  const types = (await rpc('vault.state')).note_types;
+  for (const [name,model,question] of [['Questions','Basic','Original term'],['Gaps','Cloze','Fill {{c1::gap}}']]) {
+    const {deck_uid} = await rpc('deck.create',{name});
+    await rpc('editor.save_note',{deck_uid,note_type_uid:types.find(t=>t.name===model).uid,field_values:[question,'Answer']});
+  }
+  const SQL = await initSqlJs();
+  function models(pkg) {
+    const input = readPackage(pkg);
+    const db = new SQL.Database(input.db);
+    try {
+      if (input.modern) return Object.fromEntries(db.exec('SELECT name,id FROM notetypes')[0].values);
+      const data = JSON.parse(db.exec('SELECT models FROM col')[0].values[0][0]);
+      return Object.fromEntries(Object.values(data).map(m=>[m.name,m.id]));
+    } finally { db.close(); }
+  }
+  const all = models(await bytes('/api/download/apkg'));
+  const basic = await bytes('/api/download/apkg?deck_prefix=Questions');
+  const cloze = await bytes('/api/download/apkg?deck_prefix=Gaps');
+  assert.notEqual(all.Basic,all.Cloze);
+  assert.deepEqual(models(basic),{Basic:all.Basic});
+  assert.deepEqual(models(cloze),{Cloze:all.Cloze});
+  // Supply an external model whose ID collides with the first generated
+  // one. Its identity wins even if the built-ins precede it in the vault.
+  const files = unzipSync(cloze);
+  const db = new SQL.Database(files['collection.anki2']);
+  try {
+    const [m] = Object.values(JSON.parse(db.exec('SELECT models FROM col')[0].values[0][0]));
+    Object.assign(m,{id:all.Basic,name:'External cloze'});
+    db.run('UPDATE col SET models=?',[JSON.stringify({[m.id]:m})]);
+    db.run('UPDATE notes SET mid=?',[m.id]);
+    files['collection.anki2'] = db.export();
+  } finally { db.close(); }
+  const colliding = zipSync(files);
+  const imported = client('imported-models');
+  assert.equal((await imported.request('/api/upload/apkg',colliding)).status,200);
+  const ids = models(await imported.bytes('/api/download/apkg'));
+  assert.equal(ids['External cloze'],all.Basic);
+  assert.equal(new Set(Object.values(ids)).size,types.length+1);
+  assert.deepEqual(models(await imported.bytes('/api/download/apkg?deck_prefix=Gaps')),{'External cloze':all.Basic});
+  if (bin) {
+    const root = await mkdtemp(join(tmpdir(),'recolo-models-'));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    const one = join(root,'questions.apkg'), two = join(root,'gaps.apkg');
+    await writeFile(one,basic);
+    await writeFile(two,cloze);
+    const [,before,,after,gap] = native(join(root,'vault'),[
+      ['anki.import',{path:one}],['vault.state',{deck_prefix:'Questions'}],['anki.import',{path:two}],
+      ['vault.state',{deck_prefix:'Questions'}],['vault.state',{deck_prefix:'Gaps'}]]);
+    assert.match(before.active_card.front_html,/Original term/);
+    assert.equal(after.active_card.front_html,before.active_card.front_html);
+    assert.match(gap.active_card.front_html,/Fill/);
+    assert.doesNotMatch(gap.active_card.front_html,/\bgap\b/);
+
+    // Verify native separate deck exports assign distinct, repeatable model IDs.
+    const nativeSrc = join(root,'native-src');
+    const [ns,qDeck,gDeck] = native(nativeSrc,[
+      ['vault.state'],['deck.create',{name:'Questions'}],['deck.create',{name:'Gaps'}]]);
+    const nativeBasicUid = ns.note_types.find(nt=>nt.name==='Basic').uid;
+    const nativeClozeUid = ns.note_types.find(nt=>nt.name==='Cloze').uid;
+    const nativeAllPath = join(root,'native-all.apkg');
+    const nativeBasicPath = join(root,'native-basic.apkg');
+    const nativeClozePath = join(root,'native-cloze.apkg');
+    native(nativeSrc,[
+      ['editor.save_note',{deck_uid:qDeck.deck_uid,note_type_uid:nativeBasicUid,field_values:['Original term','Answer']}],
+      ['editor.save_note',{deck_uid:gDeck.deck_uid,note_type_uid:nativeClozeUid,field_values:['Fill {{c1::gap}}','Answer']}],
+      ['anki.export',{path:nativeAllPath}],
+      ['anki.export',{path:nativeBasicPath,deck_prefix:'Questions'}],
+      ['anki.export',{path:nativeClozePath,deck_prefix:'Gaps'}]]);
+    const nativeAll = models(await readFile(nativeAllPath));
+    const nativeBasic = models(await readFile(nativeBasicPath));
+    const nativeCloze = models(await readFile(nativeClozePath));
+    assert.notEqual(nativeAll.Basic,nativeAll.Cloze);
+    assert.deepEqual(nativeBasic,{Basic:nativeAll.Basic});
+    assert.deepEqual(nativeCloze,{Cloze:nativeAll.Cloze});
+
+    const [,nbefore,,nafter,ngap] = native(join(root,'native-reimport'),[
+      ['anki.import',{path:nativeBasicPath}],['vault.state',{deck_prefix:'Questions'}],
+      ['anki.import',{path:nativeClozePath}],
+      ['vault.state',{deck_prefix:'Questions'}],['vault.state',{deck_prefix:'Gaps'}]]);
+    assert.match(nbefore.active_card.front_html,/Original term/);
+    assert.equal(nafter.active_card.front_html,nbefore.active_card.front_html);
+    assert.match(ngap.active_card.front_html,/Fill/);
+    assert.doesNotMatch(ngap.active_card.front_html,/\bgap\b/);
+
+    // Verify native preserves colliding imported External cloze model ID.
+    const collidingPath = join(root,'external-cloze.apkg');
+    const collidingAllPath = join(root,'native-colliding-all.apkg');
+    const collidingGapsPath = join(root,'native-colliding-gaps.apkg');
+    await writeFile(collidingPath,colliding);
+    const [,collidingState] = native(join(root,'native-colliding'),[
+      ['anki.import',{path:collidingPath}],
+      ['vault.state'],
+      ['anki.export',{path:collidingAllPath}],
+      ['anki.export',{path:collidingGapsPath,deck_prefix:'Gaps'}]]);
+    const nativeCollidingIds = models(await readFile(collidingAllPath));
+    assert.equal(collidingState.note_types.length,ns.note_types.length+1);
+    assert.equal(Object.keys(nativeCollidingIds).length,collidingState.note_types.length);
+    assert.equal(new Set(Object.values(nativeCollidingIds)).size,collidingState.note_types.length);
+    assert.equal(nativeCollidingIds['External cloze'],all.Basic);
+    assert.deepEqual(models(await readFile(collidingGapsPath)),{'External cloze':all.Basic});
+  }
+});
+
 test('Anki revlog types determine learning, review and relearning history across days',async t => {
   const source = client('history-types-source');
   const {deck_uid} = await source.rpc('deck.create',{name:'Multi-step'});
@@ -319,8 +470,29 @@ test('history-free Anki schedules initialize FSRS-7 memory like Blood',{skip:!bi
   await copy.rpc('review.undo',{expected_event_uid:graded.undo_event_uid});
   assert.deepEqual(schedule(await copy.rpc('browser.card_detail',{card_uid})),schedule(original));
   const extracted = await extractBackup(async()=>afterTwo,join(root,'with-imported-schedule'));
-  const [,restored] = native(join(root,'restored'),[['backup.restore',{path:extracted}],['vault.state']]);
+  const destination = join(root,'restored'), exported = join(root,'from-native');
+  const detail = ['browser.card_detail',{card_uid}];
+  const [,restored,both,suspended] = native(destination,[['backup.restore',{path:extracted}],['vault.state'],
+    detail,['browser.card_detail',{card_uid:rows.find(c=>c.suspended).card_uid}],['backup.export',{path:exported}]]);
   assert.equal(restored.totals.events,2);
+  assert.deepEqual([both.reps,both.lapses,both.state],[14,3,'relearning']);
+  assert.deepEqual([suspended.reps,suspended.lapses,suspended.stability,suspended.suspended],[12,2,36500,true]);
+  assert.equal(restored.decks[0].new_today,0);
+  // Reopen the database to exercise persistent replay and both undo paths.
+  const [,one,,none] = native(destination,[
+    ['review.undo',{expected_event_uid:second.undo_event_uid}],detail,
+    ['review.undo',{expected_event_uid:graded.undo_event_uid}],detail]);
+  assert.equal(one.reps,13);
+  assert.ok(Math.abs(one.stability-next.stability)<0.01);
+  assert.ok(Math.abs(one.history[0].scheduled_days-next.history[0].scheduled_days)<0.1);
+  assert.deepEqual(schedule(none),schedule(original));
+  const tgz = join(root,'from-native.tar.gz');
+  await packDirectoryToTarGz(exported,tgz);
+  const back = client('native-schedule-reexport');
+  assert.equal((await back.request('/api/upload/backup',await readFile(tgz))).status,200);
+  await back.rpc('review.undo',{expected_event_uid:second.undo_event_uid});
+  await back.rpc('review.undo',{expected_event_uid:graded.undo_event_uid});
+  assert.deepEqual(schedule(await back.rpc(...detail)),schedule(original));
   // Even a checksum-consistent archive must not replace the vault with a
   // baseline that could overwrite a card's identity during a later undo.
   const invalid = unpack(gunzipSync(afterTwo));

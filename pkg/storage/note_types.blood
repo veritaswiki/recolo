@@ -961,6 +961,14 @@ priv fn collect_template_media(bundles: [NoteTypeBundle], mut seen: Map<str, boo
                 }
             }
         }
+        if !bundle.note_type.css.is_empty() {
+            for name in recolo.domain.extract_css_media_filenames(bundle.note_type.css) {
+                if !seen.contains(name) {
+                    seen.insert(name.clone(), true)
+                    out.push(name.clone())
+                }
+            }
+        }
     }
 }
 

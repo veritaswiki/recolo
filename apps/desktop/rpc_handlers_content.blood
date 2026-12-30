@@ -140,7 +140,14 @@ priv fn rpc_load_card_detail_history(
     if rows.is_empty() { return (Vec.new(), 0u64) }
 
     ensure_presets_loaded(mut s, false)?
-    let fsrs_state: Option<recolo.sched.Fsrs7State> = .None
+    let fsrs_state: Option<recolo.sched.Fsrs7State> = match recolo.storage.get_card_schedule_baseline(mut s.db, card.uid)? {
+        .Some(base) => .Some(recolo.sched.Fsrs7State {
+            stability: base.fsrs_s.to_f32(),
+            stability_fast: base.fsrs_s_fast.to_f32(),
+            difficulty: base.fsrs_d.to_f32(),
+        }),
+        .None => .None,
+    }
     let asc: Vec<RpcCardHistoryRow> = Vec.with_capacity(rows.len())
     for i in 0u64..rows.len() {
         let reviewed_at_ms = match rows.cell(i, 0u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
@@ -153,21 +160,22 @@ priv fn rpc_load_card_detail_history(
         let is_first = (match rows.cell(i, 7u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }) != 0
         let preset_uid = match rows.cell(i, 8u64) { .Some(v) => v.as_str() ?? "", .None => "" }
 
-        let (desired_ret, model) = match find_preset_by_uid(s.cached_presets.view_of(), preset_uid) {
+        let (desired_ret, max_interval_days, model) = match find_preset_by_uid(s.cached_presets.view_of(), preset_uid) {
             .Some(p) => {
                 let parsed = try { recolo.storage.parse_fsrs7_params_json(p.fsrs7_params_json)? } catch {
                     std.json.Bad { .. } | recolo.sched.Error.InvalidElapsed | recolo.sched.Error.InvalidParameters
                     | recolo.sched.Error.InvalidRetention | recolo.sched.Error.InvalidState
                     | recolo.sched.Error.InvalidInput => recolo.sched.Fsrs7Model.default(),
                 }
-                (p.desired_retention.to_f32(), parsed)
+                (p.desired_retention.to_f32(), p.max_interval_days, parsed)
             }
-            .None => (0.90f32, recolo.sched.Fsrs7Model.default()),
+            .None => (0.90f32, 36500i64, recolo.sched.Fsrs7Model.default()),
         }
 
         let sched_days: Option<f64> = .None
         if recolo.domain.Rating.from_i64(rating_i64) is .Some(rating_enum) {
-            let elapsed_kind = if is_first || fsrs_state is .None {
+            let eval_prev = if is_first { Option<recolo.sched.Fsrs7State>.None } else { fsrs_state }
+            let elapsed_kind = if is_first || eval_prev is .None {
                 recolo.sched.ElapsedKind.FirstReview
             } else {
                 let secs = match elapsed_secs {
@@ -182,7 +190,7 @@ priv fn rpc_load_card_detail_history(
             let dur_u32 = if duration_ms <= 0 { 0u32 } else if duration_ms > 4_294_967_295 { 4_294_967_295u32 } else { duration_ms.to_u32() }
             let eval_res = try recolo.sched.fsrs7_evaluate(
                 model,
-                fsrs_state,
+                eval_prev,
                 recolo.sched.ReviewInput {
                     card_uid: card.uid.clone(),
                     note_uid: card.note_uid.clone(),
@@ -196,7 +204,15 @@ priv fn rpc_load_card_detail_history(
             )
             if eval_res is .Ok(out) {
                 fsrs_state = out.next_state
-                sched_days = .Some(out.interval_days.to_f64())
+                let hi = if max_interval_days < 1 { 1.0f32 } else { max_interval_days.to_f32() }
+                let clamped = if !std.f32.is_finite(out.interval_days) || out.interval_days < recolo.sched.FSRS7_MIN_T {
+                    recolo.sched.FSRS7_MIN_T
+                } else if out.interval_days > hi {
+                    hi
+                } else {
+                    out.interval_days
+                }
+                sched_days = .Some(clamped.to_f64())
             }
         }
 

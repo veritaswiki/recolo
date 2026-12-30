@@ -4,7 +4,7 @@ import { presetView, calibrate } from './fsrs.mjs';
 import { review, state } from './study.mjs';
 import { detail, query, tagList } from './browser.mjs';
 import { stats } from './statistics.mjs';
-import { noteMedia, templateMedia } from './render.mjs';
+import { noteMedia, noteTypeMedia } from './render.mjs';
 
 function updateSettings(ctx, p) {
   const {prefs} = ctx.v;
@@ -43,7 +43,7 @@ function mediaCheck(ctx,p) {
   const refs = new Set();
   const files = ctx.v.files;
   const paths = new Set(files.map(f => f.path));
-  for (const type of ctx.types.values()) for (const path of templateMedia(type.templates)) refs.add(path);
+  for (const type of ctx.types.values()) for (const path of noteTypeMedia(type)) refs.add(path);
   for (const note of ctx.s.notes) for (const path of noteMedia(note,paths)) refs.add(path);
   const unused = files.filter(f => !refs.has(f.path));
   if (p.delete_unused === true) ctx.v.files = files.filter(f => refs.has(f.path));

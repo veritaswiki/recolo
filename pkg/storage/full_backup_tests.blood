@@ -118,3 +118,435 @@ test "Full backup refuses malformed, missing and corrupt files without disturbin
         assert count_live_notes(mut db)? == 1u64
     }
 }
+
+priv fn seed_history_free_card_schedule(
+    mut db: bsqlite.Database,
+    card_uid: str,
+    state: i64,
+    due_at_ms: i64,
+    due_day: i64,
+    last_review_ms: i64,
+    last_review_day: i64,
+    reps: i64,
+    lapses: i64,
+    fsrs_s: f64,
+    fsrs_d: f64,
+    suspended: bool,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(state),
+        bsqlite.OwnedVal.Int(due_at_ms),
+        bsqlite.OwnedVal.Int(due_day),
+        bsqlite.OwnedVal.Int(last_review_ms),
+        bsqlite.OwnedVal.Int(last_review_day),
+        bsqlite.OwnedVal.Int(reps),
+        bsqlite.OwnedVal.Int(lapses),
+        bsqlite.OwnedVal.bool(suspended),
+        bsqlite.OwnedVal.Real(fsrs_s),
+        bsqlite.OwnedVal.Real(fsrs_s),
+        bsqlite.OwnedVal.Real(fsrs_d),
+        bsqlite.OwnedVal.Int(due_at_ms),
+        bsqlite.OwnedVal.text(card_uid),
+    ]
+    let _ = db.exec_params(
+        r#"UPDATE cards SET
+            state = ?, due_at_ms = ?, due_day = ?,
+            first_review_day = NULL, last_review_ms = ?, last_review_day = ?,
+            review_count = ?, lapses = ?, suspended = ?,
+            fsrs_s = ?, fsrs_s_fast = ?, fsrs_d = ?, fsrs_due_at_ms = ?
+           WHERE uid = ?"#,
+        params.view_of(),
+    )?
+}
+
+test "History-free schedules survive commit, backup restore, continued grading, reopen undo, and legacy export stays clean" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let day_ms: i64 = 86_400_000
+        let t0: i64 = 1_700_000_000_000
+        let src_dir = "/hf-rt/src"
+        let exp_dir = "/hf-rt/export"
+        let dst_dir = "/hf-rt/dst"
+        let reexp_dir = "/hf-rt/reexport"
+        let post_grade_exp_dir = "/hf-rt/post-grade-export"
+
+        let (known_orig, susp_orig, o1_card, o2_card, raw_jsonl) = {
+            let src = open_vault_db("${src_dir}/recolo.sqlite3")?
+            defer close_vault_db(move src)
+            let meta0 = ensure_vault_meta(mut src, t0, 0)?
+            let today = recolo.domain.day_offset_since_epoch(t0, meta0.epoch_day_utc, 0, meta0.day_rollover_hour)
+            let p = create_preset(mut src, NewPreset { uid: .Some("p-hf"), name: "Default", updated_at_ms: t0 })?
+            let d = create_deck(mut src, NewDeck { uid: .Some("d-hf"), name: "Imported", preset_uid: p.uid.clone(), updated_at_ms: t0 })?
+            let n_known = create_note(mut src, NewNote {
+                uid: .Some("n-known"), deck_uid: d.uid.clone(), front_md: "Known", back_md: "A1", created_at_ms: t0,
+            })?
+            let n_susp = create_note(mut src, NewNote {
+                uid: .Some("n-susp"), deck_uid: d.uid.clone(), front_md: "Suspended", back_md: "A2", created_at_ms: t0,
+            })?
+            let n_norm = create_note(mut src, NewNote {
+                uid: .Some("n-norm"), deck_uid: d.uid.clone(), front_md: "Ordinary", back_md: "A3", created_at_ms: t0,
+            })?
+            let c_known = create_card(mut src, NewCard {
+                uid: .Some("c-known"), note_uid: n_known.uid.clone(), deck_uid: d.uid.clone(), ordinal: 0, updated_at_ms: t0,
+            })?
+            let c_susp = create_card(mut src, NewCard {
+                uid: .Some("c-susp"), note_uid: n_susp.uid.clone(), deck_uid: d.uid.clone(), ordinal: 0, updated_at_ms: t0,
+            })?
+            let c_norm = create_card(mut src, NewCard {
+                uid: .Some("c-norm"), note_uid: n_norm.uid.clone(), deck_uid: d.uid.clone(), ordinal: 0, updated_at_ms: t0,
+            })?
+
+            // Initialize history-free schedules (12 reps, 2 lapses, 100d active & 36500d suspended).
+            seed_history_free_card_schedule(
+                mut src, c_known.uid, 2, t0 + 100 * day_ms, today + 100, t0, today, 12, 2, 100.0, 5.0, false,
+            )?
+            seed_history_free_card_schedule(
+                mut src, c_susp.uid, 2, t0 + 36500 * day_ms, today + 36500, t0, today, 12, 2, 36500.0, 5.0, true,
+            )?
+            let .Some(k_orig) = get_card(mut src, c_known.uid)? else { assert false }
+            let .Some(s_orig) = get_card(mut src, c_susp.uid)? else { assert false }
+
+            // Grade the known card twice (Good then Again) and the ordinary card once.
+            let o1 = commit_review(mut src, CommitReviewRequest {
+                card_uid: c_known.uid.clone(), rating: .Good, duration_ms: 2_000u32,
+                reviewed_at_ms: t0 + 1_000, event_uid: .Some("ev-hf-1"),
+            })?
+            assert !o1.event.is_first_review
+            assert o1.card.review_count == 13 && o1.card.lapses == 2 && o1.card.state == 2
+            assert o1.interval_days > 30.0f32
+            assert o1.daily_counter.new_cards_today == 0 && o1.daily_counter.reviews_today == 1
+            assert get_card_schedule_baseline(mut src, c_known.uid)? is .Some(_)
+
+            let o2 = commit_review(mut src, CommitReviewRequest {
+                card_uid: c_known.uid.clone(), rating: .Again, duration_ms: 1_500u32,
+                reviewed_at_ms: t0 + 2_000, event_uid: .Some("ev-hf-2"),
+            })?
+            assert o2.card.review_count == 14 && o2.card.lapses == 3 && o2.card.state == 3
+            assert o2.daily_counter.new_cards_today == 0 && o2.daily_counter.reviews_today == 2
+
+            let o_norm = commit_review(mut src, CommitReviewRequest {
+                card_uid: c_norm.uid.clone(), rating: .Good, duration_ms: 1_000u32,
+                reviewed_at_ms: t0 + 3_000, event_uid: .Some("ev-norm-1"),
+            })?
+            assert o_norm.event.is_first_review
+            assert get_card_schedule_baseline(mut src, c_norm.uid)? is .None
+
+            // Export and verify JSONL carries "baseline" ONLY on the first effective event of c-known.
+            let _ = export_vault(mut src, exp_dir, .None)?
+            let raw = std.sys.Fs.read_text("${exp_dir}/review_events.jsonl")?
+            let jsonl_lines: Vec<str> = Vec.new()
+            for ln in raw.lines() {
+                let tr = ln.trim()
+                if !tr.is_empty() { jsonl_lines.push(tr) }
+            }
+            assert jsonl_lines.len() == 3u64
+            assert jsonl_lines[0].contains("\"ev-hf-1\"") && jsonl_lines[0].contains("\"baseline\"")
+            assert jsonl_lines[1].contains("\"ev-hf-2\"") && !jsonl_lines[1].contains("\"baseline\"")
+            assert jsonl_lines[2].contains("\"ev-norm-1\"") && !jsonl_lines[2].contains("\"baseline\"")
+            (k_orig, s_orig, o1.card, o2.card, raw)
+        }
+
+        // Restore into a fresh DB, continue grading BOTH c-known (3rd grade) AND c-susp (1st grade),
+        // re-export, and close so we exercise persistent reopen + consecutive undos.
+        let (o3_known_card, o1_susp_card) = {
+            let dst = open_vault_db("${dst_dir}/recolo.sqlite3")?
+            defer close_vault_db(move dst)
+            let imp = import_vault_into_db(mut dst, exp_dir, 0)?
+            assert imp.replayed_effective_events == 3u64
+            let .Some(restored_known) = get_card(mut dst, "c-known")? else { assert false }
+            let .Some(restored_susp) = get_card(mut dst, "c-susp")? else { assert false }
+            assert restored_known == o2_card
+            assert restored_susp == susp_orig
+            assert get_card_schedule_baseline(mut dst, "c-known")? is .Some(_)
+            assert get_card_schedule_baseline(mut dst, "c-susp")? is .Some(_)
+            assert get_card_schedule_baseline(mut dst, "c-norm")? is .None
+            let _ = export_vault(mut dst, reexp_dir, .None)?
+            assert std.sys.Fs.read_text("${reexp_dir}/review_events.jsonl")? == raw_jsonl
+
+            // Continue grading c-known (3rd review) and grade previously ungraded c-susp (1st review).
+            let o3 = commit_review(mut dst, CommitReviewRequest {
+                card_uid: "c-known", rating: .Good, duration_ms: 1_200u32,
+                reviewed_at_ms: t0 + 4_000, event_uid: .Some("ev-hf-3"),
+            })?
+            assert !o3.event.is_first_review && o3.card.review_count == 15 && o3.card.state == 2
+            let os1 = commit_review(mut dst, CommitReviewRequest {
+                card_uid: "c-susp", rating: .Good, duration_ms: 1_100u32,
+                reviewed_at_ms: t0 + 5_000, event_uid: .Some("ev-susp-1"),
+            })?
+            assert !os1.event.is_first_review && os1.card.review_count == 13 && os1.card.lapses == 2
+            assert os1.interval_days > 100.0f32
+
+            // Export after continued grading: baseline on ev-hf-1 and ev-susp-1 only (NOT ev-hf-2, ev-hf-3, ev-norm-1).
+            let _ = export_vault(mut dst, post_grade_exp_dir, .None)?
+            let post_raw = std.sys.Fs.read_text("${post_grade_exp_dir}/review_events.jsonl")?
+            let post_lines: Vec<str> = Vec.new()
+            for ln in post_raw.lines() {
+                let tr = ln.trim()
+                if !tr.is_empty() { post_lines.push(tr) }
+            }
+            assert post_lines.len() == 5u64
+            assert post_lines[0].contains("\"ev-hf-1\"") && post_lines[0].contains("\"baseline\"")
+            assert post_lines[1].contains("\"ev-hf-2\"") && !post_lines[1].contains("\"baseline\"")
+            assert post_lines[2].contains("\"ev-norm-1\"") && !post_lines[2].contains("\"baseline\"")
+            assert post_lines[3].contains("\"ev-hf-3\"") && !post_lines[3].contains("\"baseline\"")
+            assert post_lines[4].contains("\"ev-susp-1\"") && post_lines[4].contains("\"baseline\"")
+            (o3.card, os1.card)
+        }
+
+        // Reopen restored DB and undo all 5 events in reverse order (all tail fast-path).
+        let reopened = open_vault_db("${dst_dir}/recolo.sqlite3")?
+        defer close_vault_db(move reopened)
+        assert get_card(mut reopened, "c-known")? == .Some(o3_known_card)
+        assert get_card(mut reopened, "c-susp")? == .Some(o1_susp_card)
+
+        let _ = retract_review_event(mut reopened, "ev-susp-1", "undo", t0 + 9_000, 0, .Some("ret-susp-1"))?
+        assert get_card(mut reopened, "c-susp")? == .Some(susp_orig.clone())
+
+        let _ = retract_review_event(mut reopened, "ev-hf-3", "undo", t0 + 9_500, 0, .Some("ret-hf-3"))?
+        assert get_card(mut reopened, "c-known")? == .Some(o2_card)
+
+        let _ = retract_review_event(mut reopened, "ev-norm-1", "undo", t0 + 10_000, 0, .Some("ret-norm-1"))?
+        let _ = retract_review_event(mut reopened, "ev-hf-2", "undo", t0 + 11_000, 0, .Some("ret-hf-2"))?
+        let .Some(after_one_undo) = get_card(mut reopened, "c-known")? else { assert false }
+        assert after_one_undo == o1_card
+        let dcs_after_one = list_daily_counters(mut reopened)?
+        assert dcs_after_one.len() == 1u64 && dcs_after_one[0].new_cards_today == 0 && dcs_after_one[0].reviews_today == 1
+
+        let _ = retract_review_event(mut reopened, "ev-hf-1", "undo", t0 + 12_000, 0, .Some("ret-hf-1"))?
+        let .Some(after_two_undos) = get_card(mut reopened, "c-known")? else { assert false }
+        assert after_two_undos == known_orig
+        assert list_daily_counters(mut reopened)?.is_empty()
+
+        // Full rebuild_projections with 0 effective events must still preserve both baselines.
+        let _ = rebuild_projections(mut reopened, 0)?
+        assert get_card(mut reopened, "c-known")? == .Some(known_orig)
+        assert get_card(mut reopened, "c-susp")? == .Some(susp_orig)
+    }
+}
+
+test "Reset clears history-free baselines and never resurrects them on replay, undo, or cloud restore" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let day_ms: i64 = 86_400_000
+        let t0: i64 = 1_700_000_000_000
+        let db = open_vault_db("/hf-reset/live.sqlite3")?
+        defer close_vault_db(move db)
+        let meta0 = ensure_vault_meta(mut db, t0, 0)?
+        let today = recolo.domain.day_offset_since_epoch(t0, meta0.epoch_day_utc, 0, meta0.day_rollover_hour)
+        let p = create_preset(mut db, NewPreset { uid: .Some("p-hr"), name: "Default", updated_at_ms: t0 })?
+        let d = create_deck(mut db, NewDeck { uid: .Some("d-hr"), name: "Deck", preset_uid: p.uid.clone(), updated_at_ms: t0 })?
+        let n1 = create_note(mut db, NewNote {
+            uid: .Some("n-hr1"), deck_uid: d.uid.clone(), front_md: "Q1", back_md: "A1", created_at_ms: t0,
+        })?
+        let n2 = create_note(mut db, NewNote {
+            uid: .Some("n-hr2"), deck_uid: d.uid.clone(), front_md: "Q2", back_md: "A2", created_at_ms: t0,
+        })?
+        let c1 = create_card(mut db, NewCard {
+            uid: .Some("c-hr1"), note_uid: n1.uid.clone(), deck_uid: d.uid.clone(), ordinal: 0, updated_at_ms: t0,
+        })?
+        let c2 = create_card(mut db, NewCard {
+            uid: .Some("c-hr2"), note_uid: n2.uid.clone(), deck_uid: d.uid.clone(), ordinal: 0, updated_at_ms: t0,
+        })?
+
+        seed_history_free_card_schedule(
+            mut db, c1.uid, 2, t0 + 100 * day_ms, today + 100, t0, today, 12, 2, 100.0, 5.0, false,
+        )?
+        seed_history_free_card_schedule(
+            mut db, c2.uid, 2, t0 + 50 * day_ms, today + 50, t0, today, 5, 1, 50.0, 5.0, false,
+        )?
+        // Persist a baseline on ungraded c2 too, then reset c2 (retracted_events == 0 path).
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+            if get_card(mut tx, c2.uid.clone())? is .Some(card2) {
+                if baseline_from_card(card2) is .Some(b2) {
+                    upsert_card_schedule_baseline_in_tx(mut tx, b2)?
+                }
+            }
+        })?
+        assert get_card_schedule_baseline(mut db, c2.uid)? is .Some(_)
+        let _ = bulk_reset_cards(mut db, [c2.uid.clone()], t0 + 500, 0)?
+        assert get_card_schedule_baseline(mut db, c2.uid)? is .None
+        let .Some(c2_after) = get_card(mut db, c2.uid)? else { assert false }
+        assert c2_after.state == 0 && c2_after.review_count == 0 && c2_after.fsrs_s is .None
+
+        // Grade c1 once (capturing its baseline), export a pre-reset copy for baseline JSON,
+        // then reset c1, grade twice fresh, and double undo -> must land at New (0 reps, None fsrs_s).
+        let o_old = commit_review(mut db, CommitReviewRequest {
+            card_uid: c1.uid.clone(), rating: .Good, duration_ms: 1_000u32,
+            reviewed_at_ms: t0 + 1_000, event_uid: .Some("ev-hr-old"),
+        })?
+        assert get_card_schedule_baseline(mut db, c1.uid)? is .Some(_)
+        let pre_reset_exp = "/hf-reset/pre-reset"
+        let _ = export_vault(mut db, pre_reset_exp, .None)?
+        let pre_reset_line = std.sys.Fs.read_text("${pre_reset_exp}/review_events.jsonl")?.trim()
+        assert pre_reset_line.contains("\"baseline\"")
+
+        let _ = bulk_reset_cards(mut db, [c1.uid.clone()], t0 + 2_000, 0)?
+        assert get_card_schedule_baseline(mut db, c1.uid)? is .None
+
+        let f1 = commit_review(mut db, CommitReviewRequest {
+            card_uid: c1.uid.clone(), rating: .Good, duration_ms: 1_000u32,
+            reviewed_at_ms: t0 + 3_000, event_uid: .Some("ev-hr-fresh1"),
+        })?
+        assert f1.event.is_first_review && f1.card.review_count == 1
+        let f2 = commit_review(mut db, CommitReviewRequest {
+            card_uid: c1.uid.clone(), rating: .Good, duration_ms: 1_000u32,
+            reviewed_at_ms: t0 + 4_000, event_uid: .Some("ev-hr-fresh2"),
+        })?
+        assert f2.card.review_count == 2
+
+        // Simulate a cloud export where the retracted pre-reset event STILL carries its baseline,
+        // followed by the fresh post-reset effective events (with no baseline).
+        let cloud_exp = "/hf-reset/cloud-regraded"
+        let _ = export_vault(mut db, cloud_exp, .None)?
+        let plain_old_line = std.json.encode<ReviewEventRecord>(o_old.event)
+        let orig_ev_jsonl = std.sys.Fs.read_text("${cloud_exp}/review_events.jsonl")?
+        let patched_jsonl = std.text.replace(orig_ev_jsonl, plain_old_line, pre_reset_line)
+        assert patched_jsonl != orig_ev_jsonl
+        std.sys.write_text("${cloud_exp}/review_events.jsonl", patched_jsonl)?
+
+        let restored = open_vault_db("/hf-reset/restored.sqlite3")?
+        defer close_vault_db(move restored)
+        let _ = import_vault_into_db(mut restored, cloud_exp, 0)?
+        assert get_card_schedule_baseline(mut restored, c1.uid)? is .None
+        let .Some(r_c1) = get_card(mut restored, c1.uid)? else { assert false }
+        assert r_c1.review_count == 2
+
+        // Undo both fresh grades on live db -> returns to New without resurrecting old baseline.
+        let _ = retract_review_event(mut db, "ev-hr-fresh2", "undo", t0 + 5_000, 0, .Some("ret-f2"))?
+        let _ = retract_review_event(mut db, "ev-hr-fresh1", "undo", t0 + 6_000, 0, .Some("ret-f1"))?
+        let .Some(cleared) = get_card(mut db, c1.uid)? else { assert false }
+        assert cleared.state == 0 && cleared.review_count == 0 && cleared.fsrs_s is .None
+        assert list_daily_counters(mut db)?.is_empty()
+    }
+}
+
+test "Import strictly rejects tampered baselines and v2 migration adds card_schedule_baselines" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let day_ms: i64 = 86_400_000
+        let t0: i64 = 1_700_000_000_000
+        let src = open_vault_db("/hf-bad/src.sqlite3")?
+        defer close_vault_db(move src)
+        let meta0 = ensure_vault_meta(mut src, t0, 0)?
+        let today = recolo.domain.day_offset_since_epoch(t0, meta0.epoch_day_utc, 0, meta0.day_rollover_hour)
+        let p = create_preset(mut src, NewPreset { uid: .Some("p-hb"), name: "Default", updated_at_ms: t0 })?
+        let d = create_deck(mut src, NewDeck { uid: .Some("d-hb"), name: "Deck", preset_uid: p.uid.clone(), updated_at_ms: t0 })?
+        let n = create_note(mut src, NewNote {
+            uid: .Some("n-hb"), deck_uid: d.uid.clone(), front_md: "Q", back_md: "A", created_at_ms: t0,
+        })?
+        let c = create_card(mut src, NewCard {
+            uid: .Some("c-hb"), note_uid: n.uid.clone(), deck_uid: d.uid.clone(), ordinal: 0, updated_at_ms: t0,
+        })?
+        seed_history_free_card_schedule(
+            mut src, c.uid, 2, t0 + 100 * day_ms, today + 100, t0, today, 12, 2, 100.0, 5.0, false,
+        )?
+        let _ = commit_review(mut src, CommitReviewRequest {
+            card_uid: c.uid.clone(), rating: .Good, duration_ms: 1_000u32,
+            reviewed_at_ms: t0 + 1_000, event_uid: .Some("ev-hb-1"),
+        })?
+
+        let exp_dir = "/hf-bad/export"
+        let _ = export_vault(mut src, exp_dir, .None)?
+        let good_line = std.sys.Fs.read_text("${exp_dir}/review_events.jsonl")?
+        assert good_line.contains("\"baseline\":{")
+
+        let bad_cases: Vec<str> = [
+            // Extra unknown key `uid`
+            std.text.replace(good_line, "\"baseline\":{", "\"baseline\":{\"uid\":\"wrong-card\","),
+            // Missing key (`lapses`)
+            std.text.replace(good_line, "\"lapses\":2,", ""),
+            // `is_first_review: true` paired with baseline
+            std.text.replace(good_line, "\"is_first_review\":false", "\"is_first_review\":true"),
+            // `baseline.state` mismatch (`state_before` is 2)
+            std.text.replace(good_line, "\"baseline\":{\"state\":2", "\"baseline\":{\"state\":1"),
+            // `fsrs_s <= 0`
+            std.text.replace(good_line, "\"fsrs_s\":100.0", "\"fsrs_s\":0.0"),
+            // `fsrs_d < 1.0`
+            std.text.replace(good_line, "\"fsrs_d\":5.0", "\"fsrs_d\":0.5"),
+            // `review_count < 1`
+            std.text.replace(good_line, "\"review_count\":12", "\"review_count\":0"),
+            // Non-integer float in integer field
+            std.text.replace(good_line, "\"review_count\":12", "\"review_count\":12.5"),
+            // Negative timestamp
+            std.text.replace(good_line, "\"last_review_ms\":${t0}", "\"last_review_ms\":-1"),
+            // Timestamp exceeding JS max safe date (8640000000000000)
+            std.text.replace(good_line, "\"due_at_ms\":${t0 + 100 * day_ms}", "\"due_at_ms\":8640000000000001"),
+            // Non-object baseline
+            std.text.replace(good_line, "\"baseline\":{", "\"baseline\":[],\"ignored\":{"),
+            // Unicode-escaped baseline key with extra `uid` field must not bypass validation
+            std.text.replace(good_line, "\"baseline\":{", "\"\\u0062aseline\":{\"uid\":\"wrong-card\","),
+            // Unknown card_uid with valid baseline
+            std.text.replace(good_line, "\"card_uid\":\"c-hb\"", "\"card_uid\":\"unknown-card\""),
+        ]
+        for idx in 0u64..bad_cases.len() {
+            assert bad_cases[idx] != good_line
+            std.sys.write_text("${exp_dir}/review_events.jsonl", bad_cases[idx])?
+            let dst = open_vault_db("/hf-bad/dst-${idx}.sqlite3")?
+            defer close_vault_db(move dst)
+            let rejected = try {
+                let _ = import_vault_into_db(mut dst, exp_dir, 0)?
+                false
+            } catch {
+                Error.CorruptExport { .. } => true,
+                e => fail e,
+            }
+            assert rejected
+        }
+
+        // Tampered baseline even on a RETRACTED event must still be rejected as CorruptExport.
+        let bad_retracted_ev = std.text.replace(good_line, "\"baseline\":{", "\"baseline\":{\"uid\":\"wrong-card\",")
+        std.sys.write_text("${exp_dir}/review_events.jsonl", bad_retracted_ev)?
+        let ret_line = std.json.encode<EventRetractionRecord>(EventRetractionRecord {
+            retraction_uid: "ret-hb-1",
+            target_event_uid: "ev-hb-1",
+            device_uid: meta0.device_uid.clone(),
+            hlc_ms: t0 + 2_000,
+            hlc_counter: 0,
+            reason: "undo",
+            created_at_ms: t0 + 2_000,
+        })
+        std.sys.write_text("${exp_dir}/event_retractions.jsonl", "${ret_line}\n")?
+        {
+            let dst_ret = open_vault_db("/hf-bad/dst-retracted.sqlite3")?
+            defer close_vault_db(move dst_ret)
+            let ret_rejected = try {
+                let _ = import_vault_into_db(mut dst_ret, exp_dir, 0)?
+                false
+            } catch {
+                Error.CorruptExport { .. } => true,
+                e => fail e,
+            }
+            assert ret_rejected
+        }
+        std.sys.write_text("${exp_dir}/event_retractions.jsonl", "")?
+
+        // Restoring into a DB with an existing card_schedule_baselines row fails with Conflict.
+        std.sys.write_text("${exp_dir}/review_events.jsonl", good_line)?
+        let dirty = open_vault_db("/hf-bad/dirty.sqlite3")?
+        defer close_vault_db(move dirty)
+        let _ = dirty.exec(r#"
+            PRAGMA foreign_keys=OFF;
+            INSERT INTO card_schedule_baselines(
+                card_uid, state, due_at_ms, due_day, first_review_day,
+                last_review_ms, last_review_day, review_count, lapses,
+                fsrs_s, fsrs_s_fast, fsrs_d, fsrs_due_at_ms
+            ) VALUES ('orphan', 2, 1000, 1, NULL, 500, 0, 1, 0, 10.0, 10.0, 5.0, 1000);
+            PRAGMA foreign_keys=ON;
+        "#)?
+        let dirty_rejected = try {
+            let _ = import_vault_into_db(mut dirty, exp_dir, 0)?
+            false
+        } catch {
+            Error.Conflict { .. } => true,
+            e => fail e,
+        }
+        assert dirty_rejected
+
+        // Existing v2 vault missing `card_schedule_baselines` auto-migrates via `migrate_schema_to_current`.
+        let mig_db = open_vault_db("/hf-bad/mig.sqlite3")?
+        defer close_vault_db(move mig_db)
+        let _ = mig_db.exec("DROP TABLE card_schedule_baselines;")?
+        let before_chk = mig_db.query("SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'card_schedule_baselines'")?
+        assert cell_i64(before_chk, 0, 0) == 0
+        migrate_schema_to_current(mut mig_db, t0)?
+        let after_chk = mig_db.query("SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'card_schedule_baselines'")?
+        assert cell_i64(after_chk, 0, 0) == 1
+    }
+}

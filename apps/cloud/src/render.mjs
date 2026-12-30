@@ -71,11 +71,200 @@ function templateImage(tag, refs) {
   return html + '>';
 }
 
-// Keep literal attachments in conditional branches even if the branch is
-// hidden on every current card or the template has no notes yet.
-export function templateMedia(templates) {
+const cssMediaPrefix = /^(?:recolo-asset:\/\/|\.?\/)?media\//i;
+
+function isCssWs(c) {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 12;
+}
+
+function isCssIdentPrev(c) {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+    c === 45 || c === 95 || c === 92 || c >= 128;
+}
+
+function skipCssComment(css, start) {
+  const end = css.indexOf('*/', start + 2);
+  return end === -1 ? css.length : end + 2;
+}
+
+function skipCssWs(css, i) {
+  while (i < css.length && isCssWs(css.charCodeAt(i))) i++;
+  return i;
+}
+
+function skipCssWsAndComments(css, i) {
+  while (i < css.length) {
+    i = skipCssWs(css, i);
+    if (i + 1 < css.length && css.charCodeAt(i) === 47 && css.charCodeAt(i + 1) === 42) {
+      i = skipCssComment(css, i);
+    } else break;
+  }
+  return i;
+}
+
+function skipCssString(css, start) {
+  const quote = css.charCodeAt(start);
+  let i = start + 1;
+  while (i < css.length) {
+    const c = css.charCodeAt(i);
+    if (c === quote) return i + 1;
+    if (c === 10 || c === 13 || c === 12) return i;
+    if (c === 92) {
+      if (i + 1 >= css.length) return css.length;
+      if (css.charCodeAt(i + 1) === 13 && i + 2 < css.length && css.charCodeAt(i + 2) === 10) i += 3;
+      else i += 2;
+      continue;
+    }
+    i++;
+  }
+  return css.length;
+}
+
+function cssMediaName(raw) {
+  if (!raw || /[\x00-\x1f\x7f\\]/.test(raw)) return null;
+  let path = raw.split(/[?#]/, 1)[0].replace(/^ +| +$/g, '');
+  if (!path) return null;
+  if (cssMediaPrefix.test(path)) {
+    path = path.replace(cssMediaPrefix, '');
+  } else if (path.startsWith('/') || path.startsWith('./') || path.startsWith('../') || path.includes(':')) {
+    return null;
+  }
+  if (!path) return null;
+  let decoded;
+  try { decoded = decodeURIComponent(path); }
+  catch { return null; }
+  if (/[\x00-\x1f\x7f]/.test(decoded)) return null;
+  const name = decoded.replace(/^ +| +$/g, '');
+  if (!name || name === '.' || name.includes('..') || /[/\\:?#<>"|*]/.test(name) ||
+      /%(?:[01][\da-f]|7f|2[ef]|5c|3a)/i.test(name) || utf8.encode(name).length > 255) return null;
+  return name;
+}
+
+function hexDigit(c) {
+  if (c >= 48 && c <= 57) return c - 48;
+  if (c >= 65 && c <= 70) return c - 55;
+  if (c >= 97 && c <= 102) return c - 87;
+  return -1;
+}
+
+// CSS Syntax Level 3 §4.3.7: consume an escaped code point (k points at '\',
+// caller already checked k + 1 < n and css[k + 1] is not a newline).
+function consumeCssEscape(css, k) {
+  const n = css.length;
+  let j = k + 1, cp = 0, count = 0;
+  while (j < n && count < 6) {
+    const d = hexDigit(css.charCodeAt(j));
+    if (d < 0) break;
+    cp = cp * 16 + d;
+    j++;
+    count++;
+  }
+  if (count > 0) {
+    if (j < n) {
+      const ws = css.charCodeAt(j);
+      if (ws === 13 && j + 1 < n && css.charCodeAt(j + 1) === 10) j += 2;
+      else if (isCssWs(ws)) j++;
+    }
+    if (cp === 0 || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) cp = 0xfffd;
+    return [String.fromCodePoint(cp), j];
+  }
+  const lit = css.codePointAt(j);
+  return [String.fromCodePoint(lit), j + (lit > 0xffff ? 2 : 1)];
+}
+
+function extractCssMedia(css, refs) {
+  const n = css.length;
+  let i = 0;
+  while (i < n) {
+    const c = css.charCodeAt(i);
+    if (c === 47 && i + 1 < n && css.charCodeAt(i + 1) === 42) {
+      i = skipCssComment(css, i);
+      continue;
+    }
+    if (c === 34 || c === 39) {
+      i = skipCssString(css, i);
+      continue;
+    }
+    if ((c === 117 || c === 85) && i + 4 <= n &&
+        (css.charCodeAt(i + 1) | 32) === 114 && (css.charCodeAt(i + 2) | 32) === 108 &&
+        css.charCodeAt(i + 3) === 40 && (i === 0 || !isCssIdentPrev(css.charCodeAt(i - 1)))) {
+      const j0 = skipCssWs(css, i + 4);
+      const j1 = skipCssWsAndComments(css, j0);
+      if (j1 < n && (css.charCodeAt(j1) === 34 || css.charCodeAt(j1) === 39)) {
+        const quote = css.charCodeAt(j1);
+        let k = j1 + 1, raw = '', closed = false;
+        while (k < n) {
+          const ch = css.charCodeAt(k);
+          if (ch === quote) { closed = true; k++; break; }
+          if (ch === 10 || ch === 13 || ch === 12) break;
+          if (ch === 92) {
+            if (k + 1 >= n) { k = n; break; }
+            const next = css.charCodeAt(k + 1);
+            if (next === 13 && k + 2 < n && css.charCodeAt(k + 2) === 10) { k += 3; continue; }
+            if (next === 10 || next === 13 || next === 12) { k += 2; continue; }
+            const [decoded, nextK] = consumeCssEscape(css, k);
+            raw += decoded;
+            k = nextK;
+            continue;
+          }
+          raw += css[k++];
+        }
+        if (closed) {
+          const after = skipCssWsAndComments(css, k);
+          if (after < n && css.charCodeAt(after) === 41) {
+            const name = cssMediaName(raw);
+            if (name) refs.add('media/' + name);
+            i = after + 1;
+          } else i = after;
+        } else i = k;
+        continue;
+      }
+      if (j1 > j0) {
+        i = j1;
+        continue;
+      }
+      let k = j0, raw = '', bad = false, hitComment = false;
+      while (k < n) {
+        const ch = css.charCodeAt(k);
+        if (ch === 41 || isCssWs(ch)) break;
+        if (ch === 47 && k + 1 < n && css.charCodeAt(k + 1) === 42) { bad = true; hitComment = true; break; }
+        if (ch === 92) {
+          if (k + 1 >= n) { bad = true; k = n; break; }
+          const next = css.charCodeAt(k + 1);
+          if (next === 10 || next === 13 || next === 12) { bad = true; break; }
+          const [decoded, nextK] = consumeCssEscape(css, k);
+          raw += decoded;
+          k = nextK;
+          continue;
+        }
+        if (ch === 34 || ch === 39 || ch === 40 || ch < 32 || ch === 127) { bad = true; break; }
+        raw += css[k++];
+      }
+      if (!bad) {
+        const after = skipCssWs(css, k);
+        if (after < n && css.charCodeAt(after) === 41) {
+          const name = cssMediaName(raw);
+          if (name) refs.add('media/' + name);
+          i = after + 1;
+        } else i = after;
+      } else if (hitComment) {
+        i = skipCssComment(css, k);
+      } else if (k < n && (css.charCodeAt(k) === 34 || css.charCodeAt(k) === 39)) {
+        i = k;
+      } else {
+        i = k + 1;
+      }
+      continue;
+    }
+    i++;
+  }
+}
+
+// Keep literal attachments in conditional branches and note-type CSS even if
+// a branch is hidden on every current card or the template has no notes yet.
+export function noteTypeMedia(type) {
   const audio = new Set(), refs = new Set();
-  for (const {qfmt,afmt} of templates) {
+  for (const {qfmt,afmt} of type?.templates || []) {
     for (const format of [qfmt,afmt]) {
       const tokens = format.split(templateTag);
       for (let i=0; i<tokens.length; i+=2) {
@@ -85,6 +274,8 @@ export function templateMedia(templates) {
     }
   }
   for (const name of audio) refs.add('media/' + name);
+  const css = type?.note_type?.css || '';
+  if (css) extractCssMedia(css, refs);
   return [...refs];
 }
 

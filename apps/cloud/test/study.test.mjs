@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { gunzipSync } from 'node:zlib';
 import { unzipSync, zipSync } from 'fflate';
 import { unpack } from '../src/tar.mjs';
-import { mediaRefs, noteMedia, render } from '../src/render.mjs';
+import { mediaRefs, noteMedia, noteTypeMedia, render } from '../src/render.mjs';
 import { client } from './support.mjs';
 
 test('a selected sibling can use the unspent parent quota without changing global counts', async () => {
@@ -540,4 +540,90 @@ test('unsafe image sources and forged attributes cannot become active template m
   const card = await rpc('editor.preview',{note_type_uid,qfmt,field_values:['Keep','']});
   assert.doesNotMatch(card.front_html,/<img\b/i);
   assert.match(card.front_html,/<b>.*Keep/);
+});
+
+test('noteTypeMedia extracts local CSS url() attachments and ignores comments, strings, and unsafe URLs', () => {
+  const css = [
+    `/* url('/media/commented.png') */`,
+    `.card {`,
+    `  background: url('/media/paper.png?version=2#layer') center;`,
+    `  border-image: url("./media/border%20one.png");`,
+    `  mask: URL( media/icon.svg );`,
+    `  list-style-image: Url( 'recolo-asset://media/%E6%97%A5%E6%9C%AC.png#top' );`,
+    `  cursor: url(bare_cursor.png), auto;`,
+    `  --escaped-quote: url('it\\'s.png');`,
+    `  --comment-wrapped: url(/* c */ "commented_ok.png" /* c2 */ );`,
+    `  --css-hex: url(/media/back\\67 round.png);`,
+    `  --css-lit: url('/media/background\\.png');`,
+    `  --css-space: url(/media/my\\ card\\ bg.png);`,
+    `  --css-hex-pct: url('/media/back\\67 round%20v2.png?v=1#top');`,
+    `  --css-frag: url(/media/background.png#test);`,
+    `  --css-line-cont: url('/media/line\\\ncont.png');`,
+    `}`,
+    `@media (max-width: 600px) { .card { background: URL( "./media/narrow.png" ) } }`,
+    `@font-face { font-family: Custom; src: url('font.woff2?v=1#iefix') format('woff2'), url(font.ttf); }`,
+    `.card::after { content: "url(/media/in_double_string.png) \\"url(/media/still_string.png)\\""; }`,
+    `.card::before { content: 'url(/media/in_single_string.png)'; }`,
+    `.bad {`,
+    `  a: my-url(non_boundary.png);`,
+    `  b: _url(underscore_boundary.png);`,
+    `  c: äurl(non_ascii_boundary.png);`,
+    `  d: url(https://example.org/ext.png);`,
+    `  e: url(http://example.org/ext2.png);`,
+    `  f: url(//example.org/proto.png);`,
+    `  g: url(data:image/png;base64,AAA);`,
+    `  h: url(javascript:alert(1));`,
+    `  i: url(vbscript:msgbox(1));`,
+    `  j: url(file:///etc/passwd);`,
+    `  k: url(../escape.png);`,
+    `  l: url(./relative.png);`,
+    `  m: url(/api/health);`,
+    `  n: url(#local);`,
+    `  o: url(?v=1);`,
+    `  p: url('/media/%2e%2e%2fsecret.png');`,
+    `  q: url('/media/bad%ZZ.png');`,
+    `  r: url('/media/bad%2.png');`,
+    `  s: url('/media/bad%FF.png');`,
+    `  t: url('/media/a%252fb.png');`,
+    `  u: url('/media/media/nested.png');`,
+    `  v: url("a\\\\b.png");`,
+    `  v2: url(/media/a\\\\b.png);`,
+    `  v3: url(/media/a\\5c b.png);`,
+    `  v4: url(\\68 ttps://example.org/ev.png);`,
+    `  v5: url(https\\3a//example.org/ev.png);`,
+    `  v6: url(/media/\\2e\\2e/secret.png);`,
+    `  v7: url(/media/\\2e\\2e\\2f secret.png);`,
+    `  v8: url(/media/\\25 2e\\25 2e\\25 2f secret.png);`,
+    `  v9: url(/media/bad\\09 tab.png);`,
+    `  v10: url(\\2f api\\2f x);`,
+    `  v11: url(/media/unquoted\\\nnewline.png);`,
+    `  w: url(two words.png);`,
+    `  x: url("trailing.png" extra);`,
+    `  y: url(/* url(inside_url_comment.png) */);`,
+    `  z: url(foo.png/* url(inside_unquoted_comment.png) */);`,
+    `}`,
+    `/* unclosed comment url('/media/unclosed_comment.png')`,
+  ].join('\n');
+  const refs = noteTypeMedia({
+    note_type: { css },
+    templates: [{ qfmt: '[sound:clip.wav] {{Front}}', afmt: '<img src="tpl.png">{{Back}}' }],
+  });
+  assert.deepEqual(refs, [
+    'media/tpl.png',
+    'media/clip.wav',
+    'media/paper.png',
+    'media/border one.png',
+    'media/icon.svg',
+    'media/日本.png',
+    'media/bare_cursor.png',
+    "media/it's.png",
+    'media/commented_ok.png',
+    'media/background.png',
+    'media/my card bg.png',
+    'media/background v2.png',
+    'media/linecont.png',
+    'media/narrow.png',
+    'media/font.woff2',
+    'media/font.ttf',
+  ]);
 });

@@ -52,6 +52,11 @@ PNG_1X1 = (
     b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
     b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
 )
+CSS_BG_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`h\xf8"
+    b"\xff\x1f\x00\x04\x82\x02\x7f\xe7\xd8Zl\x00\x00\x00\x00IEND\xaeB`\x82"
+)
 
 
 def find_free_port() -> int:
@@ -702,11 +707,18 @@ def verify_cloud_review_updates(browser: Browser, base_url: str) -> dict[str, st
         headers={"Content-Type": "image/png", "X-Filename": "diagram.png"},
     )
     assert status == 200 and json.loads(raw)["result"]["filename"] == "diagram.png"
+    bg_name = "css-bg.png"
+    bg_status, _, bg_raw, _ = http_request(
+        f"{base_url}/api/upload/media", method="POST", body=CSS_BG_PNG,
+        headers={"Content-Type": "image/png", "X-Filename": bg_name},
+    )
+    assert bg_status == 200 and json.loads(bg_raw)["result"]["filename"] == bg_name
     deck, _, _ = rpc_http(base_url, "deck.create", {"name": "跨设备复习"})
     note_type = "01900000-0000-7000-8000-000000000001"
     rpc_http(base_url, "editor.save_template", {
         "note_type_uid": note_type, "qfmt": '<img src="diagram.png" alt="Diagram"> {{Front}} {{hint:Back}}',
         "afmt": "{{FrontSide}}<hr>{{Back}}",
+        "css": f".card {{ background-image: url('/media/{bg_name}'); }}",
     })
     for question in ["First", "Second"]:
         rpc_http(base_url, "editor.save_note", {
@@ -715,6 +727,14 @@ def verify_cloud_review_updates(browser: Browser, base_url: str) -> dict[str, st
             "field_values": [question + ' <img data-src="skip.png" SRC = "diag&#114;am.png">',
                              "</div></div>Answer [sound:chime.wav]"],
         })
+    # Background image is referenced only via note type CSS url('/media/...').
+    bg_media_path = f"media/{bg_name}"
+    media_before, _, _ = rpc_http(base_url, "media.check", {"delete_unused": False})
+    assert bg_media_path not in media_before["missing_files"], media_before
+    assert bg_media_path not in media_before["unused_files"], media_before
+    rpc_http(base_url, "media.check", {"delete_unused": True})
+    bg_get_status, _, bg_get_body, _ = http_request(f"{base_url}/media/{bg_name}")
+    assert bg_get_status == 200 and bg_get_body == CSS_BG_PNG, (bg_get_status, len(bg_get_body))
     context = browser.new_context(viewport={"width": 1280, "height": 850}, timezone_id="UTC")
     page = context.new_page()
     page.set_default_timeout(12_000)
@@ -741,6 +761,17 @@ def verify_cloud_review_updates(browser: Browser, base_url: str) -> dict[str, st
         field_image.wait_for(state="visible")
         assert field_image.get_attribute("src") == "/media/diagram.png"
         assert field_image.evaluate("async img => { await img.decode(); return img.naturalWidth; }") == 1
+        bg_path = f"/media/{bg_name}"
+        page.wait_for_function(
+            """path => {
+                const scope = document.querySelector('#review-card-surface .recolo-note-scope');
+                if (!scope || !getComputedStyle(scope).backgroundImage.includes(path)) return false;
+                return performance.getEntriesByName(location.origin + path).length > 0;
+            }""",
+            arg=bg_path,
+        )
+        bg_hits = [code for url, code in tracker.media_hits if url == f"{base_url}{bg_path}"]
+        assert bg_hits and all(code in (200, 206) for code in bg_hits), (bg_hits, tracker.media_hits)
         hint = surface.locator("details.recolo-hint")
         summary = hint.locator("summary")
         body = hint.locator(".recolo-hint-body")
@@ -774,7 +805,7 @@ def verify_cloud_review_updates(browser: Browser, base_url: str) -> dict[str, st
         summary.wait_for(state="visible")
         body.wait_for(state="hidden")
         tracker.assert_clean("template image, hint and cross-device review")
-        return {"template_image": "PASS", "field_image_entity": "PASS",
+        return {"template_image": "PASS", "template_css_media": "PASS", "field_image_entity": "PASS",
                 "collapsed_hint": "PASS", "cross_device_review": "PASS"}
     finally:
         context.close()
@@ -862,9 +893,22 @@ def run_engine_suite(
 
         # Delete temporary E2E deck via #popover-root portal + confirm modal (hard assertion)
         page.locator(f'[data-deck-card="{test_deck_name}"] [data-popover-toggle]').click()
-        page.locator('#popover-root .popover-menu [data-deck-act="delete"]').click(timeout=3500)
-        page.locator('.modal-dialog [data-action="confirm"]').click(timeout=3500)
+        delete_item = page.locator('#popover-root .popover-menu [data-deck-act="delete"]')
+        delete_item.wait_for(state="visible", timeout=3500)
+        delete_item.click()
+        confirm_btn = page.locator('.modal-dialog [data-action="confirm"]')
+        confirm_btn.wait_for(state="visible", timeout=3500)
+        confirm_btn.click()
         page.locator(f'[data-deck-card="{test_deck_name}"]').wait_for(state="detached", timeout=5000)
+        # Reload to verify deletion persisted rather than only optimistic UI removal
+        page.reload(wait_until="domcontentloaded")
+        page.locator(".deck-card").first.wait_for(state="visible")
+        assert page.locator(f'[data-deck-card="{test_deck_name}"]').count() == 0, (
+            f"Deleted deck '{test_deck_name}' reappeared after reload"
+        )
+        assert page.locator(".deck-card").count() == initial_deck_count, (
+            f"Expected {initial_deck_count} decks after reload, got {page.locator('.deck-card').count()}"
+        )
         results["decks_popover_delete"] = "PASS"
 
         # Custom Study modal open + Escape close

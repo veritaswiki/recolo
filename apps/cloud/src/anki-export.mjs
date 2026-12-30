@@ -2,7 +2,7 @@ import { zipSync } from 'fflate';
 import { utf8 } from './storage.mjs';
 import { inDeck } from './vault.mjs';
 import { DAY } from './fsrs.mjs';
-import { noteMedia, plain, templateMedia } from './render.mjs';
+import { noteMedia, plain, noteTypeMedia } from './render.mjs';
 
 // Portable Anki schema 11. The native importer and legacy Anki releases can
 // both read this representation. Use full Recolo backups for exact memory.
@@ -13,9 +13,29 @@ const schema = `
  CREATE TABLE revlog(id INTEGER PRIMARY KEY,cid INTEGER,usn INTEGER,ease INTEGER,ivl INTEGER,lastIvl INTEGER,factor INTEGER,time INTEGER,type INTEGER);
  CREATE TABLE graves(usn INTEGER,oid INTEGER,type INTEGER);`;
 
+// Assign IDs across the vault before filtering by deck. Reserve imported
+// identities first so an earlier built-in cannot take the same ID.
+function modelIds(types) {
+  const ids = new Map(), used = new Set();
+  const ordered = [...types.keys()].sort();
+  for (const uid of ordered) {
+    const id = types.get(uid).note_type.anki_mid;
+    if (!Number.isSafeInteger(id) || id <= 0 || used.has(id)) continue;
+    ids.set(uid,id);
+    used.add(id);
+  }
+  let next = 1700000000000;
+  for (const uid of ordered) {
+    if (ids.has(uid)) continue;
+    while (used.has(next)) next++;
+    ids.set(uid,next++);
+  }
+  return ids;
+}
+
 function collection(db,ctx,prefix) {
   const seconds = Math.floor(ctx.now / 1000);
-  const deckIds = new Map(), typeIds = new Map(), noteIds = new Map(), cardIds = new Map();
+  const deckIds = new Map(), typeIds = modelIds(ctx.types), noteIds = new Map(), cardIds = new Map();
   const decks = {}, models = {}, refs = new Set();
   const cards = ctx.cards.filter(c => inDeck(ctx.decks.get(c.deck_uid).full_path,prefix));
   const notes = new Set(cards.map(c => c.note_uid));
@@ -27,11 +47,11 @@ function collection(db,ctx,prefix) {
     decks[id] = {id,name:d.full_path,mod:seconds,usn:0,desc:'',dyn:0,collapsed:false,conf:1,
       extendNew:0,extendRev:0,newToday:[0,0],revToday:[0,0],lrnToday:[0,0],timeToday:[0,0]};
   }
-  for (const {note_type:t,fields,templates} of ctx.types.values()) {
+  for (const type of ctx.types.values()) {
+    const {note_type:t,fields,templates} = type;
     if (prefix && !usedTypes.has(t.uid)) continue;
-    for (const path of templateMedia(templates)) refs.add(path);
-    const id = 1700000000000 + typeIds.size;
-    typeIds.set(t.uid,id);
+    for (const path of noteTypeMedia(type)) refs.add(path);
+    const id = typeIds.get(t.uid);
     models[id] = {id,name:t.name,type:Number(t.kind==='cloze'),mod:seconds,usn:0,sortf:t.sort_field_ord,did:1,css:t.css,
       flds:fields.map(f => ({name:f.name,ord:f.ord,sticky:f.sticky,rtl:f.rtl,font:'Arial',size:20,media:[]})),
       tmpls:templates.map(t => ({name:t.name,ord:t.ord,qfmt:t.qfmt,afmt:t.afmt,did:null,bqfmt:'',bafmt:''})),
