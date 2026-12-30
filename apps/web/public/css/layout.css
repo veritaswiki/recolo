@@ -998,3 +998,22 @@
     padding: 14px 12px 28px;
   }
 }
+
+@media (max-width: 359px) {
+  .main-column:has(.review-shell, [data-settings-page="1"]) .topbar {
+    padding: 0 6px;
+    gap: 4px;
+  }
+
+  .main-column:has(.review-shell, [data-settings-page="1"]) .topbar-left {
+    gap: 4px;
+  }
+
+  .main-column:has(.review-shell, [data-settings-page="1"]) .topbar-right {
+    gap: 2px;
+  }
+
+  .main-column:has(.review-shell, [data-settings-page="1"]) .topbar-route-icon {
+    display: none;
+  }
+}

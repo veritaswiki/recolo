@@ -16,6 +16,8 @@ let currentActions = null;
 let lastShellMode = ''; // 'card' | 'complete' | 'loading'
 let lastCompleteSig = '';
 let lastCardSurfaceKey = '';
+let lastCardInstanceKey = '';
+let lastRevealed = false;
 let lastHeaderSig = '';
 let lastTelemetrySig = '';
 let lastToolsSig = '';
@@ -186,7 +188,10 @@ function renderSessionComplete(containerEl, state) {
   const focusHeader = state.focusMode
     ? `
       <div class="focus-bar">
-        <span class="focus-crumb">${icon('checkCircle', 15)} ${escapeHtml(scope)}</span>
+        <span class="focus-crumb">
+          ${icon('checkCircle', 15)}
+          <span class="focus-crumb-path" title="${escapeAttr(scope)}">${escapeHtml(scope)}</span>
+        </span>
         <button type="button" id="btn-exit-focus" class="focus-exit-pill">
           ${icon('exitFocus', 14)}
           <span>${escapeHtml(t(lang, 'review.exitFocus'))}</span>
@@ -263,10 +268,15 @@ export function renderReviewView(containerEl, state, actions) {
   const lang = state.lang;
 
   if (!state.ready && !state.vault) {
+    if (lastShellMode !== 'loading') {
+      containerEl.scrollTop = 0;
+    }
     lastShellMode = 'loading';
     lastCardSurfaceKey = '';
+    lastCardInstanceKey = '';
+    lastRevealed = false;
     containerEl.innerHTML = `
-      <div class="review-shell">
+      <div class="review-shell" data-review-mode="loading">
         <div class="skeleton" style="height:28px;border-radius:var(--r-sm);"></div>
         <div class="skeleton" style="height:320px;border-radius:var(--r-xl);margin-top:16px;"></div>
       </div>
@@ -281,17 +291,25 @@ export function renderReviewView(containerEl, state, actions) {
     if (lastShellMode === 'complete' && lastCompleteSig === completeSig && containerEl.querySelector('[data-review-mode="complete"]')) {
       return;
     }
+    if (lastShellMode !== 'complete') {
+      containerEl.scrollTop = 0;
+    }
     lastShellMode = 'complete';
     lastCompleteSig = completeSig;
     lastCardSurfaceKey = '';
+    lastCardInstanceKey = '';
+    lastRevealed = false;
     renderSessionComplete(containerEl, state);
     return;
   }
 
   let shellEl = containerEl.querySelector('[data-review-mode="card"]');
   if (!shellEl || lastShellMode !== 'card') {
+    containerEl.scrollTop = 0;
     lastShellMode = 'card';
     lastCardSurfaceKey = '';
+    lastCardInstanceKey = '';
+    lastRevealed = false;
     lastHeaderSig = '';
     lastTelemetrySig = '';
     lastToolsSig = '';
@@ -300,15 +318,17 @@ export function renderReviewView(containerEl, state, actions) {
 
     containerEl.innerHTML = `
       <div class="review-shell" data-review-mode="card">
-        <div data-review-header-slot></div>
+        <div class="review-header-slot" data-review-header-slot></div>
         <div class="review-stage">
-          <div data-review-telemetry-slot></div>
-          <div class="card-surface-shell" id="review-card-shell">
-            <div id="review-card-surface" style="width:100%;"></div>
+          <div class="review-stage-inner">
+            <div class="review-telemetry-slot" data-review-telemetry-slot></div>
+            <div class="card-surface-shell" id="review-card-shell">
+              <div id="review-card-surface" style="width:100%;"></div>
+            </div>
+            <div class="review-type-slot" data-type-answer-slot></div>
+            <div class="review-type-slot" data-type-feedback-slot></div>
+            <div class="review-tools-strip" data-review-tools-slot></div>
           </div>
-          <div data-type-answer-slot></div>
-          <div data-type-feedback-slot></div>
-          <div class="review-tools-strip" data-review-tools-slot></div>
         </div>
         <div class="review-dock" data-review-dock-slot></div>
       </div>
@@ -331,14 +351,15 @@ export function renderReviewView(containerEl, state, actions) {
     lastHeaderSig = headerSig;
     const headerSlot = shellEl.querySelector('[data-review-header-slot]');
     if (headerSlot) {
+      const deckPathDisplay = formatDeckPath(card.deck_path);
       if (state.focusMode) {
         headerSlot.innerHTML = `
-          <div class="focus-bar" style="padding:4px 0 2px;">
+          <div class="focus-bar">
             <span class="focus-crumb">
               <span class="deck-tree-dot" style="--deck-color:${deckColorVar(card.deck_path)}"></span>
-              <span>${escapeHtml(formatDeckPath(card.deck_path))}</span>
-              <span style="opacity:0.45;">·</span>
-              <span class="tabular">${dueCount + newCount}</span>
+              <span class="focus-crumb-path" title="${escapeAttr(deckPathDisplay)}">${escapeHtml(deckPathDisplay)}</span>
+              <span class="focus-crumb-sep" aria-hidden="true">·</span>
+              <span class="tabular focus-crumb-count">${dueCount + newCount}</span>
             </span>
             <button type="button" id="btn-exit-focus" class="focus-exit-pill">
               ${icon('exitFocus', 14)}
@@ -356,8 +377,8 @@ export function renderReviewView(containerEl, state, actions) {
             <div class="review-meta">
               <div class="review-deck-crumb">
                 <span class="deck-tree-dot" style="--deck-color:${deckColorVar(card.deck_path)}"></span>
-                <span>${escapeHtml(formatDeckPath(card.deck_path))}</span>
-                ${card.template_name ? `<span class="pill pill-sm pill-neutral">${escapeHtml(card.template_name)}</span>` : ''}
+                <span class="review-deck-path" title="${escapeAttr(deckPathDisplay)}">${escapeHtml(deckPathDisplay)}</span>
+                ${card.template_name ? `<span class="pill pill-sm pill-neutral review-template-pill" title="${escapeAttr(card.template_name)}">${escapeHtml(card.template_name)}</span>` : ''}
               </div>
               <div class="review-counters">
                 <span class="pill pill-sm pill-done">${escapeHtml(t(lang, 'review.answered', { count: doneCount }))}</span>
@@ -541,7 +562,7 @@ export function renderReviewView(containerEl, state, actions) {
         dockSlot.innerHTML = `
           <button type="button" id="btn-show-answer" class="btn btn-primary show-answer-btn">
             <span>${escapeHtml(t(lang, 'review.showAnswer'))}</span>
-            <kbd class="kbd" style="background:rgba(255,255,255,0.16);border-color:rgba(255,255,255,0.22);color:inherit;box-shadow:none;">${escapeHtml(pick(lang, '空格', 'Space'))}</kbd>
+            <kbd class="kbd">${escapeHtml(pick(lang, '空格', 'Space'))}</kbd>
           </button>
         `;
       } else {
@@ -564,5 +585,16 @@ export function renderReviewView(containerEl, state, actions) {
         `;
       }
     }
+  }
+
+  // 7. Reset stage scroll to top on new card instance (rating, undo, bury, suspend, Again re-queue)
+  // or when collapsing answer back to front via Hide Answer.
+  const cardInstanceKey = `${card.card_uid}|${card.revision ?? ''}|${rev.cardStartedAt || 0}`;
+  const shouldResetStageScroll = cardInstanceKey !== lastCardInstanceKey || (lastRevealed && !revealed);
+  lastCardInstanceKey = cardInstanceKey;
+  lastRevealed = revealed;
+  if (shouldResetStageScroll) {
+    const stageEl = shellEl.querySelector('.review-stage');
+    if (stageEl) stageEl.scrollTop = 0;
   }
 }

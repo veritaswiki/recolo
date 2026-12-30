@@ -811,6 +811,289 @@ def verify_cloud_review_updates(browser: Browser, base_url: str) -> dict[str, st
         context.close()
 
 
+def verify_layout_reachability(browser: Browser, base_url: str) -> dict[str, str]:
+    """Verify long review actions stay reachable without scrolling and mobile settings work."""
+    context = browser.new_context(viewport={"width": 1366, "height": 768})
+    page = context.new_page()
+    page.set_default_timeout(12_000)
+    tracker = SessionTracker(base_url)
+    tracker.attach(page)
+    reachability_js = """(selectors) => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const tabbar = document.querySelector('.mobile-tabbar');
+        const tabStyle = tabbar ? getComputedStyle(tabbar) : null;
+        const tabVisible = Boolean(
+            tabbar && tabStyle && tabStyle.display !== 'none' && tabStyle.visibility !== 'hidden'
+        );
+        const bottomLimit = tabVisible ? Math.min(vh, tabbar.getBoundingClientRect().top) : vh;
+        const failures = [];
+        for (const sel of selectors) {
+            const el = document.querySelector(sel);
+            if (!el) { failures.push(`${sel}: missing`); continue; }
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) {
+                failures.push(`${sel}: empty rect ${Math.round(r.width)}x${Math.round(r.height)}`);
+                continue;
+            }
+            if (r.left < -1 || r.right > vw + 1 || r.top < -1 || r.bottom > bottomLimit + 1) {
+                failures.push(
+                    `${sel}: rect y=${Math.round(r.top)}..${Math.round(r.bottom)} ` +
+                    `x=${Math.round(r.left)}..${Math.round(r.right)} outside ` +
+                    `(0..${vw}, 0..${Math.round(bottomLimit)})`
+                );
+                continue;
+            }
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const hit = document.elementFromPoint(cx, cy);
+            if (!hit || (!el.contains(hit) && hit !== el)) {
+                const desc = hit ? `${hit.tagName}#${hit.id}.${hit.className}` : 'null';
+                failures.push(`${sel}: occluded at (${Math.round(cx)},${Math.round(cy)}) by ${desc}`);
+            }
+        }
+        return { failures, bottomLimit, vh, vw, tabVisible };
+    }"""
+    inject_long_js = """() => {
+        const surface = document.querySelector('#review-card-surface');
+        if (!surface) return;
+        surface.querySelectorAll('[data-e2e-long-filler="1"]').forEach(el => el.remove());
+        const filler = document.createElement('div');
+        filler.dataset.e2eLongFiller = '1';
+        for (let i = 0; i < 28; i++) {
+            const p = document.createElement('p');
+            p.textContent = `Long review layout stress line ${i + 1}: ` + 'cache-line '.repeat(12);
+            filler.appendChild(p);
+        }
+        surface.appendChild(filler);
+    }"""
+    remove_long_js = """() => {
+        document.querySelectorAll('[data-e2e-long-filler="1"]').forEach(el => el.remove());
+    }"""
+    wait_paint_js = "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    scroll_end_check_js = """() => {
+        const last = document.querySelector('#review-card-surface [data-e2e-long-filler="1"] p:last-child');
+        if (!last) return 'missing last filler paragraph';
+        let scroller = last.parentElement;
+        while (scroller && scroller !== document.body && scroller !== document.documentElement) {
+            const oy = getComputedStyle(scroller).overflowY;
+            if (/(auto|scroll)/.test(oy) && scroller.scrollHeight > scroller.clientHeight + 1) break;
+            scroller = scroller.parentElement;
+        }
+        const useWin = !scroller || scroller === document.body || scroller === document.documentElement;
+        if (useWin) window.scrollTo(0, document.documentElement.scrollHeight);
+        else scroller.scrollTop = scroller.scrollHeight;
+        const range = document.createRange();
+        range.selectNodeContents(last);
+        const rects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
+        const lr = rects.length ? rects[rects.length - 1] : last.getBoundingClientRect();
+        const tab = document.querySelector('.mobile-tabbar');
+        const tabVis = Boolean(tab && getComputedStyle(tab).display !== 'none' && getComputedStyle(tab).visibility !== 'hidden');
+        const vh = window.innerHeight;
+        const topLim = useWin ? 0 : Math.max(0, scroller.getBoundingClientRect().top);
+        const botLim = Math.min(vh, tabVis ? tab.getBoundingClientRect().top : vh,
+                                useWin ? vh : scroller.getBoundingClientRect().bottom);
+        if (lr.height <= 0 || lr.top < topLim - 1 || lr.bottom > botLim + 1) {
+            return `last line y=${Math.round(lr.top)}..${Math.round(lr.bottom)} outside (${Math.round(topLim)}..${Math.round(botLim)})`;
+        }
+        const cx = Math.min(window.innerWidth - 2, Math.max(2, lr.left + Math.min(lr.width / 2, 40)));
+        const cy = lr.top + lr.height / 2;
+        const hit = document.elementFromPoint(cx, cy);
+        if (!hit || (!last.contains(hit) && hit !== last)) {
+            return `last line occluded at (${Math.round(cx)},${Math.round(cy)}) by ${hit ? hit.tagName + '#' + hit.id : 'null'}`;
+        }
+        return '';
+    }"""
+    section_overflow_js = """() => {
+        const vw = window.innerWidth;
+        const bad = [];
+        for (const sec of document.querySelectorAll('[data-settings-section]')) {
+            const sr = sec.getBoundingClientRect();
+            const id = sec.dataset.settingsSection || 'unknown';
+            if (sec.scrollWidth > sec.clientWidth + 1 || sr.right > vw + 1 || sr.left < -1) {
+                bad.push(`section[${id}] scroll=${sec.scrollWidth}/${sec.clientWidth} x=${Math.round(sr.left)}..${Math.round(sr.right)}`);
+            }
+            for (const ctrl of sec.querySelectorAll('button,input,select,textarea,a')) {
+                const cr = ctrl.getBoundingClientRect();
+                if (cr.width <= 0 || cr.height <= 0) continue;
+                if (cr.right > sr.right + 2 || cr.left < sr.left - 2) {
+                    bad.push(`section[${id}] control ${ctrl.tagName}#${ctrl.id} x=${Math.round(cr.left)}..${Math.round(cr.right)} > ${Math.round(sr.left)}..${Math.round(sr.right)}`);
+                }
+            }
+        }
+        return bad;
+    }"""
+    def assert_settings_jump(sec_id: str) -> None:
+        nav_btn = page.locator(f'[data-settings-jump="{sec_id}"]')
+        nav_btn.click()
+        page.wait_for_function(
+            "id => document.querySelector(`[data-settings-jump=\"${id}\"]`)?.getAttribute('aria-current') === 'location'",
+            arg=sec_id,
+        )
+        page.wait_for_function(
+            """id => {
+                const h = document.querySelector(`[data-settings-section="${id}"] .settings-section-title`);
+                if (!h) return false;
+                const r = h.getBoundingClientRect();
+                const tab = document.querySelector('.mobile-tabbar');
+                const bot = tab && getComputedStyle(tab).display !== 'none'
+                    ? Math.min(window.innerHeight, tab.getBoundingClientRect().top) : window.innerHeight;
+                const cx = r.left + Math.min(r.width / 2, 40);
+                const cy = r.top + r.height / 2;
+                const hit = document.elementFromPoint(cx, cy);
+                return r.top >= -1 && r.bottom <= bot + 1 && hit && (h.contains(hit) || hit === h);
+            }""",
+            arg=sec_id,
+        )
+    try:
+        # 1. Long card action reachability WITHOUT scrolling buttons into view
+        for w, h in [(1366, 768), (375, 667), (844, 390)]:
+            vp = f"{w}x{h}"
+            page.set_viewport_size({"width": w, "height": h})
+            page.goto(base_url + "/review", wait_until="domcontentloaded")
+            page.locator("#review-card-surface").wait_for(state="visible")
+            page.locator("#btn-show-answer").wait_for(state="visible")
+            page.evaluate(inject_long_js)
+            page.evaluate(wait_paint_js)
+            front_check = page.evaluate(reachability_js, ["#btn-show-answer"])
+            assert not front_check["failures"], f"Review front @ {vp}: {front_check}"
+
+            page.locator("#btn-show-answer").click()
+            page.locator(".rating-btn").first.wait_for(state="visible")
+            page.evaluate(inject_long_js)
+            page.evaluate(wait_paint_js)
+            rating_selectors = ["#btn-rate-1", "#btn-rate-2", "#btn-rate-3", "#btn-rate-4"]
+            assert page.locator(".rating-btn").count() == 4, f"Expected 4 .rating-btn @ {vp}"
+            back_check = page.evaluate(reachability_js, rating_selectors)
+            assert not back_check["failures"], f"Review ratings @ {vp}: {back_check}"
+            # Scroll real scrollable ancestor to the end: last line must be visible & ratings still clickable
+            scroll_err = page.evaluate(scroll_end_check_js)
+            assert not scroll_err, f"Review scroll-to-end @ {vp}: {scroll_err}"
+            after_scroll = page.evaluate(reachability_js, rating_selectors)
+            assert not after_scroll["failures"], f"Review ratings after scroll @ {vp}: {after_scroll}"
+            page.evaluate(remove_long_js)
+
+        # 2. Mobile settings overflow, section jumps, live toggles + restore, and backup reachability
+        page.set_viewport_size({"width": 375, "height": 667})
+        page.goto(base_url + "/settings", wait_until="domcontentloaded")
+        page.locator('[data-settings-page="1"] .settings-section').first.wait_for(state="visible")
+        orig = page.evaluate(
+            """() => ({
+                lang: document.documentElement.lang,
+                theme: document.documentElement.dataset.theme,
+                motion: document.documentElement.dataset.motion,
+            })"""
+        )
+        assert_zero_overflow(page, "settings-mobile-initial", "375x667")
+        init_sec_bad = page.evaluate(section_overflow_js)
+        assert not init_sec_bad, f"Settings section overflow (initial): {init_sec_bad}"
+        nav_jumps_js = """() => {
+            const btns = Array.from(document.querySelectorAll('[data-settings-jump]'));
+            if (btns.length !== 4) return [`expected 4 [data-settings-jump], got ${btns.length}`];
+            const vw = window.innerWidth;
+            const nav = btns[0].parentElement;
+            const nr = nav ? nav.getBoundingClientRect() : { left: 0, right: vw };
+            const leftLim = Math.max(0, nr.left);
+            const rightLim = Math.min(vw, nr.right);
+            const bad = [];
+            for (const b of btns) {
+                const r = b.getBoundingClientRect();
+                if (r.width <= 0 || r.left < leftLim - 1 || r.right > rightLim + 1) {
+                    bad.push(`${b.dataset.settingsJump} x=${Math.round(r.left)}..${Math.round(r.right)} outside (${Math.round(leftLim)}..${Math.round(rightLim)})`);
+                }
+            }
+            return bad;
+        }"""
+        row_info_width_js = """() => {
+            const bad = [];
+            for (const el of document.querySelectorAll('.settings-row-info')) {
+                if (getComputedStyle(el).display === 'none' || !el.offsetParent) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 90) {
+                    const label = (el.querySelector('.settings-row-label')?.textContent || el.textContent || '').trim().slice(0, 48);
+                    bad.push(`"${label}" ${Math.round(r.width)}x${Math.round(r.height)} (client=${el.clientWidth})`);
+                }
+            }
+            return bad;
+        }"""
+        init_nav_bad = page.evaluate(nav_jumps_js)
+        assert not init_nav_bad, f"Settings jump nav clipped @ 375x667: {init_nav_bad}"
+
+        def is_settings_update(resp: Response) -> bool:
+            if not (resp.url.endswith("/api/rpc") and resp.request.method == "POST"):
+                return False
+            data = json.loads(resp.request.post_data or "{}")
+            return data.get("method") == "settings.update"
+
+        def apply_setting(selector: str, wait_js: str, wait_arg: Any) -> None:
+            with page.expect_response(is_settings_update) as resp_info:
+                page.locator(selector).click()
+            resp = resp_info.value
+            assert resp.status == 200 and resp.json().get("ok") is True, (
+                f"settings.update failed for {selector}: HTTP {resp.status}"
+            )
+            page.wait_for_function(wait_js, arg=wait_arg)
+
+        # Enable reduced motion before jumping so scrolling settles deterministically
+        if orig["motion"] != "reduced":
+            apply_setting("#toggle-reduced-motion", "m => document.documentElement.dataset.motion === m", "reduced")
+        assert_settings_jump("data")
+        # Check backup export reachability immediately on the data section using a fresh DOM lookup
+        page.evaluate(
+            """() => {
+                const el = document.querySelector('#btn-settings-backup-export');
+                if (!el) throw new Error('missing #btn-settings-backup-export');
+                const r = el.getBoundingClientRect();
+                const tab = document.querySelector('.mobile-tabbar');
+                const bot = tab && getComputedStyle(tab).display !== 'none'
+                    ? Math.min(window.innerHeight, tab.getBoundingClientRect().top) : window.innerHeight;
+                if (r.top < 0 || r.bottom > bot) el.scrollIntoView({ block: 'center', behavior: 'instant' });
+            }"""
+        )
+        page.evaluate(wait_paint_js)
+        backup_check = page.evaluate(reachability_js, ["#btn-settings-backup-export"])
+        assert not backup_check["failures"], f"Settings backup @ 375x667: {backup_check}"
+        assert_settings_jump("appearance")
+
+        apply_setting('[data-set-lang="en"]', "l => document.documentElement.lang === l", "en")
+        apply_setting('[data-set-theme="dark"]', "t => document.documentElement.dataset.theme === t", "dark")
+        assert_zero_overflow(page, "settings-mobile-en-dark", "375x667")
+        sec_bad = page.evaluate(section_overflow_js)
+        assert not sec_bad, f"Settings section overflow (en-dark): {sec_bad}"
+
+        # At 960x540 (default sidebar width), ensure no .settings-row-info collapses to narrow vertical text
+        page.set_viewport_size({"width": 960, "height": 540})
+        page.evaluate(wait_paint_js)
+        narrow_rows = page.evaluate(row_info_width_js)
+        assert not narrow_rows, f"Settings .settings-row-info collapsed @ 960x540 (en-dark): {narrow_rows}"
+
+        page.set_viewport_size({"width": 375, "height": 667})
+        page.evaluate(wait_paint_js)
+        end_nav_bad = page.evaluate(nav_jumps_js)
+        assert not end_nav_bad, f"Settings jump nav clipped @ 375x667 (en-dark): {end_nav_bad}"
+
+        # Restore original preferences and wait for each settings.update response
+        if orig["motion"] != "reduced":
+            apply_setting("#toggle-reduced-motion", "m => document.documentElement.dataset.motion === m", orig["motion"])
+        orig_theme = "dark" if orig["theme"] == "dark" else "light"
+        apply_setting(f'[data-set-theme="{orig_theme}"]', "t => document.documentElement.dataset.theme === t", orig["theme"])
+        orig_lang_btn = "en" if orig["lang"] == "en" else "zh"
+        apply_setting(f'[data-set-lang="{orig_lang_btn}"]', "l => document.documentElement.lang === l", orig["lang"])
+        restored = page.evaluate(
+            """() => ({
+                lang: document.documentElement.lang,
+                theme: document.documentElement.dataset.theme,
+                motion: document.documentElement.dataset.motion,
+            })"""
+        )
+        assert restored == orig, f"Preferences not restored: {restored} != {orig}"
+
+        tracker.assert_clean("review and settings layout reachability")
+        return {"review_action_reachability": "PASS", "settings_mobile_reachability": "PASS"}
+    finally:
+        context.close()
+
+
 def run_engine_suite(
     engine_name: str,
     browser: Browser,
@@ -1648,6 +1931,7 @@ def main() -> int:
                 eng_report["checks"].update(verify_concurrent_edits(browser, server.base_url))
                 eng_report["checks"].update(verify_card_management(browser, server.base_url))
                 eng_report["checks"].update(verify_sound_filenames(browser, server.base_url))
+                eng_report["checks"].update(verify_layout_reachability(browser, server.base_url))
                 if args.cloud:
                     eng_report["checks"]["private_vault_first_visit"] = "PASS"
                     eng_report["checks"].update(verify_cloud_review_updates(browser, server.base_url))
