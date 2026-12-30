@@ -25,10 +25,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang libopenblas-dev fonts-noto-cjk
 
-      - name: Install latest official blood
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh | sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood from package.lock
+        run: scripts/install-locked-blood.sh
 
       - name: Verify toolchain version
         run: blood --version
@@ -131,10 +129,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install latest official blood
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh | sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood from package.lock
+        run: scripts/install-locked-blood.sh
 
       - name: Verify toolchain version
         run: blood --version

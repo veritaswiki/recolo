@@ -145,8 +145,9 @@ if [ "${MACOS_MAJOR:-0}" -lt 15 ]; then
 fi
 
 if ! command -v blood >/dev/null 2>&1; then
-  echo "error: blood is not on PATH. Install latest official Blood via:" >&2
-  echo "       curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh | sh" >&2
+  echo "error: blood is not on PATH. Run these commands from the repository root." >&2
+  echo "       scripts/install-locked-blood.sh" >&2
+  echo '       export PATH="$PWD/build/blood/bin:$PATH"' >&2
   exit 1
 fi
 

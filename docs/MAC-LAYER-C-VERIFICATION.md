@@ -2,7 +2,7 @@
 
 > For QA3 follow the [pinned Mac acceptance instructions](GROK-MAC-ACCEPTANCE.md). Physical Macs use the [12-item report](MAC-ACCEPTANCE-RESULT.md). VMs use [separate diagnostics](MAC-DIAGNOSTIC-RESULT.md). Keep the checkout unchanged and report proposed fixes separately.
 
-> **Target environment**: Real **macOS 15+ Apple Silicon (`arm64`)** hardware with Xcode Command Line Tools 16.3+ and the latest official Blood toolchain.
+> **Target environment**: Real **macOS 15+ Apple Silicon (`arm64`)** hardware with Xcode Command Line Tools 16.3+ and the official Blood release selected by `package.lock`.
 > **Purpose**: Execute and sign off all 7 mandatory **Layer C** hardware verification items from Recolo Architecture RFC v2 §6.3.
 > **Honesty rule**: Never fabricate or extrapolate macOS results from Linux. Any item not executed on real Apple Silicon macOS hardware MUST be recorded as `NOT RUN`.
 
@@ -19,15 +19,15 @@ sysctl -n machdep.cpu.brand_string        # Apple M1/M2/M3/M4...
 xcode-select -p
 clang --version                           # Xcode or CLT 16.3+
 python3 -c 'import sqlite3'               # Standard library for the crash drill
-blood --version                           # Latest official Blood (run `blood update` if needed)
+blood --version                           # Match the Blood release tag in package.lock
 git rev-parse --short HEAD
 ```
 
-If Blood is not yet installed on the Mac:
+If Blood is missing or the version differs, run these commands from the repository root.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh | sh
-export PATH="$HOME/.blood/bin:$PATH"
+scripts/install-locked-blood.sh
+export PATH="$PWD/build/blood/bin:$PATH"
 blood --version
 ```
 
@@ -52,10 +52,10 @@ The runner writes a status table and logs for Items 1–3. A failed command, emp
 
 ## 3. Detailed 7-Item Layer C Sign-Off Checklist (RFC v2 §6.3)
 
-### Item 1 — Latest Blood + Xcode CLT 16.3+ Native Build & Link (`recolo.app.main`)
+### Item 1 — Locked Blood + Xcode CLT 16.3+ Native Build & Link (`recolo.app.main`)
 - **Automated by**: `./scripts/mac-layer-c-verify.sh`
 - **What is verified**:
-  1. The script checks for an unpinned `workspace.blood` and Xcode or CLT 16.3+. Compare the recorded `blood --version` with the latest official release before sign-off.
+  1. The script checks for an unpinned `workspace.blood` and Xcode or CLT 16.3+. Compare the recorded `blood --version` with the release tag in `package.lock` before sign-off.
   2. Zero `pkg/objc` dependency across `workspace.blood` and all `package.blood` manifests.
   3. `scripts/fetch-locked.sh`, `blood --frozen check`, `blood --frozen lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac` (`0 lint findings`), and `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --show-output` all exit `0`.
   4. `blood build recolo.app.main -o <out>/recolo-macos` compiles `pkg/platform_mac/mac/surface_mac.m` and `pkg/platform_mac/mac/audio_mac.m` with `-std=c23 -fobjc-arc -Wall -Wextra` and zero compiler/linker warnings.

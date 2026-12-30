@@ -42,7 +42,7 @@ scripts/run-web.sh --demo --vault "$(mktemp -d)"
 
 ## 从源码运行
 
-本分支已对齐 [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) 和全部 22 个锁定依赖。旧版开发环境可先运行 `blood update`，再核对 `blood --version`。详见[迁移与兼容性验证](docs/BLOOD-UPGRADE.md)。请先用临时学习库试用，保留重要数据的独立备份。完整备份含媒体和历史，未加密。
+本分支已对齐 [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) 和全部 22 个锁定依赖。如果本机版本不同，请在仓库根目录运行 `scripts/install-locked-blood.sh`，再执行 `export PATH="$PWD/build/blood/bin:$PATH"`。详见[迁移与兼容性验证](docs/BLOOD-UPGRADE.md)。请先用临时学习库试用，保留重要数据的独立备份。完整备份含媒体和历史，未加密。
 
 在安装好[桌面依赖](docs/LINUX.md)的 Linux 上运行以下命令。
 

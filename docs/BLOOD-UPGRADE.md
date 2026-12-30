@@ -6,9 +6,11 @@
 
 ## 开发环境怎么更新
 
-手动准备 [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.26) 和平台编译依赖。复现这次验收时，请先在测试环境提供 0.0.26，并从版本检查开始。若上游已发布新版，请在单独的开发分支评估下一次迁移，保留本候选的锁文件。
+请先准备平台编译依赖。CI 和 macOS 发布流程按 `package.lock` 的提交获取官方安装脚本，将对应版本安装到 `build/blood`。本机已有 [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) 时可以从版本检查开始。若上游已发布新版，请在单独的开发分支评估下一次迁移，保留本候选的锁文件。
 
 ```bash
+scripts/install-locked-blood.sh
+export PATH="$PWD/build/blood/bin:$PATH"
 blood --version
 scripts/fetch-locked.sh
 blood --frozen pkg fetch --offline
@@ -19,7 +21,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --no-color --show-output
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --release --no-color --show-output
 ```
 
-- 实测版本为 `blood 0.0.26 (#9278c48e, store vintage #33f2e756)`。官方 [stable 清单](https://anoma.ly/release/blood/cli/stable.json) 和 GitHub 发布记录一致。`workspace.blood` 继续跟踪最新官方工具链。
+- 实测版本为 `blood 0.0.26 (#9278c48e, store vintage #33f2e756)`。`workspace.blood` 不指定编译器版本，工具链和依赖在升级时一起验证。
 - 22 个包都来自 [v0.0.26 对应的源提交](https://github.com/anomalyco/blood/commit/5e39bf1df33b6f948a10ad29dc8060682bf0233d)。其中 14 条锁记录含标签引用，8 条由依赖图引入。包名集合不变，19 个包的内容哈希发生变化。
 - `package.lock` 的 SHA-256 为 `ec1f72be89e6fe404648ec9582925881ce4f45c589bd293db40881eb97a10d3d`。
 - 在空缓存中直接运行 `--frozen pkg fetch` 会因缺少包来源记录而退出 1。`scripts/fetch-locked.sh` 在临时目录获取依赖，逐字节比较锁文件，再回原目录离线核对。已用独立空目录验证首次安装、再次运行和离线复用。Cursor 环境与 macOS 发布工作流也使用这一流程。
