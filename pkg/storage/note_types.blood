@@ -819,6 +819,24 @@ priv fn sync_note_cards_in_tx(
                         "UPDATE cards SET deleted_at_ms = NULL, deck_uid = ?, updated_at_ms = ? WHERE uid = ?",
                         p_res.view_of(),
                     )?
+                } else if existing_card.deleted_at_ms is .None
+                    && existing_card.deck_uid != note.deck_uid
+                {
+                    let deck_changed = match previous {
+                        .Some(old) => old.deck_uid != note.deck_uid,
+                        .None => false,
+                    }
+                    if deck_changed {
+                        let p_mv: Vec<bsqlite.OwnedVal> = [
+                            bsqlite.OwnedVal.text(note.deck_uid),
+                            bsqlite.OwnedVal.Int(now_ms),
+                            bsqlite.OwnedVal.text(existing_card.uid),
+                        ]
+                        let _ = tx.exec_params(
+                            "UPDATE cards SET deck_uid = ?, updated_at_ms = ? WHERE uid = ?",
+                            p_mv.view_of(),
+                        )?
+                    }
                 }
             }
             .None => {
@@ -868,6 +886,119 @@ pub fn sync_note_cards(mut db: bsqlite.Database, note_uid: str, now_ms: i64) -> 
     db.transaction_immediate(|mut tx: bsqlite.Database| -> Vec<CardRecord> {
         sync_note_cards_in_tx(mut tx, note_uid.clone(), now_ms, .None)?
     })?
+}
+
+/// Synchronizes generated cards across all live notes using `note_type_uid` (for example after
+/// editing a template's `qfmt` conditional markers). Returns the count of notes inspected.
+pub fn sync_cards_for_note_type(
+    mut db: bsqlite.Database,
+    note_type_uid: str,
+    now_ms: i64,
+) -> u64
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error }
+{
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(note_type_uid.clone())]
+        let rows = tx.query_params(
+            "SELECT uid FROM notes WHERE note_type_uid = ? AND deleted_at_ms IS NULL ORDER BY id ASC",
+            p.view_of(),
+        )?
+        let count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < rows.len() {
+            let n_uid = cell_str(rows, i, 0u64)
+            let prev = get_note(mut tx, n_uid)?
+            let _ = sync_note_cards_in_tx(mut tx, n_uid, now_ms, prev)?
+            count = count + 1u64
+            i = i + 1u64
+        }
+        count
+    })?
+}
+
+priv fn collect_markdown_media_names(field_md: str, mut seen: Map<str, bool>, mut out: Vec<str>) {
+    let n = field_md.len()
+    let i: u64 = 0u64
+    while i + 4u64 < n {
+        if std.text.byte(field_md, i) == 33u8 && std.text.byte(field_md, i + 1u64) == 91u8 {
+            let close_br = std.text.find_byte_in(field_md, i + 2u64, n, 93u8)
+            if close_br + 1u64 < n && std.text.byte(field_md, close_br + 1u64) == 40u8 {
+                let close_par = std.text.find_byte_in(field_md, close_br + 2u64, n, 41u8)
+                if close_par < n && close_par > close_br + 2u64 {
+                    let raw_target: view str = field_md[(close_br + 2u64)..close_par]
+                    let cand = raw_target.to_owned().trim()
+                    let stripped = if cand.starts_with("/media/") {
+                        let t: view str = cand[7u64..cand.len()]
+                        t.to_owned()
+                    } else if cand.starts_with("media/") {
+                        let t: view str = cand[6u64..cand.len()]
+                        t.to_owned()
+                    } else if cand.starts_with("recolo-asset://media/") {
+                        let t: view str = cand[21u64..cand.len()]
+                        t.to_owned()
+                    } else {
+                        cand
+                    }
+                    match recolo.domain.sanitize_anki_media_filename(stripped) {
+                        .Some(clean) => {
+                            if !seen.contains(clean) {
+                                seen.insert(clean.clone(), true)
+                                out.push(clean)
+                            }
+                        }
+                        .None => ()
+                    }
+                    i = close_par + 1u64
+                    continue
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Extracts all candidate media basenames referenced in `fields` via `[sound:...]`, HTML
+/// `src="..."` attributes, or Markdown `![alt](filename)` syntax.
+pub fn extract_note_referenced_media_names(fields: [str]) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = Vec.new()
+    for f in fields {
+        if !f.is_empty() {
+            collect_field_media_names(f, mut seen, mut out)
+            collect_markdown_media_names(f, mut seen, mut out)
+        }
+    }
+    out
+}
+
+/// Extracts validated `"media/<filename>"` relative paths for media referenced in `fields` that
+/// currently exist as regular files inside `<vault_dir>/media/`, so `media_refs_json` stays
+/// accurate for full backups without failing on external or missing URLs.
+pub fn extract_existing_vault_media_refs(vault_dir: str, fields: [str]) -> Vec<str>
+    needs { std.sys.Fs }
+{
+    let names = extract_note_referenced_media_names(fields)
+    if names.is_empty() {
+        return Vec.new()
+    }
+    let media_dir = std.path.join(vault_dir, "media")
+    let out: Vec<str> = Vec.new()
+    for name in names {
+        let full = std.path.join(media_dir, name)
+        let ok_file = match try std.sys.Fs.stat(full) {
+            .Ok(st) => st.kind is .File,
+            .Err(_) => false,
+        }
+        if ok_file {
+            let rel = "media/${name}"
+            match try validate_media_rel_path(rel) {
+                .Ok(clean_rel) => out.push(clean_rel),
+                .Err(_) => ()
+            }
+        }
+    }
+    out
 }
 
 /// Creates a typed note and generates all its cards (multi-template or multi-cloze `c1..cN`)

@@ -800,19 +800,32 @@ pub fn read_vault_meta(mut db: bsqlite.Database) -> VaultMeta
     vault_meta_from_rows(rows)
 }
 
-/// Persists all fields of `VaultMeta` into `meta`.
+priv fn write_vault_meta_in_tx(mut tx: bsqlite.Database, m: VaultMeta)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    set_meta(mut tx, "schema_version", "${m.schema_version}")?
+    set_meta(mut tx, "vault_uid", m.vault_uid)?
+    set_meta(mut tx, "device_uid", m.device_uid)?
+    set_meta(mut tx, "epoch_day_utc", "${m.epoch_day_utc}")?
+    set_meta(mut tx, "day_rollover_hour", "${m.day_rollover_hour}")?
+    set_meta(mut tx, "active_scheduler_json", m.active_scheduler_json)?
+    set_meta(mut tx, "hlc_last_ms", "${m.hlc_last_ms}")?
+    set_meta(mut tx, "hlc_last_counter", "${m.hlc_last_counter}")?
+}
+
+/// Persists all fields of `VaultMeta` into `meta` atomically in a single transaction.
 pub fn write_vault_meta(mut db: bsqlite.Database, m: VaultMeta)
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
-    set_meta(mut db, "schema_version", "${m.schema_version}")?
-    set_meta(mut db, "vault_uid", m.vault_uid)?
-    set_meta(mut db, "device_uid", m.device_uid)?
-    set_meta(mut db, "epoch_day_utc", "${m.epoch_day_utc}")?
-    set_meta(mut db, "day_rollover_hour", "${m.day_rollover_hour}")?
-    set_meta(mut db, "active_scheduler_json", m.active_scheduler_json)?
-    set_meta(mut db, "hlc_last_ms", "${m.hlc_last_ms}")?
-    set_meta(mut db, "hlc_last_counter", "${m.hlc_last_counter}")?
+    if db.is_in_transaction() {
+        write_vault_meta_in_tx(mut db, m)?
+    } else {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+            write_vault_meta_in_tx(mut tx, m.clone())?
+        })?
+    }
 }
 
 /// Opens a Recolo vault database with per-connection SipKey, explicit wall clock, WAL PRAGMAs, schema, and meta.

@@ -486,6 +486,28 @@ pub fn list_effective_events(mut db: bsqlite.Database) -> Vec<ReviewEventRecord>
     out
 }
 
+/// Returns the `event_uid` of the latest effective (non-retracted) review event in `E_eff` in O(1) via reverse HLC index order.
+pub fn latest_effective_event_uid(mut db: bsqlite.Database) -> Option<str>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = db.query(
+        r#"SELECT e.event_uid
+           FROM review_events e
+           WHERE NOT EXISTS (
+               SELECT 1 FROM event_retractions r
+               WHERE r.target_event_uid = e.event_uid
+           )
+           ORDER BY e.hlc_ms DESC, e.hlc_counter DESC, e.device_uid DESC, e.event_uid DESC
+           LIMIT 1"#,
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let uid = match rows.cell(0u64, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+    if uid.is_empty() { .None } else { .Some(uid) }
+}
+
 /// Atomically appends an immutable `review_events` row and updates `cards` FSRS-7 projection and `daily_counters`.
 pub fn commit_review(mut db: bsqlite.Database, req: CommitReviewRequest) -> CommitReviewOutcome
     needs { std.sys.Fs, std.sys.Random }
@@ -855,8 +877,10 @@ priv fn rebuild_projections_in_tx_opts(
 {
     let meta = read_vault_meta(mut tx)?
 
-    // Reset cards' derived scheduling projection columns (skipping already-reset rows) while
-    // keeping card row metadata (`updated_at_ms`, flags, soft-delete state) strictly untouched.
+    // Reset cards' derived scheduling projection columns (skipping already-reset rows and
+    // preserving synthetic schedules on cards with zero review_events, such as `bulk_set_due_days`
+    // or scheduling-preserved `.apkg` imports without revlogs) while keeping card row metadata
+    // (`updated_at_ms`, flags, soft-delete state) strictly untouched.
     if clear_rwkv_curves {
         let _ = tx.exec(
             r#"UPDATE cards SET
@@ -877,13 +901,14 @@ priv fn rebuild_projections_in_tx_opts(
                 fsrs_d = NULL,
                 fsrs_due_at_ms = 0,
                 rwkv_due_at_ms = NULL
-               WHERE state != 0 OR due_at_ms != 0 OR due_day != 0
+               WHERE EXISTS (SELECT 1 FROM review_events re WHERE re.card_uid = cards.uid)
+                 AND (state != 0 OR due_at_ms != 0 OR due_day != 0
                   OR first_review_day IS NOT NULL OR last_review_ms IS NOT NULL OR last_review_day IS NOT NULL
                   OR cum_elapsed_days != 0.0 OR cum_elapsed_seconds != 0.0
                   OR last_global_new_seen != 0 OR last_global_rev_seen != 0
                   OR review_count != 0 OR lapses != 0
                   OR fsrs_s IS NOT NULL OR fsrs_s_fast IS NOT NULL OR fsrs_d IS NOT NULL
-                  OR fsrs_due_at_ms != 0 OR rwkv_due_at_ms IS NOT NULL"#,
+                  OR fsrs_due_at_ms != 0 OR rwkv_due_at_ms IS NOT NULL)"#,
         )?
         let _ = tx.exec("DELETE FROM card_rwkv_curve")?
     } else {
@@ -905,13 +930,14 @@ priv fn rebuild_projections_in_tx_opts(
                 fsrs_s_fast = NULL,
                 fsrs_d = NULL,
                 fsrs_due_at_ms = 0
-               WHERE state != 0 OR due_at_ms != 0 OR due_day != 0
+               WHERE EXISTS (SELECT 1 FROM review_events re WHERE re.card_uid = cards.uid)
+                 AND (state != 0 OR due_at_ms != 0 OR due_day != 0
                   OR first_review_day IS NOT NULL OR last_review_ms IS NOT NULL OR last_review_day IS NOT NULL
                   OR cum_elapsed_days != 0.0 OR cum_elapsed_seconds != 0.0
                   OR last_global_new_seen != 0 OR last_global_rev_seen != 0
                   OR review_count != 0 OR lapses != 0
                   OR fsrs_s IS NOT NULL OR fsrs_s_fast IS NOT NULL OR fsrs_d IS NOT NULL
-                  OR fsrs_due_at_ms != 0"#,
+                  OR fsrs_due_at_ms != 0)"#,
         )?
     }
     let _ = tx.exec("DELETE FROM daily_counters")?

@@ -25,6 +25,7 @@ pub struct AnkiImportReport {
     pub replayed_events: u64,
     pub media_files_imported: u64,
     pub media_files_skipped: u64 = 0,
+    pub notes_skipped_duplicate: u64 = 0,
 }
 
 /// Summary report returned after exporting an Anki 23.10+ `.apkg`/`.colpkg` package.
@@ -957,6 +958,262 @@ priv fn read_anki_collection_memory(
         }
     }
 
+    // Legacy Anki 2.0 / 2.1 (`collection.anki2` / `collection.anki21` schema 11) stores
+    // `models`, `decks`, and `dconf` as JSON maps on the `col` row instead of v18 tables.
+    if tables.contains("col") && (notetypes.is_empty() || decks.is_empty()) {
+        let col_rows = anki_db.query("SELECT models, decks, dconf FROM col LIMIT 1")?
+        if !col_rows.is_empty() {
+            let models_raw = cell_str(col_rows, 0u64, 0u64)
+            let decks_raw = cell_str(col_rows, 0u64, 1u64)
+            let dconf_raw = cell_str(col_rows, 0u64, 2u64)
+
+            if notetypes.is_empty() && !models_raw.trim().is_empty() {
+                match try std.json.Value.parse(models_raw) {
+                    .Ok(.Object { keys, values }) => {
+                        let mi: u64 = 0u64
+                        while mi < keys.len() && mi < values.len() {
+                            let mv = values[mi]
+                            let mid = match try mv.get("id") {
+                                .Ok(idv) => idv.as_i64() ?? (parse_dsl_i64(keys[mi]) ?? 0),
+                                .Err(_) => parse_dsl_i64(keys[mi]) ?? 0,
+                            }
+                            if mid != 0 {
+                                let mname = match try mv.get("name") {
+                                    .Ok(nv) => nv.as_str() ?? "Anki Model",
+                                    .Err(_) => "Anki Model",
+                                }
+                                let mtype = match try mv.get("type") {
+                                    .Ok(tv) => (tv.as_i64() ?? 0).to_i32(),
+                                    .Err(_) => 0i32,
+                                }
+                                let mmod = match try mv.get("mod") {
+                                    .Ok(modv) => modv.as_i64() ?? 0,
+                                    .Err(_) => 0,
+                                }
+                                let mcss = match try mv.get("css") {
+                                    .Ok(cv) => cv.as_str() ?? "",
+                                    .Err(_) => "",
+                                }
+                                let msort = match try mv.get("sortf") {
+                                    .Ok(sv) => (sv.as_i64() ?? 0).to_i32(),
+                                    .Err(_) => 0i32,
+                                }
+                                notetypes.push(RawAnkiNotetype {
+                                    id: mid,
+                                    name: mname,
+                                    mtime_secs: mmod,
+                                    config: recolo.domain.AnkiNotetypeConfig {
+                                        kind: if mtype == 1i32 {
+                                            recolo.domain.ANKI_NOTETYPE_KIND_CLOZE
+                                        } else {
+                                            recolo.domain.ANKI_NOTETYPE_KIND_NORMAL
+                                        },
+                                        sort_field_idx: msort,
+                                        css: mcss,
+                                    },
+                                })
+                                match try mv.get("flds") {
+                                    .Ok(.List { items }) => {
+                                        let fi: u64 = 0u64
+                                        while fi < items.len() {
+                                            let fv = items[fi]
+                                            let ford = match try fv.get("ord") {
+                                                .Ok(ov) => ov.as_i64() ?? fi.to_i64(),
+                                                .Err(_) => fi.to_i64(),
+                                            }
+                                            let fname = match try fv.get("name") {
+                                                .Ok(nv) => nv.as_str() ?? "Field ${ford}",
+                                                .Err(_) => "Field ${ford}",
+                                            }
+                                            let fsticky = match try fv.get("sticky") {
+                                                .Ok(sv) => sv.as_bool() ?? false,
+                                                .Err(_) => false,
+                                            }
+                                            let frtl = match try fv.get("rtl") {
+                                                .Ok(rv) => rv.as_bool() ?? false,
+                                                .Err(_) => false,
+                                            }
+                                            fields.push(RawAnkiField {
+                                                ntid: mid,
+                                                ord: ford,
+                                                name: fname,
+                                                config: recolo.domain.AnkiFieldConfig {
+                                                    sticky: fsticky,
+                                                    rtl: frtl,
+                                                },
+                                            })
+                                            fi = fi + 1u64
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                                match try mv.get("tmpls") {
+                                    .Ok(.List { items }) => {
+                                        let ti: u64 = 0u64
+                                        while ti < items.len() {
+                                            let tv = items[ti]
+                                            let tord = match try tv.get("ord") {
+                                                .Ok(ov) => ov.as_i64() ?? ti.to_i64(),
+                                                .Err(_) => ti.to_i64(),
+                                            }
+                                            let tname = match try tv.get("name") {
+                                                .Ok(nv) => nv.as_str() ?? "Card ${tord + 1}",
+                                                .Err(_) => "Card ${tord + 1}",
+                                            }
+                                            let tqfmt = match try tv.get("qfmt") {
+                                                .Ok(qv) => qv.as_str() ?? "",
+                                                .Err(_) => "",
+                                            }
+                                            let tafmt = match try tv.get("afmt") {
+                                                .Ok(av) => av.as_str() ?? "",
+                                                .Err(_) => "",
+                                            }
+                                            templates.push(RawAnkiTemplate {
+                                                ntid: mid,
+                                                ord: tord,
+                                                name: tname,
+                                                config: recolo.domain.AnkiTemplateConfig {
+                                                    qfmt: tqfmt,
+                                                    afmt: tafmt,
+                                                },
+                                            })
+                                            ti = ti + 1u64
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            mi = mi + 1u64
+                        }
+                    }
+                    _ => ()
+                }
+            }
+
+            if deck_configs.is_empty() && !dconf_raw.trim().is_empty() {
+                match try std.json.Value.parse(dconf_raw) {
+                    .Ok(.Object { keys, values }) => {
+                        let ci: u64 = 0u64
+                        while ci < keys.len() && ci < values.len() {
+                            let cv = values[ci]
+                            let cid = match try cv.get("id") {
+                                .Ok(idv) => idv.as_i64() ?? (parse_dsl_i64(keys[ci]) ?? 0),
+                                .Err(_) => parse_dsl_i64(keys[ci]) ?? 0,
+                            }
+                            if cid != 0 {
+                                let cname = match try cv.get("name") {
+                                    .Ok(nv) => nv.as_str() ?? "Default",
+                                    .Err(_) => "Default",
+                                }
+                                let cmod = match try cv.get("mod") {
+                                    .Ok(mv) => mv.as_i64() ?? 0,
+                                    .Err(_) => 0,
+                                }
+                                let new_pd: u32 = match try cv.get("new") {
+                                    .Ok(new_obj) => match try new_obj.get("perDay") {
+                                        .Ok(pv) => {
+                                            let v = pv.as_i64() ?? 20
+                                            if v > 0 { v.to_u32() } else { 20u32 }
+                                        }
+                                        .Err(_) => 20u32,
+                                    },
+                                    .Err(_) => 20u32,
+                                }
+                                let (rev_pd, max_ivl): (u32, u32) = match try cv.get("rev") {
+                                    .Ok(rev_obj) => {
+                                        let rp = match try rev_obj.get("perDay") {
+                                            .Ok(pv) => {
+                                                let v = pv.as_i64() ?? 200
+                                                if v > 0 { v.to_u32() } else { 200u32 }
+                                            }
+                                            .Err(_) => 200u32,
+                                        }
+                                        let mi_v = match try rev_obj.get("maxIvl") {
+                                            .Ok(iv) => {
+                                                let v = iv.as_i64() ?? 36500
+                                                if v > 0 { v.to_u32() } else { 36500u32 }
+                                            }
+                                            .Err(_) => 36500u32,
+                                        }
+                                        (rp, mi_v)
+                                    }
+                                    .Err(_) => (200u32, 36500u32),
+                                }
+                                deck_configs.push(RawAnkiDeckConfig {
+                                    id: cid,
+                                    name: cname,
+                                    mtime_secs: cmod,
+                                    config: recolo.domain.AnkiDeckConfig {
+                                        new_per_day: new_pd,
+                                        reviews_per_day: rev_pd,
+                                        maximum_review_interval: max_ivl,
+                                        desired_retention: 0.90f32,
+                                    },
+                                })
+                            }
+                            ci = ci + 1u64
+                        }
+                    }
+                    _ => ()
+                }
+            }
+
+            if decks.is_empty() && !decks_raw.trim().is_empty() {
+                match try std.json.Value.parse(decks_raw) {
+                    .Ok(.Object { keys, values }) => {
+                        let di: u64 = 0u64
+                        while di < keys.len() && di < values.len() {
+                            let dv = values[di]
+                            let did = match try dv.get("id") {
+                                .Ok(idv) => idv.as_i64() ?? (parse_dsl_i64(keys[di]) ?? 0),
+                                .Err(_) => parse_dsl_i64(keys[di]) ?? 0,
+                            }
+                            let is_dyn = match try dv.get("dyn") {
+                                .Ok(dynv) => (dynv.as_i64() ?? 0) != 0,
+                                .Err(_) => false,
+                            }
+                            if did != 0 && !is_dyn {
+                                let dname = match try dv.get("name") {
+                                    .Ok(nv) => nv.as_str() ?? "Default",
+                                    .Err(_) => "Default",
+                                }
+                                let dmod = match try dv.get("mod") {
+                                    .Ok(mv) => mv.as_i64() ?? 0,
+                                    .Err(_) => 0,
+                                }
+                                let dcol = match try dv.get("collapsed") {
+                                    .Ok(cv) => cv.as_bool() ?? false,
+                                    .Err(_) => false,
+                                }
+                                let dconf_id = match try dv.get("conf") {
+                                    .Ok(cfv) => match cfv.as_i64() {
+                                        .Some(v) => v,
+                                        .None => parse_dsl_i64(cfv.as_str() ?? "") ?? 1,
+                                    },
+                                    .Err(_) => 1,
+                                }
+                                decks.push(RawAnkiDeck {
+                                    id: did,
+                                    name: dname,
+                                    mtime_secs: dmod,
+                                    common: recolo.domain.AnkiDeckCommon {
+                                        study_collapsed: dcol,
+                                        browser_collapsed: false,
+                                    },
+                                    kind: recolo.domain.AnkiDeckKindNormal {
+                                        config_id: dconf_id,
+                                    },
+                                })
+                            }
+                            di = di + 1u64
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+
     let notes: Vec<RawAnkiNote> = Vec.new()
     if tables.contains("notes") {
         let rows = anki_db.query("SELECT id, guid, mid, mod, tags, flds FROM notes ORDER BY id ASC")?
@@ -1206,7 +1463,7 @@ pub fn import_anki_package(
     }
     let unpacked = {
         let zip_bytes = std.sys.Fs.read(package_path)?
-        recolo.domain.unpack_anki_package(zip_bytes.view_of())?
+        recolo.domain.unpack_anki_package_universal(zip_bytes.view_of())?
     }
 
     // Validate all media filenames up-front before touching the DB or `<vault_dir>/media/`.
@@ -1271,7 +1528,6 @@ pub fn import_anki_package(
         }
 
         for dc in parsed.deck_configs {
-            let p_uid = uuid_gen.next_v7(now_ms, 1u64, dc.id)
             let p_name = if dc.name.trim().is_empty() { "Anki Preset" } else { dc.name.trim() }
             let ret = clamp_desired_retention(dc.config.desired_retention)
             let max_ivl = if dc.config.maximum_review_interval == 0u32 {
@@ -1279,33 +1535,59 @@ pub fn import_anki_package(
             } else {
                 dc.config.maximum_review_interval.to_i64()
             }
-            let upd_ms = if dc.mtime_secs > 0 { dc.mtime_secs * 1000 } else { now_ms }
-            let p_params: Vec<bsqlite.OwnedVal> = [
-                bsqlite.OwnedVal.text(p_uid),
-                bsqlite.OwnedVal.text(p_name),
-                bsqlite.OwnedVal.Real(ret),
-                bsqlite.OwnedVal.text(default_params_json.clone()),
-                bsqlite.OwnedVal.bool(true),
-                bsqlite.OwnedVal.Int(48),
-                bsqlite.OwnedVal.Int(max_ivl),
-                bsqlite.OwnedVal.Int(upd_ms),
-            ]
-            let _ = exec_returning_i64(
-                mut tx,
-                r#"INSERT INTO presets (
-                    uid, name, desired_retention, fsrs7_params_json,
-                    rwkv_instant_on, instant_pool_size, max_interval_days, updated_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"#,
-                p_params.view_of(),
-            )?
-            dc_to_preset_uid.insert(dc.id, p_uid.clone())
             let new_lim = if dc.config.new_per_day == 0u32 { 20 } else { dc.config.new_per_day.to_i64() }
             let rev_lim = if dc.config.reviews_per_day == 0u32 { 200 } else { dc.config.reviews_per_day.to_i64() }
             dc_limits.insert(dc.id, (new_lim, rev_lim))
-            if fallback_preset_uid is .None {
-                fallback_preset_uid = .Some(p_uid)
+
+            let matched_existing: Option<str> = .None
+            for ep in existing_presets {
+                let r_diff = if ep.desired_retention > ret { ep.desired_retention - ret } else { ret - ep.desired_retention }
+                if ep.name == p_name && r_diff < 0.0001 && ep.max_interval_days == max_ivl {
+                    matched_existing = .Some(ep.uid.clone())
+                    break
+                }
             }
-            preset_count = preset_count + 1
+            match matched_existing {
+                .Some(existing_uid) => {
+                    dc_to_preset_uid.insert(dc.id, existing_uid.clone())
+                    if fallback_preset_uid is .None {
+                        fallback_preset_uid = .Some(existing_uid)
+                    }
+                }
+                .None => {
+                    let p_uid = uuid_gen.next_v7(now_ms, 1u64, dc.id)
+                    let upd_ms = if dc.mtime_secs > 0 { dc.mtime_secs * 1000 } else { now_ms }
+                    let p_params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.text(p_uid),
+                        bsqlite.OwnedVal.text(p_name),
+                        bsqlite.OwnedVal.Real(ret),
+                        bsqlite.OwnedVal.text(default_params_json.clone()),
+                        bsqlite.OwnedVal.bool(true),
+                        bsqlite.OwnedVal.Int(48),
+                        bsqlite.OwnedVal.Int(max_ivl),
+                        bsqlite.OwnedVal.Int(upd_ms),
+                    ]
+                    let _ = exec_returning_i64(
+                        mut tx,
+                        r#"INSERT INTO presets (
+                            uid, name, desired_retention, fsrs7_params_json,
+                            rwkv_instant_on, instant_pool_size, max_interval_days, updated_at_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(uid) DO UPDATE SET
+                            name = excluded.name,
+                            desired_retention = excluded.desired_retention,
+                            max_interval_days = excluded.max_interval_days,
+                            updated_at_ms = excluded.updated_at_ms
+                        RETURNING id"#,
+                        p_params.view_of(),
+                    )?
+                    dc_to_preset_uid.insert(dc.id, p_uid.clone())
+                    if fallback_preset_uid is .None {
+                        fallback_preset_uid = .Some(p_uid)
+                    }
+                    preset_count = preset_count + 1
+                }
+            }
         }
 
         let default_preset_uid = match fallback_preset_uid {
@@ -1503,9 +1785,26 @@ pub fn import_anki_package(
             }
         }
 
-        // 4. Notes (`notes`): single prepared statement for all imported notes.
+        // 4. Notes (`notes`): single prepared statement for all imported notes, deduplicating by `anki_guid`.
+        let existing_guid_rows = tx.query(
+            "SELECT anki_guid, uid, note_kind FROM notes WHERE anki_guid IS NOT NULL AND deleted_at_ms IS NULL",
+        )?
+        let existing_guids: Map<str, (str, str)> = Map.new()
+        let egi: u64 = 0u64
+        while egi < existing_guid_rows.len() {
+            let g_val = cell_str(existing_guid_rows, egi, 0u64)
+            let u_val = cell_str(existing_guid_rows, egi, 1u64)
+            let k_raw = cell_str(existing_guid_rows, egi, 2u64)
+            let nt_k = if k_raw == "cloze" { "cloze" } else { "normal" }
+            if !g_val.is_empty() && !existing_guids.contains(g_val) {
+                existing_guids.insert(g_val, (u_val, nt_k))
+            }
+            egi = egi + 1u64
+        }
+
         let nid_to_note: Map<i64, (str, str)> = Map.new()
         let note_count: u64 = 0
+        let notes_skipped_duplicate: u64 = 0u64
         if !parsed.notes.is_empty() {
             let note_st = tx.prepare(
                 r#"INSERT INTO notes (
@@ -1518,10 +1817,23 @@ pub fn import_anki_package(
             let note_storage_err: Option<Error> = .None
             let note_res: Result<(), bsqlite.Error> = try {
                 for n in parsed.notes {
+                    if !n.guid.is_empty() {
+                        match existing_guids.lookup(n.guid) {
+                            .Some(existing_pair) => {
+                                nid_to_note.insert(n.id, existing_pair)
+                                notes_skipped_duplicate = notes_skipped_duplicate + 1u64
+                                continue
+                            }
+                            .None => ()
+                        }
+                    }
                     let note_uid = uuid_gen.next_v7(now_ms, 3u64, n.id)
                     let (nt_uid, nt_kind) = match mid_to_nt.lookup(n.mid) {
                         .Some(pair) => pair,
                         .None => (BUILTIN_NOTETYPE_BASIC_UID, "normal"),
+                    }
+                    if !n.guid.is_empty() {
+                        existing_guids.insert(n.guid.clone(), (note_uid.clone(), nt_kind.clone()))
                     }
                     let note_kind = if nt_kind == "cloze" { "cloze" } else { "basic" }
                     let deck_uid_val = match nid_primary_deck.lookup(n.id) {
@@ -1914,12 +2226,28 @@ pub fn import_anki_package(
             // 5. Cards (`cards`): map cloze ordinal `recolo_ord = anki_ord + 1`, suspend/bury flags, single prepared statement.
             let cid_to_info: Map<i64, (str, str, str, str)> = Map.new()
             let seen_note_ord: Map<str, bool> = Map.new()
+            if notes_skipped_duplicate > 0u64 {
+                let ex_card_rows = tx.query("SELECT note_uid, ordinal FROM cards")?
+                let eci: u64 = 0u64
+                while eci < ex_card_rows.len() {
+                    let en = cell_str(ex_card_rows, eci, 0u64)
+                    let eo = cell_i64(ex_card_rows, eci, 1u64)
+                    seen_note_ord.insert("${en}#${eo}", true)
+                    eci = eci + 1u64
+                }
+            }
+            let has_revlogs = !parsed.revlogs.is_empty()
             if !parsed.cards.is_empty() {
                 let card_st = tx.prepare(
                     r#"INSERT INTO cards (
                         uid, note_uid, deck_uid, ordinal,
-                        suspended, buried_until_day, updated_at_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+                        state, due_at_ms, due_day,
+                        last_review_ms, last_review_day,
+                        review_count, lapses,
+                        suspended, buried_until_day,
+                        fsrs_s, fsrs_s_fast, fsrs_d, fsrs_due_at_ms,
+                        updated_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
                 )?
                 let card_res: Result<(), bsqlite.Error> = try {
                     for c in parsed.cards {
@@ -1943,13 +2271,36 @@ pub fn import_anki_package(
                         let buried_until_day: i64 = if c.queue == -2 || c.queue == -3 { today_offset } else { -1 }
                         let c_upd = if c.mod_secs > 0 { c.mod_secs * 1000 } else { now_ms }
 
+                        let preserve_ivl = !has_revlogs && c.card_type == 2 && c.ivl > 0 && c.reps > 0
+                        let init_state: i64 = if preserve_ivl { 2 } else { 0 }
+                        let clamped_ivl = if c.ivl > 36500 { 36500 } else { c.ivl }
+                        let init_due_ms: i64 = if preserve_ivl { now_ms + clamped_ivl * 86_400_000 } else { 0 }
+                        let init_due_day: i64 = if preserve_ivl { today_offset + clamped_ivl } else { 0 }
+                        let init_last_ms: Option<i64> = if preserve_ivl { .Some(now_ms) } else { .None }
+                        let init_last_day: Option<i64> = if preserve_ivl { .Some(today_offset) } else { .None }
+                        let init_reps: i64 = if preserve_ivl { c.reps } else { 0 }
+                        let init_lapses: i64 = if preserve_ivl && c.lapses > 0 { c.lapses } else { 0 }
+                        let init_s: Option<f64> = if preserve_ivl { .Some(clamped_ivl.to_f64()) } else { .None }
+                        let init_d: Option<f64> = if preserve_ivl { .Some(5.0) } else { .None }
+
                         card_st.bind(1u32, bsqlite.OwnedVal.text(card_uid))?
                         card_st.bind(2u32, bsqlite.OwnedVal.text(note_uid))?
                         card_st.bind(3u32, bsqlite.OwnedVal.text(deck_uid))?
                         card_st.bind(4u32, bsqlite.OwnedVal.Int(recolo_ord))?
-                        card_st.bind(5u32, bsqlite.OwnedVal.bool(suspended))?
-                        card_st.bind(6u32, bsqlite.OwnedVal.Int(buried_until_day))?
-                        card_st.bind(7u32, bsqlite.OwnedVal.Int(c_upd))?
+                        card_st.bind(5u32, bsqlite.OwnedVal.Int(init_state))?
+                        card_st.bind(6u32, bsqlite.OwnedVal.Int(init_due_ms))?
+                        card_st.bind(7u32, bsqlite.OwnedVal.Int(init_due_day))?
+                        card_st.bind(8u32, opt_i64_param(init_last_ms))?
+                        card_st.bind(9u32, opt_i64_param(init_last_day))?
+                        card_st.bind(10u32, bsqlite.OwnedVal.Int(init_reps))?
+                        card_st.bind(11u32, bsqlite.OwnedVal.Int(init_lapses))?
+                        card_st.bind(12u32, bsqlite.OwnedVal.bool(suspended))?
+                        card_st.bind(13u32, bsqlite.OwnedVal.Int(buried_until_day))?
+                        card_st.bind(14u32, opt_f64_param(init_s))?
+                        card_st.bind(15u32, opt_f64_param(init_s))?
+                        card_st.bind(16u32, opt_f64_param(init_d))?
+                        card_st.bind(17u32, bsqlite.OwnedVal.Int(init_due_ms))?
+                        card_st.bind(18u32, bsqlite.OwnedVal.Int(c_upd))?
                         step_and_reset_stmt(mut card_st, mut tx)?
                         cid_to_info.insert(c.id, (card_uid, note_uid, deck_uid, preset_uid))
                         card_count = card_count + 1
@@ -2066,6 +2417,7 @@ pub fn import_anki_package(
             replayed_events,
             media_files_imported: 0u64,
             media_files_skipped: 0u64,
+            notes_skipped_duplicate,
         }
     })?
 

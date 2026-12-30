@@ -1421,4 +1421,197 @@ test "v5: Anki import preserves existing differing and case-colliding media file
     }
 }
 
+test "v5: Wave 2 Search DSL, column sorting, note deck sync, bulk reset/set_due, tags, duplicates, media health, and legacy Anki 2.1 import" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+        let vault_dir = "/v5-wave2/vault"
+        std.sys.Fs.make_dir_all("${vault_dir}/media")?
+        let png_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8]
+        std.sys.Fs.write("${vault_dir}/media/diagram.png", png_bytes)?
+        std.sys.Fs.write("${vault_dir}/media/unused_clip.mp3", png_bytes)?
+
+        let db = open_vault_db("${vault_dir}/recolo.sqlite3")?
+        defer close_vault_db(move db)
+
+        let p = create_preset(mut db, NewPreset { uid: .Some("pw2"), name: "Default", updated_at_ms: base_ms })?
+        let d_a = ensure_deck_path(mut db, "CS::Systems", p.uid, base_ms)?
+        let d_b = ensure_deck_path(mut db, "CS::Algorithms", p.uid, base_ms)?
+
+        // 1. HTML tag stripping in search_norm + auto existing media extraction.
+        let mrefs = extract_existing_vault_media_refs(
+            vault_dir,
+            ["<div class=\"box\">B-Tree</div> <img src=\"diagram.png\"> [sound:missing.mp3]", "Balanced search tree"],
+        )
+        assert mrefs == ["media/diagram.png"]
+
+        let n1 = create_typed_note_with_cards(mut db, NewTypedNote {
+            uid: .Some("nw2-1"),
+            deck_uid: d_a.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_BASIC_REVERSED_UID,
+            fields: ["<div class=\"box\">B-Tree</div> <img src=\"diagram.png\">", "Balanced search tree"],
+            tags: ["cs::storage", "core"],
+            media_refs: mrefs,
+            created_at_ms: base_ms,
+        })?
+        // HTML tag/attribute tokens ("div", "class", "box") must NOT pollute search_norm.
+        assert !n1.note.search_norm.contains("class")
+        assert query_card_browser(mut db, CardBrowserFilter { search_query: "class" })?.is_empty()
+        assert query_card_browser(mut db, CardBrowserFilter { search_query: "b-tree" })?.len() == 2
+
+        // 2. Moving a note's deck via update_typed_note_with_cards moves all its live cards too.
+        let upd_n1 = update_typed_note_with_cards(mut db, n1.note.uid, UpdateTypedNote {
+            deck_uid: d_b.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_BASIC_REVERSED_UID,
+            fields: ["<div class=\"box\">B-Tree</div> <img src=\"diagram.png\">", "Balanced search tree"],
+            tags: ["cs::storage", "core"],
+            media_refs: ["media/diagram.png"],
+            updated_at_ms: base_ms + 50,
+        })?
+        assert upd_n1.cards[0].deck_uid == d_b.uid
+        assert upd_n1.cards[1].deck_uid == d_b.uid
+
+        let n2 = create_typed_note_with_cards(mut db, NewTypedNote {
+            uid: .Some("nw2-2"),
+            deck_uid: d_a.uid.clone(),
+            note_type_uid: BUILTIN_NOTETYPE_BASIC_UID,
+            fields: ["Raft consensus", "Leader election & log replication", ""],
+            tags: ["cs::distributed"],
+            created_at_ms: base_ms + 100,
+        })?
+
+        // 3. Duplicate check & tag counts.
+        let (dup_cnt, dup_uid, dup_deck) = check_duplicate_note_front(mut db, "<b>B-Tree</b>", .None)?
+        assert dup_cnt == 1u64 && dup_uid == .Some("nw2-1") && dup_deck == .Some("CS::Algorithms")
+        let (dup_self, _, _) = check_duplicate_note_front(mut db, "B-Tree", .Some("nw2-1"))?
+        assert dup_self == 0u64
+
+        let tag_counts = list_note_tag_counts(mut db, .Some("CS"))?
+        assert tag_counts.len() == 3u64
+
+        // 4. Media health check detects unused file on disk and 0 missing files.
+        let health = check_vault_media_health(mut db, vault_dir)?
+        assert health.total_files_on_disk == 2u64
+        assert health.referenced_count == 1u64
+        assert health.missing_files.is_empty()
+        assert health.unused_files == ["unused_clip.mp3"]
+
+        // 5. Set due days -> Mature (30d) vs Young (5d), Search DSL (`is:mature`, `is:young`, `prop:ivl>=25`, `OR`, `-tag:...`), sorting, and Reset!
+        let _ = commit_review(mut db, CommitReviewRequest {
+            card_uid: n2.cards[0].uid.clone(),
+            rating: .Good,
+            duration_ms: 2000,
+            reviewed_at_ms: base_ms + 1000,
+            event_uid: .Some("ev-w2-1"),
+        })?
+        let _ = bulk_set_due_days(mut db, [upd_n1.cards[0].uid.clone()], 30, base_ms + 2000, 0)?
+        let _ = bulk_set_due_days(mut db, [n2.cards[0].uid.clone()], 5, base_ms + 2000, 0)?
+
+        assert query_card_browser(mut db, CardBrowserFilter { search_query: "is:mature", current_day: 0 })?.len() == 1
+        assert query_card_browser(mut db, CardBrowserFilter { search_query: "is:young", current_day: 0 })?.len() == 1
+        assert query_card_browser(mut db, CardBrowserFilter { search_query: "prop:ivl>=25" })?.len() == 1
+        assert query_card_browser(mut db, CardBrowserFilter { search_query: "tag:cs::distributed OR prop:ivl>=25" })?.len() == 2
+        assert query_card_browser(mut db, CardBrowserFilter { search_query: "deck:\"CS::Algorithms\" -is:new" })?.len() == 1
+
+        let sorted_ivl = query_card_browser(mut db, CardBrowserFilter { sort_by: "interval", sort_dir: "desc" })?
+        assert sorted_ivl[0].card_uid == upd_n1.cards[0].uid
+        assert !sorted_ivl[0].secondary_preview.is_empty()
+
+        // Resetting `n2.cards[0]` retracts its review event and survives projection rebuild as `New`,
+        // while preserving unrelated non-evented `bulk_set_due_days` schedule on `upd_n1.cards[0]`!
+        assert bulk_reset_cards(mut db, [n2.cards[0].uid.clone()], base_ms + 5000, 0)? == 1u64
+        let _ = rebuild_projections(mut db, 0)?
+        match get_card(mut db, n2.cards[0].uid)? {
+            .Some(c_after) => assert c_after.state == 0 && c_after.review_count == 0,
+            .None => assert false,
+        }
+        match get_card(mut db, upd_n1.cards[0].uid)? {
+            .Some(c_preserved) => assert c_preserved.state == 2 && c_preserved.due_day == 30,
+            .None => assert false,
+        }
+
+        // 6. Legacy Anki 2.1 `.apkg` (`collection.anki21` + JSON `col.models`/`col.decks` + JSON `media` map) + `anki_guid` deduplication.
+        let leg_sqlite_path = "/v5-wave2/legacy21.sqlite"
+        {
+            let ldb = bsqlite.Database.open_rw_with_key(leg_sqlite_path, random_sip_key()?)?
+            defer bsqlite.Database.close(move ldb)
+            let _ = ldb.exec("PRAGMA journal_mode=DELETE;")?
+            let _ = ldb.exec("PRAGMA synchronous=OFF;")?
+            let _ = ldb.exec(r#"
+CREATE TABLE col (
+    id INTEGER PRIMARY KEY, crt INTEGER NOT NULL, mod INTEGER NOT NULL, scm INTEGER NOT NULL,
+    ver INTEGER NOT NULL, dty INTEGER NOT NULL, usn INTEGER NOT NULL, ls INTEGER NOT NULL,
+    conf TEXT NOT NULL, models TEXT NOT NULL, decks TEXT NOT NULL, dconf TEXT NOT NULL, tags TEXT NOT NULL
+);
+CREATE TABLE notes (
+    id INTEGER PRIMARY KEY, guid TEXT NOT NULL, mid INTEGER NOT NULL, mod INTEGER NOT NULL,
+    usn INTEGER NOT NULL, tags TEXT NOT NULL, flds TEXT NOT NULL, sfld INTEGER NOT NULL,
+    csum INTEGER NOT NULL, flags INTEGER NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE cards (
+    id INTEGER PRIMARY KEY, nid INTEGER NOT NULL, did INTEGER NOT NULL, ord INTEGER NOT NULL,
+    mod INTEGER NOT NULL, usn INTEGER NOT NULL, type INTEGER NOT NULL, queue INTEGER NOT NULL,
+    due INTEGER NOT NULL, ivl INTEGER NOT NULL, factor INTEGER NOT NULL, reps INTEGER NOT NULL,
+    lapses INTEGER NOT NULL, left INTEGER NOT NULL, odue INTEGER NOT NULL, odid INTEGER NOT NULL,
+    flags INTEGER NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE revlog (
+    id INTEGER PRIMARY KEY, cid INTEGER NOT NULL, usn INTEGER NOT NULL, ease INTEGER NOT NULL,
+    ivl INTEGER NOT NULL, lastIvl INTEGER NOT NULL, factor INTEGER NOT NULL, time INTEGER NOT NULL,
+    type INTEGER NOT NULL
+);
+"#)?
+            let models_json = "{\"9001\":{\"id\":9001,\"name\":\"Legacy Vocab\",\"type\":0,\"mod\":1700000000,\"css\":\".card{}\",\"sortf\":0,\"flds\":[{\"name\":\"Term\",\"ord\":0},{\"name\":\"Def\",\"ord\":1}],\"tmpls\":[{\"name\":\"Card 1\",\"ord\":0,\"qfmt\":\"{{Term}}\",\"afmt\":\"{{FrontSide}}<hr>{{Def}}\"}]}}"
+            let decks_json = "{\"7001\":{\"id\":7001,\"name\":\"Legacy::Deck\",\"mod\":1700000000,\"collapsed\":false,\"conf\":1,\"dyn\":0}}"
+            let dconf_json = "{\"1\":{\"id\":1,\"name\":\"Default\",\"mod\":1700000000,\"new\":{\"perDay\":25},\"rev\":{\"perDay\":180,\"maxIvl\":36500}}}"
+            let p_col: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(models_json),
+                bsqlite.OwnedVal.text(decks_json),
+                bsqlite.OwnedVal.text(dconf_json),
+            ]
+            let _ = ldb.exec_params(
+                "INSERT INTO col VALUES (1, 1700000000, 1700000000000, 1700000000000, 11, 0, 0, 0, '{}', ?, ?, ?, '{}')",
+                p_col.view_of(),
+            )?
+            let flds_s = join_anki_flds(["Legacy Term <img src=\"leg.png\">", "Legacy Definition"])
+            let p_ln: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(5001),
+                bsqlite.OwnedVal.text("guid-legacy-5001"),
+                bsqlite.OwnedVal.Int(9001),
+                bsqlite.OwnedVal.Int(1700000000),
+                bsqlite.OwnedVal.text(" leg_tag "),
+                bsqlite.OwnedVal.text(flds_s),
+                bsqlite.OwnedVal.text("Legacy Term"),
+            ]
+            let _ = ldb.exec_params("INSERT INTO notes VALUES (?, ?, ?, ?, 0, ?, ?, ?, 0, 0, '')", p_ln.view_of())?
+            let _ = ldb.exec("INSERT INTO cards VALUES (6001, 5001, 7001, 0, 1700000000, 0, 2, 2, 100, 45, 2500, 6, 1, 0, 0, 0, 0, '')")?
+        }
+        let leg_db_bytes = std.sys.Fs.read(leg_sqlite_path)?
+        let leg_media: Vec<recolo.domain.AnkiMediaFile> = [
+            recolo.domain.AnkiMediaFile { name: "leg.png", bytes: png_bytes.clone() },
+        ]
+        let leg_pkg_bytes = recolo.domain.pack_legacy_anki21_package(
+            leg_db_bytes.view_of(),
+            leg_media.view_of(),
+        )?
+        let leg_apkg_path = "/v5-wave2/legacy21.apkg"
+        std.sys.Fs.write(leg_apkg_path, leg_pkg_bytes)?
+
+        let leg_rep1 = import_anki_package(mut db, vault_dir, leg_apkg_path, 0)?
+        assert leg_rep1.note_count == 1u64
+        assert leg_rep1.card_count == 1u64
+        assert leg_rep1.media_files_imported == 1u64
+        assert leg_rep1.notes_skipped_duplicate == 0u64
+        assert get_deck_by_path(mut db, "Legacy::Deck")? is .Some(_)
+        let leg_cards = query_card_browser(mut db, CardBrowserFilter { deck_prefix: .Some("Legacy::Deck") })?
+        assert leg_cards.len() == 1u64 && leg_cards[0].state == 2 && leg_cards[0].review_count == 6
+
+        // Re-importing the exact same `.apkg` skips duplicate `anki_guid` cleanly with zero duplicate notes/cards!
+        let leg_rep2 = import_anki_package(mut db, vault_dir, leg_apkg_path, 0)?
+        assert leg_rep2.note_count == 0u64
+        assert leg_rep2.card_count == 0u64
+        assert leg_rep2.notes_skipped_duplicate == 1u64
+        assert query_card_browser(mut db, CardBrowserFilter { deck_prefix: .Some("Legacy::Deck") })?.len() == 1u64
+    }
+}
+
 

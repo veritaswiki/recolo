@@ -215,6 +215,40 @@ pub fn decode_str_list_json(raw: str) -> Vec<str> fails { std.json.Bad } {
     std.json.decode<Vec<str>>(raw)?
 }
 
+priv fn search_plain_field(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let n = raw.len()
+    let has_html = std.text.find_byte_in(raw, 0u64, n, 60u8) < n
+        || std.text.find_byte_in(raw, 0u64, n, 38u8) < n
+    let has_cloze_or_sound = std.text.find_byte_in(raw, 0u64, n, 123u8) < n
+        || std.text.find_byte_in(raw, 0u64, n, 91u8) < n
+    let has_md = std.text.find_byte_in(raw, 0u64, n, 42u8) < n
+        || std.text.find_byte_in(raw, 0u64, n, 96u8) < n
+    if !has_html && !has_cloze_or_sound && !has_md {
+        return raw.clone()
+    }
+    let base_raw = if has_cloze_or_sound {
+        recolo.domain.extract_sound_tags(raw).text_without_sounds
+    } else {
+        raw.clone()
+    }
+    let base_plain = if has_html {
+        recolo.domain.strip_html_to_plain_text(base_raw)
+    } else {
+        base_raw
+    }
+    if !has_md && !has_cloze_or_sound {
+        return base_plain
+    }
+    let md_clean = recolo.domain.clean_plain_snippet(raw, true, 0u64)
+    if md_clean.is_empty() || md_clean == base_plain {
+        return base_plain
+    }
+    "${base_plain} ${md_clean}"
+}
+
 /// Builds the canonical `search_norm` column for a note using `recolo.domain.normalize_search`.
 pub fn compute_note_search_norm(
     front_md: str,
@@ -222,15 +256,18 @@ pub fn compute_note_search_norm(
     extra_md: str,
     tags: [str],
 ) -> str {
-    let combined = std.text.with_capacity(front_md.len() + back_md.len() + extra_md.len() + 32)
-    combined.push(front_md)
-    if !back_md.is_empty() {
+    let f_plain = search_plain_field(front_md)
+    let b_plain = search_plain_field(back_md)
+    let e_plain = search_plain_field(extra_md)
+    let combined = std.text.with_capacity(f_plain.len() + b_plain.len() + e_plain.len() + 32)
+    combined.push(f_plain)
+    if !b_plain.is_empty() {
         combined.push(" ")
-        combined.push(back_md)
+        combined.push(b_plain)
     }
-    if !extra_md.is_empty() {
+    if !e_plain.is_empty() {
         combined.push(" ")
-        combined.push(extra_md)
+        combined.push(e_plain)
     }
     for tag in tags {
         if !tag.is_empty() {
@@ -250,10 +287,13 @@ pub fn compute_note_fields_search_norm(fields: [str], tags: [str]) -> str {
     let combined = std.text.with_capacity(cap)
     for f in fields {
         if !f.is_empty() {
-            if !combined.is_empty() {
-                combined.push(" ")
+            let plain = search_plain_field(f)
+            if !plain.is_empty() {
+                if !combined.is_empty() {
+                    combined.push(" ")
+                }
+                combined.push(plain)
             }
-            combined.push(f)
         }
     }
     for tag in tags {

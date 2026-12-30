@@ -21,6 +21,11 @@ pub struct CardBrowserFilter {
     pub state_filter: CardBrowserStateFilter = .All,
     pub now_ms: i64 = 0,
     pub current_day: i64 = 0,
+    /// Optional column sort key (`""`, `"due"`, `"created"`, `"updated"`, `"reps"`, `"lapses"`,
+    /// `"interval"`, `"stability"`, `"difficulty"`, `"deck"`, `"title"`).
+    pub sort_by: str = "",
+    /// Sort direction (`"asc"` or `"desc"`; empty uses column default).
+    pub sort_dir: str = "",
     /// Maximum rows to return (`0` means unlimited).
     pub limit: u64 = 500,
     pub offset: u64 = 0,
@@ -38,6 +43,7 @@ pub struct CardBrowserRow {
     pub template_name: str,
     pub ordinal: i64,
     pub sort_field_preview: str,
+    pub secondary_preview: str = "",
     pub tags: Vec<str>,
     pub state: i64,
     pub due_at_ms: i64,
@@ -46,6 +52,11 @@ pub struct CardBrowserRow {
     pub lapses: i64,
     pub suspended: bool,
     pub buried_until_day: i64,
+    pub fsrs_s: Option<f64> = .None,
+    pub fsrs_d: Option<f64> = .None,
+    pub last_review_ms: Option<i64> = .None,
+    pub created_at_ms: i64 = 0,
+    pub updated_at_ms: i64 = 0,
 }
 
 /// Paginated Card Browser query result carrying both the visible slice and total matching count.
@@ -72,23 +83,6 @@ priv fn browser_matches_tag_norm(tags: [str], req_norm: str, req_prefix: str) ->
     false
 }
 
-priv fn browser_truncate_preview(plain: str, max_chars: u64) -> str {
-    let trimmed = plain.trim()
-    let n = trimmed.len()
-    let i: u64 = 0u64
-    let count: u64 = 0u64
-    while i < n && count < max_chars {
-        let dec = std.text.decode_char(trimmed, i)
-        i = i + dec.len
-        count = count + 1u64
-    }
-    if i >= n {
-        return trimmed
-    }
-    let slice: view str = trimmed[0..i]
-    "${slice}..."
-}
-
 priv fn resolve_template_name(bundle_opt: Option<NoteTypeBundle>, ordinal: i64) -> str {
     match bundle_opt {
         .Some(b) => {
@@ -106,12 +100,514 @@ priv fn resolve_template_name(bundle_opt: Option<NoteTypeBundle>, ordinal: i64) 
     }
 }
 
+priv struct DslRawToken {
+    text: str,
+    quoted: bool,
+}
+
+priv fn tokenize_browser_dsl(query: str) -> Vec<DslRawToken> {
+    let out: Vec<DslRawToken> = Vec.new()
+    let n = query.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let b = std.text.byte(query, i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                i = i + 1u64
+            } else {
+                break
+            }
+        }
+        if i >= n {
+            break
+        }
+        let buf = std.text.with_capacity(32u64)
+        let had_quotes = false
+        let in_quotes = false
+        let span_start = i
+        while i < n {
+            let b = std.text.byte(query, i)
+            if b == 34u8 {
+                if i > span_start {
+                    let seg: view str = query[span_start..i]
+                    buf.push(seg)
+                }
+                had_quotes = true
+                in_quotes = !in_quotes
+                i = i + 1u64
+                span_start = i
+                continue
+            }
+            if !in_quotes && (b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8) {
+                break
+            }
+            if in_quotes && b == 92u8 && i + 1u64 < n {
+                let nb = std.text.byte(query, i + 1u64)
+                if nb == 34u8 || nb == 92u8 {
+                    if i > span_start {
+                        let seg: view str = query[span_start..i]
+                        buf.push(seg)
+                    }
+                    if nb == 34u8 {
+                        std.text.push_byte(mut buf, 34u8)
+                    } else {
+                        std.text.push_byte(mut buf, 92u8)
+                    }
+                    i = i + 2u64
+                    span_start = i
+                    continue
+                }
+            }
+            let dec = std.text.decode_char(query, i)
+            i = i + dec.len
+        }
+        if i > span_start {
+            let tail: view str = query[span_start..i]
+            buf.push(tail)
+        }
+        if !buf.is_empty() {
+            out.push(DslRawToken { text: buf, quoted: had_quotes })
+        }
+    }
+    out
+}
+
+priv fn browser_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.text.with_capacity(n)
+    let span_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b >= 65u8 && b <= 90u8 {
+            if i > span_start {
+                let seg: view str = s[span_start..i]
+                out.push(seg)
+            }
+            std.text.push_byte(mut out, b + 32u8)
+            span_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if span_start < n {
+        let tail: view str = s[span_start..n]
+        out.push(tail)
+    }
+    out
+}
+
+priv fn browser_utf8_char_len(s: str) -> i64 {
+    let n = s.len()
+    let i: u64 = 0u64
+    let count: i64 = 0
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        i = i + dec.len
+        count = count + 1
+    }
+    count
+}
+
+priv fn parse_dsl_i64(raw: str) -> Option<i64> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let neg = false
+    let i: u64 = 0u64
+    if std.text.byte(t, 0u64) == 45u8 {
+        neg = true
+        i = 1u64
+    } else if std.text.byte(t, 0u64) == 43u8 {
+        i = 1u64
+    }
+    if i >= t.len() {
+        return .None
+    }
+    let acc: i64 = 0
+    while i < t.len() {
+        let b = std.text.byte(t, i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        if acc > 900_000_000_000_000_000 {
+            return .None
+        }
+        acc = acc * 10 + (b - 48u8).to_i64()
+        i = i + 1u64
+    }
+    .Some(if neg { 0 - acc } else { acc })
+}
+
+priv fn parse_dsl_f64(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let neg = false
+    let i: u64 = 0u64
+    if std.text.byte(t, 0u64) == 45u8 {
+        neg = true
+        i = 1u64
+    } else if std.text.byte(t, 0u64) == 43u8 {
+        i = 1u64
+    }
+    if i >= t.len() {
+        return .None
+    }
+    let whole: f64 = 0.0
+    let frac: f64 = 0.0
+    let scale: f64 = 1.0
+    let in_frac = false
+    let saw_digit = false
+    while i < t.len() {
+        let b = std.text.byte(t, i)
+        if b == 46u8 && !in_frac {
+            in_frac = true
+            i = i + 1u64
+            continue
+        }
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        saw_digit = true
+        let d = (b - 48u8).to_f64()
+        if !in_frac {
+            whole = whole * 10.0 + d
+        } else {
+            scale = scale * 10.0
+            frac = frac + d / scale
+        }
+        i = i + 1u64
+    }
+    if !saw_digit {
+        return .None
+    }
+    let v = whole + frac
+    .Some(if neg { 0.0 - v } else { v })
+}
+
+priv fn parse_prop_operator(expr: str) -> Option<(str, str, str)> {
+    let n = expr.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(expr, i)
+        if b == 62u8 || b == 60u8 || b == 61u8 || b == 33u8 {
+            if i == 0u64 {
+                return .None
+            }
+            let key_v: view str = expr[0u64..i]
+            let key = browser_ascii_lower(key_v.to_owned().trim())
+            if i + 1u64 < n && std.text.byte(expr, i + 1u64) == 61u8 {
+                let op = if b == 62u8 {
+                    ">="
+                } else if b == 60u8 {
+                    "<="
+                } else if b == 33u8 {
+                    "!="
+                } else {
+                    "="
+                }
+                let rhs_v: view str = expr[(i + 2u64)..n]
+                return .Some((key, op, rhs_v.to_owned().trim()))
+            } else if b == 62u8 || b == 60u8 || b == 61u8 {
+                let op = if b == 62u8 { ">" } else if b == 60u8 { "<" } else { "=" }
+                let rhs_v: view str = expr[(i + 1u64)..n]
+                return .Some((key, op, rhs_v.to_owned().trim()))
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn compile_dsl_atom(
+    tok: DslRawToken,
+    filter: CardBrowserFilter,
+    mut params: Vec<bsqlite.OwnedVal>,
+) -> Option<str> {
+    let raw = tok.text
+    if raw.is_empty() {
+        return .None
+    }
+    let negated = false
+    let body = raw.clone()
+    if std.text.byte(raw, 0u64) == 45u8 && raw.len() > 1u64 {
+        negated = true
+        let sub: view str = raw[1u64..raw.len()]
+        body = sub.to_owned()
+    }
+
+    let bury_cut: i64 = if filter.current_day < 0 { 0 } else { filter.current_day }
+    let colon = std.text.find_byte_in(body, 0u64, body.len(), 58u8)
+    let pred_opt: Option<str> = .None
+
+    if colon > 0u64 && colon + 1u64 <= body.len() {
+        let k_view: view str = body[0u64..colon]
+        let v_view: view str = body[(colon + 1u64)..body.len()]
+        let op_key = browser_ascii_lower(k_view.to_owned())
+        let op_val = v_view.to_owned()
+        let op_val_low = browser_ascii_lower(op_val.trim())
+
+        if op_key == "is" && !op_val_low.is_empty() {
+            if op_val_low == "new" {
+                pred_opt = .Some("c.state = 0")
+            } else if op_val_low == "learn" {
+                pred_opt = .Some("c.state IN (1, 3)")
+            } else if op_val_low == "learning" {
+                pred_opt = .Some("c.state = 1")
+            } else if op_val_low == "relearn" || op_val_low == "relearning" {
+                pred_opt = .Some("c.state = 3")
+            } else if op_val_low == "review" {
+                pred_opt = .Some("c.state = 2")
+            } else if op_val_low == "suspended" {
+                pred_opt = .Some("c.suspended = 1")
+            } else if op_val_low == "buried" {
+                params.push(bsqlite.OwnedVal.Int(filter.current_day))
+                pred_opt = .Some("(c.buried_until_day >= 0 AND c.buried_until_day >= ?)")
+            } else if op_val_low == "due" {
+                params.push(bsqlite.OwnedVal.Int(filter.now_ms))
+                params.push(bsqlite.OwnedVal.Int(bury_cut))
+                pred_opt = .Some("(c.suspended = 0 AND c.state IN (1, 2, 3) AND c.due_at_ms <= ? AND c.buried_until_day < ?)")
+            } else if op_val_low == "leech" {
+                pred_opt = .Some("c.lapses >= 4")
+            } else if op_val_low == "young" {
+                params.push(bsqlite.OwnedVal.Int(bury_cut))
+                pred_opt = .Some("(c.suspended = 0 AND c.buried_until_day < ? AND c.state = 2 AND (c.last_review_ms IS NULL OR (c.due_at_ms - c.last_review_ms) < 1814400000))")
+            } else if op_val_low == "mature" {
+                params.push(bsqlite.OwnedVal.Int(bury_cut))
+                pred_opt = .Some("(c.suspended = 0 AND c.buried_until_day < ? AND c.state = 2 AND c.last_review_ms IS NOT NULL AND (c.due_at_ms - c.last_review_ms) >= 1814400000)")
+            }
+        } else if op_key == "deck" && !op_val.trim().is_empty() {
+            let dpath = op_val.trim()
+            if browser_ascii_lower(dpath) != "current" {
+                let dsub = "${dpath}::"
+                let dsub_chars = browser_utf8_char_len(dsub)
+                params.push(bsqlite.OwnedVal.text(dpath))
+                params.push(bsqlite.OwnedVal.Int(dsub_chars))
+                params.push(bsqlite.OwnedVal.text(dsub))
+                pred_opt = .Some("(LOWER(d.full_path) = LOWER(?) OR LOWER(SUBSTR(d.full_path, 1, ?)) = LOWER(?))")
+            } else {
+                return .None
+            }
+        } else if op_key == "tag" && !op_val.trim().is_empty() {
+            let tval = op_val.trim()
+            if op_val_low == "none" {
+                pred_opt = .Some("n.tags_json = '[]'")
+            } else {
+                let exact_tok = "\"${tval}\""
+                let pref_tok = "\"${tval}::"
+                params.push(bsqlite.OwnedVal.text(exact_tok))
+                params.push(bsqlite.OwnedVal.text(pref_tok))
+                pred_opt = .Some("(INSTR(LOWER(n.tags_json), LOWER(?)) > 0 OR INSTR(LOWER(n.tags_json), LOWER(?)) > 0)")
+            }
+        } else if op_key == "prop" && !op_val.trim().is_empty() {
+            match parse_prop_operator(op_val.trim()) {
+                .Some((pk, sql_op, rhs)) => {
+                    if pk == "lapses" || pk == "reps" || pk == "due" {
+                        match parse_dsl_i64(rhs) {
+                            .Some(iv) => {
+                                if pk == "lapses" {
+                                    params.push(bsqlite.OwnedVal.Int(iv))
+                                    pred_opt = .Some("c.lapses ${sql_op} ?")
+                                } else if pk == "reps" {
+                                    params.push(bsqlite.OwnedVal.Int(iv))
+                                    pred_opt = .Some("c.review_count ${sql_op} ?")
+                                } else {
+                                    params.push(bsqlite.OwnedVal.Int(filter.current_day))
+                                    params.push(bsqlite.OwnedVal.Int(iv))
+                                    pred_opt = .Some("(c.state != 0 AND (c.due_day - ?) ${sql_op} ?)")
+                                }
+                            }
+                            .None => ()
+                        }
+                    } else if pk == "ivl" || pk == "s" || pk == "stability" || pk == "d" || pk == "difficulty" {
+                        match parse_dsl_f64(rhs) {
+                            .Some(fv) => {
+                                params.push(bsqlite.OwnedVal.Real(fv))
+                                if pk == "ivl" {
+                                    pred_opt = .Some("((COALESCE(c.due_at_ms - c.last_review_ms, 0) / 86400000.0) ${sql_op} ?)")
+                                } else if pk == "s" || pk == "stability" {
+                                    pred_opt = .Some("(c.fsrs_s IS NOT NULL AND c.fsrs_s ${sql_op} ?)")
+                                } else {
+                                    pred_opt = .Some("(c.fsrs_d IS NOT NULL AND c.fsrs_d ${sql_op} ?)")
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                }
+                .None => ()
+            }
+        } else if (op_key == "added" || op_key == "edited" || op_key == "rated") && !op_val.trim().is_empty() {
+            match parse_dsl_i64(op_val.trim()) {
+                .Some(days_raw) => {
+                    let days = if days_raw < 0 { 0 } else if days_raw > 36500 { 36500 } else { days_raw }
+                    let cutoff = filter.now_ms - days * 86_400_000
+                    params.push(bsqlite.OwnedVal.Int(cutoff))
+                    if op_key == "added" {
+                        pred_opt = .Some("n.created_at_ms >= ?")
+                    } else if op_key == "edited" {
+                        pred_opt = .Some("n.updated_at_ms >= ?")
+                    } else {
+                        pred_opt = .Some("(c.last_review_ms IS NOT NULL AND c.last_review_ms >= ?)")
+                    }
+                }
+                .None => ()
+            }
+        } else if op_key == "card" && !op_val.trim().is_empty() {
+            match parse_dsl_i64(op_val.trim()) {
+                .Some(ord_num) => {
+                    let zero_ord = if ord_num > 0 { ord_num - 1 } else { 0 }
+                    params.push(bsqlite.OwnedVal.Int(ord_num))
+                    params.push(bsqlite.OwnedVal.Int(zero_ord))
+                    pred_opt = .Some("((n.note_kind = 'cloze' AND c.ordinal = ?) OR (n.note_kind != 'cloze' AND c.ordinal = ?))")
+                }
+                .None => ()
+            }
+        }
+    }
+
+    match pred_opt {
+        .Some(sql_expr) => {
+            if negated {
+                return .Some("NOT (${sql_expr})")
+            }
+            return .Some(sql_expr)
+        }
+        .None => ()
+    }
+
+    let norm = recolo.domain.normalize_search(body)
+    if norm.is_empty() {
+        return .None
+    }
+    params.push(bsqlite.OwnedVal.text(norm))
+    if negated {
+        .Some("INSTR(n.search_norm, ?) = 0")
+    } else {
+        .Some("INSTR(n.search_norm, ?) > 0")
+    }
+}
+
+priv fn build_browser_dsl_clause(
+    filter: CardBrowserFilter,
+    mut params: Vec<bsqlite.OwnedVal>,
+) -> str {
+    if filter.search_query.trim().is_empty() {
+        return ""
+    }
+    let tokens = tokenize_browser_dsl(filter.search_query)
+    if tokens.is_empty() {
+        return ""
+    }
+    let or_groups: Vec<str> = Vec.new()
+    let cur_and: Vec<str> = Vec.new()
+
+    for tok in tokens {
+        if !tok.quoted && browser_ascii_lower(tok.text) == "or" {
+            if !cur_and.is_empty() {
+                let g = std.text.with_capacity(64u64)
+                let gi: u64 = 0u64
+                while gi < cur_and.len() {
+                    if gi > 0u64 {
+                        g.push(" AND ")
+                    }
+                    g.push(cur_and[gi])
+                    gi = gi + 1u64
+                }
+                or_groups.push(g)
+                cur_and.clear()
+            }
+            continue
+        }
+        match compile_dsl_atom(tok, filter, mut params) {
+            .Some(expr) => cur_and.push(expr),
+            .None => ()
+        }
+    }
+    if !cur_and.is_empty() {
+        let g = std.text.with_capacity(64u64)
+        let gi: u64 = 0u64
+        while gi < cur_and.len() {
+            if gi > 0u64 {
+                g.push(" AND ")
+            }
+            g.push(cur_and[gi])
+            gi = gi + 1u64
+        }
+        or_groups.push(g)
+    }
+    if or_groups.is_empty() {
+        return ""
+    }
+    if or_groups.len() == 1u64 {
+        return " AND (${or_groups[0u64]})"
+    }
+    let combined = std.text.with_capacity(128u64)
+    combined.push(" AND (")
+    let oi: u64 = 0u64
+    while oi < or_groups.len() {
+        if oi > 0u64 {
+            combined.push(" OR ")
+        }
+        combined.push("(")
+        combined.push(or_groups[oi])
+        combined.push(")")
+        oi = oi + 1u64
+    }
+    combined.push(")")
+    combined
+}
+
+priv fn build_browser_order_by_sql(sort_by: str, sort_dir: str) -> str {
+    let key = browser_ascii_lower(sort_by.trim())
+    let dir_raw = browser_ascii_lower(sort_dir.trim())
+    if key.is_empty() {
+        return " ORDER BY d.full_path ASC, n.created_at_ms ASC, c.ordinal ASC, c.uid ASC"
+    }
+    let dir = if dir_raw == "desc" {
+        "DESC"
+    } else if dir_raw == "asc" {
+        "ASC"
+    } else if key == "reps" || key == "lapses" || key == "interval" || key == "stability" || key == "difficulty" || key == "created" || key == "updated" {
+        "DESC"
+    } else {
+        "ASC"
+    }
+    if key == "due" {
+        " ORDER BY c.suspended ASC, c.due_at_ms ${dir}, d.full_path ASC, c.uid ASC"
+    } else if key == "created" {
+        " ORDER BY n.created_at_ms ${dir}, c.ordinal ASC, c.uid ASC"
+    } else if key == "updated" {
+        " ORDER BY c.updated_at_ms ${dir}, c.uid ASC"
+    } else if key == "reps" {
+        " ORDER BY c.review_count ${dir}, c.due_at_ms ASC, c.uid ASC"
+    } else if key == "lapses" {
+        " ORDER BY c.lapses ${dir}, c.review_count DESC, c.uid ASC"
+    } else if key == "interval" {
+        " ORDER BY (c.due_at_ms - COALESCE(c.last_review_ms, c.due_at_ms + 1)) ${dir}, c.uid ASC"
+    } else if key == "stability" {
+        " ORDER BY COALESCE(c.fsrs_s, -1.0) ${dir}, c.uid ASC"
+    } else if key == "difficulty" {
+        " ORDER BY COALESCE(c.fsrs_d, -1.0) ${dir}, c.uid ASC"
+    } else if key == "deck" {
+        " ORDER BY d.full_path ${dir}, n.created_at_ms ASC, c.ordinal ASC, c.uid ASC"
+    } else if key == "title" {
+        " ORDER BY n.search_norm ${dir}, c.ordinal ASC, c.uid ASC"
+    } else if key == "state" {
+        " ORDER BY c.suspended ${dir}, c.state ${dir}, c.due_at_ms ASC, c.uid ASC"
+    } else {
+        " ORDER BY d.full_path ASC, n.created_at_ms ASC, c.ordinal ASC, c.uid ASC"
+    }
+}
+
 priv fn build_browser_where_clause(
     filter: CardBrowserFilter,
-    search_terms: [str],
     tag_norm: str,
 ) -> (str, Vec<bsqlite.OwnedVal>) {
-    let where_sql = std.text.with_capacity(384)
+    let where_sql = std.text.with_capacity(512)
     where_sql.push("c.deleted_at_ms IS NULL AND n.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL")
     let params: Vec<bsqlite.OwnedVal> = Vec.new()
 
@@ -148,16 +644,13 @@ priv fn build_browser_where_clause(
         }
     }
 
-    for term in search_terms {
-        where_sql.push(" AND INSTR(n.search_norm, ?) > 0")
-        params.push(bsqlite.OwnedVal.text(term))
+    let dsl_sql = build_browser_dsl_clause(filter, mut params)
+    if !dsl_sql.is_empty() {
+        where_sql.push(dsl_sql)
     }
 
     if !tag_norm.is_empty() {
         where_sql.push(" AND n.tags_json != '[]'")
-        // Sound SQL prefilter: every real note indexes normalized tags into `n.search_norm`
-        // via `compute_note_fields_search_norm`. Guard with `n.search_norm = ''` for legacy/raw
-        // rows and skip if `tag_norm` has braces that could interact with cloze stripping.
         if !tag_norm.contains("{") && !tag_norm.contains("}") {
             where_sql.push(" AND (n.search_norm = '' OR INSTR(n.search_norm, ?) > 0)")
             params.push(bsqlite.OwnedVal.text(tag_norm))
@@ -185,6 +678,51 @@ priv struct RawBrowserRow {
     tags_json: str,
     note_type_uid: Option<str>,
     fields_json: str,
+    back_md: str,
+    fsrs_s: Option<f64>,
+    fsrs_d: Option<f64>,
+    last_review_ms: Option<i64>,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+priv fn browser_is_local_markdown_type(nt_uid: str) -> bool {
+    nt_uid == BUILTIN_NOTETYPE_BASIC_UID
+        || nt_uid == BUILTIN_NOTETYPE_BASIC_REVERSED_UID
+        || nt_uid == BUILTIN_NOTETYPE_CLOZE_UID
+}
+
+priv fn compute_browser_previews(
+    field_vals: [str],
+    sort_idx: u64,
+    front_md: str,
+    back_md: str,
+    is_local_md: bool,
+) -> (str, str) {
+    let raw_sort_field = if sort_idx < field_vals.len() {
+        field_vals[sort_idx].clone()
+    } else if !field_vals.is_empty() {
+        field_vals[0u64].clone()
+    } else {
+        front_md.clone()
+    }
+    let sort_field_preview = recolo.domain.clean_plain_snippet(raw_sort_field, is_local_md, 120u64)
+
+    let sec_idx = if sort_idx == 0u64 { 1u64 } else { 0u64 }
+    let raw_sec = if sec_idx < field_vals.len() {
+        field_vals[sec_idx].clone()
+    } else if sort_idx == 0u64 {
+        back_md.clone()
+    } else {
+        front_md.clone()
+    }
+    let clean_sec = recolo.domain.clean_plain_snippet(raw_sec, is_local_md, 120u64)
+    let secondary_preview = if !clean_sec.is_empty() {
+        clean_sec
+    } else {
+        sort_field_preview.clone()
+    }
+    (sort_field_preview, secondary_preview)
 }
 
 priv fn project_raw_browser_row(
@@ -214,15 +752,14 @@ priv fn project_raw_browser_row(
         ),
         .None => (if raw.note_kind == "cloze" { "Cloze" } else { "Basic" }, 0u64),
     }
-    let raw_sort_field = if sort_idx < field_vals.len() {
-        field_vals[sort_idx].clone()
-    } else if !field_vals.is_empty() {
-        field_vals[0].clone()
-    } else {
-        raw.front_md.clone()
-    }
-    let plain = recolo.domain.strip_html_to_plain_text(raw_sort_field)
-    let sort_field_preview = browser_truncate_preview(plain, 120u64)
+    let is_local_md = browser_is_local_markdown_type(nt_uid)
+    let (sort_field_preview, secondary_preview) = compute_browser_previews(
+        field_vals.view_of(),
+        sort_idx,
+        raw.front_md,
+        raw.back_md,
+        is_local_md,
+    )
     let template_name = resolve_template_name(bundle_opt, raw.ordinal)
 
     CardBrowserRow {
@@ -235,6 +772,7 @@ priv fn project_raw_browser_row(
         template_name,
         ordinal: raw.ordinal,
         sort_field_preview,
+        secondary_preview,
         tags,
         state: raw.state,
         due_at_ms: raw.due_at_ms,
@@ -243,6 +781,11 @@ priv fn project_raw_browser_row(
         lapses: raw.lapses,
         suspended: raw.suspended,
         buried_until_day: raw.buried_until_day,
+        fsrs_s: raw.fsrs_s,
+        fsrs_d: raw.fsrs_d,
+        last_review_ms: raw.last_review_ms,
+        created_at_ms: raw.created_at_ms,
+        updated_at_ms: raw.updated_at_ms,
     }
 }
 
@@ -264,6 +807,7 @@ priv fn project_browser_row(
         .None => if note_kind == "cloze" { BUILTIN_NOTETYPE_CLOZE_UID } else { BUILTIN_NOTETYPE_BASIC_UID },
     }
     let fields_json = cell_str(rows, row_idx, 16u64)
+    let back_md = cell_str(rows, row_idx, 17u64)
     let field_vals: Vec<str> = try { decode_str_list_json(fields_json)? } catch {
         std.json.Bad { .. } => Vec.new(),
     }
@@ -276,15 +820,14 @@ priv fn project_browser_row(
         ),
         .None => (if note_kind == "cloze" { "Cloze" } else { "Basic" }, 0u64),
     }
-    let raw_sort_field = if sort_idx < field_vals.len() {
-        field_vals[sort_idx].clone()
-    } else if !field_vals.is_empty() {
-        field_vals[0].clone()
-    } else {
-        front_md
-    }
-    let plain = recolo.domain.strip_html_to_plain_text(raw_sort_field)
-    let sort_field_preview = browser_truncate_preview(plain, 120u64)
+    let is_local_md = browser_is_local_markdown_type(nt_uid)
+    let (sort_field_preview, secondary_preview) = compute_browser_previews(
+        field_vals.view_of(),
+        sort_idx,
+        front_md,
+        back_md,
+        is_local_md,
+    )
     let ordinal = cell_i64(rows, row_idx, 3u64)
     let template_name = resolve_template_name(bundle_opt, ordinal)
 
@@ -298,6 +841,7 @@ priv fn project_browser_row(
         template_name,
         ordinal,
         sort_field_preview,
+        secondary_preview,
         tags,
         state: cell_i64(rows, row_idx, 4u64),
         due_at_ms: cell_i64(rows, row_idx, 5u64),
@@ -306,13 +850,17 @@ priv fn project_browser_row(
         lapses: cell_i64(rows, row_idx, 8u64),
         suspended: cell_i64(rows, row_idx, 9u64) != 0,
         buried_until_day: cell_i64(rows, row_idx, 10u64),
+        fsrs_s: cell_opt_f64(rows, row_idx, 18u64),
+        fsrs_d: cell_opt_f64(rows, row_idx, 19u64),
+        last_review_ms: cell_opt_i64(rows, row_idx, 20u64),
+        created_at_ms: cell_i64(rows, row_idx, 21u64),
+        updated_at_ms: cell_i64(rows, row_idx, 22u64),
     }
 }
 
 /// Queries live (non-deleted) cards for the Card Browser with SQL pushdown for deck-prefix
-/// range, state/status, pre-normalized search terms, and `LIMIT`/`OFFSET`, returning both the
-/// paginated rows and `total_matching`. Decodes `fields_json` and strips HTML ONLY for the
-/// paginated slice returned.
+/// range, state/status, Anki-compatible Search DSL predicates, dynamic sorting, and `LIMIT`/`OFFSET`,
+/// returning both the paginated rows and `total_matching` with zero N+1 note lookups.
 pub fn query_card_browser_with_total(
     mut db: bsqlite.Database,
     filter: CardBrowserFilter,
@@ -320,15 +868,15 @@ pub fn query_card_browser_with_total(
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
-    let terms = recolo.domain.search_terms(filter.search_query)
     let tag_norm = match filter.tag_filter {
         .Some(tf) => recolo.domain.normalize_search(tf),
         .None => "",
     }
     let has_tag_filter = !tag_norm.is_empty()
-    let (where_sql, base_params) = build_browser_where_clause(filter, terms.view_of(), tag_norm)
+    let (where_sql, base_params) = build_browser_where_clause(filter, tag_norm)
+    let order_sql = build_browser_order_by_sql(filter.sort_by, filter.sort_dir)
 
-    // Fast path when no tag filter is active: push COUNT(*) and LIMIT/OFFSET completely into SQL.
+    // Fast path when no tag_filter struct parameter is active: push COUNT(*) and LIMIT/OFFSET completely into SQL.
     if !has_tag_filter {
         let count_sql = "SELECT COUNT(*) FROM cards c JOIN notes n ON c.note_uid = n.uid JOIN decks d ON c.deck_uid = d.uid WHERE ${where_sql}"
         let count_rows = db.query_params(count_sql, base_params.view_of())?
@@ -338,7 +886,7 @@ pub fn query_card_browser_with_total(
             return CardBrowserPage { rows: Vec.new(), total_matching }
         }
 
-        let page_sql = std.text.with_capacity(where_sql.len() + 384u64)
+        let page_sql = std.text.with_capacity(where_sql.len() + 512u64)
         page_sql.push(
             r#"SELECT
                 c.uid, c.note_uid, c.deck_uid, c.ordinal, c.state,
@@ -346,14 +894,16 @@ pub fn query_card_browser_with_total(
                 c.suspended, c.buried_until_day,
                 d.full_path,
                 n.note_kind, n.front_md, n.tags_json,
-                n.note_type_uid, n.fields_json
+                n.note_type_uid, n.fields_json, n.back_md,
+                c.fsrs_s, c.fsrs_d, c.last_review_ms,
+                n.created_at_ms, c.updated_at_ms
                FROM cards c
                JOIN notes n ON c.note_uid = n.uid
                JOIN decks d ON c.deck_uid = d.uid
                WHERE "#,
         )
         page_sql.push(where_sql)
-        page_sql.push(" ORDER BY d.full_path ASC, n.created_at_ms ASC, c.ordinal ASC, c.uid ASC")
+        page_sql.push(order_sql)
 
         let page_params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(base_params.len() + 2u64)
         for p in base_params {
@@ -392,11 +942,8 @@ pub fn query_card_browser_with_total(
         return CardBrowserPage { rows: out, total_matching }
     }
 
-    // Tag-filtered path (single-pass streaming): SQL prefilters candidates via `n.search_norm`
-    // before sorting, `st.step` inspects ONLY `n.tags_json` (memoized) on skipped rows, and
-    // wide columns (`front_md`, `fields_json`, etc.) are extracted ONLY for the `<= limit` rows
-    // inside `[offset .. offset + limit]` — zero 2nd SQL query and O(limit) memory.
-    let sql = std.text.with_capacity(where_sql.len() + 384u64)
+    // Tag-filtered path (single-pass streaming).
+    let sql = std.text.with_capacity(where_sql.len() + 512u64)
     sql.push(
         r#"SELECT
             c.uid, c.note_uid, c.deck_uid, c.ordinal, c.state,
@@ -404,14 +951,16 @@ pub fn query_card_browser_with_total(
             c.suspended, c.buried_until_day,
             d.full_path,
             n.note_kind, n.front_md, n.tags_json,
-            n.note_type_uid, n.fields_json
+            n.note_type_uid, n.fields_json, n.back_md,
+            c.fsrs_s, c.fsrs_d, c.last_review_ms,
+            n.created_at_ms, c.updated_at_ms
            FROM cards c
            JOIN notes n ON c.note_uid = n.uid
            JOIN decks d ON c.deck_uid = d.uid
            WHERE "#,
     )
     sql.push(where_sql)
-    sql.push(" ORDER BY d.full_path ASC, n.created_at_ms ASC, c.ordinal ASC, c.uid ASC")
+    sql.push(order_sql)
 
     let tag_prefix = "${tag_norm}::"
     let tag_match_cache: Map<str, bool> = Map.new()
@@ -462,6 +1011,12 @@ pub fn query_card_browser_with_total(
                                 tags_json,
                                 note_type_uid: st.column(15)?.as_str(),
                                 fields_json: st.column(16)?.as_str() ?? "[]",
+                                back_md: st.column(17)?.as_str() ?? "",
+                                fsrs_s: st.column(18)?.as_f64(),
+                                fsrs_d: st.column(19)?.as_f64(),
+                                last_review_ms: st.column(20)?.as_i64(),
+                                created_at_ms: st.column(21)?.as_i64() ?? 0,
+                                updated_at_ms: st.column(22)?.as_i64() ?? 0,
                             })
                         }
                     }
@@ -489,7 +1044,7 @@ pub fn query_card_browser_with_total(
 }
 
 /// Queries live (non-deleted) cards for the Card Browser with deck-prefix, tag, state/status,
-/// and normalized full-text search filtering, plus pagination.
+/// Anki Search DSL, sorting, and pagination.
 pub fn query_card_browser(
     mut db: bsqlite.Database,
     filter: CardBrowserFilter,
@@ -769,8 +1324,9 @@ pub fn bulk_set_buried(
 }
 
 /// Bulk-moves all specified live cards to `target_deck_uid` in a single transaction using a
-/// single prepared statement. Fails with `Error.NotFound` if `target_deck_uid` does not exist
-/// or is soft-deleted.
+/// single prepared statement, also updating `notes.deck_uid` when all live cards of an affected
+/// note belong to `target_deck_uid`. Fails with `Error.NotFound` if `target_deck_uid` does not
+/// exist or is soft-deleted.
 pub fn bulk_move_cards_to_deck(
     mut db: bsqlite.Database,
     card_uids: [str],
@@ -809,7 +1365,34 @@ pub fn bulk_move_cards_to_deck(
             }
             total
         }
-        finalize_prepared_u64(move st, mut tx, loop_res)?
+        let moved = finalize_prepared_u64(move st, mut tx, loop_res)?
+        if moved > 0u64 {
+            let st_note = tx.prepare(
+                r#"UPDATE notes
+                   SET deck_uid = ?, updated_at_ms = ?
+                   WHERE uid = (SELECT note_uid FROM cards WHERE uid = ?)
+                     AND deleted_at_ms IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM cards c2
+                         WHERE c2.note_uid = notes.uid
+                           AND c2.deleted_at_ms IS NULL
+                           AND c2.deck_uid != ?
+                     )"#,
+            )?
+            let note_res: Result<u64, bsqlite.Error> = try {
+                let synced: u64 = 0u64
+                st_note.bind(1u32, bsqlite.OwnedVal.text(target_deck_uid.clone()))?
+                st_note.bind(2u32, bsqlite.OwnedVal.Int(now_ms))?
+                st_note.bind(4u32, bsqlite.OwnedVal.text(target_deck_uid.clone()))?
+                for uid in owned {
+                    st_note.bind(3u32, bsqlite.OwnedVal.text(uid))?
+                    synced = synced + step_and_reset_prepared(mut st_note, mut tx)?
+                }
+                synced
+            }
+            let _ = finalize_prepared_u64(move st_note, mut tx, note_res)?
+        }
+        moved
     })?
 }
 
@@ -936,4 +1519,447 @@ pub fn bulk_soft_delete_cards(
         }
         finalize_prepared_u64(move st, mut tx, loop_res)?
     })?
+}
+
+/// Bulk-resets all specified live cards back to `New` (`state = 0`), retracting any effective
+/// `review_events` for those cards (`reason = 'user_delete'`) so event-sourced replay remains
+/// 100% deterministic, and clearing any RWKV curve / manual due dates.
+pub fn bulk_reset_cards(
+    mut db: bsqlite.Database,
+    card_uids: [str],
+    now_ms: i64,
+    tz_offset_s: i64,
+) -> u64
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error, std.json.Bad, recolo.sched.Error, recolo.domain.HlcError }
+{
+    if card_uids.is_empty() {
+        return 0u64
+    }
+    let unique_uids: Vec<str> = Vec.new()
+    let seen: Map<str, bool> = Map.new()
+    for u in card_uids {
+        if !seen.contains(u) {
+            seen.insert(u.clone(), true)
+            unique_uids.push(u.clone())
+        }
+    }
+    db.set_clock_wall_ns(now_ms * 1_000_000)
+    db.set_zone_offset_s(tz_offset_s)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        let meta = read_vault_meta(mut tx)?
+        let cur_hlc = recolo.domain.HlcTimestamp {
+            ms: meta.hlc_last_ms,
+            counter: meta.hlc_last_counter,
+        }
+        let retracted_events: u64 = 0u64
+        for uid in unique_uids {
+            let evs = list_effective_card_events_in_tx(mut tx, uid)?
+            for ev in evs {
+                cur_hlc = recolo.domain.hlc_advance_local(cur_hlc, now_ms)?
+                let ret_uid = generate_uuid_v7_salted(now_ms, fnv1a_64_str("reset:${ev.event_uid}"))?
+                let ret = EventRetractionRecord {
+                    retraction_uid: ret_uid,
+                    target_event_uid: ev.event_uid.clone(),
+                    device_uid: meta.device_uid.clone(),
+                    hlc_ms: cur_hlc.ms,
+                    hlc_counter: cur_hlc.counter,
+                    reason: "user_delete",
+                    created_at_ms: now_ms,
+                }
+                let _ = insert_retraction_returning_seq(mut tx, ret)?
+                retracted_events = retracted_events + 1u64
+            }
+        }
+        if retracted_events > 0u64 {
+            set_meta(mut tx, "hlc_last_ms", "${cur_hlc.ms}")?
+            set_meta(mut tx, "hlc_last_counter", "${cur_hlc.counter}")?
+            let _ = rebuild_projections_in_tx(mut tx, tz_offset_s)?
+        }
+
+        for uid in unique_uids {
+            delete_card_rwkv_curve_in_tx(mut tx, uid)?
+        }
+
+        let st = tx.prepare(
+            r#"UPDATE cards SET
+                state = 0,
+                due_at_ms = 0,
+                due_day = 0,
+                first_review_day = NULL,
+                last_review_ms = NULL,
+                last_review_day = NULL,
+                cum_elapsed_days = 0.0,
+                cum_elapsed_seconds = 0.0,
+                last_global_new_seen = 0,
+                last_global_rev_seen = 0,
+                review_count = 0,
+                lapses = 0,
+                buried_until_day = -1,
+                fsrs_s = NULL,
+                fsrs_s_fast = NULL,
+                fsrs_d = NULL,
+                fsrs_due_at_ms = 0,
+                rwkv_due_at_ms = NULL,
+                updated_at_ms = ?
+               WHERE uid = ? AND deleted_at_ms IS NULL"#,
+        )?
+        let loop_res: Result<u64, bsqlite.Error> = try {
+            let total: u64 = 0u64
+            st.bind(1u32, bsqlite.OwnedVal.Int(now_ms))?
+            for uid in unique_uids {
+                st.bind(2u32, bsqlite.OwnedVal.text(uid))?
+                total = total + step_and_reset_prepared(mut st, mut tx)?
+            }
+            total
+        }
+        finalize_prepared_u64(move st, mut tx, loop_res)?
+    })?
+}
+
+/// Bulk-schedules all specified live cards to become due in `days` (`0..=36500`) from `now_ms`,
+/// unburying them and promoting `New` (`state = 0`) cards to `Review` (`state = 2`) with a
+/// sensible initial FSRS stability estimate when needed.
+pub fn bulk_set_due_days(
+    mut db: bsqlite.Database,
+    card_uids: [str],
+    days: i64,
+    now_ms: i64,
+    current_day: i64,
+) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    if card_uids.is_empty() {
+        return 0u64
+    }
+    let clamped_days = if days < 0 { 0 } else if days > 36500 { 36500 } else { days }
+    let due_ms = now_ms + clamped_days * 86_400_000
+    let due_day = current_day + clamped_days
+    let fallback_s = if clamped_days < 1 { 1.0 } else { clamped_days.to_f64() }
+
+    let owned: Vec<str> = Vec.with_capacity(card_uids.len())
+    for u in card_uids {
+        owned.push(u.clone())
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        for uid in owned {
+            delete_card_rwkv_curve_in_tx(mut tx, uid)?
+        }
+        let st = tx.prepare(
+            r#"UPDATE cards SET
+                state = CASE WHEN state = 0 THEN 2 ELSE state END,
+                due_at_ms = ?,
+                due_day = ?,
+                fsrs_due_at_ms = ?,
+                rwkv_due_at_ms = NULL,
+                buried_until_day = -1,
+                last_review_ms = COALESCE(last_review_ms, ?),
+                last_review_day = COALESCE(last_review_day, ?),
+                fsrs_s = COALESCE(fsrs_s, ?),
+                fsrs_s_fast = COALESCE(fsrs_s_fast, ?),
+                fsrs_d = COALESCE(fsrs_d, 5.0),
+                updated_at_ms = ?
+               WHERE uid = ? AND deleted_at_ms IS NULL"#,
+        )?
+        let loop_res: Result<u64, bsqlite.Error> = try {
+            let total: u64 = 0u64
+            st.bind(1u32, bsqlite.OwnedVal.Int(due_ms))?
+            st.bind(2u32, bsqlite.OwnedVal.Int(due_day))?
+            st.bind(3u32, bsqlite.OwnedVal.Int(due_ms))?
+            st.bind(4u32, bsqlite.OwnedVal.Int(now_ms))?
+            st.bind(5u32, bsqlite.OwnedVal.Int(current_day))?
+            st.bind(6u32, bsqlite.OwnedVal.Real(fallback_s))?
+            st.bind(7u32, bsqlite.OwnedVal.Real(fallback_s))?
+            st.bind(8u32, bsqlite.OwnedVal.Int(now_ms))?
+            for uid in owned {
+                st.bind(9u32, bsqlite.OwnedVal.text(uid))?
+                total = total + step_and_reset_prepared(mut st, mut tx)?
+            }
+            total
+        }
+        finalize_prepared_u64(move st, mut tx, loop_res)?
+    })?
+}
+
+/// Lists all tags across live notes (optionally scoped to `deck_prefix`) with note counts,
+/// sorted by count descending then tag name ascending.
+pub fn list_note_tag_counts(
+    mut db: bsqlite.Database,
+    deck_prefix: Option<str>,
+) -> Vec<(str, u64)>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let sql = std.text.with_capacity(256u64)
+    sql.push(
+        r#"SELECT n.tags_json
+           FROM notes n
+           JOIN decks d ON n.deck_uid = d.uid
+           WHERE n.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL AND n.tags_json != '[]'"#,
+    )
+    let params: Vec<bsqlite.OwnedVal> = Vec.new()
+    match deck_prefix {
+        .Some(pref) => {
+            if !pref.is_empty() {
+                sql.push(" AND (d.full_path = ? OR (d.full_path >= ? AND d.full_path < ?))")
+                params.push(bsqlite.OwnedVal.text(pref))
+                params.push(bsqlite.OwnedVal.text("${pref}::"))
+                params.push(bsqlite.OwnedVal.text("${pref}:;"))
+            }
+        }
+        .None => ()
+    }
+    let rows = db.query_params(sql, params.view_of())?
+    let counts_by_norm: Map<str, u64> = Map.new()
+    let display_by_norm: Map<str, str> = Map.new()
+    let keys: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let raw_json = cell_str(rows, i, 0u64)
+        let tags: Vec<str> = try { decode_str_list_json(raw_json)? } catch {
+            std.json.Bad { .. } => Vec.new(),
+        }
+        for t in tags {
+            let clean = t.trim()
+            let norm = recolo.domain.normalize_search(clean)
+            if norm.is_empty() {
+                continue
+            }
+            match counts_by_norm.lookup(norm) {
+                .Some(prev) => counts_by_norm.insert(norm, prev + 1u64),
+                .None => {
+                    counts_by_norm.insert(norm.clone(), 1u64)
+                    display_by_norm.insert(norm.clone(), clean)
+                    keys.push(norm)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let disp_vec: Vec<str> = Vec.with_capacity(keys.len())
+    let cnt_vec: Vec<u64> = Vec.with_capacity(keys.len())
+    let order: Vec<u64> = Vec.with_capacity(keys.len())
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        disp_vec.push((display_by_norm.lookup(k) ?? k).clone())
+        cnt_vec.push(counts_by_norm.lookup(k) ?? 0u64)
+        order.push(ki)
+        ki = ki + 1u64
+    }
+    // Insertion sort indices by count DESC, tag ASC.
+    let a: u64 = 1u64
+    while a < order.len() {
+        let cur_idx = order[a]
+        let b = a
+        while b > 0u64 {
+            let prev_idx = order[b - 1u64]
+            let swap = if cnt_vec[cur_idx] > cnt_vec[prev_idx] {
+                true
+            } else if cnt_vec[cur_idx] == cnt_vec[prev_idx] && disp_vec[cur_idx] < disp_vec[prev_idx] {
+                true
+            } else {
+                false
+            }
+            if !swap {
+                break
+            }
+            order[b] = prev_idx
+            b = b - 1u64
+        }
+        order[b] = cur_idx
+        a = a + 1u64
+    }
+    let out: Vec<(str, u64)> = Vec.with_capacity(order.len())
+    for idx in order {
+        out.push((disp_vec[idx].clone(), cnt_vec[idx]))
+    }
+    out
+}
+
+/// Checks whether any live note already shares the normalized plain-text front field `front_val`
+/// (excluding `exclude_note_uid` when editing an existing note). Returns
+/// `(duplicate_count, first_matching_note_uid, first_matching_deck_full_path)`.
+pub fn check_duplicate_note_front(
+    mut db: bsqlite.Database,
+    front_val: str,
+    exclude_note_uid: Option<str>,
+) -> (u64, Option<str>, Option<str>)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let target_plain = recolo.domain.clean_plain_snippet(front_val, true, 0u64)
+    let target_norm = recolo.domain.normalize_search(target_plain)
+    if target_norm.is_empty() {
+        return (0u64, .None, .None)
+    }
+    let sql = std.text.with_capacity(280u64)
+    sql.push(
+        r#"SELECT n.uid, n.front_md, n.fields_json, n.note_type_uid, d.full_path
+           FROM notes n
+           JOIN decks d ON n.deck_uid = d.uid
+           WHERE n.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL"#,
+    )
+    let params: Vec<bsqlite.OwnedVal> = Vec.new()
+    for part in target_norm.split(" ") {
+        let tok = part.trim()
+        if !tok.is_empty() && params.len() < 4u64 {
+            sql.push(" AND INSTR(n.search_norm, ?) > 0")
+            params.push(bsqlite.OwnedVal.text(tok))
+        }
+    }
+    sql.push(" ORDER BY n.created_at_ms ASC")
+    let rows = db.query_params(sql, params.view_of())?
+    let excl = exclude_note_uid ?? ""
+    let dup_count: u64 = 0u64
+    let first_uid: Option<str> = .None
+    let first_deck: Option<str> = .None
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let uid = cell_str(rows, i, 0u64)
+        if !excl.is_empty() && uid == excl {
+            i = i + 1u64
+            continue
+        }
+        let front_md = cell_str(rows, i, 1u64)
+        let fields_json = cell_str(rows, i, 2u64)
+        let nt_uid = cell_opt_str(rows, i, 3u64) ?? BUILTIN_NOTETYPE_BASIC_UID
+        let fvals: Vec<str> = try { decode_str_list_json(fields_json)? } catch {
+            std.json.Bad { .. } => Vec.new(),
+        }
+        let raw_f0 = if !fvals.is_empty() { fvals[0u64].clone() } else { front_md }
+        let cand_plain = recolo.domain.clean_plain_snippet(
+            raw_f0,
+            browser_is_local_markdown_type(nt_uid),
+            0u64,
+        )
+        if recolo.domain.normalize_search(cand_plain) == target_norm {
+            dup_count = dup_count + 1u64
+            if first_uid is .None {
+                first_uid = .Some(uid)
+                first_deck = .Some(cell_str(rows, i, 4u64))
+            }
+        }
+        i = i + 1u64
+    }
+    (dup_count, first_uid, first_deck)
+}
+
+/// Summary of vault `<vault_dir>/media/` health against live notes.
+@derive(Eq, Show)
+pub struct VaultMediaHealth {
+    pub total_files_on_disk: u64,
+    pub total_bytes_on_disk: u64,
+    pub referenced_count: u64,
+    pub missing_files: Vec<str>,
+    pub unused_files: Vec<str>,
+}
+
+/// Audits `<vault_dir>/media/` against all media filenames referenced by live notes in `db`,
+/// reporting missing referenced media and unreferenced files on disk.
+pub fn check_vault_media_health(
+    mut db: bsqlite.Database,
+    vault_dir: str,
+) -> VaultMediaHealth
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let media_dir = std.path.join(vault_dir, "media")
+    let disk_files: Vec<str> = Vec.new()
+    let disk_set: Map<str, bool> = Map.new()
+    let total_bytes: u64 = 0u64
+
+    if (match try std.sys.Fs.exists(media_dir) { .Ok(v) => v, .Err(_) => false }) {
+        let entries = match try std.sys.Fs.list(media_dir) {
+            .Ok(list) => list,
+            .Err(_) => Vec.new(),
+        }
+        for ent in entries {
+            if ent.name == "manifest.json" {
+                continue
+            }
+            if ent.kind is .File {
+                let full = std.path.join(media_dir, ent.name)
+                let sz = match try std.sys.Fs.stat(full) {
+                    .Ok(st) => st.len,
+                    .Err(_) => 0u64,
+                }
+                total_bytes = total_bytes + sz
+                disk_set.insert(ent.name.clone(), true)
+                disk_files.push(ent.name.clone())
+            }
+        }
+    }
+
+    let rows = db.query(
+        r#"SELECT n.front_md, n.back_md, n.extra_md, n.fields_json, n.media_refs_json
+           FROM notes n
+           JOIN decks d ON n.deck_uid = d.uid
+           WHERE n.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL"#,
+    )?
+    let ref_set: Map<str, bool> = Map.new()
+    let ref_list: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let fvals: Vec<str> = try { decode_str_list_json(cell_str(rows, i, 3u64))? } catch {
+            std.json.Bad { .. } => Vec.new(),
+        }
+        if fvals.is_empty() {
+            fvals.push(cell_str(rows, i, 0u64))
+            fvals.push(cell_str(rows, i, 1u64))
+            fvals.push(cell_str(rows, i, 2u64))
+        }
+        let inline_names = extract_note_referenced_media_names(fvals.view_of())
+        for mn in inline_names {
+            if !ref_set.contains(mn) {
+                ref_set.insert(mn.clone(), true)
+                ref_list.push(mn.clone())
+            }
+        }
+        let mrefs: Vec<str> = try { decode_str_list_json(cell_str(rows, i, 4u64))? } catch {
+            std.json.Bad { .. } => Vec.new(),
+        }
+        for mr in mrefs {
+            let stripped = if mr.starts_with("media/") {
+                let sub: view str = mr[6u64..mr.len()]
+                sub.to_owned()
+            } else {
+                mr
+            }
+            match recolo.domain.sanitize_anki_media_filename(stripped) {
+                .Some(clean) => {
+                    if !ref_set.contains(clean) {
+                        ref_set.insert(clean.clone(), true)
+                        ref_list.push(clean)
+                    }
+                }
+                .None => ()
+            }
+        }
+        i = i + 1u64
+    }
+
+    let missing_files: Vec<str> = Vec.new()
+    for rname in ref_list {
+        if !disk_set.contains(rname) {
+            missing_files.push(rname.clone())
+        }
+    }
+    let unused_files: Vec<str> = Vec.new()
+    for dname in disk_files {
+        if !ref_set.contains(dname) {
+            unused_files.push(dname.clone())
+        }
+    }
+    missing_files.sort()
+    unused_files.sort()
+
+    VaultMediaHealth {
+        total_files_on_disk: disk_files.len(),
+        total_bytes_on_disk: total_bytes,
+        referenced_count: ref_list.len(),
+        missing_files,
+        unused_files,
+    }
 }
