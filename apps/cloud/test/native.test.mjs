@@ -271,3 +271,109 @@ test('history-free Anki schedules initialize FSRS-7 memory like Blood',{skip:!bi
   const cleared = await rpc('browser.card_detail',{card_uid});
   assert.deepEqual([cleared.state,cleared.reps,cleared.stability],['new',0,null]);
 });
+
+test('restoring a removed cloze ordinal preserves its identity, history and native backup',{skip:!bin},async t => {
+  const root = await mkdtemp(join(tmpdir(),'recolo-cloze-return-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const {rpc,bytes} = client('cloze-return');
+  const first = await rpc('deck.create',{name:'First'});
+  const second = await rpc('deck.create',{name:'Second'});
+  const both = ['{{c1::Alpha}} and {{c2::Beta}}',''];
+  const {note_uid} = await rpc('editor.save_note',{deck_uid:first.deck_uid,field_values:both});
+  const edit = field_values => rpc('editor.save_note',{note_uid,deck_uid:second.deck_uid,field_values});
+  const find = async () => (await rpc('browser.query')).rows.find(c=>c.ordinal===2);
+  const {card_uid} = await find();
+  await rpc('review.commit',{card_uid,rating:3});
+  await rpc('browser.bulk',{action:'suspend',card_uids:[card_uid]});
+  const before = await find();
+  const one = ['{{c1::Alpha}} only',''];
+  assert.equal((await edit(one)).card_count,1);
+  assert.equal(await find(),undefined);
+  assert.equal((await edit(both)).card_count,2);
+  const revived = await find();
+  assert.equal(revived.card_uid,card_uid);
+  assert.equal(revived.deck_uid,second.deck_uid);
+  assert.deepEqual([revived.reps,revived.due_at_ms,revived.fsrs_s,revived.suspended],
+    [1,before.due_at_ms,before.fsrs_s,true]);
+  // A deliberate browser deletion must survive editing an unrelated field.
+  await rpc('browser.bulk',{action:'delete',card_uids:[card_uid]});
+  assert.equal((await edit([both[0],'changed'])).card_count,1);
+  await edit(one);
+  await edit(both);
+  assert.equal((await find()).card_uid,card_uid);
+  const path = await extractBackup(bytes,join(root,'backup'));
+  const snapshot = JSON.parse(await readFile(join(path,'records/snapshot.json'),'utf8'));
+  const matching = snapshot.cards.filter(c=>c.note_uid===note_uid && c.ordinal===2);
+  assert.equal(matching.length,1);
+  assert.equal(matching[0].due_at_ms,before.due_at_ms);
+  const [,state,detail] = native(join(root,'vault'),[
+    ['backup.restore',{path}],['vault.state'],['browser.card_detail',{card_uid}]]);
+  assert.equal(state.totals.cards,2);
+  assert.equal(detail.total_history,1);
+  assert.equal(detail.deck_uid,second.deck_uid);
+  assert.equal(detail.reps,1);
+  // Native restore recomputes FSRS from the review with a float32 solver.
+  assert.ok(Math.abs(detail.due_at_ms-before.due_at_ms)<2000);
+  assert.ok(Math.abs(detail.stability-before.fsrs_s)<0.001);
+  assert.equal(detail.suspended,true);
+});
+
+test('recreating a deleted branch reuses only the requested deck paths and restores in Blood',{skip:!bin},async t => {
+  const root = await mkdtemp(join(tmpdir(),'recolo-deck-return-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const {rpc,bytes} = client('deck-return');
+  const name = 'Course::Term::Unit';
+  const {deck_uid} = await rpc('deck.create',{name});
+  await rpc('deck.create',{name:'Course::Other'});
+  await rpc('deck.set_limits',{deck_uid,new_limit:7,review_limit:42});
+  await rpc('editor.save_note',{deck_uid,field_values:['Retired','Answer']});
+  const original = await rpc('vault.state');
+  const parent = original.decks.find(d=>d.full_path==='Course');
+  const old = new Map(original.decks.map(d=>[d.full_path,d.uid]));
+  await rpc('review.commit',{card_uid:original.active_card.card_uid,rating:3});
+  await rpc('deck.delete',{deck_uid:parent.uid});
+  assert.equal((await rpc('vault.state')).totals.decks,0);
+  const created = await rpc('deck.create',{name});
+  assert.equal(created.deck_uid,deck_uid);
+  const after = await rpc('vault.state');
+  assert.equal(after.totals.decks,3);
+  assert.equal(after.totals.notes,0);
+  assert.equal(after.totals.cards,0);
+  for (const d of after.decks) assert.equal(d.uid,old.get(d.full_path));
+  const unit = after.decks.find(d=>d.uid===deck_uid);
+  assert.deepEqual([unit.new_limit,unit.review_limit,unit.new_today],[7,42,1]);
+  await rpc('editor.save_note',{deck_uid,field_values:['Active','Answer']});
+  const path = await extractBackup(bytes,join(root,'backup'));
+  const [,state,query] = native(join(root,'vault'),[
+    ['backup.restore',{path}],['vault.state'],['browser.query']]);
+  assert.equal(state.totals.decks,3);
+  assert.equal(state.totals.notes,1);
+  assert.equal(query.total,1);
+  assert.equal(query.rows[0].deck_uid,deck_uid);
+  assert.equal(query.rows[0].title,'Active');
+});
+
+test('backup restore rejects duplicate native keys even on deleted rows before replacing a vault',async () => {
+  const {rpc,bytes,request,revision} = client('unique-keys');
+  const {deck_uid} = await rpc('deck.create',{name:'Kept'});
+  await rpc('editor.save_note',{deck_uid,field_values:['One','Two']});
+  const before = await revision();
+  const backup = await bytes('/api/download/backup');
+  for (const table of ['decks','cards']) {
+    const files = unpack(gunzipSync(backup));
+    const index = JSON.parse(files.get('backup.json').toString());
+    const record = index.records.find(r=>r.path==='snapshot.json');
+    const snapshot = JSON.parse(files.get('records/snapshot.json').toString());
+    snapshot[table].push({...snapshot[table][0],uid:crypto.randomUUID(),deleted_at_ms:Date.now()});
+    const data = Buffer.from(JSON.stringify(snapshot));
+    Object.assign(record,{bytes:data.length,sha256:await hash(data)});
+    files.set('records/snapshot.json',data);
+    files.set('backup.json',Buffer.from(JSON.stringify(index)));
+    const bad = await new Response(pack(files,['media'])).arrayBuffer();
+    const response = await request('/api/upload/backup',bad);
+    assert.equal(response.status,400,table);
+    assert.equal((await response.json()).error.code,'INVALID_BACKUP');
+    assert.equal(await revision(),before);
+  }
+  assert.equal((await rpc('vault.state')).active_card.deck_uid,deck_uid);
+});

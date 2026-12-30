@@ -162,3 +162,22 @@ test('case-only upload collisions preserve original paths and round-trip through
   assert.deepEqual(checked.missing_files,[]);
   assert.equal(checked.deleted_unused,0);
 });
+
+test('renaming a deck moves its deleted descendants and rejects reserved destination paths',async () => {
+  const {rpc,revision,bytes} = client('deck-rename-deleted');
+  const root = await rpc('deck.create',{name:'Start'});
+  const child = await rpc('deck.create',{name:'Start::Child'});
+  await rpc('deck.delete',{deck_uid:child.deck_uid});
+  await rpc('deck.rename',{deck_uid:root.deck_uid,name:'New::Parent'});
+  const copy = client('deck-renamed-backup');
+  assert.equal((await copy.request('/api/upload/backup',await bytes('/api/download/backup'))).status,200);
+  const recreated = await rpc('deck.create',{name:'New::Parent::Child'});
+  assert.equal(recreated.deck_uid,child.deck_uid);
+  const reserved = await rpc('deck.create',{name:'Archive'});
+  await rpc('deck.delete',{deck_uid:reserved.deck_uid});
+  const another = await rpc('deck.create',{name:'Separate'});
+  const before = await revision();
+  await rpc('deck.rename',{deck_uid:another.deck_uid,name:'Archive'},409);
+  assert.equal(await revision(),before);
+  assert.equal((await rpc('deck.create',{name:'Archive'})).deck_uid,reserved.deck_uid);
+});

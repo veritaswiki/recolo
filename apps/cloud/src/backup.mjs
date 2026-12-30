@@ -74,9 +74,14 @@ function validate(s,events,retractions,files) {
     check(Array.isArray(w) && w.length === 34 && w.every(Number.isFinite) && w[25] > 0 && w[26] > 0);
     check(p.desired_retention > 0 && p.desired_retention < 1 && p.max_interval_days > 0);
   }
+  // Native SQLite enforces both keys across live and deleted rows. Reject
+  // collisions before a restore can replace the current vault.
+  const paths = new Set(), slots = new Set();
   const byId = new Map(s.decks.map(d => [d.uid,d]));
   for (const d of s.decks) {
     strings([d.full_path,d.name],2,1024);
+    requireValue(!paths.has(d.full_path),'备份含重复卡组路径。Duplicate deck path in backup.','INVALID_BACKUP');
+    paths.add(d.full_path);
     check(presets.has(d.preset_uid));
     let depth = 0;
     for (let p = d; p.parent_uid != null; p = byId.get(p.parent_uid)) {
@@ -98,6 +103,10 @@ function validate(s,events,retractions,files) {
   }
   for (const c of s.cards) {
     check(notes.has(c.note_uid) && decks.has(c.deck_uid) && typeof c.suspended === 'boolean');
+    const slot = JSON.stringify([c.note_uid,c.ordinal]);
+    check(Number.isSafeInteger(c.ordinal) && c.ordinal >= 0);
+    requireValue(!slots.has(slot),'备份中同一笔记的卡片编号重复。Duplicate card ordinal in backup.','INVALID_BACKUP');
+    slots.add(slot);
     integer(c.state,0,3);
     integer(c.due_at_ms,0,8640000000000000);
     if (c.fsrs_s) check(c.fsrs_s > 0 && c.fsrs_s_fast > 0 && c.fsrs_d >= 1 && c.fsrs_d <= 10);

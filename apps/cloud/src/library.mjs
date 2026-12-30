@@ -14,12 +14,19 @@ export function ensureDeck(ctx, name) {
   let parent = null;
   for (const [depth, part] of parts.entries()) {
     const path = parts.slice(0, depth + 1).join('::');
-    let deck = ctx.s.decks.find(d => live(d) && d.full_path === path);
-    if (!deck) {
-      deck = { uid: uid(), name: part, full_path: path, depth, parent_uid: parent?.uid ?? null,
-        preset_uid: parent?.preset_uid ?? ctx.presets.values().next().value.uid, collapsed: false,
-        daily_new_limit: 20, daily_review_limit: 200, updated_at_ms: ctx.stamp, deleted_at_ms: null };
-      ctx.s.decks.push(deck);
+    // A deleted deck still owns its path in the native database. Restore
+    // only the requested chain, leaving its old notes and siblings deleted.
+    // Prefer the live row if an older vault already contains a duplicate.
+    let deck = ctx.s.decks.find(d => live(d) && d.full_path === path)
+      ?? ctx.s.decks.find(d => d.full_path === path);
+    if (!deck || !live(deck)) {
+      if (!deck) {
+        deck = {uid:uid(), full_path:path, collapsed:false, daily_new_limit:20, daily_review_limit:200};
+        ctx.s.decks.push(deck);
+      }
+      Object.assign(deck,{name:part, depth, parent_uid:parent?.uid ?? null,
+        preset_uid:parent?.preset_uid ?? ctx.presets.values().next().value.uid,
+        updated_at_ms:ctx.stamp, deleted_at_ms:null});
       ctx.decks.set(deck.uid, deck);
     }
     parent = deck;
@@ -47,25 +54,32 @@ export function deckOperation(ctx, method, p) {
     return {ok: true, deck_uid: d.uid, new_limit: d.daily_new_limit, review_limit: d.daily_review_limit};
   }
   const old = d.full_path;
-  const subtree = [...ctx.decks.values()].filter(x => inDeck(x.full_path, old));
+  const subtree = s.decks.filter(x => inDeck(x.full_path, old));
   if (method === 'deck.rename') {
     const parts = pathParts(p.name);
     const name = parts.pop();
     const prefix = parts.length ? parts.join('::') : ctx.decks.get(d.parent_uid)?.full_path;
     requireValue(!prefix || !inDeck(prefix,old), 'A deck cannot contain itself');
     const path = prefix ? prefix + '::' + name : name;
-    requireValue(!s.decks.some(other => live(other) && other !== d && other.full_path === path), 'Deck name already exists', 'CONFLICT', 409);
+    // Deleted descendants retain parent references and must move too. Check
+    // the entire destination against all reserved paths before creating parents.
+    const occupied = new Set(s.decks.filter(x => !inDeck(x.full_path,old)).map(x => x.full_path));
+    const moves = subtree.map(item => {
+      const next = path + item.full_path.slice(old.length);
+      requireValue(!occupied.has(next), 'Deck name already exists', 'CONFLICT', 409);
+      return {item, next, depth:pathParts(next).length-1};
+    });
     d.name = name;
     d.parent_uid = prefix ? ensureDeck(ctx,prefix).uid : null;
-    for (const item of subtree) {
-      item.full_path = path + item.full_path.slice(old.length);
-      item.depth = item.full_path.split('::').length - 1;
+    for (const {item,next,depth} of moves) {
+      item.full_path = next;
+      item.depth = depth;
       item.updated_at_ms = stamp;
     }
     return {ok: true, deck_uid: d.uid, name: d.name, full_path: d.full_path};
   }
   requireValue(method === 'deck.delete');
-  for (const deck of subtree) remove(deck, stamp);
+  for (const deck of subtree) if (live(deck)) remove(deck, stamp);
   const outside = new Map();
   for (const card of ctx.cards) {
     if (!live(ctx.decks.get(card.deck_uid))) remove(card, stamp);
@@ -102,21 +116,23 @@ function cardOrdinals(type, fields) {
 function syncCards(ctx, note, type, previous, oldDeck) {
   const targets = cardOrdinals(type, JSON.parse(note.fields_json));
   requireValue(targets.length && targets.length <= 100, '没有生成卡片，请检查正面或填空标记。Check the question or cloze markers.');
-  const siblings = ctx.s.cards.filter(c => c.note_uid === note.uid);
+  const siblings = new Map(ctx.s.cards.filter(c => c.note_uid === note.uid).map(c=>[c.ordinal,c]));
   const active = new Map();
-  for (const c of siblings.filter(live)) {
-    if (!targets.includes(c.ordinal)) remove(c,ctx.stamp);
-    else {
-      if (c.deck_uid === oldDeck) c.deck_uid = note.deck_uid;
-      active.set(c.ordinal, c);
-    }
+  for (const c of siblings.values()) {
+    if (live(c) && !targets.includes(c.ordinal)) remove(c,ctx.stamp);
   }
   for (const i of targets) {
-    if (active.has(i)) continue;
-    // Don't resurrect an intentionally deleted sibling on an unrelated edit.
-    if (previous.includes(i) && siblings.some(c => c.ordinal === i)) continue;
-    const card = blankCard(note, i, ctx.stamp);
-    ctx.s.cards.push(card);
+    let card = siblings.get(i);
+    if (!card) {
+      card = blankCard(note,i,ctx.stamp);
+      ctx.s.cards.push(card);
+    } else if (!live(card)) {
+      // An unrelated edit must not reverse an explicit browser deletion.
+      if (previous.includes(i)) continue;
+      Object.assign(card,{deleted_at_ms:null, deck_uid:note.deck_uid, updated_at_ms:ctx.stamp});
+    } else if (card.deck_uid === oldDeck) {
+      card.deck_uid = note.deck_uid;
+    }
     active.set(i, card);
   }
   requireValue(active.size, 'No active cards generated');
@@ -142,7 +158,7 @@ export function saveNote(ctx, p) {
   const n = p.note_uid ? findLive(ctx.s.notes, p.note_uid, 'Note')
     : {uid: uid(), created_at_ms: ctx.stamp, deleted_at_ms: null, anki_guid: null};
   if (p.note_uid) checkRevision(p.expected_revision, ctx.noteRev(n), 'NOTE');
-  const previous = n.fields_json ? cardOrdinals(ctx.types.get(n.note_type_uid), JSON.parse(n.fields_json)) : [];
+  const previous = n.note_type_uid === typeId ? cardOrdinals(type, JSON.parse(n.fields_json)) : [];
   const oldDeck = n.deck_uid;
   Object.assign(n, {deck_uid: deck.uid, note_kind: type.note_type.kind === 'cloze' ? 'cloze' : 'basic',
     front_md: fields[0] || '', back_md: fields[1] || '', extra_md: fields[2] || '',
