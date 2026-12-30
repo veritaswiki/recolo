@@ -9,6 +9,19 @@ export const dayISO = day => new Date(day * DAY).toISOString().slice(0, 10);
 export const dayAt = (ms, offset, rollover) => Math.floor((ms + offset * 1000 - rollover * 3600000) / DAY);
 export const cardStates = ['new', 'learning', 'review', 'relearning'];
 
+// The scheduling projection has no card identity, deck or suspension flags.
+// Only these fields can be restored from a history-free card's first grade.
+const newSchedule = {
+  state:0, fsrs_s:null, fsrs_s_fast:null, fsrs_d:null, fsrs_due_at_ms:0, due_at_ms:0, due_day:0,
+  review_count:0, lapses:0, last_review_ms:null, last_review_day:null, first_review_day:null,
+  last_global_new_seen:0, last_global_rev_seen:0, cum_elapsed_days:0, cum_elapsed_seconds:0,
+};
+export function scheduleOf(card) {
+  const result = {...newSchedule};
+  if (card) for (const key of Object.keys(result)) result[key] = card[key] ?? result[key];
+  return result;
+}
+
 export class Problem extends Error {
   constructor(code, message, status = 400) {
     super(message);

@@ -1,5 +1,5 @@
 import { DAY, project, curve, presetView, advance, interval, clamp } from './fsrs.mjs';
-import { checkRevision, cardStates, context, counters, retractReviews, uid, inDeck, integer, requireValue, canSeed } from './vault.mjs';
+import { checkRevision, cardStates, context, counters, retractReviews, scheduleOf, uid, inDeck, integer, requireValue, canSeed } from './vault.mjs';
 import { renderedCard } from './render.mjs';
 import { bulk } from './library.mjs';
 
@@ -141,6 +141,11 @@ function commit(ctx, card, p) {
     day_offset:day, duration_ms:integer(p.duration_ms ?? 0,0,4294967295), rating, state_before:card.state,
     is_first_review:first, elapsed_seconds:elapsed * 86400, elapsed_days:elapsed, scheduler_kind:'fsrs7',
     model_sha256:null, feature_schema_ver:1};
+  // An Anki card can have a schedule but no revlog. Its first local grade
+  // must carry that starting point when the one-step undo cache expires.
+  if (!first && card.fsrs_s && !ctx.events.some(e => e.card_uid === card.uid)) {
+    event.baseline = scheduleOf(card);
+  }
   v.undo = {event:event.event_uid, before:{...card}};
   v.events.push(event);
   const counts = counters([...ctx.events,event]);
@@ -162,13 +167,12 @@ export function nextState(e) {
 // Reconstruct earlier memory after multiple undos or a restore, when the
 // fast-path pre-review snapshot is no longer available.
 export function replay(ctx, card, events) {
-  const memory = {state:0, fsrs_s:null, fsrs_s_fast:null, fsrs_d:null, fsrs_due_at_ms:0, due_at_ms:0, due_day:0,
-    review_count:0, lapses:0, last_review_ms:null, last_review_day:null, first_review_day:null,
-    last_global_new_seen:0, last_global_rev_seen:0, cum_elapsed_days:0, cum_elapsed_seconds:0};
+  const memory = scheduleOf();
   let fresh = 0;
   for (const [i,e] of events.entries()) {
     if (e.is_first_review) fresh++;
     if (e.card_uid !== card.uid) continue;
+    if (e.baseline) Object.assign(memory,scheduleOf(e.baseline));
     const preset = ctx.presets.get(e.preset_uid) || ctx.preset(card);
     const w = JSON.parse(preset.fsrs7_params_json);
     Object.assign(memory, advance(e.is_first_review ? {} : memory, e.elapsed_days || 0, e.rating, w));
@@ -190,7 +194,8 @@ function undo(ctx, p) {
   checkRevision(p.expected_event_uid, e?.event_uid, 'REVIEW');
   requireValue(e, 'No review to undo', 'NO_UNDO');
   const card = ctx.cards.find(c => c.uid === e.card_uid);
-  const before = v.undo?.event === e.event_uid ? v.undo.before : replay(ctx,card,ctx.events.slice(0,-1));
+  const before = v.undo?.event === e.event_uid ? v.undo.before :
+    e.baseline ? scheduleOf(e.baseline) : replay(ctx,card,ctx.events.slice(0,-1));
   // A move, suspension or bury that followed the grade is a separate action.
   Object.assign(card, before, {deck_uid:card.deck_uid, suspended:card.suspended,
     buried_until_day:card.buried_until_day, updated_at_ms:stamp});

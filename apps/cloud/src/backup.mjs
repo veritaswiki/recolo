@@ -1,12 +1,11 @@
-import { Problem, live, requireValue, integer, strings, uid } from './vault.mjs';
+import { Problem, live, requireValue, integer, scheduleOf, strings, uid } from './vault.mjs';
 import { hash, utf8, text, limits, tooLarge } from './storage.mjs';
-import { validPath } from './media.mjs';
+import { pathKey, validPath } from './media.mjs';
 import { noteMedia } from './render.mjs';
 import { pack, unpack } from './tar.mjs';
 
 const records = ['snapshot.json','review_events.jsonl','event_retractions.jsonl','rwkv_manifest_ref.json','media/manifest.json'];
 const check = ok => requireValue(ok,'备份内容不完整或已损坏。Invalid Recolo backup.','INVALID_BACKUP');
-const key = path => path.normalize('NFC').toLowerCase();
 const pathOf = name => name.startsWith('media/') ? name : 'media/' + name;
 const json = obj => utf8.encode(JSON.stringify(obj));
 const lines = items => utf8.encode(items.map(v => JSON.stringify(v)+'\n').join(''));
@@ -106,9 +105,20 @@ function validate(s,events,retractions,files) {
   references(s,files);
   const ids = unique(events,'event_uid');
   unique(retractions,'retraction_uid');
+  const scheduleKeys = Object.keys(scheduleOf());
   for (const e of events) {
     check(cards.has(e.card_uid) && Number.isSafeInteger(e.reviewed_at_ms) && Number.isSafeInteger(e.day_offset));
     integer(e.rating,1,4);
+    if (e.baseline != null) {
+      const b = e.baseline;
+      check(!e.is_first_review && b.state === e.state_before && Object.keys(b).length === scheduleKeys.length);
+      check(scheduleKeys.every(k => Number.isFinite(b[k]) || (k === 'first_review_day' && b[k] === null)));
+      check(b.fsrs_s > 0 && b.fsrs_s_fast > 0 && b.fsrs_d >= 1 && b.fsrs_d <= 10);
+      integer(b.state,0,3);
+      integer(b.review_count,1,Number.MAX_SAFE_INTEGER);
+      integer(b.lapses,0,Number.MAX_SAFE_INTEGER);
+      for (const ms of [b.last_review_ms,b.due_at_ms,b.fsrs_due_at_ms]) integer(ms,0,8640000000000000);
+    }
   }
   for (const r of retractions) check(ids.has(r.target_event_uid));
 }
@@ -126,8 +136,8 @@ async function readArchive(data) {
       check(validPath(path) && (record ? records.includes(path) || /^decks\/.+\.md$/.test(path) : path.startsWith('media/')));
       const entry = record ? 'records/'+path : path;
       const bytes = files.get(entry);
-      check(!seen.has(key(entry)) && bytes && bytes.length === item.bytes && await hash(bytes) === item.sha256);
-      seen.add(key(entry));
+      check(!seen.has(pathKey(entry)) && bytes && bytes.length === item.bytes && await hash(bytes) === item.sha256);
+      seen.add(pathKey(entry));
     }
   }
   check(seen.size === files.size && records.every(path => files.has('records/' + path)));

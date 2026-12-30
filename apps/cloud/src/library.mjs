@@ -1,4 +1,4 @@
-import { uid, checkRevision, findLive, inDeck, integer, live, requireValue, retractReviews, strings } from './vault.mjs';
+import { uid, checkRevision, findLive, inDeck, integer, live, requireValue, retractReviews, scheduleOf, strings } from './vault.mjs';
 import { ordinals, mediaRefs, plain, render } from './render.mjs';
 import { DAY } from './fsrs.mjs';
 
@@ -81,18 +81,21 @@ export function deckOperation(ctx, method, p) {
 }
 
 function blankCard(note, ordinal, stamp) {
-  return {uid: uid(), note_uid: note.uid, deck_uid: note.deck_uid, ordinal,
-    state: 0, due_at_ms: 0, due_day: 0, first_review_day: null, last_review_ms: null, last_review_day: null,
-    cum_elapsed_days: 0, cum_elapsed_seconds: 0, last_global_new_seen: 0, last_global_rev_seen: 0,
-    review_count: 0, lapses: 0, suspended: false, buried_until_day: -1, fsrs_s: null, fsrs_s_fast: null,
-    fsrs_d: null, fsrs_due_at_ms: 0, rwkv_due_at_ms: null, updated_at_ms: stamp, deleted_at_ms: null};
+  return {uid: uid(), note_uid: note.uid, deck_uid: note.deck_uid, ordinal, ...scheduleOf(),
+    suspended: false, buried_until_day: -1, rwkv_due_at_ms: null, updated_at_ms: stamp, deleted_at_ms: null};
 }
 
 function cardOrdinals(type, fields) {
   if (type.note_type.kind === 'cloze') return ordinals(fields,type);
+  const empty = type.fields.map(()=>'');
   return type.templates.filter(t => {
-    const {front_html,front_audio} = render(type, fields, '', [], t.ord);
-    return plain(front_html) || /<img\b/.test(front_html) || front_audio.length;
+    const question = values => render(type,values,'',[],t.ord,{afmt:''});
+    const {front_html,front_audio} = question(fields);
+    if (front_audio.length) return true;
+    if (!front_html.replace(/<[^>]+>/g,'').trim() && !/<img\b/.test(front_html)) return false;
+    // A label alone is insufficient in a field-driven template. Comparing
+    // expansions also handles conditional prompts whose text is all static.
+    return !t.qfmt.includes('{{') || front_html !== question(empty).front_html;
   }).map(t => t.ord);
 }
 

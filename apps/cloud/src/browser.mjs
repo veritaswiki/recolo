@@ -106,7 +106,7 @@ export function detail(ctx,p) {
   let memory = {};
   const history = ctx.events.filter(e => e.card_uid === c.uid).map(e => {
     const preset = ctx.presets.get(e.preset_uid) || ctx.preset(c), w = JSON.parse(preset.fsrs7_params_json);
-    memory = advance(e.is_first_review ? {} : memory,e.elapsed_days || 0,e.rating,w);
+    memory = advance(e.is_first_review ? {} : e.baseline ?? memory,e.elapsed_days || 0,e.rating,w);
     return {reviewed_at_ms:e.reviewed_at_ms, day_iso:ctx.iso(e.day_offset), rating:e.rating, duration_ms:e.duration_ms,
       elapsed_days:e.elapsed_days, scheduled_days:interval(memory,w,preset.desired_retention,preset.max_interval_days),
       state_before:cardStates[e.state_before], state_after:cardStates[nextState(e)]};

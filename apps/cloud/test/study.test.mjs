@@ -227,3 +227,26 @@ test('a deliberately cardless note cannot block template edits or resurrect its 
   assert.match(current.active_card.css,/blue/);
   await rpc('editor.save_note',{deck_uid,note_type_uid,field_values:['','only back']},400);
 });
+
+test('static labels cannot generate a question when its field is empty',async () => {
+  const {rpc} = client('question-labels');
+  const {deck_uid} = await rpc('deck.create',{name:'Prompts'});
+  const types = (await rpc('vault.state')).note_types;
+  const basic = types.find(t=>t.name==='Basic').uid;
+  const reverse = types.find(t=>t.name==='Basic (and reversed card)').uid;
+  const template = (note_type_uid,template_ordinal,qfmt) => rpc('editor.save_template',
+    {note_type_uid,template_ordinal,qfmt,afmt:'{{Back}}'});
+  await template(basic,0,'Question: {{Front}}');
+  const save = (note_type_uid,field_values,status=200) => rpc('editor.save_note',
+    {deck_uid,note_type_uid,field_values},status);
+  await save(basic,['','Answer'],400);
+  await save(basic,['  ','Answer'],400);
+  await template(reverse,1,'Translate: {{Back}}');
+  assert.equal((await save(reverse,['Word',''])).card_count,1);
+  assert.equal((await save(reverse,['Word','Translation'])).card_count,2);
+  assert.equal((await save(reverse,['Word','[sound:spoken.wav]'])).card_count,2);
+  await template(basic,0,'{{#Back}}Name the capital{{/Back}}');
+  assert.equal((await save(basic,['','Paris'])).card_count,1);
+  await template(basic,0,'Name a European capital');
+  assert.equal((await save(basic,['','Rome'])).card_count,1);
+});

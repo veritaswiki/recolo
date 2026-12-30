@@ -79,7 +79,7 @@ function measure(events, w) {
   let loss = 0, squared = 0, seen = 0, observed = 0, expected = 0;
   const memories = new Map();
   for (const e of events) {
-    const last = e.is_first_review ? null : memories.get(e.card_uid);
+    const last = e.is_first_review ? null : e.baseline ?? memories.get(e.card_uid);
     const days = Math.max(0, e.elapsed_days || 0);
     if (last && days >= 0.01) {
       const p = clamp(curve(last, w)(days).recall, 1e-5, 1 - 1e-5);

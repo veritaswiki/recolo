@@ -4,7 +4,7 @@ import { exportPackage } from './anki-export.mjs';
 import { context, counters, dayAt, effectiveEvents, Problem, strings, uid, requireValue } from './vault.mjs';
 import { ensureDeck, saveNote } from './library.mjs';
 import { nextState, replay } from './study.mjs';
-import { validPath } from './media.mjs';
+import { pathKey, validPath } from './media.mjs';
 import { limits, hash, tooLarge } from './storage.mjs';
 import { DAY } from './fsrs.mjs';
 
@@ -152,7 +152,7 @@ async function load(ctx,io,pkg,content) {
       const path = 'media/' + name;
       check(validPath(path) && name && bytes.length);
       const sha = await hash(bytes);
-      const old = ctx.v.files.find(f => f.path.normalize().toLowerCase() === path.normalize().toLowerCase());
+      const old = ctx.v.files.find(f => pathKey(f.path) === pathKey(path));
       if (old) {
         requireValue(path === old.path && (old.sha256 || await hash(await io.read(old))) === sha,
           '媒体文件名冲突。Media name conflict.','MEDIA_CONFLICT',409);

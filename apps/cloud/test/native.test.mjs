@@ -10,6 +10,7 @@ import initSqlJs from 'sql.js';
 import { packDirectoryToTarGz, prepareUploadedBackupPath } from '../../web/backup-archive.mjs';
 import { client } from './support.mjs';
 import { pack, unpack } from '../src/tar.mjs';
+import { hash } from '../src/storage.mjs';
 import { context, freshVault, demoChime } from '../src/vault.mjs';
 import { dispatch } from '../src/rpc.mjs';
 
@@ -227,7 +228,46 @@ test('history-free Anki schedules initialize FSRS-7 memory like Blood',{skip:!bi
     ['browser.card_detail',{card_uid:nativeId}]]);
   assert.ok(Math.abs(nativeNext.interval_days-next.interval_days)<0.1,
     JSON.stringify([nativeNext.interval_days,next.interval_days]));
+  // Only the latest grade has a fast undo snapshot. Earlier undos must start
+  // from the schedule imported without revlogs, including after a restore.
+  const second = await rpc('review.commit',{card_uid,rating:1});
+  const afterTwo = await bytes('/api/download/backup');
+  await rpc('review.undo',{expected_event_uid:second.undo_event_uid});
   const prior = await rpc('review.undo',{expected_event_uid:graded.undo_event_uid});
   assert.equal(prior.totals.events,0);
-  assert.equal((await rpc('browser.card_detail',{card_uid})).stability,100);
+  const original = rows.find(c=>!c.suspended);
+  const schedule = c=>[c.reps,c.lapses,c.stability,c.difficulty,c.due_at_ms,c.interval_days,c.state];
+  assert.deepEqual(schedule(await rpc('browser.card_detail',{card_uid})),schedule(original));
+  assert.ok(Math.abs(next.history[0].scheduled_days-next.interval_days)<0.001);
+  const copy = client('anki-schedule-restored');
+  assert.equal((await copy.request('/api/upload/backup',afterTwo)).status,200);
+  await copy.rpc('review.undo',{expected_event_uid:second.undo_event_uid});
+  assert.deepEqual(schedule(await copy.rpc('browser.card_detail',{card_uid})),schedule(next));
+  await copy.rpc('review.undo',{expected_event_uid:graded.undo_event_uid});
+  assert.deepEqual(schedule(await copy.rpc('browser.card_detail',{card_uid})),schedule(original));
+  const extracted = await extractBackup(async()=>afterTwo,join(root,'with-imported-schedule'));
+  const [,restored] = native(join(root,'restored'),[['backup.restore',{path:extracted}],['vault.state']]);
+  assert.equal(restored.totals.events,2);
+  // Even a checksum-consistent archive must not replace the vault with a
+  // baseline that could overwrite a card's identity during a later undo.
+  const invalid = unpack(gunzipSync(afterTwo));
+  const index = JSON.parse(invalid.get('backup.json').toString());
+  const record = index.records.find(r=>r.path==='review_events.jsonl');
+  const events = invalid.get('records/'+record.path).toString().trim().split('\n').map(s=>JSON.parse(s));
+  events[0].baseline.uid = 'wrong-card';
+  const log = Buffer.from(events.map(e=>JSON.stringify(e)+'\n').join(''));
+  invalid.set('records/'+record.path,log);
+  Object.assign(record,{bytes:log.length,sha256:await hash(log)});
+  invalid.set('backup.json',Buffer.from(JSON.stringify(index)));
+  const bad = await new Response(pack(invalid,['media'])).arrayBuffer();
+  const revision = await copy.revision();
+  assert.equal((await copy.request('/api/upload/backup',bad)).status,400);
+  assert.equal(await copy.revision(),revision);
+  await rpc('browser.bulk',{action:'reset',card_uids:[card_uid]});
+  const fresh = await rpc('review.commit',{card_uid,rating:3});
+  const repeat = await rpc('review.commit',{card_uid,rating:3});
+  await rpc('review.undo',{expected_event_uid:repeat.undo_event_uid});
+  await rpc('review.undo',{expected_event_uid:fresh.undo_event_uid});
+  const cleared = await rpc('browser.card_detail',{card_uid});
+  assert.deepEqual([cleared.state,cleared.reps,cleared.stability],['new',0,null]);
 });

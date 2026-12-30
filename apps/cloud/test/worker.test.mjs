@@ -135,3 +135,30 @@ test('a corrupt backup or restore racing another write cannot replace the live v
   await rpc('review.commit',{card_uid:before.active_card.card_uid,rating:3,expected_revision:before.active_card.revision},409);
   assert.equal((await bytes('/media/chime.wav')).length,15920);
 });
+
+test('case-only upload collisions preserve original paths and round-trip through a full backup',async () => {
+  const owner = client('case-media');
+  async function upload(name,body) {
+    const res = await owner.request('/api/upload/media',body,{'X-Filename':name});
+    assert.equal(res.status,200);
+    return (await res.json()).result;
+  }
+  const first = await upload('Photo.png','original');
+  const alias = await upload('photo.png','original');
+  assert.equal(alias.deduplicated,true);
+  assert.equal(alias.rel_path,first.rel_path);
+  assert.equal(alias.url,first.url);
+  const second = await upload('photo.png','other');
+  assert.notEqual(second.rel_path.toLowerCase(),first.rel_path.toLowerCase());
+  assert.equal((await upload('PHOTO.PNG','other')).rel_path,second.rel_path);
+  assert.equal((await owner.rpc('media.check')).total_files_on_disk,2);
+  const {deck_uid} = await owner.rpc('deck.create',{name:'Media'});
+  await owner.rpc('editor.save_note',{deck_uid,field_values:[`![](${first.url})`,`![](${second.url})`]});
+  const copy = client('case-media-restored');
+  assert.equal((await copy.request('/api/upload/backup',await owner.bytes('/api/download/backup'))).status,200);
+  assert.equal(await (await copy.request(first.url)).text(),'original');
+  assert.equal(await (await copy.request(second.url)).text(),'other');
+  const checked = await copy.rpc('media.check',{delete_unused:true});
+  assert.deepEqual(checked.missing_files,[]);
+  assert.equal(checked.deleted_unused,0);
+});
