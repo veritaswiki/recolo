@@ -102,7 +102,7 @@ if test -f "$OUT/run.json"; then cat "$OUT/run.json"; fi
 
 | ID | 自动项与检查方法 | 通过依据与本地证据 |
 | --- | --- | --- |
-| C1 | 工具、清单、依赖、检查、lint、默认与发布全量测试、两种原生编译、各自 `otool -L` 和双次 `--smoke` | 用例结果缓存关闭，两套均应 picked = executed = passed = 235，failed / skipped / refused 均为 0。零 lint、零原生编译警告。逐一确认 AppKit、CoreFoundation、CoreGraphics、CoreVideo、Foundation、QuartzCore、WebKit、AVFoundation、Accelerate。实机见 `auto/item1-build.log`、`auto/tests.log`、`auto/linkage*.log`、`release-tests.log` |
+| C1 | 工具、清单、依赖、检查、lint、默认与发布全量测试、两种原生编译、各自 `otool -L` 和双次 `--smoke` | 用例结果缓存关闭，两套均应 picked = executed = passed = 240，failed / skipped / refused 均为 0。零 lint、零原生编译警告。逐一确认 AppKit、CoreFoundation、CoreGraphics、CoreVideo、Foundation、QuartzCore、WebKit、AVFoundation、Accelerate。实机见 `auto/item1-build.log`、`auto/tests.log`、`auto/linkage*.log`、`release-tests.log` |
 | C4–C6 | 检查 `card-host.log`，区分编译与窗口执行 | 带 `--window` 时无库夹具检查原生 520×440 按钮边界、选区后的按键、合成组合输入、过期消息、20 次同页翻面、焦点、遮罩、双语与离线 KaTeX。需另做应用内和实体键盘检查 |
 | C2 | 发布版 `--bench-rwkv`、benchmark 与 rwkv 筛选测试，另跑 `--bench-all` | 报 single_step 和 pool48 各自 SimdF32x4 / BlasLive 的 P50、P95、checksum_diff、样本数。检查数值有限、P95 ≥ P50、两个筛选套件非空通过。参考仓库合成测试的差异界限，单步 < 1e-4、池 < 1e-3，硬件若异常或超出则保留原始输出、复测并说明。附 `auto/rwkv.log`、`auto/item2-bench.log`、`bench-all.log`。记录检索、渲染与 48 卡重排时间。不要用合成基准代替真实模型延迟 |
 | C3 | 真实 APFS 上五次写入 SIGKILL，再在 16 MiB 复制途中各中断一次备份与恢复 | 每次回执都有序。已提交可以比已确认多一条，不能少。SQLite 完整性、外键、分片、清单、CRC 和重放一致。无半成品发布、无覆盖，重试哈希和记录一致。额外核对 116 个媒体文件，拒绝 7 类非法源和 15 类损坏备份。见 `auto/item3-apfs-sigkill.log`。这是进程中断，未模拟断电 |

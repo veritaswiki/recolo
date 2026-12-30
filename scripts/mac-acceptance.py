@@ -18,7 +18,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "0.5.4"
-TEST_COUNT = 235  # Both full suites at this candidate. A change needs investigation.
+TEST_COUNT = 240  # Both full suites at this candidate. A change needs investigation.
 ROWS = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "H", "L", "M", "U", "D")
 FRAMEWORKS = ("AppKit", "CoreFoundation", "CoreGraphics", "CoreVideo", "Foundation",
               "QuartzCore", "WebKit", "AVFoundation", "Accelerate")
