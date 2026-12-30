@@ -1,7 +1,3 @@
-/**
- * Synchronous zero-flash theme, language, motion, and pane-width hydration.
- * Loaded externally from 'self' before stylesheets so strict `script-src 'self'` CSP holds.
- */
 (() => {
   try {
     const raw = localStorage.getItem('recolo.web.prefs.v1');

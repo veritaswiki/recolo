@@ -819,24 +819,6 @@ priv fn sync_note_cards_in_tx(
                         "UPDATE cards SET deleted_at_ms = NULL, deck_uid = ?, updated_at_ms = ? WHERE uid = ?",
                         p_res.view_of(),
                     )?
-                } else if existing_card.deleted_at_ms is .None
-                    && existing_card.deck_uid != note.deck_uid
-                {
-                    let deck_changed = match previous {
-                        .Some(old) => old.deck_uid != note.deck_uid,
-                        .None => false,
-                    }
-                    if deck_changed {
-                        let p_mv: Vec<bsqlite.OwnedVal> = [
-                            bsqlite.OwnedVal.text(note.deck_uid),
-                            bsqlite.OwnedVal.Int(now_ms),
-                            bsqlite.OwnedVal.text(existing_card.uid),
-                        ]
-                        let _ = tx.exec_params(
-                            "UPDATE cards SET deck_uid = ?, updated_at_ms = ? WHERE uid = ?",
-                            p_mv.view_of(),
-                        )?
-                    }
                 }
             }
             .None => {
@@ -1027,6 +1009,7 @@ pub fn create_typed_note_with_cards(
     let search_norm = compute_note_fields_search_norm(input.fields.view_of(), input.tags.view_of())
 
     db.transaction_immediate(|mut tx: bsqlite.Database| -> TypedNoteOutcome {
+        let _ = require_live_deck(mut tx, input.deck_uid)?
         let bundle = match get_note_type_bundle(mut tx, input.note_type_uid.clone())? {
             .Some(b) => {
                 if b.note_type.deleted_at_ms is .Some(_) {
@@ -1099,6 +1082,7 @@ pub fn update_typed_note_with_cards(
     let search_norm = compute_note_fields_search_norm(upd.fields.view_of(), upd.tags.view_of())
 
     db.transaction_immediate(|mut tx: bsqlite.Database| -> TypedNoteOutcome {
+        let _ = require_live_deck(mut tx, upd.deck_uid)?
         let previous = get_note(mut tx, note_uid.clone())?
         let bundle = match get_note_type_bundle(mut tx, upd.note_type_uid.clone())? {
             .Some(b) => {
@@ -1134,6 +1118,21 @@ pub fn update_typed_note_with_cards(
         )?
         if changed == 0 {
             fail Error.NotFound { entity: "note", uid: note_uid.clone() }
+        }
+        // Changing the note's default deck moves its existing cards in that
+        // deck. Keep siblings the user placed in other decks where they are.
+        if previous is .Some(old) && old.deck_uid != upd.deck_uid {
+            let args: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(upd.deck_uid.clone()),
+                bsqlite.OwnedVal.Int(upd.updated_at_ms),
+                bsqlite.OwnedVal.text(note_uid.clone()),
+                bsqlite.OwnedVal.text(old.deck_uid),
+            ]
+            let _ = tx.exec_params(
+                r#"UPDATE cards SET deck_uid = ?, updated_at_ms = ?
+                   WHERE note_uid = ? AND deck_uid = ? AND deleted_at_ms IS NULL"#,
+                args.view_of(),
+            )?
         }
         let cards = sync_note_cards_in_tx(mut tx, note_uid.clone(), upd.updated_at_ms, previous)?
         if upd.require_cards && cards.is_empty() {

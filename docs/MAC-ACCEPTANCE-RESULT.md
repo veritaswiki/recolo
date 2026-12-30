@@ -2,7 +2,7 @@
 
 **结论　@DECISION@**　从 GO、HOLD、NO-GO 中选择一个，写明首要原因和下一步。GO 仅建议进入发布评审。
 
-- 目标仓库 `veritaswiki/recolo`，分支 `feat/recolo-statistics-v0.5.4`，指定提交 `@PIN@`
+- 目标仓库 `veritaswiki/recolo`，分支 `main`，指定提交 `@PIN@`
 - 实测 HEAD（开始、结束，各 40 位）及两次 `git status --porcelain` 结果
 - 执行者、起止 UTC、测试时使用的当地时区和 UTC 偏移
 - 物理 Mac 来源与确认依据、机型、芯片、内存、macOS 版本及 build、架构、Rosetta 与虚拟化检测结果

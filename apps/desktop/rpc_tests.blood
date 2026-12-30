@@ -596,4 +596,216 @@ test "RPC v2 extensions: Search DSL, sorting, deck.move, custom_study, FSRS opti
     }
 }
 
+test "RPC vault lock excludes a second desktop session and releases on close" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let busy = {
+            let srv = RpcServer.open("/shared-vault", 0, false)?
+            defer srv.close()
+            try {
+                let other = DesktopSession.open("/shared-vault")?
+                other.close()
+                false
+            } catch {
+                recolo.storage.Error.Conflict { .. } => true,
+                _ => ?,
+            }
+        }
+        assert busy
+        let reopened = DesktopSession.open("/shared-vault")?
+        reopened.close()
+    }
+}
 
+test "RPC restore recovery leaves originals in place on a partial move and can be retried" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let vault = "/partial"
+        std.sys.Fs.make_dir_all("/partial/media")?
+        std.sys.write_text("/partial/recolo.sqlite3", "original")?
+        std.sys.write_text("/partial/recolo.sqlite3-wal", "events")?
+        std.sys.write_text("/partial/media/image.jpg", "photo")?
+        std.sys.write_text("/partial/other", "unmanaged")?
+        let journal = std.path.join(vault, RESTORE_PENDING)
+        let work = prepare_restore_work(vault)?
+        std.sys.Fs.rename(work, journal)?
+        std.sys.Fs.rename("/partial/recolo.sqlite3", "${journal}/previous/recolo.sqlite3")?
+        // Simulate a rollback blocked by an unexpected file at the destination.
+        std.sys.write_text("/partial/recolo.sqlite3", "conflict")?
+        let blocked = try {
+            recover_pending_restore(vault)?
+            false
+        } catch {
+            recolo.storage.Error.Conflict { .. } => true,
+            _ => ?,
+        }
+        assert blocked
+        assert std.sys.Fs.read_text("${journal}/previous/recolo.sqlite3")? == "original"
+        assert std.sys.Fs.read_text("/partial/recolo.sqlite3")? == "conflict"
+        std.sys.Fs.remove("/partial/recolo.sqlite3")?
+        recover_pending_restore(vault)?
+        recover_pending_restore(vault)?
+        assert std.sys.Fs.read_text("/partial/recolo.sqlite3")? == "original"
+        assert std.sys.Fs.read_text("/partial/recolo.sqlite3-wal")? == "events"
+        assert std.sys.Fs.read_text("/partial/media/image.jpg")? == "photo"
+        assert std.sys.Fs.read_text("/partial/other")? == "unmanaged"
+        assert !std.sys.Fs.exists(journal)?
+    }
+}
+
+test "RPC startup rolls back an uncommitted replacement before opening SQLite" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let vault = "/interrupted"
+        let _ = {
+            let original = RpcServer.open(vault, 0, false)?
+            defer original.close()
+            rpc_test_ok_result(mut original, r#"{"id":1,"method":"deck.create","params":{"name":"Keep me"}}"#)?
+        }
+        std.sys.write_text("/interrupted/media/音频.wav", "old audio")?
+        std.sys.Fs.make_dir_all("/interrupted/rwkv_state")?
+        std.sys.write_text("/interrupted/rwkv_state/model", "old state")?
+        let work = prepare_restore_work(vault)?
+        std.sys.Fs.make_dir_all("${work}/next/media")?
+        std.sys.write_text("${work}/next/recolo.sqlite3", "incomplete replacement")?
+        std.sys.write_text("${work}/next/media/new.png", "new")?
+        begin_restore_swap(vault, work)?
+        std.sys.write_text("/interrupted/recolo.sqlite3-wal", "different database")?
+        let recovered = RpcServer.open(vault, 0, false)?
+        defer recovered.close()
+        let state = rpc_test_ok_result(mut recovered, r#"{"id":2,"method":"vault.state"}"#)?
+        assert state.get("totals")?.get("decks")?.as_u64() == .Some(1u64)
+        assert std.sys.Fs.read_text("/interrupted/media/音频.wav")? == "old audio"
+        assert std.sys.Fs.read_text("/interrupted/rwkv_state/model")? == "old state"
+        assert !std.sys.Fs.exists("/interrupted/media/new.png")?
+        assert !std.sys.Fs.exists(std.path.join(vault, RESTORE_PENDING))?
+    }
+}
+
+test "RPC stale grades and undo cannot change a newer review" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/rpc-reviews", 0, false)?
+        defer srv.close()
+        let _ = rpc_test_ok_result(mut srv, r#"{"id":1,"method":"demo.seed"}"#)?
+        let state = rpc_test_ok_result(mut srv, r#"{"id":1,"method":"vault.state","params":{"include_review":true}}"#)?
+        let card = state.get("active_card")?
+        let uid = card.get("card_uid")?.as_str() ?? ""
+        let rev = card.get("revision")?.as_str() ?? ""
+        let before = state.get("totals")?.get("events")?.as_u64() ?? 0u64
+        let prior = state.get("undo_event_uid")?.as_str() ?? ""
+        assert rev.len() == 64u64
+        assert !prior.is_empty()
+        let grade = "{\"id\":1,\"method\":\"review.commit\",\"params\":{\"card_uid\":\"${uid}\",\"rating\":3,\"expected_revision\":\"${rev}\"}}"
+        let committed = rpc_test_ok_result(mut srv, grade)?
+        let event = committed.get("undo_event_uid")?.as_str() ?? ""
+        assert event != prior && !event.is_empty()
+        let duplicate = rpc_test_call(mut srv, grade)?
+        assert duplicate.get("error")?.get("code")?.as_str() == .Some("STALE_REVIEW")
+        let stale = rpc_test_call(mut srv, "{\"id\":1,\"method\":\"review.undo\",\"params\":{\"expected_event_uid\":\"${prior}\"}}")?
+        assert stale.get("error")?.get("code")?.as_str() == .Some("STALE_REVIEW")
+        let after = rpc_test_ok_result(mut srv, r#"{"id":1,"method":"vault.state"}"#)?
+        assert after.get("totals")?.get("events")?.as_u64() == .Some(before + 1u64)
+        let undone = rpc_test_ok_result(mut srv, "{\"id\":1,\"method\":\"review.undo\",\"params\":{\"expected_event_uid\":\"${event}\"}}")?
+        assert undone.get("undone_card_uid")?.as_str() == .Some(uid.clone())
+    }
+}
+
+test "RPC editor revisions protect notes and templates under a fixed clock" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/rpc-editor", 0, false)?
+        defer srv.close()
+        let deck = rpc_test_ok_result(mut srv, r#"{"id":1,"method":"deck.create","params":{"name":"Drafts"}}"#)?
+        let did = deck.get("deck_uid")?.as_str() ?? ""
+        let created = rpc_test_ok_result(mut srv, "{\"id\":1,\"method\":\"editor.save_note\",\"params\":{\"deck_uid\":\"${did}\",\"field_values\":[\"Alpha\",\"Beta\"]}}")?
+        let uid = created.get("note_uid")?.as_str() ?? ""
+        let rev = created.get("revision")?.as_str() ?? ""
+        let load = "{\"id\":1,\"method\":\"editor.load_note\",\"params\":{\"note_uid\":\"${uid}\"}}"
+        let note = rpc_test_ok_result(mut srv, load)?
+        assert note.get("revision")?.as_str() == .Some(rev.clone())
+        let nt = note.get("note_type_uid")?.as_str() ?? ""
+        let edit = "{\"id\":1,\"method\":\"editor.save_note\",\"params\":{\"note_uid\":\"${uid}\",\"deck_uid\":\"${did}\",\"field_values\":[\"Omega\",\"Beta\"],\"expected_revision\":\"${rev}\"}}"
+        let saved = rpc_test_ok_result(mut srv, edit)?
+        assert saved.get("revision")?.as_str() != .Some(rev.clone())
+        let stale = rpc_test_call(mut srv, edit)?
+        assert stale.get("error")?.get("code")?.as_str() == .Some("STALE_NOTE")
+        let del = rpc_test_call(mut srv, "{\"id\":1,\"method\":\"editor.delete_note\",\"params\":{\"note_uid\":\"${uid}\",\"expected_revision\":\"${rev}\"}}")?
+        assert del.get("error")?.get("code")?.as_str() == .Some("STALE_NOTE")
+        let updated = rpc_test_ok_result(mut srv, load)?
+        assert updated.get("field_values")?.at(0u64)?.as_str() == .Some("Omega")
+        assert updated.get("revision")?.as_str() == saved.get("revision")?.as_str()
+        let state = rpc_test_ok_result(mut srv, r#"{"id":1,"method":"vault.state","params":{"include_review":true}}"#)?
+        let types = state.get("note_types")?
+        let revision = ""
+        for i in 0u64..types.len() {
+            if types.at(i)?.get("uid")?.as_str() == .Some(nt.clone()) {
+                revision = types.at(i)?.get("revision")?.as_str() ?? ""
+            }
+        }
+        assert revision.len() == 64u64
+        let save_tpl = "{\"id\":1,\"method\":\"editor.save_template\",\"params\":{\"note_type_uid\":\"${nt}\",\"qfmt\":\"Before {{Front}}\",\"afmt\":\"{{Back}}\",\"expected_revision\":\"${revision}\"}}"
+        let saved_tpl = rpc_test_ok_result(mut srv, save_tpl)?
+        assert saved_tpl.get("revision")?.as_str() != .Some(revision.clone())
+        let rejected = rpc_test_call(mut srv, save_tpl)?
+        assert rejected.get("error")?.get("code")?.as_str() == .Some("STALE_TEMPLATE")
+        let preview = rpc_test_ok_result(mut srv, "{\"id\":1,\"method\":\"editor.preview\",\"params\":{\"note_type_uid\":\"${nt}\",\"field_values\":[\"Test\",\"Answer\"]}}")?
+        assert (preview.get("front_html")?.as_str() ?? "").contains("Before")
+        let cloze = recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID
+        let partial = rpc_test_ok_result(mut srv, "{\"id\":1,\"method\":\"editor.preview\",\"params\":{\"note_type_uid\":\"${cloze}\",\"field_values\":[\"{{c3::answer}}\",\"\"],\"cloze_ordinal\":1}}")?
+        assert partial.get("active_cloze")?.as_u64() == .Some(3u64)
+        assert !(partial.get("front_html")?.as_str() ?? "").contains("answer")
+    }
+}
+
+test "RPC settings are atomic and desktop reopens with the saved study clock" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let vault = "/rpc-clock"
+        let _ = {
+            let srv = RpcServer.open(vault, 0, true)?
+            defer srv.close()
+            let good = rpc_test_ok_result(mut srv, r#"{"id":1,"method":"settings.update","params":{"language":"en","theme":"dark","rollover_hour":0,"follow_system_zone":false,"tz_offset_s":20700}}"#)?
+            assert good.get("meta")?.get("rollover_hour")?.as_i64() == .Some(0)
+            let bad = rpc_test_call(mut srv, r#"{"id":1,"method":"settings.update","params":{"language":"zh","theme":"light","rollover_hour":7,"follow_system_zone":true,"tz_offset_s":100000}}"#)?
+            assert bad.get("error")?.get("code")?.as_str() == .Some("INVALID_PARAMS")
+            let state = rpc_test_ok_result(mut srv, r#"{"id":1,"method":"vault.state"}"#)?
+            assert state.get("meta")?.get("language")?.as_str() == .Some("en")
+            assert state.get("meta")?.get("rollover_hour")?.as_i64() == .Some(0)
+            assert state.get("meta")?.get("tz_offset_s")?.as_i64() == .Some(20700)
+        }
+        let desktop = DesktopSession.open(vault, -18000, true)?
+        defer desktop.close()
+        assert !desktop.follow_system_zone
+        assert desktop.tz_offset_s == 20700
+        assert desktop.ui.zone_offset_s == 20700
+        assert desktop.ui.rollover_hour == 0
+        assert !desktop.ui.chinese
+        assert desktop.ui.theme is .Dark
+    }
+}
+
+test "RPC demo seed preserves user media and does not partially populate a conflicting vault" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/rpc-demo-media", 0, false)?
+        defer srv.close()
+        std.sys.write_text("/rpc-demo-media/media/chime.wav", "existing attachment")?
+        let resp = rpc_test_call(mut srv, r#"{"id":1,"method":"demo.seed","params":{"force":true}}"#)?
+        assert resp.get("ok")?.as_bool() == .Some(false)
+        assert std.sys.Fs.read_text("/rpc-demo-media/media/chime.wav")? == "existing attachment"
+        let state = rpc_test_ok_result(mut srv, r#"{"id":1,"method":"vault.state"}"#)?
+        assert state.get("totals")?.get("decks")?.as_u64() == .Some(0u64)
+    }
+}

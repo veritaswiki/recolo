@@ -7,17 +7,23 @@ on:
 
 jobs:
   linux-headless:
-    name: Linux Headless (check, test, build)
+    name: Linux Headless (native and Web)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install native build dependencies
         run: |
+          # The hosted Azure mirror can stall on Playwright's large dependency set.
+          # Keep the runner's other mirrors and the distribution's signing keys.
+          mirrors=/etc/apt/apt-mirrors.txt
+          if [[ -f "$mirrors" ]]; then
+            sudo sed -i -E 's|https?://azure\.archive\.ubuntu\.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' "$mirrors"
+          fi
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang libopenblas-dev
+          sudo apt-get install -y -qq clang libopenblas-dev fonts-noto-cjk
 
       - name: Install latest official blood
         run: |
@@ -36,7 +42,9 @@ jobs:
       - name: Workspace lint
         run: blood --frozen lint apps/desktop pkg/domain pkg/sched pkg/storage pkg/ui pkg/platform_mac
 
-      - name: Workspace tests (Layer A/B debug + release)
+      - name: Workspace tests in development and release (Layer A/B)
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
         run: |
           blood --frozen test
           blood --frozen test --release
@@ -47,6 +55,17 @@ jobs:
           blood --frozen build recolo.app.main --release -o ./build/recolo-linux
           ./build/recolo-linux --smoke
           ./build/recolo-linux --smoke
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check the Web gateway and native RPC round trips
+        run: |
+          bash -n scripts/run-web.sh
+          scripts/run-web.sh --help
+          npm --prefix apps/web run check
+          RECOLO_BIN="$PWD/build/recolo-linux" npm --prefix apps/web test
 
       - name: Verify committed study days against system time zones
         run: python3 scripts/check-study-clock.py ./build/recolo-linux
@@ -84,11 +103,14 @@ jobs:
           python3 -m pip install --no-deps --only-binary=:all: --require-hashes -r scripts/update-requirements.txt
           python3 -B scripts/test-update-feed.py
 
-      - name: Web Gateway & Frontend Playwright E2E (Chromium)
+      - name: Test study, editing, multi-tab conflicts and responsive layouts in Chromium and WebKit
         run: |
-          python3 -m pip install "playwright==1.65.2"
-          python3 -m playwright install --with-deps chromium
-          python3 -B scripts/test-web-e2e.py --engines chromium --core-bin ./build/recolo-linux
+          python3 -m pip install -r scripts/web-requirements.txt
+          python3 -m playwright install --with-deps --only-shell chromium webkit
+          python3 -B scripts/test-card-web.py --browser chromium
+          python3 -B scripts/test-card-web.py --browser webkit
+          python3 -B scripts/test-web-e2e.py --core-bin ./build/recolo-linux \
+            --engines chromium,webkit --screenshots-dir ./build/web-qa --json-out ./build/web-qa/results.json
 
   macos-arm64:
     name: macOS 15 ARM64 (check, test, native build)

@@ -162,7 +162,7 @@ function handleDeckMenuAction(act, uid) {
     openPromptModal({
       title: t(lang, 'decks.rename'),
       label: t(lang, 'decks.deckName'),
-      initialValue: deck.full_path || deck.name,
+      initialValue: deck.name,
       confirmLabel: t(lang, 'common.save'),
       onConfirm: (newName) => currentActions.renameDeck(deck.uid, newName),
     });

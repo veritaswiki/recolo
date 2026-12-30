@@ -23,6 +23,7 @@ fn rpc_handle_vault_state(mut s: DesktopSession, params: std.json.Value) -> str
         decks: proj.decks,
         note_types,
         can_undo: proj.can_undo,
+        undo_event_uid: proj.undo_event_uid,
         active_card: proj.active_card,
     })
 }
@@ -174,37 +175,7 @@ fn rpc_handle_deck_delete(mut s: DesktopSession, params: std.json.Value) -> str
     fails { RpcErr, bsqlite.Error, recolo.storage.Error }
 {
     let deck_uid = rpc_param_req_str(params, "deck_uid")?
-    let .Some(cur) = recolo.storage.get_deck(mut s.db, deck_uid)? else {
-        fail RpcErr { code: "NOT_FOUND", message: "Deck '${deck_uid}' not found." }
-    }
-    if cur.deleted_at_ms is .Some(_) {
-        fail RpcErr { code: "NOT_FOUND", message: "Deck '${deck_uid}' not found." }
-    }
-    let ts = now_unix_ms()
-    let subtree = recolo.storage.list_decks_under_prefix(mut s.db, cur.full_path)?
-    s.db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        for d in subtree {
-            let p_cards: Vec<bsqlite.OwnedVal> = [
-                bsqlite.OwnedVal.Int(ts),
-                bsqlite.OwnedVal.Int(ts),
-                bsqlite.OwnedVal.text(d.uid.clone()),
-            ]
-            let _ = tx.exec_params(
-                "UPDATE cards SET deleted_at_ms = ?, updated_at_ms = ? WHERE deck_uid = ? AND deleted_at_ms IS NULL",
-                p_cards.view_of(),
-            )?
-            let p_notes: Vec<bsqlite.OwnedVal> = [
-                bsqlite.OwnedVal.Int(ts),
-                bsqlite.OwnedVal.Int(ts),
-                bsqlite.OwnedVal.text(d.uid.clone()),
-            ]
-            let _ = tx.exec_params(
-                "UPDATE notes SET deleted_at_ms = ?, updated_at_ms = ? WHERE deck_uid = ? AND deleted_at_ms IS NULL",
-                p_notes.view_of(),
-            )?
-            recolo.storage.soft_delete_deck(mut tx, d.uid.clone(), ts)?
-        }
-    })?
+    recolo.storage.soft_delete_deck_tree(mut s.db, deck_uid, now_unix_ms())?
     s.record_write_commit()?
     std.json.encode<RpcOkResult>(RpcOkResult { ok: true })
 }
@@ -231,6 +202,7 @@ fn rpc_handle_review_render(mut s: DesktopSession, params: std.json.Value) -> st
     fails { RpcErr, bsqlite.Error }
 {
     let card_uid = rpc_param_req_str(params, "card_uid")?
+    check_review_revision(mut s, params, card_uid)?
     let typed_answer = rpc_param_opt_str(params, "typed_answer")? ?? ""
     let .Some(card) = recolo.storage.get_card(mut s.db, card_uid)? else {
         fail RpcErr { code: "NOT_FOUND", message: "Card '${card_uid}' not found." }
@@ -288,6 +260,7 @@ fn rpc_handle_review_commit(mut s: DesktopSession, params: std.json.Value) -> st
     }
 {
     let card_uid = rpc_param_req_str(params, "card_uid")?
+    check_review_revision(mut s, params, card_uid)?
     let rating_i64 = rpc_param_req_i64(params, "rating")?
     let .Some(rating) = recolo.domain.Rating.from_i64(rating_i64) else {
         fail RpcErr { code: "INVALID_PARAMS", message: "Rating must be 1 (Again), 2 (Hard), 3 (Good), or 4 (Easy)." }
@@ -342,6 +315,7 @@ fn rpc_handle_review_commit(mut s: DesktopSession, params: std.json.Value) -> st
     let proj = rpc_compute_projection(mut s, deck_prefix, true)?
     std.json.encode<RpcReviewSlice>(RpcReviewSlice {
         can_undo: proj.can_undo,
+        undo_event_uid: proj.undo_event_uid,
         study_day: proj.study_day,
         totals: proj.totals,
         decks: proj.decks,
@@ -368,6 +342,18 @@ priv fn rpc_latest_effective_event(mut db: bsqlite.Database) -> Option<(str, str
     if ev_uid.is_empty() { .None } else { .Some((ev_uid, card_uid)) }
 }
 
+fn rpc_undo_target(mut s: DesktopSession) -> Option<(str, str)>
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    match s.queue_progress.latest_event_uid() {
+        .Some(ev_uid) => match recolo.storage.read_review_event_by_uid(mut s.db, ev_uid)? {
+            .Some(ev) => .Some((ev.event_uid, ev.card_uid)),
+            .None => rpc_latest_effective_event(mut s.db)?,
+        },
+        .None => rpc_latest_effective_event(mut s.db)?,
+    }
+}
+
 fn rpc_handle_review_undo(mut s: DesktopSession, params: std.json.Value) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, blas.Blas }
     fails {
@@ -382,17 +368,14 @@ fn rpc_handle_review_undo(mut s: DesktopSession, params: std.json.Value) -> str
     }
 {
     let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
-    let target: Option<(str, str)> = match s.queue_progress.latest_event_uid() {
-        .Some(ev_uid) => match recolo.storage.read_review_event_by_uid(mut s.db, ev_uid.clone())? {
-            .Some(ev) => .Some((ev.event_uid, ev.card_uid)),
-            .None => rpc_latest_effective_event(mut s.db)?,
-        },
-        .None => rpc_latest_effective_event(mut s.db)?,
-    }
+    let target = rpc_undo_target(mut s)?
     let .Some((event_uid, undone_card_uid)) = target else {
         fail RpcErr { code: "INVALID_STATE", message: "No effective review event to undo." }
     }
 
+    if rpc_param_opt_str(params, "expected_event_uid")? is .Some(expected) && expected != event_uid {
+        fail RpcErr { code: "STALE_REVIEW", message: "Another review has been recorded. Check the latest card before undoing." }
+    }
     let ts = now_unix_ms()
     let is_rwkv_ready = s.active_scheduler is .RwkvCurve { .. } || s.active_scheduler is .RwkvHybrid { .. }
     if is_rwkv_ready && s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
@@ -430,6 +413,7 @@ fn rpc_handle_review_undo(mut s: DesktopSession, params: std.json.Value) -> str
     std.json.encode<RpcReviewUndoResult>(RpcReviewUndoResult {
         undone_card_uid,
         can_undo: proj.can_undo,
+        undo_event_uid: proj.undo_event_uid,
         study_day: proj.study_day,
         totals: proj.totals,
         decks: proj.decks,
@@ -442,6 +426,7 @@ fn rpc_handle_review_bury(mut s: DesktopSession, params: std.json.Value) -> str
     fails { RpcErr, bsqlite.Error, std.json.Bad, recolo.sched.Error }
 {
     let card_uid = rpc_param_req_str(params, "card_uid")?
+    check_review_revision(mut s, params, card_uid)?
     let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
     let ts = now_unix_ms()
     let meta = recolo.storage.read_vault_meta(mut s.db)?
@@ -452,6 +437,7 @@ fn rpc_handle_review_bury(mut s: DesktopSession, params: std.json.Value) -> str
     let proj = rpc_compute_projection(mut s, deck_prefix, true)?
     std.json.encode<RpcReviewSlice>(RpcReviewSlice {
         can_undo: proj.can_undo,
+        undo_event_uid: proj.undo_event_uid,
         study_day: proj.study_day,
         totals: proj.totals,
         decks: proj.decks,
@@ -464,6 +450,7 @@ fn rpc_handle_review_suspend(mut s: DesktopSession, params: std.json.Value) -> s
     fails { RpcErr, bsqlite.Error, std.json.Bad, recolo.sched.Error }
 {
     let card_uid = rpc_param_req_str(params, "card_uid")?
+    check_review_revision(mut s, params, card_uid)?
     let suspended = rpc_param_opt_bool(params, "suspended")? ?? true
     let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
     let ts = now_unix_ms()
@@ -473,6 +460,7 @@ fn rpc_handle_review_suspend(mut s: DesktopSession, params: std.json.Value) -> s
     let proj = rpc_compute_projection(mut s, deck_prefix, true)?
     std.json.encode<RpcReviewSlice>(RpcReviewSlice {
         can_undo: proj.can_undo,
+        undo_event_uid: proj.undo_event_uid,
         study_day: proj.study_day,
         totals: proj.totals,
         decks: proj.decks,
@@ -621,6 +609,7 @@ fn rpc_handle_review_custom_study(mut s: DesktopSession, params: std.json.Value)
         mode,
         affected,
         can_undo: proj.can_undo,
+        undo_event_uid: proj.undo_event_uid,
         study_day: proj.study_day,
         totals: proj.totals,
         decks: proj.decks,

@@ -76,6 +76,7 @@ fn rpc_build_note_types(mut s: DesktopSession) -> Vec<RpcNoteTypeItem>
             })
         }
         out.push(RpcNoteTypeItem {
+            revision: rpc_template_revision(b),
             uid: b.note_type.uid.clone(),
             name: b.note_type.name.clone(),
             kind: b.note_type.kind.clone(),
@@ -347,6 +348,7 @@ priv fn rpc_build_active_card(
     }
 
     .Some(RpcActiveCard {
+        revision: rpc_review_revision(card, note, bundle_opt),
         card_uid: card.uid.clone(),
         note_uid: card.note_uid.clone(),
         deck_uid: card.deck_uid.clone(),
@@ -382,6 +384,7 @@ struct RpcVaultProjection {
     totals: RpcTotals,
     decks: Vec<RpcDeckItem>,
     can_undo: bool,
+    undo_event_uid: Option<str>,
     active_card: Option<RpcActiveCard>,
 }
 
@@ -633,6 +636,10 @@ fn rpc_compute_projection(
         totals,
         decks: move deck_items,
         can_undo: total_effective_events > 0u64,
+        undo_event_uid: match rpc_undo_target(mut s)? {
+            .Some((uid, _)) => .Some(uid),
+            .None => .None,
+        },
         active_card,
     }
 }

@@ -148,6 +148,7 @@ struct RpcNoteTypeTemplate {
 
 @derive(std.Json)
 struct RpcNoteTypeItem {
+    revision: str,
     uid: str,
     name: str,
     kind: str,
@@ -174,6 +175,7 @@ struct RpcQueueRemaining {
 
 @derive(std.Json)
 struct RpcActiveCard {
+    revision: str,
     card_uid: str,
     note_uid: str,
     deck_uid: str,
@@ -213,12 +215,14 @@ struct RpcVaultState {
     decks: Vec<RpcDeckItem>,
     note_types: Vec<RpcNoteTypeItem>,
     can_undo: bool,
+    undo_event_uid: Option<str>,
     active_card: Option<RpcActiveCard>,
 }
 
 @derive(std.Json)
 struct RpcReviewSlice {
     can_undo: bool,
+    undo_event_uid: Option<str>,
     study_day: RpcStudyDay,
     totals: RpcTotals,
     decks: Vec<RpcDeckItem>,
@@ -229,6 +233,7 @@ struct RpcReviewSlice {
 struct RpcReviewUndoResult {
     undone_card_uid: str,
     can_undo: bool,
+    undo_event_uid: Option<str>,
     study_day: RpcStudyDay,
     totals: RpcTotals,
     decks: Vec<RpcDeckItem>,
@@ -240,6 +245,7 @@ struct RpcCustomStudyResult {
     mode: str,
     affected: u64,
     can_undo: bool,
+    undo_event_uid: Option<str>,
     study_day: RpcStudyDay,
     totals: RpcTotals,
     decks: Vec<RpcDeckItem>,
@@ -354,6 +360,7 @@ struct RpcCardHistoryRow {
 
 @derive(std.Json)
 struct RpcBrowserCardDetail {
+    revision: str,
     card_uid: str,
     note_uid: str,
     deck_uid: str,
@@ -419,6 +426,7 @@ struct RpcMediaCheckResult {
 
 @derive(std.Json)
 struct RpcEditorLoadNoteResult {
+    revision: str,
     note_uid: str,
     deck_uid: str,
     note_type_uid: str,
@@ -429,6 +437,7 @@ struct RpcEditorLoadNoteResult {
 
 @derive(std.Json)
 struct RpcEditorPreviewResult {
+    active_cloze: u32,
     front_html: str,
     back_html: str,
     css: str,
@@ -436,7 +445,14 @@ struct RpcEditorPreviewResult {
 }
 
 @derive(std.Json)
+struct RpcEditorSaveTemplateResult {
+    ok: bool,
+    revision: str,
+}
+
+@derive(std.Json)
 struct RpcEditorSaveNoteResult {
+    revision: str,
     note_uid: str,
     card_count: u64,
 }
@@ -765,8 +781,44 @@ fn rpc_basename(path: str) -> str {
     path.clone()
 }
 
-fn rpc_parent_dir(path: str) -> Option<str> {
-    try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+// The core serializes writes. A browser that still shows an earlier version
+// can therefore compare and apply in a single RPC, even with a fixed clock.
+fn rpc_note_revision(note: recolo.storage.NoteRecord) -> str {
+    recolo.domain.sha256_to_hex(std.crypto.sha256(std.json.encode<recolo.storage.NoteRecord>(note)))
+}
+
+fn rpc_template_revision(bundle: recolo.storage.NoteTypeBundle) -> str {
+    recolo.domain.sha256_to_hex(std.crypto.sha256(std.json.encode<recolo.storage.NoteTypeBundle>(bundle)))
+}
+
+fn rpc_review_revision(
+    card: recolo.storage.CardRecord, note: recolo.storage.NoteRecord, bundle: Option<recolo.storage.NoteTypeBundle>,
+) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(std.json.encode<recolo.storage.CardRecord>(card))
+    hash.update(std.json.encode<recolo.storage.NoteRecord>(note))
+    if bundle is .Some(b) { hash.update(std.json.encode<recolo.storage.NoteTypeBundle>(b)) }
+    recolo.domain.sha256_to_hex(hash.finish())
+}
+
+fn check_note_revision(params: std.json.Value, note: recolo.storage.NoteRecord) fails { RpcErr } {
+    if note.deleted_at_ms is .Some(_) {
+        fail RpcErr { code: "NOT_FOUND", message: "The note was deleted." }
+    }
+    if rpc_param_opt_str(params, "expected_revision")? is .Some(expected) && expected != rpc_note_revision(note) {
+        fail RpcErr { code: "STALE_NOTE", message: "The note changed in another tab. Reopen it before saving." }
+    }
+}
+
+fn check_review_revision(mut s: DesktopSession, params: std.json.Value, uid: str)
+    needs { std.sys.Fs } fails { RpcErr, bsqlite.Error }
+{
+    let .Some(expected) = rpc_param_opt_str(params, "expected_revision")? else { return }
+    let stale = RpcErr { code: "STALE_REVIEW", message: "This card has changed. Refresh the review queue." }
+    let .Some(card) = recolo.storage.get_card(mut s.db, uid)? else { fail stale }
+    let .Some(note) = recolo.storage.get_note(mut s.db, card.note_uid)? else { fail stale }
+    let bundle = lookup_note_type_bundle_cached(mut s, resolve_note_type_uid(note))?
+    if expected != rpc_review_revision(card, note, bundle) { fail stale }
 }
 
 priv fn rpc_strip_media_prefix(rel: str) -> str {

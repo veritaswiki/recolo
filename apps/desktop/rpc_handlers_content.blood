@@ -288,6 +288,7 @@ fn rpc_handle_browser_card_detail(mut s: DesktopSession, params: std.json.Value)
         mut s, card, meta.epoch_day_utc, history_offset, history_limit,
     )?
     std.json.encode<RpcBrowserCardDetail>(RpcBrowserCardDetail {
+        revision: rpc_review_revision(card, note, bundle_opt),
         card_uid: card.uid.clone(),
         note_uid: card.note_uid.clone(),
         deck_uid: card.deck_uid.clone(),
@@ -461,6 +462,7 @@ fn rpc_handle_editor_load_note(mut s: DesktopSession, params: std.json.Value) ->
         Vec.new()
     }
     std.json.encode<RpcEditorLoadNoteResult>(RpcEditorLoadNoteResult {
+        revision: rpc_note_revision(note),
         note_uid: note.uid,
         deck_uid: note.deck_uid,
         note_type_uid: nt_uid,
@@ -475,6 +477,13 @@ fn rpc_handle_editor_preview(mut s: DesktopSession, params: std.json.Value) -> s
     fails { RpcErr, bsqlite.Error }
 {
     let note_type_uid = rpc_param_req_str(params, "note_type_uid")?
+    let deck_path = match rpc_param_opt_nonempty_str(params, "deck_uid")? {
+        .Some(uid) => match recolo.storage.get_deck(mut s.db, uid)? {
+            .Some(d) => d.full_path,
+            .None => "",
+        },
+        .None => "",
+    }
     let field_values = rpc_param_str_list(params, "field_values", true)?
     let template_ordinal = rpc_param_opt_i64(params, "template_ordinal")? ?? 0
     let cloze_ordinal_opt = rpc_param_opt_u64(params, "cloze_ordinal")?
@@ -526,13 +535,17 @@ fn rpc_handle_editor_preview(mut s: DesktopSession, params: std.json.Value) -> s
     } else {
         Vec.new()
     }
-    let active_cloze = if nt_kind == "cloze" {
-        match cloze_ordinal_opt {
-            .Some(o) => if o > 0u64 && o <= 4_294_967_295u64 { o.to_u32() } else if !cloze_ordinals.is_empty() { cloze_ordinals[0u64] } else { 1u32 },
-            .None => if !cloze_ordinals.is_empty() { cloze_ordinals[0u64] } else { 1u32 },
+    let active_cloze = if nt_kind == "cloze" { 1u32 } else { 0u32 }
+    if !cloze_ordinals.is_empty() {
+        active_cloze = cloze_ordinals[0u64]
+        if cloze_ordinal_opt is .Some(requested) {
+            for ordinal in cloze_ordinals {
+                if ordinal.to_u64() == requested {
+                    active_cloze = ordinal
+                    break
+                }
+            }
         }
-    } else {
-        0u32
     }
 
     let rendered = recolo.domain.render_note_card(
@@ -541,7 +554,7 @@ fn rpc_handle_editor_preview(mut s: DesktopSession, params: std.json.Value) -> s
         css.clone(),
         t_fields.view_of(),
         tags.view_of(),
-        "",
+        deck_path,
         nt_name,
         tmpl_name,
         active_cloze,
@@ -549,6 +562,7 @@ fn rpc_handle_editor_preview(mut s: DesktopSession, params: std.json.Value) -> s
         local_basic_type(note_type_uid),
     )
     std.json.encode<RpcEditorPreviewResult>(RpcEditorPreviewResult {
+        active_cloze,
         front_html: rendered.front_html,
         back_html: rendered.back_html,
         css,
@@ -598,9 +612,10 @@ fn rpc_handle_editor_save_note(mut s: DesktopSession, params: std.json.Value) ->
     let ts = now_unix_ms()
     let outcome = match note_uid_opt {
         .Some(nuid) => {
-            if recolo.storage.get_note(mut s.db, nuid)?.is_none() {
+            let .Some(existing_note) = recolo.storage.get_note(mut s.db, nuid)? else {
                 fail RpcErr { code: "NOT_FOUND", message: "Note '${nuid}' not found." }
             }
+            check_note_revision(params, existing_note)?
             recolo.storage.update_typed_note_with_cards(mut s.db, nuid, recolo.storage.UpdateTypedNote {
                 deck_uid,
                 note_type_uid: nt_uid,
@@ -624,6 +639,7 @@ fn rpc_handle_editor_save_note(mut s: DesktopSession, params: std.json.Value) ->
     s.card_cache = ActiveCardCache {}
     s.record_write_commit()?
     std.json.encode<RpcEditorSaveNoteResult>(RpcEditorSaveNoteResult {
+        revision: rpc_note_revision(outcome.note),
         note_uid: outcome.note.uid,
         card_count: outcome.cards.len(),
     })
@@ -638,15 +654,27 @@ fn rpc_handle_editor_save_template(mut s: DesktopSession, params: std.json.Value
     let qfmt = rpc_param_req_str(params, "qfmt")?
     let afmt = rpc_param_req_str(params, "afmt")?
     let css = rpc_param_opt_str(params, "css")? ?? ""
+    if rpc_param_opt_str(params, "expected_revision")? is .Some(expected) {
+        let .Some(bundle) = recolo.storage.get_note_type_bundle(mut s.db, note_type_uid)? else {
+            fail RpcErr { code: "NOT_FOUND", message: "Note type not found." }
+        }
+        if expected != rpc_template_revision(bundle) {
+            fail RpcErr { code: "STALE_TEMPLATE", message: "The template changed in another tab. Reopen it before saving." }
+        }
+    }
     let ts = now_unix_ms()
-    let _ = recolo.storage.update_note_type_template(
+    let saved = recolo.storage.update_note_type_template(
         mut s.db, note_type_uid, template_ordinal, qfmt, afmt, css, ts,
     )?
     let _ = recolo.storage.sync_cards_for_note_type(mut s.db, note_type_uid, ts)?
     s.note_types_loaded = false
+    s.cached_note_types = Vec.new()
     s.card_cache = ActiveCardCache {}
     s.record_write_commit()?
-    std.json.encode<RpcOkResult>(RpcOkResult { ok: true })
+    std.json.encode<RpcEditorSaveTemplateResult>(RpcEditorSaveTemplateResult {
+        ok: true,
+        revision: rpc_template_revision(saved),
+    })
 }
 
 fn rpc_handle_editor_delete_note(mut s: DesktopSession, params: std.json.Value) -> str
@@ -657,9 +685,7 @@ fn rpc_handle_editor_delete_note(mut s: DesktopSession, params: std.json.Value) 
     let .Some(note) = recolo.storage.get_note(mut s.db, note_uid)? else {
         fail RpcErr { code: "NOT_FOUND", message: "Note '${note_uid}' not found." }
     }
-    if note.deleted_at_ms is .Some(_) {
-        fail RpcErr { code: "NOT_FOUND", message: "Note '${note_uid}' not found." }
-    }
+    check_note_revision(params, note)?
     let ts = now_unix_ms()
     s.db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
         let p_cards: Vec<bsqlite.OwnedVal> = [

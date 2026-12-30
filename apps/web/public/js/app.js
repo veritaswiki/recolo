@@ -3,11 +3,11 @@
  * Consumes `recolo.rpc.v2` via `/api/rpc`, `/api/events`, and `/api/upload/*` / `/api/download/*`.
  */
 
-import { rpc, uploadFile, subscribeEvents } from './rpc.js';
-import { store, toast, applyThemeAndLang, loadPersistedPrefs, savePersistedPrefs } from './store.js';
+import { rpc, uploadFile, subscribeEvents, clientId } from './rpc.js';
+import { store, toast, createInitialState, applyThemeAndLang, loadPersistedPrefs, savePersistedPrefs } from './store.js';
 import { t, pick, formatDeckPath } from './i18n.js';
 import { stopAllCardAudio } from './card_renderer.js';
-import { mountShell, isModalOpen, closeModal, openShortcutsModal } from './views/shell.js';
+import { mountShell, isModalOpen, closeModal, openConfirmModal, openShortcutsModal } from './views/shell.js';
 import {
   openDeckInlineForm,
   closeDeckInlineForm,
@@ -22,12 +22,16 @@ import {
   resetEditorTemplateDraft,
   forceResetEditorInputs,
   hasUnsavedEditorChanges,
+  markTemplateSaved,
+  commitPendingTag,
 } from './views/editor.js';
 import { isCompactFocusEnabled, setSettingsRebuildState, isRebuildCancelled } from './views/settings.js';
 
 const VALID_ROUTES = new Set(['decks', 'review', 'browser', 'editor', 'statistics', 'settings']);
 
-let lastLocalMutationAt = 0;
+let stateReqSeq = 0;
+let editorLoadSeq = 0;
+let reviewRenderSeq = 0;
 let sseRefreshTimer = null;
 let reviewMutating = false;
 let browserReqSeq = 0;
@@ -36,13 +40,37 @@ let previewReqSeq = 0;
 let dupReqSeq = 0;
 let statsReqSeq = 0;
 
-function markLocalMutation() {
-  lastLocalMutationAt = Date.now();
+function hasDraft() {
+  const { editor } = store.get();
+  return Boolean(editor.dirty || editor.pendingTag || getEditorTemplateDraft().dirty);
+}
+
+// Navigation keeps the draft alive. Only ask before replacing its contents.
+function guardEditorReplacement(proceed) {
+  const { editor, lang } = store.get();
+  if (editor.saving) {
+    toast(pick(lang, '正在保存，请稍候', 'Please wait for the save to finish'), { tone: 'info' });
+    return;
+  }
+  if (!hasDraft()) return proceed();
+  openConfirmModal({
+    title: pick(lang, '放弃尚未保存的更改？', 'Discard unsaved changes?'),
+    description: pick(lang, '当前笔记或模板的草稿将被替换。', 'This replaces the current note or template draft.'),
+    confirmLabel: pick(lang, '放弃更改', 'Discard changes'),
+    danger: true,
+    onConfirm: proceed,
+  });
 }
 
 function showError(err, fallbackZh = '操作失败', fallbackEn = 'Action failed') {
   const lang = store.get().lang;
-  const detail = err?.message || pick(lang, fallbackZh, fallbackEn);
+  const messages = {
+    STALE_REVIEW: pick(lang, '其他页面已修改复习记录或卡片，已请求刷新。请核对后再操作。', 'Another page changed this review. Check the refreshed card before continuing.'),
+    STALE_NOTE: pick(lang, '这条笔记已在其他页面修改，草稿仍保留。请复制草稿后重新打开笔记。', 'This note changed in another tab. Your draft is intact. Copy it before reopening.'),
+    STALE_TEMPLATE: pick(lang, '模板已在其他页面修改。请复制草稿后重新打开。', 'The template changed in another tab. Copy your draft before reopening.'),
+  };
+  if (err?.code === 'STALE_REVIEW') actions.refreshState({ includeReview: true, silent: true });
+  const detail = messages[err?.code] || err?.message || pick(lang, fallbackZh, fallbackEn);
   toast(`${t(lang, 'common.errorPrefix')}${detail}`, { tone: 'error', duration: 5200 });
 }
 
@@ -102,13 +130,20 @@ function pushRouteUrl(route, { replace = false } = {}) {
   } catch (_err) { /* ignore */ }
 }
 
-function mergeReviewSlice(slice) {
+function mergeReviewSlice(slice, deckPrefix) {
   if (!slice || typeof slice !== 'object') return;
+  if (deckPrefix !== store.get().selectedDeckPath) {
+    actions.refreshState({ silent: true });
+    return;
+  }
+  ++stateReqSeq;
+  ++reviewRenderSeq;
   store.set((prev) => {
     const prevVault = prev.vault || {};
     const nextVault = {
       ...prevVault,
       can_undo: slice.can_undo !== undefined ? Boolean(slice.can_undo) : prevVault.can_undo,
+      undo_event_uid: slice.undo_event_uid,
       study_day: slice.study_day ?? prevVault.study_day,
       totals: slice.totals ?? prevVault.totals,
       decks: slice.decks ?? prevVault.decks,
@@ -116,6 +151,7 @@ function mergeReviewSlice(slice) {
     };
     return {
       vault: nextVault,
+      loading: false,
       review: {
         ...prev.review,
         revealed: false,
@@ -130,11 +166,56 @@ function mergeReviewSlice(slice) {
   });
 }
 
+function resetVaultViews() {
+  ++stateReqSeq;
+  ++browserReqSeq;
+  ++detailReqSeq;
+  ++previewReqSeq;
+  ++editorLoadSeq;
+  ++statsReqSeq;
+  ++reviewRenderSeq;
+  stopActiveReviewAudio();
+  const { browser, review, stats, editor } = createInitialState();
+  const patch = { vault: null, selectedDeckPath: '', inspectorOpen: false, browser, review, stats };
+  if (!hasDraft()) {
+    resetEditorTemplateDraft();
+    forceResetEditorInputs();
+    patch.editor = editor;
+  }
+  store.set(patch);
+}
+
+// Deck filters use names in RPC calls. Follow the same deck UID when a
+// parent is renamed, or clear the filter when that deck has been removed.
+function remapDeckPaths(state, vault, patch) {
+  if (!state.vault?.decks?.length) return;
+  const oldIds = new Map(state.vault.decks.map((d) => [d.full_path, d.uid]));
+  const paths = new Map(vault.decks.map((d) => [d.uid, d.full_path]));
+  const remap = (path) => oldIds.has(path) ? (paths.get(oldIds.get(path)) || '') : path;
+  const selected = remap(state.selectedDeckPath);
+  if (selected !== state.selectedDeckPath) patch.selectedDeckPath = selected;
+  for (const key of ['browser', 'stats']) {
+    const deckPrefix = remap(state[key].deckPrefix);
+    if (deckPrefix !== state[key].deckPrefix) patch[key] = { ...state[key], deckPrefix };
+  }
+  if ([...state.collapsedDecks].some((path) => path !== remap(path))) {
+    patch.collapsedDecks = new Set([...state.collapsedDecks].map(remap).filter(Boolean));
+  }
+}
+
+function selectedCard(state, uid) {
+  if (!uid) return null;
+  if (state.vault?.active_card?.card_uid === uid) return state.vault.active_card;
+  if (state.browser.cardDetail?.card_uid === uid) return state.browser.cardDetail;
+  return state.browser.rows.find((row) => row.card_uid === uid);
+}
+
 function ensureEditorDefaults(vault) {
   if (!vault) return;
   const decks = vault.decks || [];
   const noteTypes = vault.note_types || [];
   const ed = store.get().editor;
+  if (ed.noteUid || ed.saving || hasDraft()) return;
   const nextDeckUid = decks.some((d) => d.uid === ed.deckUid)
     ? ed.deckUid
     : (decks.find((d) => d.full_path === store.get().selectedDeckPath)?.uid || decks[0]?.uid || '');
@@ -187,6 +268,7 @@ let hadStoredPrefsOnBoot = false;
 export const actions = {
   async refreshState({ deckPrefix, includeReview, syncMeta = false, silent = false } = {}) {
     const st = store.get();
+    const seq = ++stateReqSeq;
     const prefix = deckPrefix !== undefined ? deckPrefix : (st.selectedDeckPath || '');
     const needReview = includeReview !== undefined ? includeReview : (st.route === 'review' || !st.ready);
     if (!silent) store.set({ loading: true });
@@ -197,6 +279,8 @@ export const actions = {
         include_review: needReview,
       });
 
+      if (seq !== stateReqSeq) return null;
+      const latest = store.get();
       const patch = {
         ready: true,
         loading: false,
@@ -204,17 +288,21 @@ export const actions = {
         vault,
       };
 
+      remapDeckPaths(latest, vault, patch);
       if (syncMeta && vault?.meta && !hadStoredPrefsOnBoot) {
         if (vault.meta.theme === 'dark' || vault.meta.theme === 'light') patch.theme = vault.meta.theme;
         if (vault.meta.language === 'en' || vault.meta.language === 'zh') patch.lang = vault.meta.language;
         if (typeof vault.meta.reduced_motion === 'boolean') patch.reducedMotion = vault.meta.reduced_motion;
       }
 
-      const prevCardUid = st.vault?.active_card?.card_uid || '';
-      const nextCardUid = vault?.active_card?.card_uid || '';
-      if (nextCardUid && nextCardUid !== prevCardUid) {
+      // Ignore older responses and preserve text typed while a refresh ran.
+      const prevCard = latest.vault?.active_card;
+      const nextCard = vault?.active_card;
+      if (nextCard?.card_uid !== prevCard?.card_uid || nextCard?.revision !== prevCard?.revision) {
+        ++reviewRenderSeq;
+        stopActiveReviewAudio();
         patch.review = {
-          ...st.review,
+          ...latest.review,
           revealed: false,
           typedAnswer: '',
           renderedBack: null,
@@ -226,9 +314,14 @@ export const actions = {
       }
 
       store.set(patch);
+      if (patch.collapsedDecks) savePersistedPrefs(store.get());
+      if (needReview && patch.selectedDeckPath !== undefined && prefix !== patch.selectedDeckPath) {
+        return actions.refreshState({ includeReview: true, silent });
+      }
       ensureEditorDefaults(vault);
       return vault;
     } catch (err) {
+      if (seq !== stateReqSeq) return null;
       store.set({ ready: true, loading: false, error: err?.message || 'Core unavailable' });
       if (!silent) showError(err, '无法连接到本地 Recolo 核心', 'Could not reach local Recolo core');
       return null;
@@ -237,13 +330,19 @@ export const actions = {
 
   navigate(route, { pushUrl = true } = {}) {
     if (!VALID_ROUTES.has(route)) route = 'decks';
+    ++editorLoadSeq;
     const prevRoute = store.get().route;
     if (prevRoute !== route) {
+      if (prevRoute === 'review') ++reviewRenderSeq;
       stopActiveReviewAudio();
       if (prevRoute === 'editor') stopAllCardAudio();
     }
 
+    if (prevRoute === 'editor' && route !== 'editor') commitPendingTag();
     const patch = { route, mobileDrawerOpen: false };
+    if (route !== 'review' && store.get().review.flipping) {
+      patch.review = { ...store.get().review, flipping: false };
+    }
     if (route !== 'review' && store.get().focusMode) {
       patch.focusMode = false;
     }
@@ -341,7 +440,6 @@ export const actions = {
 
   /* ---- Decks CRUD ---- */
   async createDeck(name, parentPath = '') {
-    markLocalMutation();
     try {
       const res = await rpc('deck.create', {
         name,
@@ -356,7 +454,6 @@ export const actions = {
   },
 
   async renameDeck(deckUid, name) {
-    markLocalMutation();
     try {
       await rpc('deck.rename', { deck_uid: deckUid, name });
       await actions.refreshState({ silent: true });
@@ -367,7 +464,6 @@ export const actions = {
   },
 
   async deleteDeck(deckUid) {
-    markLocalMutation();
     try {
       await rpc('deck.delete', { deck_uid: deckUid });
       store.set({ selectedDeckPath: '' });
@@ -379,7 +475,6 @@ export const actions = {
   },
 
   async setDeckLimits(deckUid, newLimit, reviewLimit) {
-    markLocalMutation();
     try {
       await rpc('deck.set_limits', {
         deck_uid: deckUid,
@@ -395,10 +490,14 @@ export const actions = {
 
   /* ---- Active Review & Custom Study ---- */
   async startStudy(deckPrefix = '', { enterFocus = false } = {}) {
+    ++reviewRenderSeq;
+    ++editorLoadSeq;
+    stopActiveReviewAudio();
     const autoFocus = enterFocus || isCompactFocusEnabled();
     stopAllCardAudio();
     store.set((prev) => ({
       selectedDeckPath: deckPrefix,
+      vault: prev.vault ? { ...prev.vault, active_card: null } : null,
       route: 'review',
       focusMode: autoFocus,
       mobileDrawerOpen: false,
@@ -447,7 +546,8 @@ export const actions = {
   async revealAnswer() {
     const st = store.get();
     const card = st.vault?.active_card;
-    if (!card || st.review.revealed) return;
+    if (!card || st.review.revealed || st.review.flipping || reviewMutating) return;
+    const seq = ++reviewRenderSeq;
 
     const typed = st.review.typedAnswer || '';
     if (card.has_type_answer) {
@@ -456,7 +556,9 @@ export const actions = {
         const res = await rpc('review.render', {
           card_uid: card.card_uid,
           typed_answer: typed,
+          expected_revision: card.revision,
         });
+        if (seq !== reviewRenderSeq) return;
         store.set((prev) => ({
           review: {
             ...prev.review,
@@ -467,8 +569,9 @@ export const actions = {
           },
         }));
       } catch (err) {
+        if (seq !== reviewRenderSeq) return;
         store.set((prev) => ({
-          review: { ...prev.review, revealed: true, flipping: false },
+          review: { ...prev.review, flipping: false },
         }));
         showError(err);
       }
@@ -487,7 +590,6 @@ export const actions = {
     if (!card || !st.review.revealed) return;
 
     reviewMutating = true;
-    markLocalMutation();
     stopActiveReviewAudio();
     const elapsedMs = Math.max(200, Math.min(300000, Date.now() - (st.review.cardStartedAt || Date.now())));
 
@@ -495,6 +597,7 @@ export const actions = {
     try {
       const slice = await rpc('review.commit', {
         card_uid: card.card_uid,
+        expected_revision: card.revision,
         rating,
         duration_ms: elapsedMs,
         deck_prefix: st.selectedDeckPath || '',
@@ -508,7 +611,7 @@ export const actions = {
           sessionHistory: [...(prev.review.sessionHistory || []), rating],
         },
       }));
-      mergeReviewSlice(slice);
+      mergeReviewSlice(slice, st.selectedDeckPath);
     } catch (err) {
       store.set((prev) => ({ review: { ...prev.review, animatingOut: false } }));
       showError(err);
@@ -523,10 +626,10 @@ export const actions = {
     if (!st.vault?.can_undo) return;
 
     reviewMutating = true;
-    markLocalMutation();
     stopActiveReviewAudio();
     try {
       const slice = await rpc('review.undo', {
+        expected_event_uid: st.vault.undo_event_uid,
         deck_prefix: st.selectedDeckPath || '',
       });
       store.set((prev) => {
@@ -542,7 +645,7 @@ export const actions = {
           },
         };
       });
-      mergeReviewSlice(slice);
+      mergeReviewSlice(slice, st.selectedDeckPath);
       toast(pick(store.get().lang, '已撤销上一次复习', 'Undid last review'), { tone: 'info' });
     } catch (err) {
       showError(err);
@@ -558,14 +661,14 @@ export const actions = {
     if (!card) return;
 
     reviewMutating = true;
-    markLocalMutation();
     stopActiveReviewAudio();
     try {
       const slice = await rpc('review.bury', {
         card_uid: card.card_uid,
+        expected_revision: card.revision,
         deck_prefix: st.selectedDeckPath || '',
       });
-      mergeReviewSlice(slice);
+      mergeReviewSlice(slice, st.selectedDeckPath);
       toast(pick(store.get().lang, '已搁置至明日', 'Card buried until tomorrow'), { tone: 'info' });
     } catch (err) {
       showError(err);
@@ -581,16 +684,16 @@ export const actions = {
     if (!card) return;
 
     reviewMutating = true;
-    markLocalMutation();
     stopActiveReviewAudio();
     const nextSuspended = !Boolean(card.suspended);
     try {
       const slice = await rpc('review.suspend', {
         card_uid: card.card_uid,
+        expected_revision: card.revision,
         suspended: nextSuspended,
         deck_prefix: st.selectedDeckPath || '',
       });
-      mergeReviewSlice(slice);
+      mergeReviewSlice(slice, st.selectedDeckPath);
       const lang = store.get().lang;
       toast(
         nextSuspended ? pick(lang, '已暂停该卡片', 'Card suspended') : pick(lang, '已恢复该卡片', 'Card unsuspended'),
@@ -608,14 +711,15 @@ export const actions = {
   },
 
   async buryCardByUid(cardUid) {
-    markLocalMutation();
     try {
       const st = store.get();
-      const slice = await rpc('review.bury', { card_uid: cardUid, deck_prefix: st.selectedDeckPath || '' });
-      mergeReviewSlice(slice);
+      const slice = await rpc('review.bury', {
+        card_uid: cardUid, deck_prefix: st.selectedDeckPath || '', expected_revision: selectedCard(st, cardUid)?.revision,
+      });
+      mergeReviewSlice(slice, st.selectedDeckPath);
       if (st.route === 'browser') {
         await actions.queryBrowser();
-        await actions.inspectBrowserCard(cardUid);
+        if (store.get().browser.activeCardUid === cardUid) await actions.inspectBrowserCard(cardUid);
       }
       toast(pick(store.get().lang, '已搁置卡片', 'Card buried'), { tone: 'info' });
     } catch (err) {
@@ -624,14 +728,15 @@ export const actions = {
   },
 
   async suspendCardByUid(cardUid, suspended) {
-    markLocalMutation();
     try {
       const st = store.get();
-      const slice = await rpc('review.suspend', { card_uid: cardUid, suspended, deck_prefix: st.selectedDeckPath || '' });
-      mergeReviewSlice(slice);
+      const slice = await rpc('review.suspend', {
+        card_uid: cardUid, suspended, deck_prefix: st.selectedDeckPath || '', expected_revision: selectedCard(st, cardUid)?.revision,
+      });
+      mergeReviewSlice(slice, st.selectedDeckPath);
       if (st.route === 'browser') {
         await actions.queryBrowser();
-        await actions.inspectBrowserCard(cardUid);
+        if (store.get().browser.activeCardUid === cardUid) await actions.inspectBrowserCard(cardUid);
       }
       const lang = store.get().lang;
       toast(suspended ? pick(lang, '已暂停卡片', 'Card suspended') : pick(lang, '已恢复卡片', 'Card unsuspended'), { tone: 'info' });
@@ -679,14 +784,25 @@ export const actions = {
 
       const res = await rpc('browser.query', reqPayload);
       if (seq !== browserReqSeq) return;
+      const rows = Array.isArray(res?.rows) ? res.rows : [];
+      const total = Number(res?.total || 0);
+      if (rows.length === 0 && nextB.offset > 0 && nextB.offset >= total) {
+        return actions.queryBrowser({ offset: total ? Math.floor((total - 1) / nextB.limit) * nextB.limit : 0 });
+      }
+      const active = store.get().browser.activeCardUid;
+      const visible = new Set(rows.map((row) => row.card_uid));
+      const clearDetail = active && !visible.has(active);
+      if (clearDetail) ++detailReqSeq;
       store.set((prev) => ({
         browser: {
           ...prev.browser,
+          ...(clearDetail ? { activeCardUid: '', cardDetail: null, detailLoading: false } : {}),
           loading: false,
-          total: Number(res?.total || 0),
+          total,
+          selectedIds: new Set([...prev.browser.selectedIds].filter((uid) => visible.has(uid))),
           offset: Number(res?.offset ?? nextB.offset ?? 0),
           limit: Number(res?.limit ?? nextB.limit ?? 50),
-          rows: Array.isArray(res?.rows) ? res.rows : [],
+          rows,
         },
       }));
     } catch (err) {
@@ -704,6 +820,7 @@ export const actions = {
       browser: {
         ...prev.browser,
         activeCardUid: cardUid,
+        cardDetail: prev.browser.cardDetail?.card_uid === cardUid ? prev.browser.cardDetail : null,
         detailLoading: true,
       },
     }));
@@ -721,7 +838,7 @@ export const actions = {
     } catch (err) {
       if (seq !== detailReqSeq) return;
       store.set((prev) => ({
-        browser: { ...prev.browser, detailLoading: false },
+        browser: { ...prev.browser, activeCardUid: '', cardDetail: null, detailLoading: false },
       }));
       showError(err);
     }
@@ -755,7 +872,6 @@ export const actions = {
   },
 
   async runBrowserBulk(params) {
-    markLocalMutation();
     try {
       const res = await rpc('browser.bulk', params);
       const affected = Number(res?.affected ?? params.card_uids?.length ?? 0);
@@ -783,6 +899,14 @@ export const actions = {
 
   /* ---- Card & Template Editor ---- */
   startNewNote() {
+    return guardEditorReplacement(() => actions.resetEditor());
+  },
+
+  resetEditor() {
+    ++editorLoadSeq;
+    ++previewReqSeq;
+    stopActiveReviewAudio();
+    forceResetEditorInputs();
     const st = store.get();
     const decks = st.vault?.decks || [];
     const noteTypes = st.vault?.note_types || [];
@@ -800,6 +924,7 @@ export const actions = {
       mobileDrawerOpen: false,
       editor: {
         noteUid: '',
+        revision: '',
         deckUid: deck?.uid || st.editor.deckUid || '',
         noteTypeUid: nt?.uid || '',
         fieldValues: Array.from({ length: fieldCount }, (_, i) => (pins[i] ? (prevVals[i] || '') : '')),
@@ -807,6 +932,7 @@ export const actions = {
         mediaRefs: [],
         duplicateInfo: null,
         tags: [],
+        pendingTag: '',
         templateOrdinal: 0,
         clozeOrdinal: 1,
         previewSide: st.editor.previewSide || 'front',
@@ -824,22 +950,40 @@ export const actions = {
     });
   },
 
-  async openCardEditor(noteUid, _cardUid = '') {
+  openCardEditor(noteUid, cardUid = '') {
+    const card = selectedCard(store.get(), cardUid);
+    const ordinal = card?.note_uid === noteUid ? card.ordinal : undefined;
+    return guardEditorReplacement(() => actions.loadNote(noteUid, ordinal));
+  },
+
+  async loadNote(noteUid, ordinal) {
     if (!noteUid) {
-      actions.startNewNote();
+      actions.resetEditor();
       return;
     }
+    const seq = ++editorLoadSeq;
+    const original = store.get().editor;
+    const originalTemplate = JSON.stringify(getEditorTemplateDraft());
     try {
       const note = await rpc('editor.load_note', { note_uid: noteUid });
-      resetEditorTemplateDraft();
+      const current = store.get().editor;
+      if (seq !== editorLoadSeq || current.fieldValues !== original.fieldValues || current.tags !== original.tags ||
+          current.pendingTag !== original.pendingTag || current.deckUid !== original.deckUid || current.noteTypeUid !== original.noteTypeUid ||
+          current.saving || JSON.stringify(getEditorTemplateDraft()) !== originalTemplate) return;
+      ++previewReqSeq;
+      stopActiveReviewAudio();
       forceResetEditorInputs();
-      const clozeOrds = Array.isArray(note?.cloze_ordinals) && note.cloze_ordinals.length > 0 ? note.cloze_ordinals : [1];
+      resetEditorTemplateDraft();
+      const clozeOrds = Array.isArray(note?.cloze_ordinals) ? note.cloze_ordinals : [];
+      const templates = store.get().vault?.note_types?.find((nt) => nt.uid === note.note_type_uid)?.templates || [];
+      const template = !clozeOrds.length && templates.find((item) => item.ordinal === ordinal);
       store.set((prev) => ({
         route: 'editor',
         focusMode: false,
         mobileDrawerOpen: false,
         editor: {
           noteUid: note.note_uid || noteUid,
+          revision: note.revision,
           deckUid: note.deck_uid || '',
           noteTypeUid: note.note_type_uid || '',
           fieldValues: Array.isArray(note.field_values) ? note.field_values : [],
@@ -847,8 +991,9 @@ export const actions = {
           mediaRefs: [],
           duplicateInfo: null,
           tags: Array.isArray(note.tags) ? note.tags : [],
-          templateOrdinal: 0,
-          clozeOrdinal: clozeOrds[0] || 1,
+          pendingTag: '',
+          templateOrdinal: template?.ordinal ?? templates[0]?.ordinal ?? 0,
+          clozeOrdinal: clozeOrds.includes(ordinal) ? ordinal : (clozeOrds[0] || 1),
           previewSide: prev.editor.previewSide || 'front',
           preview: null,
           tab: 'fields',
@@ -868,17 +1013,21 @@ export const actions = {
     const ed = st.editor;
     if (!ed.noteTypeUid) return;
     const seq = ++previewReqSeq;
+    const draft = getEditorTemplateDraft();
+    const useDraft = ed.tab === 'template' && draft.dirty && draft.key === `${ed.noteTypeUid}:${ed.templateOrdinal}`;
     try {
       const preview = await rpc('editor.preview', {
+        deck_uid: ed.deckUid,
         note_type_uid: ed.noteTypeUid,
         field_values: ed.fieldValues || [],
+        ...(useDraft ? { qfmt: draft.qfmt, afmt: draft.afmt, css: draft.css } : {}),
         template_ordinal: ed.templateOrdinal || 0,
         cloze_ordinal: ed.clozeOrdinal || 1,
         tags: ed.tags || [],
       });
       if (seq !== previewReqSeq) return;
       store.set((prev) => ({
-        editor: { ...prev.editor, preview },
+        editor: { ...prev.editor, preview, clozeOrdinal: preview.active_cloze || 1 },
       }));
     } catch (_err) {
       // Quietly ignore transient preview errors while typing
@@ -933,16 +1082,20 @@ export const actions = {
   },
 
   async saveEditorNote() {
+    commitPendingTag();
     const st = store.get();
     const ed = st.editor;
     if (ed.saving) return;
+    if (!st.vault?.decks?.some((d) => d.uid === ed.deckUid)) {
+      toast(pick(st.lang, '原卡组已不可用，请重新选择卡组。', 'Choose an available deck before saving.'), { tone: 'warn' });
+      return;
+    }
     const hasContent = (ed.fieldValues || []).some((v) => String(v || '').trim().length > 0);
     if (!hasContent) {
       toast(pick(st.lang, '请至少填写一个字段内容', 'Please enter content in at least one field'), { tone: 'warn' });
       return;
     }
 
-    markLocalMutation();
     store.set((prev) => ({ editor: { ...prev.editor, saving: true } }));
     try {
       const payload = {
@@ -952,13 +1105,27 @@ export const actions = {
         tags: ed.tags || [],
         media_refs: ed.mediaRefs || [],
       };
-      if (ed.noteUid) payload.note_uid = ed.noteUid;
+      if (ed.noteUid) {
+        payload.note_uid = ed.noteUid;
+        payload.expected_revision = ed.revision;
+      }
 
       const res = await rpc('editor.save_note', payload);
       const isNew = !ed.noteUid;
       const lang = store.get().lang;
 
-      if (isNew) {
+      commitPendingTag();
+      const current = store.get().editor;
+      const newer = current.fieldValues !== ed.fieldValues || current.tags !== ed.tags ||
+        current.deckUid !== ed.deckUid || current.noteTypeUid !== ed.noteTypeUid;
+      if (newer) {
+        // A save of a new note may finish after another keystroke. Continue
+        // editing that same note without dropping text or creating a duplicate.
+        store.set({ editor: { ...current, noteUid: res.note_uid, revision: res.revision, dirty: true, saving: false } });
+        toast(pick(lang, '笔记已保存，之后的更改尚未保存。', 'Saved note. Newer changes are still unsaved.'), { tone: 'info' });
+      } else if (isNew) {
+        ++previewReqSeq;
+        // Ready for next card cleanly while keeping deck & note type selected
         const nts = store.get().vault?.note_types || [];
         const nt = nts.find((n) => n.uid === ed.noteTypeUid);
         const fieldLen = Array.isArray(nt?.fields) ? nt.fields.length : ed.fieldValues.length;
@@ -971,6 +1138,7 @@ export const actions = {
           editor: {
             ...prev.editor,
             noteUid: '',
+            revision: '',
             fieldValues: nextVals,
             mediaRefs: [],
             duplicateInfo: null,
@@ -989,7 +1157,7 @@ export const actions = {
         toast(pick(lang, `已创建笔记（生成 ${res?.card_count ?? 1} 张卡片）`, `Note created (${res?.card_count ?? 1} card${(res?.card_count ?? 1) === 1 ? '' : 's'})`), { tone: 'ok' });
       } else {
         store.set((prev) => ({
-          editor: { ...prev.editor, dirty: false, saving: false, duplicateInfo: null },
+          editor: { ...prev.editor, revision: res.revision, dirty: false, saving: false, duplicateInfo: null },
         }));
         toast(t(lang, 'editor.saved'), { tone: 'ok' });
       }
@@ -1003,22 +1171,22 @@ export const actions = {
   async saveEditorTemplate(draft) {
     const st = store.get();
     const ed = st.editor;
-    if (ed.saving || !ed.noteTypeUid) return;
+    if (ed.saving || !ed.noteTypeUid || draft.key !== `${ed.noteTypeUid}:${ed.templateOrdinal}`) return;
 
-    markLocalMutation();
     store.set((prev) => ({ editor: { ...prev.editor, saving: true } }));
     try {
-      await rpc('editor.save_template', {
+      const saved = await rpc('editor.save_template', {
         note_type_uid: ed.noteTypeUid,
         template_ordinal: ed.templateOrdinal || 0,
+        expected_revision: draft.revision,
         qfmt: draft.qfmt,
         afmt: draft.afmt,
         css: draft.css,
       });
-      resetEditorTemplateDraft();
       await actions.refreshState({ silent: true });
+      markTemplateSaved(draft, saved.revision);
       store.set((prev) => ({
-        editor: { ...prev.editor, dirty: false, saving: false },
+        editor: { ...prev.editor, saving: false },
       }));
       await actions.requestEditorPreview();
       toast(t(store.get().lang, 'editor.templateSaved'), { tone: 'ok' });
@@ -1029,13 +1197,15 @@ export const actions = {
   },
 
   async deleteEditorNote(noteUid) {
-    markLocalMutation();
+    if (store.get().editor.saving || store.get().editor.noteUid !== noteUid) return;
+    store.set((prev) => ({ editor: { ...prev.editor, saving: true } }));
     try {
-      await rpc('editor.delete_note', { note_uid: noteUid });
+      await rpc('editor.delete_note', { note_uid: noteUid, expected_revision: store.get().editor.revision });
       await actions.refreshState({ silent: true });
-      actions.startNewNote();
+      actions.resetEditor();
       toast(pick(store.get().lang, '已删除笔记', 'Note deleted'), { tone: 'ok' });
     } catch (err) {
+      store.set((prev) => ({ editor: { ...prev.editor, saving: false } }));
       showError(err);
     }
   },
@@ -1082,7 +1252,6 @@ export const actions = {
     store.set({ theme });
     applyThemeAndLang(store.get());
     savePersistedPrefs(store.get());
-    markLocalMutation();
     try {
       const res = await rpc('settings.update', { theme });
       if (res?.meta) {
@@ -1096,7 +1265,6 @@ export const actions = {
     store.set({ lang });
     applyThemeAndLang(store.get());
     savePersistedPrefs(store.get());
-    markLocalMutation();
     try {
       const res = await rpc('settings.update', { language: lang });
       if (res?.meta) {
@@ -1109,7 +1277,6 @@ export const actions = {
     store.set({ reducedMotion: Boolean(reducedMotion) });
     applyThemeAndLang(store.get());
     savePersistedPrefs(store.get());
-    markLocalMutation();
     try {
       const res = await rpc('settings.update', { reduced_motion: Boolean(reducedMotion) });
       if (res?.meta) {
@@ -1131,7 +1298,6 @@ export const actions = {
   },
 
   async updateStudySettings(params) {
-    markLocalMutation();
     try {
       const res = await rpc('settings.update', params);
       if (res?.meta) {
@@ -1210,7 +1376,6 @@ export const actions = {
   },
 
   async switchScheduler(mode) {
-    markLocalMutation();
     try {
       await rpc('scheduler.switch', { mode });
       await actions.refreshState({ silent: true });
@@ -1230,7 +1395,6 @@ export const actions = {
   async uploadGgufFile(file) {
     if (!file) return;
     const lang = store.get().lang;
-    markLocalMutation();
     toast(pick(lang, `正在导入模型 ${file.name}…`, `Importing model ${file.name}…`), { tone: 'info' });
     try {
       await uploadFile('/api/upload/gguf', file);
@@ -1252,7 +1416,6 @@ export const actions = {
           toast(pick(lang, '已暂停 RWKV 状态重建', 'RWKV rebuild paused'), { tone: 'warn' });
           break;
         }
-        markLocalMutation();
         const res = await rpc('scheduler.step_rebuild', { max_events: 500 });
         const done = Number(res?.done ?? res?.rwkv_rebuild_done ?? 0);
         const total = Number(res?.total ?? res?.rwkv_rebuild_total ?? 0);
@@ -1294,7 +1457,6 @@ export const actions = {
   async importApkgFile(file) {
     if (!file) return;
     const lang = store.get().lang;
-    markLocalMutation();
     toast(pick(lang, `正在导入 ${file.name}…`, `Importing ${file.name}…`), { tone: 'info' });
     try {
       const res = await uploadFile('/api/upload/apkg', file);
@@ -1336,11 +1498,10 @@ export const actions = {
   async restoreBackupFile(file) {
     if (!file) return;
     const lang = store.get().lang;
-    markLocalMutation();
     toast(pick(lang, '正在恢复学习库备份…', 'Restoring vault backup…'), { tone: 'info' });
     try {
       await uploadFile('/api/upload/backup', file);
-      store.set({ selectedDeckPath: '' });
+      resetVaultViews();
       await actions.refreshState({ silent: true });
       toast(pick(lang, '学习库已从备份恢复', 'Vault restored from backup'), { tone: 'ok' });
     } catch (err) {
@@ -1350,7 +1511,6 @@ export const actions = {
 
   async seedDemo(force = false) {
     const lang = store.get().lang;
-    markLocalMutation();
     try {
       await rpc('demo.seed', { force });
       await actions.refreshState({ includeReview: true, silent: true });
@@ -1397,7 +1557,15 @@ function wireGlobalKeyboard() {
     const keyLower = (ev.key || '').toLowerCase();
     const typing = isEditableElement(document.activeElement);
 
-    // 1. Global Cmd/Ctrl+K -> Toggle Command Palette
+    // A held key must not grade or undo a second card after a fast reply.
+    // Keep native text editing and browser-list arrow repetition intact.
+    if (ev.repeat && !typing && state.route === 'review' &&
+        ([' ', 'enter', '-', '@', 'f', 'e', '1', '2', '3', '4'].includes(keyLower) || (mod && keyLower === 'z'))) {
+      ev.preventDefault();
+      return;
+    }
+
+    // 1. Global Cmd/Ctrl+K -> Toggle Command Palette (always active)
     if (mod && !ev.altKey && !ev.shiftKey && keyLower === 'k') {
       ev.preventDefault();
       clearGChord();
@@ -1467,7 +1635,7 @@ function wireGlobalKeyboard() {
       const editingText = typing && !(inReview && (!(activeEl instanceof HTMLInputElement) || !activeEl.value));
       if (!editingText && state.vault?.can_undo) {
         ev.preventDefault();
-        actions.undoReview();
+        if (!ev.repeat) actions.undoReview();
       }
       return;
     }
@@ -1724,20 +1892,33 @@ function boot() {
   wireGlobalKeyboard();
   wireGlobalDropOverlay();
 
+  window.addEventListener('beforeunload', (ev) => {
+    if (!hasDraft()) return;
+    ev.preventDefault();
+    ev.returnValue = true;
+  });
+
+  // Coalesce changes from other tabs. A reconnect can miss notifications,
+  // so always re-read the vault once the event stream returns.
   subscribeEvents((ev) => {
-    if (ev.type !== 'vault-changed') return;
-    if (Date.now() - lastLocalMutationAt < 450) return;
+    if (ev.type !== 'vault-changed' && ev.type !== 'reconnected') return;
+    if (ev.data?.source === clientId) return;
+    if (ev.data?.method === 'backup.restore') resetVaultViews();
     clearTimeout(sseRefreshTimer);
     sseRefreshTimer = setTimeout(async () => {
       await actions.refreshState({ silent: true });
-      const r = store.get().route;
-      if (r === 'browser') {
-        actions.queryBrowser();
+      const current = store.get();
+      if (current.route === 'browser') {
+        await actions.queryBrowser();
         actions.loadBrowserTags();
-      } else if (r === 'statistics') {
+        if (current.inspectorOpen && current.browser.activeCardUid === store.get().browser.activeCardUid &&
+            current.browser.activeCardUid) actions.inspectBrowserCard(current.browser.activeCardUid);
+      } else if (current.route === 'statistics') {
         actions.loadStats();
+      } else if (current.route === 'editor') {
+        actions.requestEditorPreview();
       }
-    }, 180);
+    }, 120);
   });
 
   actions.refreshState({ includeReview: true, syncMeta: true }).then(() => {

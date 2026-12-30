@@ -149,8 +149,25 @@ pub fn seed_demo_vault(mut s: DesktopSession, force: bool) -> RpcDemoSeedResult
     let meta = recolo.storage.read_vault_meta(mut s.db)?
     let existing_events = recolo.storage.count_effective_events_u64(mut s.db)?
 
+    // Never overwrite an existing attachment when adding examples to a vault.
+    let media_dir = std.path.join(s.vault_dir, "media")
+    let chime = std.path.join(media_dir, "chime.wav")
+    let wav = demo_chime_wav_bytes()
+    std.sys.Fs.make_dir_all(media_dir)?
+    if !(std.sys.Fs.lstat(media_dir)?.kind is .Dir) {
+        fail recolo.storage.Error.InvalidPath { path: media_dir }
+    }
+    if std.sys.Fs.exists(chime)? {
+        let info = std.sys.Fs.lstat(chime)?
+        if !(info.kind is .File) || info.len != wav.len() || std.sys.Fs.read(chime)? != wav {
+            fail recolo.storage.Error.Conflict { msg: "The vault already contains a different chime.wav attachment." }
+        }
+    } else {
+        std.sys.Fs.write(chime, wav)?
+    }
+
     // Anchor epoch 60 days earlier on a fresh vault so 45-day seeded offsets stay cleanly positive.
-    if existing_events == 0u64 {
+    if existing_events == 0u64 && existing_decks.is_empty() {
         let today_abs = recolo.domain.study_day_index(now_ms, s.tz_offset_s, meta.day_rollover_hour)
         let new_epoch = today_abs - 60
         recolo.storage.set_meta(mut s.db, "epoch_day_utc", "${new_epoch}")?
@@ -158,11 +175,6 @@ pub fn seed_demo_vault(mut s: DesktopSession, force: bool) -> RpcDemoSeedResult
         recolo.storage.set_meta(mut s.db, "hlc_last_counter", "0")?
         s.epoch_day = new_epoch
     }
-
-    // Write real audible WAV chime to `<vault_dir>/media/chime.wav`.
-    let media_dir = std.path.join(s.vault_dir, "media")
-    std.sys.Fs.make_dir_all(media_dir)?
-    std.sys.Fs.write(std.path.join(media_dir, "chime.wav"), demo_chime_wav_bytes())?
 
     // Create nested showcase decks.
     let preset_uid = s.default_preset_uid.clone()
@@ -175,6 +187,7 @@ pub fn seed_demo_vault(mut s: DesktopSession, force: bool) -> RpcDemoSeedResult
     let nt_cloze = recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID
     let nt_type = demo_ensure_type_answer_note_type(mut s.db, now_ms - 45 * day_ms)?
     s.note_types_loaded = false
+    s.cached_note_types = Vec.new()
 
     let seeds: Vec<DemoNoteSeed> = [
         DemoNoteSeed {

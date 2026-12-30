@@ -25,6 +25,7 @@ let currentActions = null;
 let previewSide = 'front'; // 'front' | 'back'
 let lastRenderSig = '';
 let lastInspectedCardUid = '';
+let lastDetail = null;
 
 function ratingTone(rating) {
   switch (Number(rating)) {
@@ -99,7 +100,12 @@ function wireInspectorEvents(paneEl) {
     const buryBtn = target.closest('[data-insp-bury]');
     if (buryBtn) {
       const cardUid = buryBtn.getAttribute('data-insp-bury') || '';
-      if (cardUid) currentActions.buryCardByUid(cardUid);
+      if (!cardUid) return;
+      if (buryBtn.dataset.buried === '1') {
+        currentActions.runBrowserBulk({ action: 'unbury', card_uids: [cardUid] });
+      } else {
+        currentActions.buryCardByUid(cardUid);
+      }
       return;
     }
 
@@ -196,7 +202,7 @@ function wireInspectorEvents(paneEl) {
         openPromptModal({
           title: t(lang, 'decks.rename'),
           label: t(lang, 'decks.deckName'),
-          initialValue: deck.full_path || deck.name,
+          initialValue: deck.name,
           confirmLabel: t(lang, 'common.save'),
           onConfirm: (newName) => currentActions.renameDeck(deck.uid, newName),
         });
@@ -295,9 +301,9 @@ function renderCardInspector(paneEl, card, loading, lang) {
             ${icon('edit', 13)}
             <span>${escapeHtml(t(lang, 'review.edit'))}</span>
           </button>
-          <button type="button" class="btn btn-secondary btn-sm" data-insp-bury="${escapeAttr(card.card_uid)}">
+          <button type="button" class="btn btn-secondary btn-sm" data-insp-bury="${escapeAttr(card.card_uid)}" data-buried="${card.buried ? 1 : 0}">
             ${icon('bury', 13)}
-            <span>${escapeHtml(t(lang, 'review.bury'))}</span>
+            <span>${escapeHtml(t(lang, card.buried ? 'browser.bulkUnbury' : 'review.bury'))}</span>
           </button>
           <button type="button" class="btn ${isSuspended ? 'btn-danger' : 'btn-secondary'} btn-sm" data-insp-suspend="${escapeAttr(card.card_uid)}" data-insp-is-suspended="${isSuspended ? '1' : '0'}">
             ${icon('suspend', 13)}
@@ -440,11 +446,11 @@ function renderDeckInspector(paneEl, deck, lang) {
   lastInspectedCardUid = '';
   const color = deckColorVar(deck.full_path);
   const revDone = Number(deck.reviewed_today || 0);
-  const revLim = Math.max(1, Number(deck.review_limit || 200));
+  const revLim = Math.max(1, Number(deck.review_limit ?? 200));
   const revPct = Math.min(100, Math.round((revDone / revLim) * 100));
 
   const newDone = Number(deck.new_today || 0);
-  const newLim = Math.max(1, Number(deck.new_limit || 20));
+  const newLim = Math.max(1, Number(deck.new_limit ?? 20));
   const newPct = Math.min(100, Math.round((newDone / newLim) * 100));
 
   paneEl.innerHTML = `
@@ -538,8 +544,9 @@ export function renderInspectorView(paneEl, state, actions) {
   if (state.route === 'browser' && state.browser.activeCardUid) {
     const detail = state.browser.cardDetail;
     const loading = Boolean(state.browser.detailLoading);
-    const sig = `browser-card|${lang}|${previewSide}|${state.browser.activeCardUid}|${loading}|${detail?.card_uid || ''}|${detail?.suspended}|${detail?.buried}|${detail?.reps}|${detail?.lapses}|${detail?.stability}|${detail?.due_at_ms}|${(detail?.front_html || '').length}|${(detail?.back_html || '').length}|${(detail?.history || []).length}|${detail?.total_history || 0}`;
-    if (sig === lastRenderSig && paneEl.children.length > 0) return;
+    const sig = `browser-card|${lang}|${previewSide}|${state.browser.activeCardUid}|${loading}|${detail?.card_uid || ''}|${detail?.revision || ''}|${detail?.suspended}|${detail?.buried}|${detail?.reps}|${detail?.lapses}|${detail?.stability}|${detail?.due_at_ms}|${(detail?.front_html || '').length}|${(detail?.back_html || '').length}|${(detail?.history || []).length}|${detail?.total_history || 0}`;
+    if (sig === lastRenderSig && lastDetail === detail && paneEl.children.length > 0) return;
+    lastDetail = detail;
     lastRenderSig = sig;
     renderCardInspector(paneEl, detail, loading, lang);
     return;
@@ -547,7 +554,7 @@ export function renderInspectorView(paneEl, state, actions) {
 
   if (state.route === 'review' && state.vault?.active_card) {
     const ac = state.vault.active_card;
-    const sig = `review-card|${lang}|${previewSide}|${ac.card_uid}|${ac.suspended}|${ac.buried}|${ac.reps}|${ac.lapses}|${ac.stability}`;
+    const sig = `review-card|${lang}|${previewSide}|${ac.card_uid}|${ac.revision || ''}|${ac.suspended}|${ac.buried}|${ac.reps}|${ac.lapses}|${ac.stability}`;
     if (sig === lastRenderSig) return;
     lastRenderSig = sig;
     renderCardInspector(paneEl, ac, false, lang);

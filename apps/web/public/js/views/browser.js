@@ -29,6 +29,7 @@ let lastDeckOptsSig = '';
 let lastTagDatalistSig = '';
 let lastHeadersSig = '';
 let lastTableSig = '';
+let lastRows = null;
 let lastBulkSig = '';
 let lastPaginationSig = '';
 
@@ -311,15 +312,15 @@ function wireBrowserEvents(containerEl) {
           danger: true,
           onConfirm: () => currentActions.runBrowserBulk({ action: 'reset', card_uids: cardUids }),
         });
-      } else if (act === 'suspend' || act === 'unsuspend' || act === 'bury') {
+      } else if (act === 'suspend' || act === 'unsuspend' || act === 'bury' || act === 'unbury') {
         currentActions.runBrowserBulk({ action: act, card_uids: cardUids });
       } else if (act === 'delete') {
         openConfirmModal({
           title: pick(lang, `删除选中的 ${cardUids.length} 张卡片？`, `Delete ${cardUids.length} selected cards?`),
           description: pick(
             lang,
-            '此操作会删除所选卡片关联的笔记与复习记录，且无法撤销。',
-            'This permanently removes the selected cards and their review history. This cannot be undone.'
+            '将移除所选卡片，保留关联笔记及复习记录。此操作无法在页面上撤销。',
+            'This removes the selected cards and keeps their notes and review history. You cannot undo it here.'
           ),
           confirmLabel: t(lang, 'common.delete'),
           danger: true,
@@ -515,7 +516,9 @@ export function renderBrowserView(containerEl, state, actions) {
   const selKey = [...selectedIds].sort().join(',');
   const rowsKey = rows.map((r) => `${r.card_uid}:${r.title || ''}:${r.deck_path || ''}:${r.state}:${r.suspended}:${r.buried}:${r.due_label_en}:${r.lapses}:${r.fsrs_s ?? ''}:${(r.tags || []).join('|')}`).join(';');
   const tableSig = `${lang}|${b.loading}|${b.activeCardUid}|${selKey}|${rowsKey}`;
-  if (tableSig !== lastTableSig) {
+  if (rows !== lastRows || tableSig !== lastTableSig) {
+    if (rows !== lastRows) lastCheckedIndex = -1;
+    lastRows = rows;
     lastTableSig = tableSig;
     const tbody = shellEl.querySelector('[data-browser-tbody]');
     if (tbody) {
@@ -597,6 +600,7 @@ export function renderBrowserView(containerEl, state, actions) {
             <button type="button" class="btn btn-ghost btn-sm" data-bulk-action="suspend">${icon('suspend', 13)} ${escapeHtml(t(lang, 'browser.bulkSuspend'))}</button>
             <button type="button" class="btn btn-ghost btn-sm" data-bulk-action="unsuspend">${escapeHtml(t(lang, 'browser.bulkUnsuspend'))}</button>
             <button type="button" class="btn btn-ghost btn-sm" data-bulk-action="bury">${icon('bury', 13)} ${escapeHtml(t(lang, 'browser.bulkBury'))}</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-bulk-action="unbury">${escapeHtml(t(lang, 'browser.bulkUnbury'))}</button>
             <button type="button" class="btn btn-danger btn-sm" data-bulk-action="delete">${icon('trash', 13)} ${escapeHtml(t(lang, 'browser.bulkDelete'))}</button>
             <button type="button" class="btn btn-ghost btn-icon btn-sm" data-bulk-action="clear" aria-label="Clear selection">${icon('x', 13)}</button>
           </div>

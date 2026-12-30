@@ -3,7 +3,7 @@
 Recolo Unified Web Platform — End-to-End Playwright Verification & Visual QA Suite.
 
 Spawns a real `node apps/web/server.mjs --demo` gateway backed by the compiled
-native Blood core (`build/recolo-linux-desktop`), exercises every screen, real
+native Blood core (`build/recolo-web-core`), exercises every screen, real
 SQLite persistence across page reloads, offline KaTeX, WAV media range delivery,
 APKG/Backup downloads, keyboard shortcuts, tooltips, and responsive viewports
 across Chromium and WebKit, and captures high-resolution QA screenshots.
@@ -38,11 +38,13 @@ from playwright.sync_api import Browser, Page, Response, sync_playwright
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SERVER = REPO_ROOT / "apps" / "web" / "server.mjs"
-DEFAULT_CORE_BIN = (
-    REPO_ROOT / "build" / "recolo-linux"
-    if (REPO_ROOT / "build" / "recolo-linux").exists()
-    else REPO_ROOT / "build" / "recolo-linux-desktop"
-)
+CORE_CANDIDATES = [
+    REPO_ROOT / "build" / name for name in (
+        "recolo-web-core", "recolo-linux", "recolo-linux-desktop", "recolo-linux-desktop-dev", "recolo-desktop",
+    )
+]
+DEFAULT_CORE_BIN = (Path(os.environ["RECOLO_BIN"]).expanduser() if os.environ.get("RECOLO_BIN")
+                    else next((p for p in CORE_CANDIDATES if p.is_file() and os.access(p, os.X_OK)), CORE_CANDIDATES[0]))
 DEFAULT_SCREENSHOTS = Path("/tmp/recolo-web-qa")
 
 
@@ -375,6 +377,204 @@ def verify_http_endpoints(base_url: str, report: dict[str, Any]) -> None:
     report["http_endpoints"] = ep_metrics
 
 
+def hold_rpc(page: Page, method: str, *, before_send: bool) -> None:
+    """Delay one real request or response until the test explicitly releases it."""
+    page.evaluate(
+        """([method, beforeSend]) => {
+            const fetch = window.fetch.bind(window);
+            window.releaseRpc = null;
+            window.fetch = async (url, init) => {
+                if (url !== '/api/rpc' || JSON.parse(init.body).method !== method) return fetch(url, init);
+                window.fetch = fetch;
+                const response = beforeSend ? null : await fetch(url, init);
+                await new Promise(resolve => window.releaseRpc = resolve);
+                return response || fetch(url, init);
+            };
+        }""",
+        [method, before_send],
+    )
+
+
+def verify_concurrent_edits(browser: Browser, base_url: str) -> dict[str, str]:
+    """Exercise two real pages, including expected conflicts outside the clean-session audit."""
+    deck, _, _ = rpc_http(base_url, "deck.create", {"name": "同步验证"})
+    context = browser.new_context(viewport={"width": 1280, "height": 850})
+    context.set_default_timeout(12_000)
+    failures: list[str] = []
+    conflicts: list[str] = []
+
+    def check_response(response: Response) -> None:
+        if response.status >= 400:
+            if response.url.endswith("/api/rpc") and response.status in (400, 409):
+                conflicts.append(response.json()["error"]["code"])
+            else:
+                failures.append(f"{response.status} {response.url}")
+
+    context.on("response", check_response)
+    context.on("weberror", lambda err: failures.append(str(err.error)))
+    try:
+        first = context.new_page()
+        first.goto(base_url + "/editor", wait_until="domcontentloaded")
+        first.locator("#editor-deck").select_option(deck["deck_uid"])
+        first.locator("#editor-notetype").select_option("01900000-0000-7000-8000-000000000001")
+        title = "同步验证-" + "甲" * 95
+        front = first.locator("#editor-field-0")
+        front.fill(title + "旧")
+        first.locator("#editor-field-1").fill("答案")
+        for ending in ["旧", "新"]:
+            front.fill(title + ending)
+            first.wait_for_function(
+                "s => document.querySelector('#editor-preview-surface')?.textContent.includes(s)",
+                arg=title + ending,
+            )
+        first.locator('[data-editor-tab="template"]').click()
+        qfmt = "{{#Front}}有内容 {{Deck}} {{Front}}{{/Front}}{{^Front}}无内容{{/Front}}"
+        first.locator("#editor-qfmt").fill(qfmt)
+        first.wait_for_function("""() => {
+            const text = document.querySelector('#editor-preview-surface')?.textContent || '';
+            return text.includes('有内容 同步验证') && !text.includes('无内容') && !text.includes('{{');
+        }""")
+        first.locator("#editor-notetype").select_option("01900000-0000-7000-8000-000000000003")
+        first.locator('#modal-root [data-action="cancel"]').click()
+        assert first.locator("#editor-qfmt").input_value() == qfmt
+        first.locator("#editor-save-template").click()
+        first.wait_for_function("() => !window.__RECOLO__.store.get().editor.saving")
+        first.locator('[data-editor-tab="fields"]').click()
+        assert front.input_value() == title + "新"
+
+        # Keystrokes after the SQLite commit, before the HTTP response, must survive.
+        hold_rpc(first, "editor.save_note", before_send=False)
+        first.locator("#editor-tag-input").fill("pending-tag")
+        first.keyboard.press("Control+s")
+        first.wait_for_function("() => !!window.releaseRpc")
+        front.fill("保存期间继续输入")
+        first.evaluate("() => window.releaseRpc()")
+        first.wait_for_function("""() => {
+            const e = window.__RECOLO__.store.get().editor;
+            return e.noteUid && !e.saving && e.dirty;
+        }""")
+        uid = first.evaluate("() => window.__RECOLO__.store.get().editor.noteUid")
+        assert front.input_value() == "保存期间继续输入"
+        first.locator('[data-action="editor-new-note"]').click()
+        first.locator('#modal-root [data-action="cancel"]').click()
+        assert front.input_value() == "保存期间继续输入"
+        first.locator("#editor-save").click()
+        first.wait_for_function("() => !window.__RECOLO__.store.get().editor.dirty")
+        note, _, _ = rpc_http(base_url, "editor.load_note", {"note_uid": uid})
+        assert note["field_values"][0] == "保存期间继续输入" and "pending-tag" in note["tags"]
+        rows, _, _ = rpc_http(base_url, "browser.query", {"deck_prefix": deck["full_path"]})
+        assert rows["total"] == 1
+
+        other = context.new_page()
+        other.goto(base_url, wait_until="domcontentloaded")
+        other.wait_for_function("() => window.__RECOLO__?.store.get().ready")
+        other.evaluate("id => window.__RECOLO__.actions.openCardEditor(id)", uid)
+        other.locator("#editor-field-0").fill("另一个页面的草稿")
+        first.bring_to_front()
+        front.fill("已提交的版本")
+        first.locator("#editor-save").click()
+        first.wait_for_function("() => !window.__RECOLO__.store.get().editor.dirty")
+        other.bring_to_front()
+        other.locator("#editor-save").click()
+        other.locator("#toast-root .toast-error").wait_for(state="visible")
+        assert other.locator("#editor-field-0").input_value() == "另一个页面的草稿"
+        assert other.evaluate("() => window.__RECOLO__.store.get().editor.dirty")
+        note, _, _ = rpc_http(base_url, "editor.load_note", {"note_uid": uid})
+        assert note["field_values"][0] == "已提交的版本"
+        assert conflicts == ["STALE_NOTE"], conflicts
+
+        # A second page has already seen the answer and submitted a grade when
+        # the first page wins. Only one review event may be recorded.
+        for tab in [first, other]:
+            tab.bring_to_front()
+            tab.evaluate("path => window.__RECOLO__.actions.startStudy(path)", deck["full_path"])
+            tab.locator("#btn-show-answer").click()
+            tab.locator("#btn-rate-3").wait_for(state="visible")
+        events_before = first.evaluate("() => window.__RECOLO__.store.get().vault.totals.events")
+        hold_rpc(other, "review.commit", before_send=True)
+        other.locator("#btn-rate-3").click()
+        other.wait_for_function("() => !!window.releaseRpc")
+        first.bring_to_front()
+        first.locator("#btn-rate-3").click()
+        first.wait_for_function("n => window.__RECOLO__.store.get().vault.totals.events === n + 1", arg=events_before)
+        other.bring_to_front()
+        other.wait_for_function("n => window.__RECOLO__.store.get().vault.totals.events === n + 1", arg=events_before)
+        with other.expect_response(lambda r: r.url.endswith("/api/rpc") and r.status >= 400):
+            other.evaluate("() => window.releaseRpc()")
+        other.wait_for_function("() => !window.__RECOLO__.store.get().review.animatingOut")
+        after, _, _ = rpc_http(base_url, "vault.state")
+        assert after["totals"]["events"] == events_before + 1
+        assert conflicts == ["STALE_NOTE", "STALE_REVIEW"], conflicts
+        assert not failures, failures
+        return {"editor_save_race": "PASS", "template_preview": "PASS", "multi_tab_conflicts": "PASS"}
+    finally:
+        context.close()
+
+
+def verify_card_management(browser: Browser, base_url: str) -> dict[str, str]:
+    parent = "卡组管理"
+    rpc_http(base_url, "deck.create", {"name": parent})
+    child, _, _ = rpc_http(base_url, "deck.create", {"name": "子组", "parent_path": parent})
+    rpc_http(base_url, "editor.save_note", {
+        "deck_uid": child["deck_uid"],
+        "field_values": ["{{c1::first}} and {{c2::second}}", "two clozes"],
+    })
+    listing, _, _ = rpc_http(base_url, "browser.query", {"deck_prefix": parent})
+    second = next(row for row in listing["rows"] if row["ordinal"] == 2)
+    uid = second["card_uid"]
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    page.set_default_timeout(10_000)
+    tracker = SessionTracker(base_url)
+    tracker.attach(page)
+    try:
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.locator(f'button[data-inspect-deck="{child["full_path"]}"]').click()
+        toggle = page.locator(f'[data-popover-toggle="{child["deck_uid"]}"]')
+        toggle.click()
+        page.locator('.popover-menu [data-deck-act="rename"]').click()
+        assert page.locator("#modal-prompt-input").input_value() == "子组"
+        page.locator("#modal-prompt-input").fill("复习")
+        page.locator('.modal-dialog [data-action="confirm"]').click()
+        page.wait_for_function("() => window.__RECOLO__.store.get().selectedDeckPath === '卡组管理::复习'")
+
+        toggle.click()
+        page.locator('.popover-menu [data-deck-act="limits"]').click()
+        page.locator("#modal-new-limit").fill("0")
+        page.locator("#modal-review-limit").fill("1000000")
+        page.locator('.modal-dialog [data-action="confirm"]').click()
+        assert page.locator("#modal-review-limit").is_visible()
+        page.locator("#modal-review-limit").fill("123456")
+        page.locator('.modal-dialog [data-action="confirm"]').click()
+        page.wait_for_function("""uid => {
+            const d = window.__RECOLO__.store.get().vault.decks.find(d => d.uid === uid);
+            return d.new_limit === 0 && d.review_limit === 123456;
+        }""", arg=child["deck_uid"])
+        page.locator("#nav-browser").click()
+        page.locator("#browser-deck-filter").select_option("卡组管理::复习")
+        page.wait_for_function("() => !window.__RECOLO__.store.get().browser.loading && window.__RECOLO__.store.get().browser.total === 2")
+        check = page.locator(f'[data-row-check="{uid}"]')
+        check.check()
+        page.locator('[data-bulk-action="bury"]').click()
+        page.wait_for_function("id => window.__RECOLO__.store.get().browser.rows.find(row => row.card_uid === id)?.buried", arg=uid)
+        page.locator(f'tr[data-card-uid="{uid}"] .col-card').click()
+        page.locator(f'[data-insp-bury="{uid}"][data-buried="1"]').click()
+        page.wait_for_function("""id => {
+            const b = window.__RECOLO__.store.get().browser;
+            return b.cardDetail?.card_uid === id && !b.cardDetail.buried && !b.detailLoading;
+        }""", arg=uid)
+        page.locator(f'[data-insp-edit-note][data-insp-card-uid="{uid}"]').click()
+        page.locator('[data-cloze-ord="2"].is-active').wait_for(state="visible")
+        page.wait_for_function("""() => {
+            const front = document.querySelector('#editor-preview-surface')?.textContent || '';
+            return front.includes('first') && !front.includes('second');
+        }""")
+        tracker.assert_clean("deck and card management")
+        return {"nested_decks_and_limits": "PASS", "unbury_and_edit_cloze": "PASS"}
+    finally:
+        context.close()
+
+
 def run_engine_suite(
     engine_name: str,
     browser: Browser,
@@ -626,6 +826,12 @@ def run_engine_suite(
         # Return to Review and Undo via Ctrl+Z (or #btn-undo)
         page.locator("#nav-review").click()
         page.locator("#btn-undo").wait_for(state="visible")
+        # Repeated keydown must not generate an undo request between cards.
+        page.evaluate("""() => {
+            window.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'z', code: 'KeyZ', ctrlKey: true, repeat: true, cancelable: true,
+            }));
+        }""")
         page.keyboard.press("Control+z")
         page.wait_for_function(
             "(origUid) => window.__RECOLO__?.store?.get()?.vault?.active_card?.card_uid === origUid",
@@ -681,8 +887,17 @@ def run_engine_suite(
         for chip_state in ["new", "buried", "suspended", "all"]:
             page.locator(f'[data-browser-state="{chip_state}"]').click()
             page.locator(f'[data-browser-state="{chip_state}"].is-active').wait_for(state="visible")
+            # The filter highlight updates before the RPC returns. Wait for
+            # the matching rows to paint, including the final switch to All.
             page.wait_for_function(
-                "() => document.querySelectorAll('tbody[data-browser-tbody] tr[data-card-uid]').length >= 1"
+                """filter => {
+                    const b = window.__RECOLO__.store.get().browser;
+                    const rows = document.querySelectorAll('tbody[data-browser-tbody] tr[data-card-uid]');
+                    return b.state === filter && !b.loading && rows.length > 0 &&
+                        rows.length === b.rows.length &&
+                        b.rows.every((card, i) => card.card_uid === rows[i].dataset.cardUid);
+                }""",
+                arg=chip_state,
             )
 
         # Anki Search DSL quick pill toggle + column header sorting
@@ -695,8 +910,10 @@ def run_engine_suite(
         )
         page.locator('[data-sort-col="title"]').click()
         page.locator('[data-sort-col="title"].is-sorted').wait_for(state="visible")
+        page.wait_for_function("() => !window.__RECOLO__.store.get().browser.loading")
         page.locator('[data-sort-col="due"]').click()
         page.locator('[data-sort-col="due"].is-sorted').wait_for(state="visible")
+        page.wait_for_function("() => !window.__RECOLO__.store.get().browser.loading")
 
         # Click a row that has review history so Inspector shows live preview + FSRS telemetry + history
         # Look for a row with a non-new state (e.g. pill-ok)
@@ -708,7 +925,9 @@ def run_engine_suite(
         page.locator("#app.inspector-open").wait_for(state="visible")
         page.locator("#inspector-card-surface").wait_for(state="visible")
         page.wait_for_function(
-            "() => (document.getElementById('inspector-card-surface')?.innerText || '').trim().length > 0"
+            """uid => window.__RECOLO__.store.get().browser.cardDetail?.card_uid === uid &&
+                (document.getElementById('inspector-card-surface')?.innerText || '').trim().length > 0""",
+            arg=first_uid,
         )
         assert page.locator(".inspector-telemetry-tile").count() == 4, "Expected 4 FSRS-7 telemetry tiles in Inspector"
         hist_count = page.locator(".inspector-history-item").count()
@@ -967,6 +1186,7 @@ def run_engine_suite(
         # Re-open palette, ArrowDown + Enter switches route
         page.keyboard.press("Control+k")
         page.locator("#palette-input").wait_for(state="visible")
+        assert page.evaluate("document.activeElement?.id") == "palette-input", "Reopened palette missed focus"
         first_active = page.locator(".palette-row.is-active").get_attribute("data-palette-idx")
         page.keyboard.press("ArrowDown")
         page.wait_for_function(
@@ -976,7 +1196,8 @@ def run_engine_suite(
         # Navigate to Review (index 1 in nav group is Review) via Enter
         page.keyboard.press("Enter")
         page.locator("#palette-input").wait_for(state="detached")
-        page.wait_for_function("() => window.__RECOLO__?.store?.get()?.route !== 'settings'")
+        page.wait_for_function("() => window.__RECOLO__?.store?.get()?.route === 'review'")
+        assert not page.evaluate("window.__RECOLO__.store.get().review.revealed"), "Palette Enter revealed an answer"
         results["command_palette"] = "PASS"
 
         # Screenshot decks-dark.png (Dark, ZH, 1440x900)
@@ -991,9 +1212,15 @@ def run_engine_suite(
         page.wait_for_function("() => document.documentElement.lang === 'en'")
         page.locator("#toggle-reduced-motion").click()
         page.wait_for_function("() => document.documentElement.dataset.motion === 'reduced'")
+        page.locator("#select-rollover-hour").select_option("0")
+        page.wait_for_function("() => window.__RECOLO__.store.get().vault?.meta.rollover_hour === 0")
 
         page.reload(wait_until="domcontentloaded")
         page.locator('[data-settings-page="1"]').wait_for(state="visible")
+        page.wait_for_function(
+            """() => window.__RECOLO__.store.get().vault?.meta.rollover_hour === 0 &&
+                document.getElementById('select-rollover-hour')?.value === '0'"""
+        )
         persisted = page.evaluate(
             "() => ({ theme: document.documentElement.dataset.theme, lang: document.documentElement.lang, motion: document.documentElement.dataset.motion })"
         )
@@ -1119,11 +1346,14 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if not args.core_bin.exists():
+    args.core_bin = args.core_bin.resolve()
+    if not args.core_bin.is_file() or not os.access(args.core_bin, os.X_OK):
         print(f"ERROR: Core binary not found at {args.core_bin}", file=sys.stderr)
         return 2
 
     engines = [e.strip().lower() for e in args.engines.split(",") if e.strip()]
+    if not engines or any(name not in ("chromium", "webkit", "firefox") for name in engines):
+        parser.error("--engines must list one or more of chromium, webkit, firefox")
     args.screenshots_dir.mkdir(parents=True, exist_ok=True)
 
     full_report: dict[str, Any] = {
@@ -1160,6 +1390,8 @@ def main() -> int:
                     capture_screenshots=capture,
                     screenshots_dir=args.screenshots_dir,
                 )
+                eng_report["checks"].update(verify_concurrent_edits(browser, server.base_url))
+                eng_report["checks"].update(verify_card_management(browser, server.base_url))
                 full_report["engines"][engine_name] = eng_report
                 failed_checks = {k: v for k, v in eng_report["checks"].items() if not str(v).startswith("PASS")}
                 if failed_checks:

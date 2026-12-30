@@ -1,0 +1,2 @@
+# Browser regression suite only. The gateway has no npm dependencies.
+playwright==1.66.1
