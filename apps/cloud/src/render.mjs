@@ -3,24 +3,78 @@ import { requireValue } from './vault.mjs';
 
 const md = new MarkdownIt({ html: false, linkify: false, breaks: true, maxNesting: 24 });
 const escape = md.utils.escapeHtml;
-const clozePattern = /\{\{c([1-9]\d{0,3})::([\s\S]*?)\}\}/gi;
+
+// Parse whole deletions before splitting off their hints. Nested answers are
+// unwrapped for an active parent and retained when studying a child instead.
+function clozeField(value, active, back = false) {
+  const ids = [], answers = [];
+  function visit(source, depth, masked) {
+    if (depth >= 8 || !source.includes('{{')) return source;
+    let result = '', cursor = 0, level = 0, start, body, hint, ordinal;
+    for (const m of source.matchAll(/\{\{c([1-9]\d{0,3})::|::|\}\}/gi)) {
+      if (m[1]) {
+        if (level++ === 0) {
+          start = m.index;
+          body = start + m[0].length;
+          ordinal = +m[1];
+          hint = null;
+        }
+      } else if (m[0] === '::') {
+        if (level === 1) hint ??= m.index;
+      } else if (level && --level === 0) {
+        ids.push(ordinal);
+        if (active === 0) active = ordinal;
+        const selected = !masked && ordinal === active;
+        const answer = visit(source.slice(body,hint ?? m.index),depth+1,masked || selected);
+        result += source.slice(cursor,start);
+        if (selected) {
+          answers.push(answer);
+          const label = hint == null ? '' : source.slice(hint+2,m.index);
+          result += '\uE002' + (back ? answer : '[' + (label || '…') + ']') + '\uE003';
+        } else result += answer;
+        cursor = m.index + 2;
+      }
+    }
+    return result + source.slice(cursor);
+  }
+  return {text:visit(value,0,false), ids, answers};
+}
+
+function typedCloze(value, ordinal) {
+  // Unlike a search key, an expected answer must keep punctuation such as C#.
+  return clozeField(value,ordinal).answers.map(answer => {
+    const text = answer.replace(/<br\s*\/?>/gi,' ').replace(/<\/?[a-z][^>]{0,1024}>|\[sound:[^\]]+\]/gi,'');
+    return md.utils.unescapeAll(text).replace(/\s+/g,' ').trim();
+  }).filter(Boolean).join(', ');
+}
+
 export function ordinals(fields) {
-  return [...new Set(fields.flatMap(f => [...f.matchAll(clozePattern)].map(m => +m[1])))].sort((a,b) => a-b);
+  return [...new Set(fields.flatMap(f => clozeField(f).ids))].sort((a,b) => a-b);
 }
 export function plain(value) {
-  return value.replace(clozePattern, (_, n, part) => part.split('::')[0])
+  return clozeField(value).text
     .replace(/<[^>]{1,1024}>|\[sound:[^\]]+\]|[*\x60#]/g, '').replace(/\s+/g, ' ').trim();
 }
 
 export function mediaRefs(fields) {
   const found = new Set();
-  for (const value of fields) {
-    const matches = value.matchAll(/\[sound:([^\]]+)\]|<(?:img|audio|video)\b[^>]*?\bsrc=["']([^"']+)["']|!\[[^\]]*\]\(([^)]+)\)/gi);
-    for (const m of matches) {
-      let file = (m[1] || m[2] || m[3]).replace(/^(?:recolo-asset:\/\/|\.?\/)?media\//, '');
-      try { file = decodeURIComponent(file); } catch { continue; }
-      if (file && !/[:\\\0]/.test(file) && !file.split('/').some(p => !p || p === '..' || p === '.')) found.add('media/' + file);
+  function add(path) {
+    let file = path.replace(/^(?:recolo-asset:\/\/|\.?\/)?media\//, '');
+    try { file = decodeURIComponent(file); } catch { return; }
+    if (file && !/[:\\\0]/.test(file) && !file.split('/').some(p => !p || p === '..' || p === '.')) found.add('media/' + file);
+  }
+  function images(tokens) {
+    for (const token of tokens) {
+      if (token.type === 'image') add(token.attrGet('src').split(/[?#]/,1)[0]);
+      else if (token.children) images(token.children);
     }
+  }
+  for (const value of fields) {
+    for (const m of value.matchAll(/\[sound:([^\]]+)\]|<(?:img|audio|video)\b[^>]*?\bsrc=["']([^"']+)["']/gi)) {
+      add(m[1] || m[2].split(/[?#]/,1)[0]);
+    }
+    // Parse the whole field: reference definitions may appear in later blocks.
+    if (value.includes('![')) images(md.parse(markdownSource(value,new Set(),[]),{}));
   }
   return [...found];
 }
@@ -34,16 +88,19 @@ export function noteMedia(note) {
 
 // Escape raw HTML first. Reintroduce only the small set of inert formatting
 // tags used by the built-in templates. Math delimiters must survive Markdown.
-function richText(source, audio) {
-  const formulas = [];
-  source = source.replace(/[\uE000\uE001]/g, '')
+function markdownSource(source, audio, formulas) {
+  return source.replace(/[\uE000\uE001]/g, '')
     .replace(/\[sound:([^\]]+)\]/gi, (_, name) => { audio.add(name); return ''; })
     .replace(/<img\b[^>]*?\bsrc=["']([^"']+)["'][^>]*>/gi, (_, path) => `![](${path.replace(/[()\s]/g, encodeURIComponent)})`)
     .replace(/\$\$[^$]+\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$[^\n$]+\$/g, match => {
       formulas.push(escape(match));
       return `\uE000${formulas.length-1}\uE001`;
     });
-  return md.render(source)
+}
+
+function richText(source, audio) {
+  const formulas = [];
+  return md.render(markdownSource(source,audio,formulas))
     .replace(/&lt;(\/?(?:p|div|span))(?: class=&quot;([\w -]+)&quot;)?&gt;/gi,
       (_, tag, cls) => cls ? `<${tag} class="${cls}">` : `<${tag}>`)
     .replace(/&lt;(\/?(?:br|b|strong|i|em|sub|sup|ruby|rt|rp|s|u|mark|hr|code|small))\s*\/?&gt;/gi, '<$1>')
@@ -94,14 +151,10 @@ export function render(type, fields, deck, tags, ordinal, options = {}) {
       requireValue(remaining >= 0, 'Rendered card too large');
       if (name === 'FrontSide') { result += value; continue; }
       if (parts.includes('type')) {
-        expected = plain(value);
+        expected = parts.includes('cloze') ? typedCloze(value,ordinal) : plain(value);
         if (back) result += `<div class="recolo-type-diff">${escape(expected)}</div>`;
       } else if (parts.includes('cloze')) {
-        value = value.replace(clozePattern, (_, n, raw) => {
-          const [answer, hint] = raw.split('::');
-          if (+n !== ordinal) return answer;
-          return '\uE002' + (back ? answer : '[' + (hint || '…') + ']') + '\uE003';
-        });
+        value = clozeField(value,ordinal,back).text;
         result += richText(value, audio).replaceAll('\uE002', '<span class="cloze">').replaceAll('\uE003', '</span>');
       } else {
         result += richText(parts.includes('text') ? plain(value) : value, audio);

@@ -90,6 +90,40 @@ export function counters(events) {
   }));
 }
 
+// Keep the raw log for full backups. All projections and Anki use only the
+// remaining effective events, so a repeated reset cannot retract an event twice.
+export function retractReviews(ctx, matches, reason) {
+  const {v,s,stamp,now} = ctx;
+  let count = 0;
+  const remaining = ctx.events.filter(e => {
+    if (!matches(e)) return true;
+    v.retractions.push({retraction_uid:uid(), target_event_uid:e.event_uid, device_uid:s.meta.device_uid,
+      hlc_ms:stamp, hlc_counter:count++, reason, created_at_ms:now});
+    if (v.undo?.event === e.event_uid) delete v.undo;
+    return false;
+  });
+  if (!count) return;
+  s.meta.hlc_last_ms = stamp;
+  s.meta.hlc_last_counter = count-1;
+  s.daily_counters = counters(remaining);
+  if (reason !== 'user_delete') return;
+
+  // Retracting an earlier review shifts subsequent global positions. Preserve
+  // manual due dates and any unrelated pre-grade snapshot used by undo.
+  const cards = new Map(ctx.cards.map(c=>[c.uid,c]));
+  let fresh = 0;
+  for (const [i,e] of remaining.entries()) {
+    if (e.is_first_review) fresh++;
+    const card = cards.get(e.card_uid);
+    const before = v.undo?.before;
+    for (const c of [card,before]) {
+      if (c?.uid !== e.card_uid || c.last_review_ms !== e.reviewed_at_ms) continue;
+      c.last_global_new_seen = fresh;
+      c.last_global_rev_seen = i+1;
+    }
+  }
+}
+
 // Per-request indexes are never global. Revision tokens also change on restore.
 export function context(v, now, clientOffset) {
   const s = v.snapshot;
@@ -102,7 +136,7 @@ export function context(v, now, clientOffset) {
   const types = new Map(s.note_types.filter(t => live(t.note_type)).map(t => [t.note_type.uid, t]));
   const cards = s.cards.filter(c => live(c) && notes.has(c.note_uid) && decks.has(c.deck_uid));
   const events = effectiveEvents(v);
-  const stamp = Math.max(now, v.lastMutation + 1);
+  const stamp = Math.max(now, v.lastMutation + 1, s.meta.hlc_last_ms + 1);
   const noteRev = note => [v.instance, note.uid, note.updated_at_ms].join('/');
   const typeRev = t => [v.instance, t.note_type.uid, t.note_type.updated_at_ms].join('/');
   const cardRev = c => {

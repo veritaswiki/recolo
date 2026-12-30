@@ -1,0 +1,148 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { gunzipSync } from 'node:zlib';
+import { unpack } from '../src/tar.mjs';
+import { noteMedia } from '../src/render.mjs';
+import { client } from './support.mjs';
+
+test('a selected sibling can use the unspent parent quota without changing global counts', async () => {
+  const {rpc} = client('scoped-queue');
+  const parent = await rpc('deck.create',{name:'Course'});
+  await rpc('deck.set_limits',{deck_uid:parent.deck_uid,new_limit:1,review_limit:1});
+  for (const name of ['Course::A','Course::B::Unit']) {
+    const {deck_uid} = await rpc('deck.create',{name});
+    await rpc('editor.save_note',{deck_uid,field_values:[name,'Answer']});
+  }
+  // Select the sibling that sorts second, independent of random card IDs.
+  const global = await rpc('vault.state');
+  const deck_prefix = global.active_card.deck_path === 'Course::A' ? 'Course::B' : 'Course::A';
+  const scoped = await rpc('vault.state',{deck_prefix});
+  assert.ok(scoped.active_card?.deck_path.startsWith(deck_prefix));
+  assert.deepEqual(scoped.active_card.queue_remaining,{due:0,new:1,learning:0});
+  assert.equal(scoped.totals.new,1);
+  assert.deepEqual(scoped.decks,global.decks);
+  assert.deepEqual(scoped.totals,global.totals);
+  const {card_uid,revision} = scoped.active_card;
+  const after = await rpc('review.commit',{card_uid,expected_revision:revision,rating:3,deck_prefix});
+  assert.equal(after.active_card,null);
+  assert.equal((await rpc('vault.state',{deck_prefix:global.active_card.deck_path})).active_card,null);
+  assert.equal(after.decks.find(d=>d.uid===parent.deck_uid).new_left,0);
+  // The same isolation applies to already learned cards under a review limit.
+  await rpc('review.undo',{expected_event_uid:after.undo_event_uid});
+  await rpc('browser.bulk',{action:'set_due',days:0,card_uids:[global.active_card.card_uid,card_uid]});
+  const due = await rpc('vault.state',{deck_prefix});
+  assert.equal(due.active_card.card_uid,card_uid);
+  assert.deepEqual(due.active_card.queue_remaining,{due:1,new:0,learning:0});
+  assert.equal(due.totals.due,1);
+});
+
+test('reset retracts only effective reviews, frees quotas and keeps forgotten history out of Anki', async () => {
+  const {rpc,bytes} = client('reset');
+  const {deck_uid} = await rpc('deck.create',{name:'Reset'});
+  await rpc('deck.set_limits',{deck_uid,new_limit:2,review_limit:20});
+  for (const word of ['A','B']) await rpc('editor.save_note',{deck_uid,field_values:[word,'Answer']});
+  const first = (await rpc('vault.state')).active_card.card_uid;
+  const grade = card_uid => rpc('review.commit',{card_uid,rating:3});
+  const undone = await grade(first);
+  await rpc('review.undo',{expected_event_uid:undone.undo_event_uid});
+  const firstGrade = await grade(first);
+  const second = firstGrade.active_card.card_uid;
+  const kept = await grade(second);
+  const bulk = action => rpc('browser.bulk',{card_uids:[first,first,'not-found'],action});
+  await rpc('browser.bulk',{card_uids:[first],action:'set_due',days:0});
+  const last = await grade(first);
+  assert.equal(last.totals.events,3);
+  assert.deepEqual(await bulk('reset'),{affected:1});
+  const reset = await rpc('vault.state');
+  assert.equal(reset.totals.events,1);
+  assert.equal(reset.study_day.studied_today,1);
+  assert.equal(reset.active_card.card_uid,first);
+  assert.equal(reset.active_card.reps,0);
+  assert.equal(reset.decks[0].new_left,1);
+  assert.equal(reset.undo_event_uid,kept.undo_event_uid);
+  assert.equal((await rpc('stats.report')).today.reviews,1);
+  await rpc('review.undo',{expected_event_uid:last.undo_event_uid},409);
+  await bulk('reset');
+  const files = unpack(gunzipSync(await bytes('/api/download/backup')));
+  const read = path => new TextDecoder().decode(files.get('records/'+path));
+  const retractions = read('event_retractions.jsonl').trim().split('\n').map(line=>JSON.parse(line));
+  assert.deepEqual(retractions.map(r=>r.reason),['undo','user_delete','user_delete']);
+  assert.deepEqual(retractions.map(r=>r.target_event_uid),[undone,firstGrade,last].map(s=>s.undo_event_uid));
+  const snapshot = JSON.parse(read('snapshot.json'));
+  assert.deepEqual(snapshot.daily_counters,[{day_offset:reset.study_day.day_offset,new_cards_today:1,
+    reviews_today:1,cum_new_cards_global:1,cum_reviews_global:1}]);
+  assert.equal(snapshot.cards.find(c=>c.uid===second).last_global_rev_seen,1);
+  const copy = client('reset-anki');
+  const imported = await copy.request('/api/upload/apkg',await bytes('/api/download/apkg'));
+  assert.equal(imported.status,200);
+  assert.equal((await imported.json()).result.replayed_events,1);
+  const ungraded = await rpc('review.undo',{expected_event_uid:kept.undo_event_uid});
+  assert.equal(ungraded.totals.events,0);
+  assert.equal(ungraded.totals.new,2);
+});
+
+test('cleanup retains rendered Markdown images, including references and titled destinations', async () => {
+  const {rpc,request,bytes} = client('images');
+  for (const name of ['diagram.png','inline.png','unused.png']) {
+    assert.equal((await request('/api/upload/media',name,{'X-Filename':name})).status,200);
+  }
+  const {deck_uid} = await rpc('deck.create',{name:'Illustrations'});
+  const text = '![diagram][image]\n\n[image]: /media/diagram.png "Diagram"';
+  // Older notes may have no explicit media list at all.
+  const fields = [text,'![inline](/media/inline.png "Caption")'];
+  assert.deepEqual([...noteMedia({media_refs_json:'[]',fields_json:JSON.stringify(fields)})],
+    ['media/diagram.png','media/inline.png']);
+  await rpc('editor.save_note',{deck_uid,field_values:fields});
+  const card = (await rpc('vault.state')).active_card;
+  assert.match(card.front_html,/src="\/media\/diagram.png"/);
+  assert.match(card.back_html,/src="\/media\/inline.png"/);
+  const check = await rpc('media.check');
+  assert.deepEqual(check.unused_files,['media/unused.png']);
+  assert.deepEqual(check.missing_files,[]);
+  assert.equal((await rpc('media.check',{delete_unused:true})).deleted_unused,1);
+  for (const name of ['diagram.png','inline.png']) assert.equal(await (await request('/media/'+name)).text(),name);
+  assert.equal((await request('/media/unused.png')).status,404);
+  const copy = client('images-restore');
+  assert.equal((await copy.request('/api/upload/backup',await bytes('/api/download/backup'))).status,200);
+  assert.deepEqual((await copy.rpc('media.check')).missing_files,[]);
+});
+
+test('typed cloze expectations include only active answers, without hints or surrounding text', async () => {
+  const {rpc} = client('cloze');
+  const type = (await rpc('vault.state')).note_types.find(t=>t.kind==='cloze');
+  const qfmt = '{{cloze:Text}}<br>{{type:cloze:Text}}';
+  const preview = (cloze_ordinal,typed_answer) => rpc('editor.preview',{note_type_uid:type.uid,qfmt,afmt:qfmt,
+    field_values:['France: {{c1::Paris::city}}. {{c2::Lyon}} and {{c2::<b>Nice</b>}}.'],cloze_ordinal,typed_answer});
+  const one = await preview(1,'Paris');
+  assert.equal(one.type_answer_expected,'Paris');
+  assert.equal(one.exact_match,true);
+  assert.doesNotMatch(one.front_html,/Paris/);
+  const two = await preview(2,'Lyon, Nice');
+  assert.equal(two.type_answer_expected,'Lyon, Nice');
+  assert.equal(two.exact_match,true);
+  assert.equal((await preview(2,'Paris')).exact_match,false);
+  const nested = cloze_ordinal => rpc('editor.preview',{note_type_uid:type.uid,qfmt,afmt:qfmt,cloze_ordinal,
+    field_values:['Try {{c1::writing {{c2::C# &amp; F#::languages}}::activity}}.']});
+  assert.equal((await nested(1)).type_answer_expected,'writing C# & F#');
+  const inner = await nested(2);
+  assert.equal(inner.type_answer_expected,'C# & F#');
+  assert.deepEqual(inner.cloze_ordinals,[1,2]);
+  assert.doesNotMatch(inner.front_html,/C#/);
+});
+
+test('an audio-only question in a later field survives Anki export and import', async () => {
+  const {rpc,request,bytes} = client('listening');
+  const {deck_uid} = await rpc('deck.create',{name:'Listening'});
+  const {uid:note_type_uid} = (await rpc('vault.state')).note_types.find(t=>t.name==='Basic');
+  await rpc('editor.save_template',{note_type_uid,qfmt:'{{Back}}',afmt:'{{Front}}'});
+  assert.equal((await request('/api/upload/media','speech',{'X-Filename':'word.wav'})).status,200);
+  const save = (field_values,status) => rpc('editor.save_note',{deck_uid,note_type_uid,field_values},status);
+  assert.equal((await save(['Word','[sound:word.wav]'])).card_count,1);
+  await save(['[sound:word.wav]',''],400);
+  const copy = client('listening-import');
+  const imported = await copy.request('/api/upload/apkg',await bytes('/api/download/apkg'));
+  assert.equal(imported.status,200);
+  assert.equal((await imported.json()).result.cards_imported,1);
+  assert.deepEqual((await copy.rpc('vault.state')).active_card.front_audio,['word.wav']);
+  assert.equal(await (await copy.request('/media/word.wav')).text(),'speech');
+});

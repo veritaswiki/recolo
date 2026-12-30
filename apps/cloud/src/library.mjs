@@ -1,4 +1,4 @@
-import { uid, checkRevision, findLive, inDeck, integer, live, requireValue, strings } from './vault.mjs';
+import { uid, checkRevision, findLive, inDeck, integer, live, requireValue, retractReviews, strings } from './vault.mjs';
 import { ordinals, mediaRefs, plain, render } from './render.mjs';
 import { DAY } from './fsrs.mjs';
 
@@ -91,8 +91,8 @@ function blankCard(note, ordinal, stamp) {
 function cardOrdinals(type, fields) {
   if (type.note_type.kind === 'cloze') return ordinals(fields);
   return type.templates.filter(t => {
-    const html = render(type, fields, '', [], t.ord).front_html;
-    return plain(html) || /<img\b/.test(html) || /\[sound:/.test(fields[0]);
+    const {front_html,front_audio} = render(type, fields, '', [], t.ord);
+    return plain(front_html) || /<img\b/.test(front_html) || front_audio.length;
   }).map(t => t.ord);
 }
 
@@ -213,6 +213,10 @@ export function bulk(ctx, p) {
     return {affected: notes.size};
   }
   if (action === 'move_deck') findLive(ctx.s.decks, p.target_deck_uid, 'Deck');
+  if (action === 'reset' && cards.length) {
+    const selected = new Set(cards.map(c=>c.uid));
+    retractReviews(ctx, e => selected.has(e.card_uid), 'user_delete');
+  }
   for (const c of cards) {
     switch (action) {
       case 'move_deck': c.deck_uid = p.target_deck_uid; break;
@@ -228,7 +232,7 @@ export function bulk(ctx, p) {
       }
       case 'reset': {
         const blank = blankCard(ctx.notes.get(c.note_uid), c.ordinal, ctx.stamp);
-        Object.assign(c, blank, {uid:c.uid, deck_uid:c.deck_uid});
+        Object.assign(c, blank, {uid:c.uid, deck_uid:c.deck_uid, suspended:c.suspended});
         break;
       }
       default: requireValue(false, 'Unknown bulk action');

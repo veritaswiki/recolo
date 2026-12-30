@@ -1,5 +1,5 @@
 import { DAY, project, curve, presetView, advance, interval, clamp } from './fsrs.mjs';
-import { checkRevision, cardStates, context, counters, uid, inDeck, integer, requireValue, canSeed } from './vault.mjs';
+import { checkRevision, cardStates, context, counters, retractReviews, uid, inDeck, integer, requireValue, canSeed } from './vault.mjs';
 import { renderedCard } from './render.mjs';
 import { bulk } from './library.mjs';
 
@@ -25,7 +25,15 @@ export function cardInfo(ctx, c) {
   };
 }
 
-function plan(ctx) {
+function reserve(path, fresh) {
+  if (path.some(d => fresh ? d.new_count >= d.new_left : d.due_count >= d.review_left)) return false;
+  for (const d of path) {
+    if (fresh) d.new_count++; else d.due_count++;
+  }
+  return true;
+}
+
+function plan(ctx, prefix) {
   const rows = new Map();
   for (const d of ctx.decks.values()) {
     rows.set(d.uid, {
@@ -58,21 +66,25 @@ function plan(ctx) {
   const ordered = [...ctx.cards].sort((a,b) => Number(!a.state) - Number(!b.state) ||
     a.due_at_ms - b.due_at_ms || a.uid.localeCompare(b.uid));
   const queue = [];
+  // Committed reviews consume the same limits everywhere. A tentative place
+  // in the global queue must not spend a selected sibling's allowance.
+  const scoped = prefix ? [] : queue;
+  const budget = prefix && new Map([...rows.values()].map(d => [d,{
+    new_left:d.new_left, review_left:d.review_left, new_count:0, due_count:0,
+  }]));
   for (const c of ordered) {
     const path = ancestors.get(c.deck_uid);
     path[0].own_total_count++;
     for (const d of path) d.total_count++;
     if (c.suspended || ctx.buried(c) || c.due_at_ms > ctx.now) continue;
     const fresh = !c.state;
-    if (path.some(d => fresh ? d.new_count >= d.new_left : d.due_count >= d.review_left)) continue;
+    if (prefix && inDeck(path[0].full_path,prefix) && reserve(path.map(d=>budget.get(d)),fresh)) scoped.push(c);
+    if (!reserve(path,fresh)) continue;
     queue.push(c);
     if (fresh) path[0].own_new_count++; else path[0].own_due_count++;
-    for (const d of path) {
-      if (fresh) d.new_count++; else d.due_count++;
-    }
   }
   const decks = [...rows.values()].sort((a,b) => a.full_path < b.full_path ? -1 : 1);
-  return {decks,queue,studied};
+  return {decks,queue,scoped,studied};
 }
 
 function lastReview(ctx) {
@@ -82,9 +94,8 @@ function lastReview(ctx) {
 
 export function state(ctx, p = {}) {
   const {s,v,day,now} = ctx;
-  const {decks,queue,studied} = plan(ctx);
+  const {decks,queue,scoped,studied} = plan(ctx,p.include_review === false ? null : p.deck_prefix);
   const fresh = queue.filter(c => c.state === 0).length;
-  const scoped = queue.filter(c => inDeck(ctx.decks.get(c.deck_uid).full_path, p.deck_prefix));
   const first = p.include_review === false ? null : scoped[0];
   let active = null;
   if (first) {
@@ -170,20 +181,16 @@ export function replay(ctx, card, events) {
 }
 
 function undo(ctx, p) {
-  const {v,stamp,s} = ctx;
+  const {v,stamp} = ctx;
   const e = lastReview(ctx);
   checkRevision(p.expected_event_uid, e?.event_uid, 'REVIEW');
   requireValue(e, 'No review to undo', 'NO_UNDO');
   const card = ctx.cards.find(c => c.uid === e.card_uid);
-  const events = ctx.events.slice(0,-1);
-  const before = v.undo?.event === e.event_uid ? v.undo.before : replay(ctx,card,events);
+  const before = v.undo?.event === e.event_uid ? v.undo.before : replay(ctx,card,ctx.events.slice(0,-1));
   // A move, suspension or bury that followed the grade is a separate action.
   Object.assign(card, before, {deck_uid:card.deck_uid, suspended:card.suspended,
     buried_until_day:card.buried_until_day, updated_at_ms:stamp});
-  v.retractions.push({retraction_uid:uid(), target_event_uid:e.event_uid, device_uid:s.meta.device_uid,
-    hlc_ms:stamp, hlc_counter:0, reason:'undo', created_at_ms:ctx.now});
-  delete v.undo;
-  s.daily_counters = counters(events);
+  retractReviews(ctx, event => event === e, 'undo');
   return {undone_card_uid:card.uid};
 }
 

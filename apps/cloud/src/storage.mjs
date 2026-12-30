@@ -84,6 +84,7 @@ export async function transact(env, owner, tz, mutate, action) {
     const result = await action(ctx,io,revision);
     if (!mutate) return {result,revision};
     v.lastMutation = ctx.stamp;
+    if (ctx.stamp > v.snapshot.meta.hlc_last_ms) v.snapshot.meta.hlc_last_counter = 0;
     v.snapshot.meta.hlc_last_ms = Math.max(ctx.stamp,v.snapshot.meta.hlc_last_ms);
     if (v.prefs.follow_system_zone && tz != null) v.prefs.tz_offset_s = tz;
     const data = encode(v);

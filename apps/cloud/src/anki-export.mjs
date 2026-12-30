@@ -2,7 +2,7 @@ import { zipSync } from 'fflate';
 import { utf8 } from './storage.mjs';
 import { inDeck } from './vault.mjs';
 import { DAY } from './fsrs.mjs';
-import { plain } from './render.mjs';
+import { noteMedia, plain } from './render.mjs';
 
 // Portable Anki schema 11. The native importer and legacy Anki releases can
 // both read this representation. Use full Recolo backups for exact memory.
@@ -43,7 +43,7 @@ function collection(db,ctx,prefix) {
     const nid = ctx.now+noteIds.size;
     const fields = JSON.parse(n.fields_json);
     noteIds.set(id,nid);
-    for (const path of JSON.parse(n.media_refs_json)) refs.add(path);
+    for (const path of noteMedia(n)) refs.add(path);
     db.run('INSERT INTO notes VALUES (?,?,?,?,0,?,?,?,0,0,?)',[nid,n.anki_guid || id,
       typeIds.get(n.note_type_uid),Math.floor(n.updated_at_ms/1000),' '+JSON.parse(n.tags_json).join(' ')+' ',
       fields.join('\x1f'),plain(fields[0]),'']);
