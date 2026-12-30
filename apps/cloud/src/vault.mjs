@@ -1,0 +1,117 @@
+import { DAY, clamp } from './fsrs.mjs';
+import demo from '../demo.generated.json' with { type: 'json' };
+
+export const defaults = JSON.parse(demo.snapshot.presets[0].fsrs7_params_json);
+export const uid = () => crypto.randomUUID();
+export const live = row => row.deleted_at_ms == null;
+export const inDeck = (path, prefix) => !prefix || path === prefix || path.startsWith(prefix + '::');
+export const dayISO = day => new Date(day * DAY).toISOString().slice(0, 10);
+export const dayAt = (ms, offset, rollover) => Math.floor((ms + offset * 1000 - rollover * 3600000) / DAY);
+export const cardStates = ['new', 'learning', 'review', 'relearning'];
+
+export class Problem extends Error {
+  constructor(code, message, status = 400) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
+export function requireValue(condition, message = 'Invalid parameters', code = 'INVALID_PARAMS', status = 400) {
+  if (!condition) throw new Problem(code, message, status);
+}
+export function integer(n, low, high) {
+  requireValue(Number.isSafeInteger(n) && n >= low && n <= high, `Expected an integer in ${low}–${high}`);
+  return n;
+}
+export function strings(items, limit = 128, max = 65536) {
+  requireValue(Array.isArray(items) && items.length <= limit && items.every(x => typeof x === 'string' && x.length <= max && !x.includes('\0')));
+  return items;
+}
+export function checkRevision(expected, actual, kind) {
+  requireValue(expected == null || expected === actual, '内容已更新，请保留草稿并重新打开。This item has changed.', 'STALE_' + kind, 409);
+}
+export function findLive(rows, id, name) {
+  const row = rows.find(x => x.uid === id && live(x));
+  requireValue(row, name + ' not found', 'NOT_FOUND', 404);
+  return row;
+}
+
+export function freshVault(now, tz, withDemo = false) {
+  const s = structuredClone(demo.snapshot);
+  const day = dayAt(now, tz, s.meta.day_rollover_hour);
+  const prefs = {language: 'zh', theme: 'light', reduced_motion: false, follow_system_zone: true, tz_offset_s: tz};
+  const value = {snapshot: s, events: [], retractions: [], files: [], prefs, instance: uid(), lastMutation: now};
+  if (withDemo) {
+    // Preserve the native history's relative study days and local wall times.
+    const delta = (day - demo.day - s.meta.epoch_day_utc) * DAY - tz * 1000;
+    value.events = structuredClone(demo.events);
+    for (const row of [s.meta, ...s.cards, ...s.notes, ...s.decks, ...s.presets, ...value.events]) {
+      for (const k of Object.keys(row)) {
+        if (k.endsWith('_ms') && k !== 'duration_ms' && row[k] > 0) row[k] += delta;
+      }
+    }
+    value.files.push({path: 'media/chime.wav', key: null, bytes: atob(demo.chime).length});
+  } else {
+    s.cards = [];
+    s.decks = [];
+    s.notes = [];
+    s.daily_counters = [];
+    s.presets[0].uid = uid();
+    s.presets[0].updated_at_ms = now;
+  }
+  Object.assign(s.meta, {vault_uid: uid(), device_uid: uid(), epoch_day_utc: day - (withDemo ? demo.day : 0),
+    hlc_last_ms: now, hlc_last_counter: 0});
+  return value;
+}
+
+export function demoChime() {
+  return Uint8Array.from(atob(demo.chime), c => c.charCodeAt(0));
+}
+
+export const canSeed = ctx => !ctx.decks.size && !ctx.s.notes.length && !ctx.v.files.length && !ctx.v.events.length;
+
+export function effectiveEvents(v) {
+  const removed = new Set(v.retractions.map(r => r.target_event_uid));
+  return v.events.filter(e => !removed.has(e.event_uid));
+}
+
+export function counters(events) {
+  const counts = new Map();
+  for (const e of events) {
+    const day = e.day_offset;
+    if (!counts.has(day)) counts.set(day, {day_offset: day, new_cards_today: 0, reviews_today: 0});
+    const row = counts.get(day);
+    row.new_cards_today += Number(e.is_first_review);
+    row.reviews_today++;
+  }
+  let total = 0, learned = 0;
+  return [...counts.values()].sort((a,b) => a.day_offset - b.day_offset).map(row => ({
+    ...row, cum_new_cards_global: learned += row.new_cards_today, cum_reviews_global: total += row.reviews_today,
+  }));
+}
+
+// Per-request indexes are never global. Revision tokens also change on restore.
+export function context(v, now, clientOffset) {
+  const s = v.snapshot;
+  const tz = v.prefs.follow_system_zone ? (clientOffset ?? v.prefs.tz_offset_s) : v.prefs.tz_offset_s;
+  const epoch = s.meta.epoch_day_utc;
+  const getDay = ms => dayAt(ms, tz, s.meta.day_rollover_hour) - epoch;
+  const day = getDay(now);
+  const index = rows => new Map(rows.filter(live).map(r => [r.uid, r]));
+  const decks = index(s.decks), notes = index(s.notes), presets = index(s.presets);
+  const types = new Map(s.note_types.filter(t => live(t.note_type)).map(t => [t.note_type.uid, t]));
+  const cards = s.cards.filter(c => live(c) && notes.has(c.note_uid) && decks.has(c.deck_uid));
+  const events = effectiveEvents(v);
+  const stamp = Math.max(now, v.lastMutation + 1);
+  const noteRev = note => [v.instance, note.uid, note.updated_at_ms].join('/');
+  const typeRev = t => [v.instance, t.note_type.uid, t.note_type.updated_at_ms].join('/');
+  const cardRev = c => {
+    const n = notes.get(c.note_uid);
+    return [noteRev(n), typeRev(types.get(n.note_type_uid)), c.uid, c.updated_at_ms, c.last_review_ms, c.review_count].join('/');
+  };
+  const buried = c => c.buried_until_day >= 0 && c.buried_until_day >= day;
+  return {v,s,now,stamp,tz,epoch,day,getDay,decks,notes,presets,types,cards,events,noteRev,typeRev,cardRev,buried,
+    iso: x => dayISO(epoch+x), preset: c => presets.get(decks.get(c.deck_uid).preset_uid) || presets.values().next().value,
+    elapsed: c => c.last_review_ms == null ? 0 : clamp((now - c.last_review_ms) / DAY, 0, 3650000),
+  };
+}

@@ -3,6 +3,8 @@
  * Warm, editorial, native copy across every screen, shortcut, tooltip, and status.
  */
 
+import { isCloud } from './rpc.js';
+
 export const DICT = {
   // Brand & Navigation
   'app.name': { zh: 'Recolo', en: 'Recolo' },
@@ -343,7 +345,7 @@ export function pick(lang, zh, en) {
  * @returns {string}
  */
 export function t(lang, key, vars = {}) {
-  const entry = DICT[key];
+  const entry = (isCloud && CLOUD_LABELS[key]) || DICT[key];
   let out = entry ? (lang === 'en' ? entry.en : entry.zh) : key;
   if (vars && typeof vars === 'object') {
     for (const [k, v] of Object.entries(vars)) {
@@ -476,3 +478,18 @@ export function localizeCardState(lang, state) {
     default: return state || '';
   }
 }
+
+const CLOUD_LABELS = {
+  'shell.vaultConnected': { zh: '私人云端学习库', en: 'Private cloud vault' },
+  'shell.vaultOffline': { zh: '云端连接中断', en: 'Cloud disconnected' },
+  'shell.coreLatency': { zh: '云端处理耗时 {ms} ms', en: 'Cloud processing {ms} ms' },
+  'shell.dropSub': { zh: '卡包会保存到你的私人云端学习库', en: 'Your package will be saved to your private cloud vault' },
+  'decks.emptyTitle': { zh: '开始你的第一次学习', en: 'Start your first study session' },
+  'decks.emptyDesc': {
+    zh: '卡片与复习记录保存在你的私人云端学习库。新建卡组、导入 Anki 卡包，或在设置中恢复 Recolo 备份。',
+    en: 'Cards and reviews stay in your private cloud vault. Create a deck, import an Anki package, or restore a Recolo backup in Settings.',
+  },
+  'settings.fsrsTuning': { zh: 'FSRS-7 目标保持率与参数优化', en: 'FSRS-7 retention and optimization' },
+  'settings.importApkgDesc': { zh: '导入 Anki 卡片、模板与媒体，按作答历史重算间隔', en: 'Import cards, templates and media. Recalculate intervals from review history.' },
+  'settings.exportApkgDesc': { zh: '导出 Anki 兼容卡包。保留完整调度状态请选择下载完整备份。', en: 'Export a compatible Anki package. Use a full backup to preserve exact scheduling.' },
+};

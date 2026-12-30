@@ -1,0 +1,137 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { client } from './support.mjs';
+
+test('health and static routes never grant access to a vault',async () => {
+  const visitor = client();
+  assert.equal((await (await visitor.request('/api/health')).json()).core.runtime,'sites');
+  for (const path of ['/','/editor','/review','/statistics','/settings','/browser','/decks']) {
+    const page = await visitor.request(path);
+    assert.match(page.headers.get('content-security-policy'),/script-src 'self'/);
+    assert.match(await page.text(),/data-runtime="sites"/);
+  }
+  await visitor.rpc('vault.state',{},401,{'X-Recolo-Client':'not-an-identity'});
+  for (const path of ['/api/revision','/api/download/backup','/api/download/apkg','/media/chime.wav']) {
+    assert.equal((await visitor.request(path)).status,401);
+  }
+  const {rpc,request} = client('guest');
+  await rpc('vault.state',{},403,{origin:'https://other.test'});
+  await rpc('deck.create',{name:'wrong origin'},403,{'sec-fetch-site':'same-site'});
+  await rpc('anki.export',{path:'invalid'},403);
+  await rpc('scheduler.import_gguf',{},403);
+  assert.equal((await request('/api/rpc','{}',{'content-type':'text/plain'})).status,415);
+  assert.equal((await request('/api/rpc','x'.repeat(524289),{'content-type':'application/json'})).status,413);
+  assert.equal((await request('/.openai/hosting.json')).status,404);
+});
+
+test('first visit is empty, data and attachments stay scoped to Sites identity',async () => {
+  const one = client('one'), two = client('two');
+  const initial = await one.rpc('vault.state',{},200,{'X-Recolo-Zone':'28800'});
+  assert.equal(initial.meta.tz_offset_s,28800);
+  assert.equal(initial.can_seed_demo,true);
+  assert.equal(initial.totals.cards,0);
+  await one.rpc('demo.seed');
+  const current = await one.rpc('vault.state');
+  assert.deepEqual([current.totals.decks,current.totals.notes,current.totals.cards,current.totals.events],[7,15,19,55]);
+  assert.equal(current.can_seed_demo,false);
+  await one.rpc('demo.seed',{force:true},409);
+  assert.equal((await two.rpc('vault.state')).totals.cards,0);
+  assert.equal((await two.request('/media/chime.wav')).status,404);
+  assert.equal((await one.bytes('/media/chime.wav')).length,15920);
+  assert.equal((await one.request('/media/..%2Fvault')).status,403);
+  assert.equal((await one.request('/media/chime.wav',undefined,{Range:'bytes=999999-'})).status,416);
+  assert.equal(await one.revision(),1);
+  assert.equal(await two.revision(),0);
+});
+
+test('competing writes preserve both decks and only grade a given revision once',async () => {
+  const {rpc,request,revision} = client('race');
+  const [d] = await Promise.all(['One','Two'].map(name=>rpc('deck.create',{name})));
+  assert.equal((await rpc('vault.state')).totals.decks,2);
+  const n = await rpc('editor.save_note',{deck_uid:d.deck_uid,field_values:['A {{c1::first}} and {{c2::second}}','B']});
+  const state = await rpc('vault.state');
+  assert.equal(n.card_count,2);
+  const card = state.active_card;
+  assert.ok(card.front_html.includes('cloze'));
+  const body = JSON.stringify({method:'review.commit',params:{card_uid:card.card_uid,expected_revision:card.revision,rating:3}});
+  const replies = await Promise.all([1,2].map(()=>request('/api/rpc',body,{'Content-Type':'application/json'})));
+  assert.deepEqual(replies.map(r=>r.status).sort(),[200,409]);
+  assert.equal((await replies.find(r=>r.status===409).json()).error.code,'STALE_REVIEW');
+  const graded = await rpc('vault.state');
+  assert.equal(graded.totals.events,1);
+  assert.equal(await revision(),4);
+  const after = await rpc('review.undo',{expected_event_uid:graded.undo_event_uid});
+  assert.equal(after.totals.events,0);
+  await rpc('review.undo',{expected_event_uid:graded.undo_event_uid},409);
+  assert.equal(await revision(),5);
+});
+
+test('an edit invalidates old drafts and grades even across template changes',async () => {
+  const {rpc} = client('editor');
+  const d = await rpc('deck.create',{name:'Topic::Unit'});
+  const p = {deck_uid:d.deck_uid,field_values:['Before','A'],tags:['cohort::a']};
+  const n = await rpc('editor.save_note',p);
+  const a = await rpc('vault.state');
+  const draft = {...p,note_uid:n.note_uid,expected_revision:n.revision,field_values:['After','B']};
+  await rpc('editor.save_note',draft);
+  assert.equal((await rpc('editor.save_note',draft,409)).code,'STALE_NOTE');
+  await rpc('review.commit',{card_uid:a.active_card.card_uid,expected_revision:a.active_card.revision,rating:2},409);
+  const b = await rpc('vault.state');
+  const t = b.note_types[0];
+  const template = {note_type_uid:t.uid,qfmt:'{{Front}}!',afmt:'{{Back}}',expected_revision:t.revision};
+  await rpc('editor.save_template',template);
+  await rpc('editor.save_template',template,409);
+  await rpc('review.commit',{card_uid:b.active_card.card_uid,expected_revision:b.active_card.revision,rating:4},409);
+  const found = await rpc('browser.query',{query:'deck:Topic (tag:cohort or is:due) -is:suspended After'});
+  assert.equal(found.total,1);
+  assert.equal(found.rows[0].title,'After');
+  const preview = await rpc('editor.preview',{note_type_uid:t.uid,field_values:['<script>evil</script>','OK']});
+  assert.doesNotMatch(preview.front_html,/<script>/);
+});
+
+test('R2 uploads deduplicate content, check byte ranges and isolate media cleanup',async () => {
+  const {rpc,request,revision} = client('uploads');
+  const upload = async s => (await (await request('/api/upload/media',s,{'X-Filename':'clip.wav'})).json()).result;
+  const f = await upload('sound-1');
+  assert.equal(f.deduplicated,false);
+  assert.equal((await upload('sound-1')).deduplicated,true);
+  const g = await upload('sound-2');
+  assert.notEqual(g.url,f.url);
+  const r = await request(f.url,undefined,{Range:'bytes=-3'});
+  assert.equal(r.status,206);
+  assert.equal(await r.text(),'d-1');
+  assert.equal((await client('stranger').request(g.url)).status,404);
+  const deck = await rpc('deck.create',{name:'Audio'});
+  await rpc('editor.save_note',{deck_uid:deck.deck_uid,field_values:['Listen [sound:clip.wav]','OK']});
+  const start = await revision();
+  assert.deepEqual((await rpc('media.check')).unused_files,[g.rel_path]);
+  assert.equal(await revision(),start);
+  const cleaned = await rpc('media.check',{delete_unused:true});
+  assert.equal(cleaned.deleted_unused,1);
+  assert.equal(cleaned.total_files_on_disk,1);
+  assert.deepEqual(cleaned.unused_files,[]);
+  assert.equal(await revision(),start+1);
+  assert.equal((await request(g.url)).status,404);
+  assert.equal(await (await request(f.url)).text(),'sound-1');
+});
+
+test('a corrupt backup or restore racing another write cannot replace the live vault',async () => {
+  const {rpc,request,bytes,revision} = client('restore');
+  await rpc('demo.seed');
+  const before = await rpc('vault.state');
+  const backup = await bytes('/api/download/backup');
+  const expected = await revision();
+  await rpc('deck.create',{name:'After'});
+  const obsolete = await request('/api/upload/backup',backup,{'X-Recolo-Revision':String(expected)});
+  assert.equal(obsolete.status,409);
+  const truncated = await request('/api/upload/backup',backup.slice(0,128));
+  assert.equal(truncated.status,400);
+  assert.equal((await rpc('vault.state')).totals.decks,8);
+  assert.equal(await revision(),expected+1);
+  assert.equal((await request('/api/upload/backup',backup)).status,200);
+  const restored = await rpc('vault.state');
+  assert.equal(restored.totals.decks,7);
+  assert.notEqual(restored.active_card.revision,before.active_card.revision);
+  await rpc('review.commit',{card_uid:before.active_card.card_uid,rating:3,expected_revision:before.active_card.revision},409);
+  assert.equal((await bytes('/media/chime.wav')).length,15920);
+});

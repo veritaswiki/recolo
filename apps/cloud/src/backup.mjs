@@ -1,0 +1,154 @@
+import { Problem, live, requireValue, integer, strings, uid } from './vault.mjs';
+import { hash, utf8, text, limits, tooLarge } from './storage.mjs';
+import { validPath } from './media.mjs';
+import { noteMedia } from './render.mjs';
+import { pack, unpack } from './tar.mjs';
+
+const records = ['snapshot.json','review_events.jsonl','event_retractions.jsonl','rwkv_manifest_ref.json','media/manifest.json'];
+const check = ok => requireValue(ok,'备份内容不完整或已损坏。Invalid Recolo backup.','INVALID_BACKUP');
+const key = path => path.normalize('NFC').toLowerCase();
+const pathOf = name => name.startsWith('media/') ? name : 'media/' + name;
+const json = obj => utf8.encode(JSON.stringify(obj));
+const lines = items => utf8.encode(items.map(v => JSON.stringify(v)+'\n').join(''));
+const parseLines = bytes => text(bytes).split('\n').filter(Boolean).map(s => JSON.parse(s));
+
+function references(s,files) {
+  const available = new Set(files.map(f => f.path.normalize('NFC')));
+  const refs = new Map();
+  for (const n of s.notes) {
+    for (const path of noteMedia(n)) {
+      requireValue(available.has(path.normalize('NFC')),'Missing media file ' + path,'MISSING_MEDIA');
+      if (!refs.has(path)) refs.set(path,[]);
+      refs.get(path).push(n.uid);
+    }
+  }
+  return {entries:[...refs].map(([rel_path,note_uids]) => ({rel_path,note_uids}))};
+}
+
+export async function downloadBackup(ctx,io) {
+  const {s,v} = ctx;
+  const files = new Map(), index = {format:'recolo.full',version:1,records:[],media:[]};
+  async function add(path,data,media=false) {
+    files.set(media ? path : 'records/' + path,data);
+    (media ? index.media : index.records).push({path,bytes:data.length,sha256:await hash(data)});
+  }
+  await add(records[0],json(s));
+  await add(records[1],lines(v.events));
+  await add(records[2],lines(v.retractions));
+  await add(records[3],json({active_scheduler_kind:'fsrs7',model_sha256:null,manifest_sha256:null,
+    feature_schema_sha256:null,converter_version:null,state_format_version:1}));
+  await add(records[4],json(references(s,v.files)));
+  for (const file of v.files) await add(file.path,await io.read(file),true);
+  files.set('backup.json',json(index));
+  return new Response(pack(files),{headers:{
+    'Content-Type':'application/gzip',
+    'Content-Disposition':`attachment; filename="recolo-backup-${ctx.iso(ctx.day)}.tar.gz"`,
+  }});
+}
+
+function unique(rows,field='uid') {
+  check(Array.isArray(rows));
+  const ids = new Set();
+  for (const row of rows) {
+    const id = row[field];
+    check(typeof id === 'string' && id.length > 0 && id.length <= 128 && !ids.has(id));
+    ids.add(id);
+  }
+  return ids;
+}
+
+// Validate the structure before obtaining any object-store keys or committing.
+// The old vault is retained on every format, checksum or capacity error.
+function validate(s,events,retractions,files) {
+  check(s.schema_version === 2 && s.meta.schema_version === 2 && Array.isArray(s.daily_counters));
+  integer(s.meta.epoch_day_utc,-1000000,1000000);
+  integer(s.meta.day_rollover_hour,0,23);
+  check(Number.isSafeInteger(s.meta.hlc_last_ms));
+  requireValue(JSON.parse(s.meta.active_scheduler_json).kind === 'fsrs7',
+    '请先在本地切换到 FSRS-7 再导出备份。Switch to FSRS-7 before exporting.','UNSUPPORTED_SCHEDULER');
+  const presets = unique(s.presets), decks = unique(s.decks), notes = unique(s.notes), cards = unique(s.cards);
+  const types = unique(s.note_types.map(t=>t.note_type));
+  check(s.presets.some(live) && s.note_types.some(t=>live(t.note_type)));
+  for (const p of s.presets) {
+    const w = JSON.parse(p.fsrs7_params_json);
+    check(Array.isArray(w) && w.length === 34 && w.every(Number.isFinite) && w[25] > 0 && w[26] > 0);
+    check(p.desired_retention > 0 && p.desired_retention < 1 && p.max_interval_days > 0);
+  }
+  const byId = new Map(s.decks.map(d => [d.uid,d]));
+  for (const d of s.decks) {
+    strings([d.full_path,d.name],2,1024);
+    check(presets.has(d.preset_uid));
+    let depth = 0;
+    for (let p = d; p.parent_uid != null; p = byId.get(p.parent_uid)) {
+      check(decks.has(p.parent_uid) && ++depth <= 64);
+    }
+    check(depth === d.depth);
+  }
+  for (const t of s.note_types) {
+    check(['normal','cloze'].includes(t.note_type.kind) && t.fields.length && t.templates.length && t.templates.length <= 100);
+    strings([t.note_type.css,...t.fields.map(f=>f.name)],129);
+    for (const tpl of t.templates) strings([tpl.name,tpl.qfmt,tpl.afmt]);
+  }
+  for (const n of s.notes) {
+    check(decks.has(n.deck_uid) && types.has(n.note_type_uid));
+    strings([n.front_md,n.back_md,n.extra_md]);
+    strings(JSON.parse(n.tags_json),200,256);
+    strings(JSON.parse(n.media_refs_json),1024,240);
+    strings(JSON.parse(n.fields_json));
+  }
+  for (const c of s.cards) {
+    check(notes.has(c.note_uid) && decks.has(c.deck_uid) && typeof c.suspended === 'boolean');
+    integer(c.state,0,3);
+    integer(c.due_at_ms,0,8640000000000000);
+    if (c.fsrs_s) check(c.fsrs_s > 0 && c.fsrs_s_fast > 0 && c.fsrs_d >= 1 && c.fsrs_d <= 10);
+  }
+  references(s,files);
+  const ids = unique(events,'event_uid');
+  unique(retractions,'retraction_uid');
+  for (const e of events) {
+    check(cards.has(e.card_uid) && Number.isSafeInteger(e.reviewed_at_ms) && Number.isSafeInteger(e.day_offset));
+    integer(e.rating,1,4);
+  }
+  for (const r of retractions) check(ids.has(r.target_event_uid));
+}
+
+async function readArchive(data) {
+  const files = unpack(data);
+  const read = path => JSON.parse(text(files.get(path)));
+  const index = read('backup.json');
+  check(index.format === 'recolo.full' && index.version === 1 && Array.isArray(index.records) && Array.isArray(index.media));
+  if (index.media.length > limits.files) throw tooLarge();
+  const seen = new Set(['backup.json']);
+  for (const group of ['records','media']) {
+    for (const item of index[group]) {
+      const path = item.path, record = group === 'records';
+      check(validPath(path) && (record ? records.includes(path) || /^decks\/.+\.md$/.test(path) : path.startsWith('media/')));
+      const entry = record ? 'records/'+path : path;
+      const bytes = files.get(entry);
+      check(!seen.has(key(entry)) && bytes && bytes.length === item.bytes && await hash(bytes) === item.sha256);
+      seen.add(key(entry));
+    }
+  }
+  check(seen.size === files.size && records.every(path => files.has('records/' + path)));
+  const snapshot = read('records/' + records[0]);
+  const events = parseLines(files.get('records/' + records[1]));
+  const retractions = parseLines(files.get('records/' + records[2]));
+  check(read('records/' + records[3]).active_scheduler_kind === 'fsrs7');
+  for (const f of read('records/' + records[4]).entries) check(files.has(pathOf(f.rel_path)));
+  validate(snapshot,events,retractions,index.media);
+  return {snapshot,events,retractions,media:index.media.map(m => ({...m,data:files.get(m.path)}))};
+}
+
+export async function restoreBackup(ctx,io,data) {
+  let parsed;
+  try { parsed = await readArchive(data); }
+  catch (e) {
+    if (e instanceof Problem) throw e;
+    throw new Problem('INVALID_BACKUP','无法读取备份。Invalid or incomplete Recolo backup.');
+  }
+  const {snapshot,events,retractions,media} = parsed;
+  Object.assign(ctx.v,{snapshot,events,retractions,files:[],instance:uid()});
+  delete ctx.v.undo;
+  for (const item of media) io.add(item.path,item.data,item.sha256);
+  return {restored:true,notes:snapshot.notes.filter(live).length,cards:snapshot.cards.filter(live).length,media_files:media.length};
+}

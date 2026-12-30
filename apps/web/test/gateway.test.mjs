@@ -32,10 +32,10 @@ async function fixture(t, perform = async () => ({})) {
   });
   const { url } = await gateway.listen();
   const request = (route, init) => fetch(url + route, { signal: AbortSignal.timeout(8000), ...init });
-  const rpc = (method, headers = {}) => request('/api/rpc', {
+  const rpc = (method, headers = {}, params = {}) => request('/api/rpc', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify({ method, params: {} }),
+    body: JSON.stringify({ method, params }),
   });
   return { url, request, rpc, calls, vaultDir, bridge };
 }
@@ -128,6 +128,8 @@ test('SSE reports successful writes with the originating tab identifier only', a
   const reader = events.body.pipeThrough(new TextDecoderStream()).getReader();
   try {
     assert.equal((await rpc('vault.state')).status, 200);
+    assert.equal((await rpc('media.check')).status, 200);
+    assert.equal((await rpc('preset.evaluate_fsrs', {}, { optimize: true, apply: false })).status, 200);
     assert.equal((await rpc('deck.create', { 'X-Recolo-Client': 'tab_1' })).status, 200);
     let received = '';
     while (!received.includes('data: ')) received += (await reader.read()).value;
@@ -135,6 +137,12 @@ test('SSE reports successful writes with the originating tab identifier only', a
     assert.equal(event.method, 'deck.create');
     assert.equal(event.source, 'tab_1');
     assert.equal(typeof event.ts, 'number');
+    assert.equal((await rpc('media.check', { 'X-Recolo-Client': 'tab_2' }, { delete_unused: true })).status, 200);
+    let cleanup = '';
+    while (!cleanup.includes('data: ')) cleanup += (await reader.read()).value;
+    const change = JSON.parse(cleanup.split('data: ')[1].split('\n')[0]);
+    assert.equal(change.method, 'media.check');
+    assert.equal(change.source, 'tab_2');
   } finally {
     await reader.cancel();
   }

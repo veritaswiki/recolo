@@ -96,10 +96,11 @@ def rpc_http(base_url: str, method: str, params: dict[str, Any] | None = None) -
 
 
 class GatewayServer:
-    def __init__(self, port: int, vault_dir: Path, core_bin: Path) -> None:
+    def __init__(self, port: int, vault_dir: Path, core_bin: Path, cloud: bool = False) -> None:
         self.port = port
         self.vault_dir = vault_dir
         self.core_bin = core_bin
+        self.cloud = cloud
         self.base_url = f"http://127.0.0.1:{port}"
         self.proc: subprocess.Popen[str] | None = None
         self._log_file = None
@@ -120,8 +121,11 @@ class GatewayServer:
             "--bin",
             str(self.core_bin),
         ]
+        if self.cloud:
+            cmd = ["node", "apps/cloud/local.mjs"]
         self.proc = subprocess.Popen(
             cmd,
+            env={**os.environ, "PORT": str(self.port)} if self.cloud else None,
             cwd=str(REPO_ROOT),
             stdout=self._log_file,
             stderr=subprocess.STDOUT,
@@ -575,6 +579,33 @@ def verify_card_management(browser: Browser, base_url: str) -> dict[str, str]:
         context.close()
 
 
+def verify_cloud_start(browser: Browser, base_url: str) -> None:
+    """Exercise a new owner's first visit before running the common suite."""
+    context = browser.new_context(viewport={"width": 390, "height": 844}, timezone_id="UTC")
+    page = context.new_page()
+    page.set_default_timeout(12_000)
+    tracker = SessionTracker(base_url)
+    tracker.attach(page)
+    try:
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.locator('[data-decks-empty="1"]').wait_for(state="visible")
+        assert page.evaluate("window.__RECOLO__.store.get().vault.totals.cards") == 0
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+        page.locator("#btn-seed-demo").click()
+        page.wait_for_function("() => window.__RECOLO__.store.get().vault.totals.cards === 19")
+        page.goto(base_url + "/settings", wait_until="domcontentloaded")
+        page.locator("#btn-settings-backup-restore").wait_for(state="attached")
+        assert page.locator("#input-gguf-file, #btn-settings-seed-demo").count() == 0
+        assert page.evaluate("window.__RECOLO__.store.get().vault.totals.events") == 55
+        with page.expect_download() as download:
+            page.locator("#btn-settings-backup-export").click()
+        with tarfile.open(download.value.path(), mode="r:gz") as archive:
+            assert {"backup.json", "records/snapshot.json", "media/chime.wav"}.issubset(archive.getnames())
+        tracker.assert_clean("first cloud visit")
+    finally:
+        context.close()
+
+
 def run_engine_suite(
     engine_name: str,
     browser: Browser,
@@ -883,22 +914,25 @@ def run_engine_suite(
             arg=all_rows_count,
         )
 
+        # Loading ends before the animation-frame render. Check row identity,
+        # not just the row count, before acting on a newly sorted table.
+        def wait_for_browser_rows(state: str, sort_by: str | None = None) -> None:
+            page.wait_for_function(
+                """([filter, sort]) => {
+                    const b = window.__RECOLO__.store.get().browser;
+                    const rows = document.querySelectorAll('tbody[data-browser-tbody] tr[data-card-uid]');
+                    return b.state === filter && (!sort || b.sortBy === sort) && !b.loading &&
+                        rows.length > 0 && rows.length === b.rows.length &&
+                        b.rows.every((card, i) => card.card_uid === rows[i].dataset.cardUid);
+                }""",
+                arg=[state, sort_by],
+            )
+
         # Status chips (new, buried, suspended, all)
         for chip_state in ["new", "buried", "suspended", "all"]:
             page.locator(f'[data-browser-state="{chip_state}"]').click()
             page.locator(f'[data-browser-state="{chip_state}"].is-active').wait_for(state="visible")
-            # The filter highlight updates before the RPC returns. Wait for
-            # the matching rows to paint, including the final switch to All.
-            page.wait_for_function(
-                """filter => {
-                    const b = window.__RECOLO__.store.get().browser;
-                    const rows = document.querySelectorAll('tbody[data-browser-tbody] tr[data-card-uid]');
-                    return b.state === filter && !b.loading && rows.length > 0 &&
-                        rows.length === b.rows.length &&
-                        b.rows.every((card, i) => card.card_uid === rows[i].dataset.cardUid);
-                }""",
-                arg=chip_state,
-            )
+            wait_for_browser_rows(chip_state)
 
         # Anki Search DSL quick pill toggle + column header sorting
         page.locator('[data-dsl-token="is:young"]').click()
@@ -910,10 +944,10 @@ def run_engine_suite(
         )
         page.locator('[data-sort-col="title"]').click()
         page.locator('[data-sort-col="title"].is-sorted').wait_for(state="visible")
-        page.wait_for_function("() => !window.__RECOLO__.store.get().browser.loading")
+        wait_for_browser_rows("all", "title")
         page.locator('[data-sort-col="due"]').click()
         page.locator('[data-sort-col="due"].is-sorted').wait_for(state="visible")
-        page.wait_for_function("() => !window.__RECOLO__.store.get().browser.loading")
+        wait_for_browser_rows("all", "due")
 
         # Click a row that has review history so Inspector shows live preview + FSRS telemetry + history
         # Look for a row with a non-new state (e.g. pill-ok)
@@ -921,7 +955,7 @@ def run_engine_suite(
         if reviewed_row.count() == 0:
             reviewed_row = page.locator("tbody[data-browser-tbody] tr[data-card-uid]").first
         first_uid = reviewed_row.get_attribute("data-card-uid")
-        reviewed_row.click()
+        page.locator(f'tbody[data-browser-tbody] tr[data-card-uid="{first_uid}"] .col-card').click()
         page.locator("#app.inspector-open").wait_for(state="visible")
         page.locator("#inspector-card-surface").wait_for(state="visible")
         page.wait_for_function(
@@ -1316,6 +1350,7 @@ def run_engine_suite(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Recolo Web E2E Playwright Test & Visual QA Runner")
+    parser.add_argument("--cloud", action="store_true", help="Run the same suite against the built Sites Worker with ephemeral D1 and R2")
     parser.add_argument(
         "--engines",
         default="chromium,webkit",
@@ -1347,7 +1382,7 @@ def main() -> int:
     args = parser.parse_args()
 
     args.core_bin = args.core_bin.resolve()
-    if not args.core_bin.is_file() or not os.access(args.core_bin, os.X_OK):
+    if not args.cloud and (not args.core_bin.is_file() or not os.access(args.core_bin, os.X_OK)):
         print(f"ERROR: Core binary not found at {args.core_bin}", file=sys.stderr)
         return 2
 
@@ -1357,7 +1392,8 @@ def main() -> int:
     args.screenshots_dir.mkdir(parents=True, exist_ok=True)
 
     full_report: dict[str, Any] = {
-        "core_bin": str(args.core_bin),
+        "core_bin": None if args.cloud else str(args.core_bin),
+        "runtime": "sites" if args.cloud else "native",
         "screenshots_dir": str(args.screenshots_dir),
         "engines": {},
     }
@@ -1369,19 +1405,20 @@ def main() -> int:
             vault_dir = tmp_root / "vault"
             vault_dir.mkdir(parents=True, exist_ok=True)
             port = find_free_port()
-            server = GatewayServer(port=port, vault_dir=vault_dir, core_bin=args.core_bin)
+            server = GatewayServer(port=port, vault_dir=vault_dir, core_bin=args.core_bin, cloud=args.cloud)
             browser = None
             try:
                 print(f"\n=== [{engine_name.upper()}] Starting gateway on 127.0.0.1:{port} (vault: {vault_dir}) ===", flush=True)
                 health = server.start()
                 print(f"  Gateway healthy: version={health.get('version')} core_pid={health.get('core', {}).get('pid')}", flush=True)
 
+                browser_type = getattr(p, engine_name)
+                browser = browser_type.launch(headless=True)
+                if args.cloud:
+                    verify_cloud_start(browser, server.base_url)
                 if idx == 0:
                     verify_http_endpoints(server.base_url, full_report)
                     print("  HTTP endpoints & security checks: PASS", flush=True)
-
-                browser_type = getattr(p, engine_name)
-                browser = browser_type.launch(headless=True)
                 capture = idx == 0  # Capture high-res screenshots on primary Chromium run
                 eng_report = run_engine_suite(
                     engine_name,
@@ -1392,6 +1429,8 @@ def main() -> int:
                 )
                 eng_report["checks"].update(verify_concurrent_edits(browser, server.base_url))
                 eng_report["checks"].update(verify_card_management(browser, server.base_url))
+                if args.cloud:
+                    eng_report["checks"]["private_vault_first_visit"] = "PASS"
                 full_report["engines"][engine_name] = eng_report
                 failed_checks = {k: v for k, v in eng_report["checks"].items() if not str(v).startswith("PASS")}
                 if failed_checks:

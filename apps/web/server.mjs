@@ -730,7 +730,7 @@ export function createGatewayServer(options) {
 
     try {
       const { result, coreMs } = await bridge.callTimed(method, params);
-      if (isMutatingMethod(method)) {
+      if (isMutatingMethod(method, params)) {
         notifyChange(req, method);
       }
       sendJson(res, 200, { ok: true, result }, { 'X-Recolo-Core-Ms': coreMs.toFixed(2) });

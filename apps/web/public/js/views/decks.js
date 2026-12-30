@@ -578,7 +578,7 @@ export function renderDecksView(containerEl, state, actions) {
   if (isEmpty) {
     closeDeckPopover();
     const inlineHtml = renderInlineCreateHtml([], lang);
-    const sig = `empty|${lang}|${creatingDeck}`;
+    const sig = `empty|${lang}|${creatingDeck}|${state.vault?.can_seed_demo}`;
     if (lastRenderedEmpty === true && lastDecksBodySig === sig && containerEl.querySelector('[data-decks-empty="1"]')) return;
     lastRenderedEmpty = true;
     lastDecksBodySig = sig;
@@ -593,10 +593,12 @@ export function renderDecksView(containerEl, state, actions) {
           <h1 class="empty-state-title">${escapeHtml(t(lang, 'decks.emptyTitle'))}</h1>
           <p class="empty-state-desc">${escapeHtml(t(lang, 'decks.emptyDesc'))}</p>
           <div class="empty-state-actions">
+            ${state.vault?.can_seed_demo === false ? '' : `
             <button type="button" id="btn-seed-demo" class="btn btn-accent btn-lg btn-pill">
               ${icon('sparkles', 16)}
               <span>${escapeHtml(t(lang, 'decks.seedDemo'))}</span>
             </button>
+            `}
             <button type="button" id="btn-new-deck" class="btn btn-primary btn-lg btn-pill">
               ${icon('plus', 16)}
               <span>${escapeHtml(t(lang, 'decks.newDeck'))}</span>

@@ -10,6 +10,7 @@
 import { store } from '../store.js';
 import { t, pick, formatDeckPath } from '../i18n.js';
 import { icon } from '../icons.js';
+import { isCloud } from '../rpc.js';
 import { escapeHtml, escapeAttr, openConfirmModal, openLimitsModal } from './shell.js';
 
 const COMPACT_FOCUS_KEY = 'recolo.web.compactFocus.v1';
@@ -598,8 +599,8 @@ export function renderSettingsView(containerEl, state, actions) {
             <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:12px;">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
                 <div class="settings-row-info">
-                  <div class="settings-row-title">${escapeHtml(pick(lang, '本地 FSRS-7 历史回放校准与坐标下降优化器', 'On-Device FSRS-7 Calibration & Parameter Optimizer'))}</div>
-                  <div class="settings-row-desc">${escapeHtml(pick(lang, '完全在本地设备回放复习事件，计算二元交叉熵 Log-Loss 与校准 RMSE，并拟合个性化记忆参数', 'Replays your local review log to compute BCE Log-Loss & calibration RMSE and fit personalized weights'))}</div>
+                  <div class="settings-row-title">${escapeHtml(pick(lang, 'FSRS-7 历史回放校准与参数优化', 'FSRS-7 Calibration & Parameter Optimizer'))}</div>
+                  <div class="settings-row-desc">${escapeHtml(pick(lang, '回放复习记录，计算对数损失和校准误差，拟合个性化记忆参数', 'Replays your review log to compute BCE Log-Loss & calibration RMSE and fit personalized weights'))}</div>
                 </div>
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <button type="button" id="btn-fsrs-evaluate" class="btn btn-secondary btn-sm" ${sui.fsrsBusy ? 'disabled' : ''}>
@@ -618,6 +619,16 @@ export function renderSettingsView(containerEl, state, actions) {
               ${fsrsMetricsHtml}
             </div>
 
+            ${isCloud ? `
+              <div class="settings-row">
+                <div class="settings-row-info">
+                  <div class="settings-row-title">FSRS-7 · Codex Sites</div>
+                  <div class="settings-row-desc">${escapeHtml(pick(lang,
+                    '云端按账号保存学习记录。学习库数据上限 4 MiB，媒体最多 40 个、共 10 MiB。使用 RWKV 或更大的学习库请切换到本地版。',
+                    'Your cloud vault is scoped to your account. Limits are 4 MiB of records and 40 media files totaling 10 MiB. Use the local app for RWKV or larger collections.'))}</div>
+                </div>
+              </div>
+            ` : `
             <div class="settings-row">
               <div class="settings-row-info">
                 <div class="settings-row-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -674,6 +685,7 @@ export function renderSettingsView(containerEl, state, actions) {
                 </div>
               ` : ''}
             </div>
+            `}
           </div>
         </section>
 
@@ -721,7 +733,7 @@ export function renderSettingsView(containerEl, state, actions) {
                   ${icon('upload', 14)}
                   <span>${escapeHtml(t(lang, 'settings.backupRestore'))}</span>
                 </button>
-                <input id="input-backup-file" type="file" accept=".tar.gz,.tgz,.tar" hidden>
+                <input id="input-backup-file" type="file" accept=".tar.gz,.tgz${isCloud ? '' : ',.tar'}" hidden>
               </div>
             </div>
 
@@ -729,7 +741,7 @@ export function renderSettingsView(containerEl, state, actions) {
               <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
                 <div class="settings-row-info">
                   <div class="settings-row-title">${escapeHtml(t(lang, 'settings.mediaHealth'))}</div>
-                  <div class="settings-row-desc">${escapeHtml(pick(lang, '核对所有笔记中的图片/语音引用与本地媒体目录，识别缺失或未引用的孤立文件', 'Audit all note image/audio references against disk files to spot missing or unused media'))}</div>
+                  <div class="settings-row-desc">${escapeHtml(pick(lang, '检查笔记引用的图片和音频，找出缺失或未使用的文件', 'Audit all note image/audio references against stored files to spot missing or unused media'))}</div>
                 </div>
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <button type="button" id="btn-media-check" class="btn btn-secondary btn-sm" ${sui.mediaBusy ? 'disabled' : ''}>
@@ -747,6 +759,7 @@ export function renderSettingsView(containerEl, state, actions) {
               ${mediaHealthHtml}
             </div>
 
+            ${state.vault?.can_seed_demo === false ? '' : `
             <div class="settings-row">
               <div class="settings-row-info">
                 <div class="settings-row-title">${escapeHtml(t(lang, 'decks.seedDemo'))}</div>
@@ -759,6 +772,7 @@ export function renderSettingsView(containerEl, state, actions) {
                 </button>
               </div>
             </div>
+            `}
           </div>
         </section>
 

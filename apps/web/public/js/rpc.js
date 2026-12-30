@@ -6,7 +6,62 @@
 // Per-page identity, never persisted or shared with another tab. It lets
 // SSE ignore only this page's own writes, including long-running uploads.
 export const clientId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('');
+export const isCloud = typeof document !== 'undefined' && document.documentElement?.dataset.runtime === 'sites';
 let lastCoreMs = null;
+let revision = null;
+let channel = null;
+
+function clientHeaders() {
+  const headers = { 'X-Recolo-Client': clientId };
+  if (isCloud) headers['X-Recolo-Zone'] = String(-new Date().getTimezoneOffset() * 60);
+  return headers;
+}
+
+function recordChange(res, method) {
+  if (!isCloud || !res.headers.has('X-Recolo-Revision')) return;
+  const current = Number(res.headers.get('X-Recolo-Revision'));
+  if (method === 'vault.state' || res.headers.has('X-Recolo-Changed')) {
+    revision = Math.max(current, revision ?? 0);
+  }
+  if (res.headers.has('X-Recolo-Changed')) {
+    channel?.postMessage({ method, source: clientId, revision: current });
+  }
+}
+
+// A short revision lookup also catches changes from other devices and
+// background tabs that missed a broadcast. Only active pages poll the DB.
+function subscribeCloud(onEvent) {
+  let pending = false;
+  let closed = false;
+  async function refresh() {
+    if (closed || pending || document.hidden) return;
+    pending = true;
+    try {
+      const res = await fetch('/api/revision', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!closed && revision !== null && data.revision > revision) onEvent({ type: 'reconnected', data: null });
+    } catch { /* Try again when connectivity returns. */ }
+    finally { pending = false; }
+  }
+  if (typeof BroadcastChannel === 'function') {
+    channel = new BroadcastChannel('recolo-vault');
+    channel.onmessage = ({ data }) => onEvent({ type: 'vault-changed', data });
+  }
+  const timer = setInterval(refresh, 30000);
+  document.addEventListener('visibilitychange', refresh);
+  window.addEventListener('focus', refresh);
+  window.addEventListener('online', refresh);
+  return () => {
+    closed = true;
+    clearInterval(timer);
+    document.removeEventListener('visibilitychange', refresh);
+    window.removeEventListener('focus', refresh);
+    window.removeEventListener('online', refresh);
+    channel?.close();
+    channel = null;
+  };
+}
 
 export class RpcError extends Error {
   /**
@@ -64,7 +119,7 @@ export async function rpc(method, params = {}, options = {}) {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'X-Recolo-Client': clientId,
+        ...clientHeaders(),
         Accept: 'application/json',
       },
       body: JSON.stringify({ method, params: params ?? {} }),
@@ -72,7 +127,7 @@ export async function rpc(method, params = {}, options = {}) {
     });
   } catch (err) {
     if (err && err.name === 'AbortError') throw err;
-    throw new RpcError('NETWORK_ERROR', err?.message || 'Unable to reach Recolo local server', 0);
+    throw new RpcError('NETWORK_ERROR', err?.message || 'Unable to reach Recolo', 0);
   }
 
   const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
@@ -91,6 +146,7 @@ export async function rpc(method, params = {}, options = {}) {
     throw new RpcError(code, message, res.status);
   }
 
+  recordChange(res, method);
   return payload.result;
 }
 
@@ -103,7 +159,8 @@ export async function rpc(method, params = {}, options = {}) {
  */
 export async function uploadFile(endpoint, file, headers = {}) {
   const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  const reqHeaders = { ...headers, 'X-Recolo-Client': clientId };
+  const reqHeaders = { ...headers, ...clientHeaders() };
+  if (isCloud && endpoint === '/api/upload/backup' && revision !== null) reqHeaders['X-Recolo-Revision'] = String(revision);
   if (file && typeof file.name === 'string' && file.name && !reqHeaders['X-Filename'] && !reqHeaders['x-filename']) {
     reqHeaders['X-Filename'] = encodeURIComponent(file.name);
   }
@@ -138,6 +195,7 @@ export async function uploadFile(endpoint, file, headers = {}) {
     throw new RpcError(code, message, res.status);
   }
 
+  recordChange(res, endpoint === '/api/upload/backup' ? 'backup.restore' : 'file.upload');
   return payload && Object.prototype.hasOwnProperty.call(payload, 'result') ? payload.result : payload;
 }
 
@@ -147,6 +205,7 @@ export async function uploadFile(endpoint, file, headers = {}) {
  * @returns {() => void} unsubscribe
  */
 export function subscribeEvents(onEvent) {
+  if (isCloud && typeof onEvent === 'function') return subscribeCloud(onEvent);
   if (typeof EventSource === 'undefined' || typeof onEvent !== 'function') {
     return () => {};
   }
