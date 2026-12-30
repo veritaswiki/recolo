@@ -317,3 +317,110 @@ test('static labels cannot generate a question when its field is empty',async ()
   await template(basic,0,'Name a European capital');
   assert.equal((await save(basic,['','Rome'])).card_count,1);
 });
+
+test('template reconciliation may remove the final card and later restore its schedule',async () => {
+  const {rpc,revision} = client('empty-after-template');
+  const {deck_uid} = await rpc('deck.create',{name:'Templates'});
+  const {uid:note_type_uid} = (await rpc('vault.state')).note_types.find(t=>t.name==='Basic');
+  const edit = qfmt => rpc('editor.save_template',{note_type_uid,qfmt,afmt:'{{FrontSide}} {{Back}}'});
+  const save = (field_values,note_uid,status) => rpc('editor.save_note',{deck_uid,note_type_uid,field_values,note_uid},status);
+  const {note_uid} = await save(['Front only','']);
+  const original = await rpc('editor.load_note',{note_uid});
+  const {card_uid} = (await rpc('vault.state')).active_card;
+  await rpc('review.commit',{card_uid,rating:3});
+  const before = await rpc('browser.card_detail',{card_uid});
+  await save(['Both','Answer']);
+  await edit('{{Back}}');
+  const after = await rpc('vault.state');
+  assert.deepEqual([after.totals.notes,after.totals.cards,after.totals.events],[2,1,1]);
+  assert.match(after.active_card.front_html,/Answer/);
+  assert.deepEqual((await rpc('editor.load_note',{note_uid})).field_values,original.field_values);
+  const current = await revision();
+  await save(['New',''],undefined,400);
+  await save(['Edited',''],note_uid,400);
+  assert.equal(await revision(),current);
+  await edit('{{Front}}');
+  assert.equal((await rpc('vault.state')).totals.cards,2);
+  const restored = await rpc('browser.card_detail',{card_uid});
+  assert.deepEqual([restored.reps,restored.due_at_ms,restored.total_history],[1,before.due_at_ms,1]);
+});
+
+test('explicit due dates and custom study unbury selected cards without unsuspending them',async () => {
+  const {rpc,bytes} = client('reschedule-buried');
+  const {deck_uid} = await rpc('deck.create',{name:'Scheduling'});
+  await rpc('editor.save_note',{deck_uid,field_values:['Prompt','Answer']});
+  const {card_uid} = (await rpc('vault.state')).active_card;
+  const bulk = (action,days) => rpc('browser.bulk',{action,days,card_uids:[card_uid]});
+  const active = async () => (await rpc('vault.state')).active_card;
+  await bulk('bury');
+  assert.equal(await active(),null);
+  await bulk('set_due',0);
+  assert.equal((await active())?.card_uid,card_uid);
+  await bulk('set_due',2);
+  await bulk('bury');
+  const ahead = await rpc('review.custom_study',{deck_uid,mode:'study_ahead',ahead_days:3});
+  assert.equal(ahead.affected,1);
+  assert.equal(ahead.active_card?.card_uid,card_uid);
+  await rpc('review.commit',{card_uid,rating:1});
+  await bulk('bury');
+  const lapsed = await rpc('review.custom_study',{deck_uid,mode:'preview_lapsed'});
+  assert.equal(lapsed.affected,1);
+  assert.equal(lapsed.active_card?.card_uid,card_uid);
+  await bulk('suspend');
+  await bulk('bury');
+  await bulk('set_due',4);
+  const files = unpack(gunzipSync(await bytes('/api/download/backup')));
+  const [card] = JSON.parse(new TextDecoder().decode(files.get('records/snapshot.json'))).cards;
+  assert.equal(card.suspended,true);
+  assert.equal(card.buried_until_day,-1);
+  assert.equal(card.fsrs_due_at_ms,card.due_at_ms);
+  assert.equal(await active(),null);
+});
+
+test('literal template images render local sources only and survive cleanup and Anki transfer',async () => {
+  const {rpc,request,bytes} = client('template-images');
+  const {deck_uid} = await rpc('deck.create',{name:'Figures'});
+  const {uid:note_type_uid} = (await rpc('vault.state')).note_types.find(t=>t.name==='Basic');
+  for (const name of ['diagram.png','answer.jpg','alternate.png','unused.png']) {
+    assert.equal((await request('/api/upload/media',name,{'X-Filename':name})).status,200);
+  }
+  const qfmt = '<img data-src="unused.png" SRC = "diagram.png" alt="A &amp; B" width="96" ' +
+    'onerror="bad()" srcset="unused.png 2x" style="display:none"> {{Front}}' +
+    '{{^Back}}<img src=alternate.png>{{/Back}}';
+  const afmt = "{{FrontSide}}<img src='recolo-asset://media/answer.jpg'>{{Back}}";
+  await rpc('editor.save_template',{note_type_uid,qfmt,afmt});
+  await rpc('editor.save_note',{deck_uid,note_type_uid,field_values:['Question','Answer']});
+  const checkCard = card => {
+    assert.match(card.front_html,/<img src="\/media\/diagram\.png"/);
+    assert.match(card.front_html,/alt="A &amp; B"/);
+    assert.match(card.front_html,/width="96"/);
+    assert.doesNotMatch(card.front_html,/alternate|onerror|srcset|style=|data-src|&lt;img/i);
+    assert.match(card.back_html,/<img src="\/media\/answer\.jpg"/);
+    assert.equal(card.back_html.match(/<img /g).length,2);
+  };
+  checkCard((await rpc('vault.state')).active_card);
+  const preview = await rpc('editor.preview',{note_type_uid,field_values:['Question','']});
+  assert.match(preview.front_html,/src="\/media\/alternate\.png"/);
+  const audit = await rpc('media.check');
+  assert.deepEqual(audit.unused_files,['media/unused.png']);
+  assert.deepEqual(audit.missing_files,[]);
+  assert.equal((await rpc('media.check',{delete_unused:true})).deleted_unused,1);
+  const copy = client('template-images-anki');
+  const response = await copy.request('/api/upload/apkg',await bytes('/api/download/apkg?deck_prefix=Figures'));
+  assert.equal(response.status,200);
+  assert.equal((await response.json()).result.media_files_imported,3);
+  checkCard((await copy.rpc('vault.state')).active_card);
+  assert.equal(await (await copy.request('/media/diagram.png')).text(),'diagram.png');
+});
+
+test('unsafe image sources and forged attributes cannot become active template markup',async () => {
+  const {rpc} = client('invalid-template-images');
+  const {uid:note_type_uid} = (await rpc('vault.state')).note_types.find(t=>t.name==='Basic');
+  const sources = ['https://example.org/p.png','//example.org/p.png','javascript:alert(1)',
+    'data:image/png,abc','../a.png','%2e%2e%2fa.png','/api/health','x&#58;bad','/media/../a.png'];
+  const qfmt = sources.map(src=>'<img src="'+src+'">').join('') +
+    '<img data-src="ignored.png"><img alt="src=ignored.png"><b>{{Front}}</b>';
+  const card = await rpc('editor.preview',{note_type_uid,qfmt,field_values:['Keep','']});
+  assert.doesNotMatch(card.front_html,/<img\b/i);
+  assert.match(card.front_html,/<b>.*Keep/);
+});

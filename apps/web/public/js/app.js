@@ -303,7 +303,7 @@ export const actions = {
       const vault = await rpc('vault.state', {
         deck_prefix: prefix,
         include_review: needReview,
-      });
+      }, { isCurrent: () => seq === stateReqSeq });
 
       if (seq !== stateReqSeq) return null;
       const latest = store.get();

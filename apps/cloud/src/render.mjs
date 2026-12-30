@@ -8,34 +8,75 @@ const soundTag = /\[sound:([^\[\]\r\n]*)\]/gi;
 const mediaPrefix = /^(?:recolo-asset:\/\/|\.?\/)?media\//;
 const utf8 = new TextEncoder();
 
-// Match the native renderer's flat Anki filenames. Strip complete invalid
-// tags, but leave an unfinished tag as text and never swallow the next tag.
+// Match native flat Anki filenames, also accepting the Web media prefixes.
+function mediaName(raw) {
+  const name = raw.trim().replace(mediaPrefix,'');
+  if (!name || name === '.' || name.includes('..') || /[\x00-\x1f\x7f]/.test(raw) || /[/\\:?#<>"|*]/.test(name) ||
+      /%(?:[01][\da-f]|7f|2[ef]|5c|3a)/i.test(name) || utf8.encode(name).length > 255) return null;
+  return name;
+}
+
+// Strip complete invalid tags, but leave an unfinished tag as text and
+// never swallow the next tag.
 function extractSounds(text, audio) {
   return text.replace(soundTag, (_, raw) => {
-    const name = raw.trim().replace(mediaPrefix,'');
-    if (name && name !== '.' && !name.includes('..') && !/[\x00-\x1f\x7f]/.test(raw) && !/[/\\:?#<>"|*]/.test(name) &&
-        !/%(?:[01][\da-f]|7f|2[ef]|5c|3a)/i.test(name) && utf8.encode(name).length <= 255) audio.add(name);
+    const name = mediaName(raw);
+    if (name) audio.add(name);
     return '';
   });
 }
 
 // The browser decodes escaped filenames when building the /media/ URL.
-function soundPath(name) {
+function mediaPath(name) {
   try { return 'media/' + decodeURIComponent(name); }
   catch { return 'media/' + name; }
 }
 
-// A conditional branch can be inactive today and play on a later card.
-// Keep its literal recordings even when the template has no notes yet.
+// Only rebuild known attributes. Never copy raw markup, event handlers,
+// external URLs or srcset from a template into a review or editor preview.
+const imageTag = /(<img(?=\s|\/?>)(?:[^<>"']|"[^"<]*"|'[^'<]*')*>)/gi;
+const imageAttr = /\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/gy;
+function templateImage(tag, refs) {
+  const attrs = new Map();
+  for (const [,key,dq,sq,bare] of tag.slice(4).matchAll(imageAttr)) {
+    const attr = key.toLowerCase();
+    if (!attrs.has(attr)) attrs.set(attr,dq ?? sq ?? bare ?? '');
+  }
+  const src = attrs.get('src');
+  if (!src || src.includes('\\')) return '';
+  const name = mediaName(md.utils.unescapeAll(src));
+  if (!name) return '';
+  const path = mediaPath(name);
+  if (refs) {
+    refs.add(path);
+    return '';
+  }
+  let html = '<img src="/media/' + encodeURIComponent(path.slice(6).toWellFormed()) + '"';
+  for (const attr of ['alt','title']) {
+    if (attrs.has(attr)) html += ' ' + attr + '="' + escape(md.utils.unescapeAll(attrs.get(attr))) + '"';
+  }
+  for (const attr of ['width','height']) {
+    const value = attrs.get(attr);
+    if (/^\d{1,5}$/.test(value)) html += ' ' + attr + '="' + value + '"';
+  }
+  return html + '>';
+}
+
+// Keep literal attachments in conditional branches even if the branch is
+// hidden on every current card or the template has no notes yet.
 export function templateMedia(templates) {
-  const audio = new Set();
+  const audio = new Set(), refs = new Set();
   for (const {qfmt,afmt} of templates) {
     for (const format of [qfmt,afmt]) {
       const tokens = format.split(templateTag);
-      for (let i=0; i<tokens.length; i+=2) extractSounds(tokens[i],audio);
+      for (let i=0; i<tokens.length; i+=2) {
+        const text = extractSounds(tokens[i],audio);
+        for (const [tag] of text.matchAll(imageTag)) templateImage(tag,refs);
+      }
     }
   }
-  return [...audio].map(soundPath);
+  for (const name of audio) refs.add(mediaPath(name));
+  return [...refs];
 }
 
 // Parse whole deletions before splitting off their hints. Nested answers are
@@ -131,7 +172,7 @@ export function mediaRefs(fields) {
     // Parse the whole field: reference definitions may appear in later blocks.
     if (value.includes('![')) images(md.parse(markdownSource(value,new Set(),[]),{}));
   }
-  for (const name of audio) found.add(soundPath(name));
+  for (const name of audio) found.add(mediaPath(name));
   return [...found];
 }
 
@@ -163,6 +204,10 @@ function richText(source, audio) {
 }
 
 function templateText(text) {
+  return text.split(imageTag).map((part,i) => i % 2 ? templateImage(part) : templateFormatting(part)).join('');
+}
+
+function templateFormatting(text) {
   return escape(text).replace(/&lt;(\/?(?:hr|br|b|strong|i|em|sub|sup|div|span|p|h[1-6]|small|ruby|rt|rp|u|s|mark|blockquote|code|pre|ul|ol|li))(?: (class|id)=(?:&quot;)?([\w -]+)(?:&quot;)?)?\s*\/?&gt;/gi,
     (_, tag, attr, value) => attr ? `<${tag} ${attr}="${value}">` : `<${tag}>`);
 }

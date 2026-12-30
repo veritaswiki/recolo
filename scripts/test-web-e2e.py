@@ -46,6 +46,11 @@ CORE_CANDIDATES = [
 DEFAULT_CORE_BIN = (Path(os.environ["RECOLO_BIN"]).expanduser() if os.environ.get("RECOLO_BIN")
                     else next((p for p in CORE_CANDIDATES if p.is_file() and os.access(p, os.X_OK)), CORE_CANDIDATES[0]))
 DEFAULT_SCREENSHOTS = Path("/tmp/recolo-web-qa")
+PNG_1X1 = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+    b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+)
 
 
 def find_free_port() -> int:
@@ -358,23 +363,18 @@ def verify_http_endpoints(base_url: str, report: dict[str, Any]) -> None:
     ep_metrics["POST /api/rpc (forbidden host-path method)"] = {"status": status_forb}
 
     # 7. POST /api/upload/media (SHA-256 deduplicating media upload + sandboxed delivery)
-    png_1x1 = (
-        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
-        b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
-    )
     status_up, _, raw_up, ms_up = http_request(
         f"{base_url}/api/upload/media",
         method="POST",
         headers={"Content-Type": "image/png", "X-Filename": "e2e-pixel.png"},
-        body=png_1x1,
+        body=PNG_1X1,
     )
     assert status_up == 200, f"POST /api/upload/media returned {status_up}: {raw_up!r}"
     up_obj = json.loads(raw_up.decode("utf-8"))
     assert up_obj.get("ok") is True and up_obj["result"]["filename"].endswith(".png"), f"Bad upload payload: {up_obj}"
     up_name = up_obj["result"]["filename"]
     status_up_get, hdrs_up_get, raw_up_get, _ = http_request(f"{base_url}/media/{up_name}")
-    assert status_up_get == 200 and raw_up_get == png_1x1, "Uploaded PNG roundtrip mismatch"
+    assert status_up_get == 200 and raw_up_get == PNG_1X1, "Uploaded PNG roundtrip mismatch"
     assert "default-src 'none'" in hdrs_up_get.get("content-security-policy", ""), "Missing MEDIA_CSP on uploaded PNG"
     ep_metrics["POST /api/upload/media"] = {"status": status_up, "filename": up_name, "ms": round(ms_up, 2)}
 
@@ -625,6 +625,54 @@ def verify_cloud_start(browser: Browser, base_url: str) -> None:
         with tarfile.open(download.value.path(), mode="r:gz") as archive:
             assert {"backup.json", "records/snapshot.json", "media/chime.wav"}.issubset(archive.getnames())
         tracker.assert_clean("first cloud visit")
+    finally:
+        context.close()
+
+
+def verify_cloud_review_updates(browser: Browser, base_url: str) -> dict[str, str]:
+    """Grade outside the browser's BroadcastChannel, then write a local preference."""
+    status, _, raw, _ = http_request(
+        f"{base_url}/api/upload/media", method="POST", body=PNG_1X1,
+        headers={"Content-Type": "image/png", "X-Filename": "diagram.png"},
+    )
+    assert status == 200 and json.loads(raw)["result"]["filename"] == "diagram.png"
+    deck, _, _ = rpc_http(base_url, "deck.create", {"name": "跨设备复习"})
+    note_type = "01900000-0000-7000-8000-000000000001"
+    rpc_http(base_url, "editor.save_template", {
+        "note_type_uid": note_type, "qfmt": '<img src="diagram.png" alt="Diagram"> {{Front}}',
+        "afmt": "{{FrontSide}}<hr>{{Back}}",
+    })
+    for question in ["First", "Second"]:
+        rpc_http(base_url, "editor.save_note", {
+            "deck_uid": deck["deck_uid"], "note_type_uid": note_type, "field_values": [question, "Answer"],
+        })
+    context = browser.new_context(viewport={"width": 1280, "height": 850}, timezone_id="UTC")
+    page = context.new_page()
+    page.set_default_timeout(12_000)
+    tracker = SessionTracker(base_url)
+    tracker.attach(page)
+    try:
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.wait_for_function("() => window.__RECOLO__?.store.get().vault?.totals")
+        page.evaluate("path => window.__RECOLO__.actions.startStudy(path)", deck["full_path"])
+        image = page.locator('#review-card-surface img[alt="Diagram"]')
+        image.wait_for(state="visible")
+        assert image.evaluate("async img => { await img.decode(); return img.naturalWidth; }") == 1
+        assert image.get_attribute("src") == "/media/diagram.png"
+        card = page.evaluate("() => window.__RECOLO__.store.get().vault.active_card")
+        graded, _, _ = rpc_http(base_url, "review.commit", {
+            "card_uid": card["card_uid"], "expected_revision": card["revision"],
+            "rating": 3, "deck_prefix": deck["full_path"],
+        })
+        assert graded["active_card"]["card_uid"] != card["card_uid"]
+        page.evaluate("""() => {
+            const {actions, store} = window.__RECOLO__;
+            return actions.setTheme(store.get().theme === 'dark' ? 'light' : 'dark');
+        }""")
+        page.wait_for_function("uid => window.__RECOLO__.store.get().vault.active_card?.card_uid === uid",
+                               arg=graded["active_card"]["card_uid"])
+        tracker.assert_clean("template image and cross-device review")
+        return {"template_image": "PASS", "cross_device_review": "PASS"}
     finally:
         context.close()
 
@@ -1454,6 +1502,7 @@ def main() -> int:
                 eng_report["checks"].update(verify_card_management(browser, server.base_url))
                 if args.cloud:
                     eng_report["checks"]["private_vault_first_visit"] = "PASS"
+                    eng_report["checks"].update(verify_cloud_review_updates(browser, server.base_url))
                 full_report["engines"][engine_name] = eng_report
                 failed_checks = {k: v for k, v in eng_report["checks"].items() if not str(v).startswith("PASS")}
                 if failed_checks:

@@ -417,3 +417,36 @@ test('a template-only audio prompt restores and plays on the same sides in Blood
   assert.deepEqual(back.back_audio,rendered.back_audio);
   assert.deepEqual(await copy.bytes('/media/prompt.wav'),audio);
 });
+
+test('literal template images remain referenced through native restore and scoped export',{skip:!bin},async t => {
+  const root = await mkdtemp(join(tmpdir(),'recolo-template-image-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const {rpc,request,bytes} = client('native-template-images');
+  const {deck_uid} = await rpc('deck.create',{name:'Images'});
+  const {uid:note_type_uid} = (await rpc('vault.state')).note_types.find(t=>t.name==='Basic');
+  for (const name of ['front.png','back.png','conditional.png','unused.png']) {
+    assert.equal((await request('/api/upload/media',name,{'X-Filename':name})).status,200);
+  }
+  await rpc('editor.save_template',{note_type_uid,
+    qfmt:'<img src="front.png" onerror="bad()">{{Front}}',
+    afmt:'{{FrontSide}}<img src="back.png">{{^Back}}<img src="conditional.png">{{/Back}}{{Back}}'});
+  await rpc('editor.save_note',{deck_uid,note_type_uid,field_values:['Question','Answer']});
+  const {card_uid} = (await rpc('vault.state')).active_card;
+  const path = await extractBackup(bytes,join(root,'backup'));
+  const apkg = join(root,'images.apkg');
+  const [,rendered,audit,cleaned,exported] = native(join(root,'vault'),[
+    ['backup.restore',{path}],['review.render',{card_uid}],['media.check'],['media.check',{delete_unused:true}],
+    ['anki.export',{path:apkg,deck_prefix:'Images'}]]);
+  assert.match(rendered.front_html,/src="recolo-asset:\/\/media\/front\.png"/);
+  assert.doesNotMatch(rendered.front_html,/onerror/);
+  assert.deepEqual(audit.unused_files,['unused.png']);
+  assert.equal(cleaned.deleted_unused,1);
+  assert.equal(exported.media_files_exported,3);
+  const copy = client('template-images-back');
+  assert.equal((await copy.request('/api/upload/apkg',await readFile(apkg))).status,200);
+  const card = (await copy.rpc('vault.state')).active_card;
+  assert.match(card.front_html,/src="\/media\/front\.png"/);
+  assert.match(card.back_html,/src="\/media\/back\.png"/);
+  assert.doesNotMatch(card.back_html,/conditional\.png/);
+  assert.deepEqual((await copy.rpc('media.check')).missing_files,[]);
+});

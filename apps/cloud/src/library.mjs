@@ -115,7 +115,7 @@ function cardOrdinals(type, fields) {
 
 function syncCards(ctx, note, type, previous, oldDeck) {
   const targets = cardOrdinals(type, JSON.parse(note.fields_json));
-  requireValue(targets.length && targets.length <= 100, '没有生成卡片，请检查正面或填空标记。Check the question or cloze markers.');
+  requireValue(targets.length <= 100, 'Too many cards for one note');
   const siblings = new Map(ctx.s.cards.filter(c => c.note_uid === note.uid).map(c=>[c.ordinal,c]));
   const active = new Map();
   for (const c of siblings.values()) {
@@ -135,7 +135,6 @@ function syncCards(ctx, note, type, previous, oldDeck) {
     }
     active.set(i, card);
   }
-  requireValue(active.size, 'No active cards generated');
   return active;
 }
 
@@ -166,6 +165,7 @@ export function saveNote(ctx, p) {
     media_refs_json: JSON.stringify([...new Set([...strings(p.media_refs || []), ...mediaRefs(fields)])])});
   setTags(n, p.tags || [], ctx.stamp);
   const active = syncCards(ctx, n, type, previous, oldDeck);
+  requireValue(active.size, '没有生成卡片，请检查正面或填空标记。Check the question or cloze markers.');
   if (!p.note_uid) {
     ctx.s.notes.push(n);
     ctx.notes.set(n.uid, n);
@@ -212,11 +212,10 @@ export function editorOperation(ctx, method, p) {
   const old = structuredClone(type);
   Object.assign(template, {qfmt: p.qfmt, afmt: p.afmt});
   Object.assign(type.note_type, {css: p.css ?? '', updated_at_ms: ctx.stamp});
-  // Deleting the last card leaves its note for history. Template edits should
-  // neither resurrect such notes nor make an unrelated edit fail.
-  const activeNotes = new Set(ctx.cards.map(c=>c.note_uid));
+  // A template may stop generating the last card and later generate it again.
+  // The old ordinals distinguish this from an explicit browser deletion.
   for (const n of ctx.notes.values()) {
-    if (n.note_type_uid !== type.note_type.uid || !activeNotes.has(n.uid)) continue;
+    if (n.note_type_uid !== type.note_type.uid) continue;
     syncCards(ctx, n, type, cardOrdinals(old, JSON.parse(n.fields_json)), n.deck_uid);
   }
   return {ok:true, revision: ctx.typeRev(type)};
@@ -251,6 +250,9 @@ export function bulk(ctx, p) {
         const days = integer(p.days ?? 0, 0, 36500);
         c.due_day = ctx.day + days;
         c.due_at_ms = ctx.now + days * DAY;
+        c.fsrs_due_at_ms = c.due_at_ms;
+        c.rwkv_due_at_ms = null;
+        c.buried_until_day = -1;
         if (!c.state) c.state = 2;
         break;
       }

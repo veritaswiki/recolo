@@ -3058,7 +3058,7 @@ priv fn collect_export_media_files(
     let matched: Map<str, bool> = Map.new()
     let names: Vec<str> = Vec.with_capacity(existing_count)
     let tmp_names: Vec<str> = Vec.new()
-    collect_template_sounds(note_types, mut seen, mut tmp_names)
+    collect_template_media(note_types, mut seen, mut tmp_names)
     for name in tmp_names {
         if existing_files.contains(name) {
             matched.insert(name.clone(), true)

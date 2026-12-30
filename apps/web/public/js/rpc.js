@@ -8,7 +8,10 @@
 export const clientId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('');
 export const isCloud = typeof document !== 'undefined' && document.documentElement?.dataset.runtime === 'sites';
 let lastCoreMs = null;
+// Only a loaded snapshot or a contiguous local write can acknowledge a
+// revision. This cursor also guards a destructive whole-vault restore.
 let revision = null;
+let requestRefresh = null;
 let channel = null;
 
 function clientHeaders() {
@@ -20,10 +23,14 @@ function clientHeaders() {
 function recordChange(res, method) {
   if (!isCloud || !res.headers.has('X-Recolo-Revision')) return;
   const current = Number(res.headers.get('X-Recolo-Revision'));
-  if (method === 'vault.state' || res.headers.has('X-Recolo-Changed')) {
-    revision = Math.max(current, revision ?? 0);
-  }
-  if (res.headers.has('X-Recolo-Changed')) {
+  if (!Number.isSafeInteger(current) || current < 0) return;
+  if (method === 'vault.state') {
+    revision = current;
+  } else if (res.headers.has('X-Recolo-Changed')) {
+    if (revision !== null && current > revision) {
+      if (current === revision + 1) revision = current;
+      else requestRefresh?.();
+    }
     channel?.postMessage({ method, source: clientId, revision: current });
   }
 }
@@ -33,6 +40,7 @@ function recordChange(res, method) {
 function subscribeCloud(onEvent) {
   let pending = false;
   let closed = false;
+  requestRefresh = () => onEvent({ type: 'reconnected', data: null });
   async function refresh() {
     if (closed || pending || document.hidden) return;
     pending = true;
@@ -40,7 +48,7 @@ function subscribeCloud(onEvent) {
       const res = await fetch('/api/revision', { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
-      if (!closed && revision !== null && data.revision > revision) onEvent({ type: 'reconnected', data: null });
+      if (!closed && revision !== null && data.revision > revision) requestRefresh?.();
     } catch { /* Try again when connectivity returns. */ }
     finally { pending = false; }
   }
@@ -54,6 +62,7 @@ function subscribeCloud(onEvent) {
   window.addEventListener('online', refresh);
   return () => {
     closed = true;
+    requestRefresh = null;
     clearInterval(timer);
     document.removeEventListener('visibilitychange', refresh);
     window.removeEventListener('focus', refresh);
@@ -108,7 +117,7 @@ export function getLastCoreMs() {
  * Call a `recolo.rpc.v1` method on `/api/rpc`.
  * @param {string} method
  * @param {Record<string, unknown>} [params]
- * @param {{ signal?: AbortSignal }} [options]
+ * @param {{ signal?: AbortSignal, isCurrent?: () => boolean }} [options]
  * @returns {Promise<any>}
  */
 export async function rpc(method, params = {}, options = {}) {
@@ -146,7 +155,7 @@ export async function rpc(method, params = {}, options = {}) {
     throw new RpcError(code, message, res.status);
   }
 
-  recordChange(res, method);
+  if (method !== 'vault.state' || !options.isCurrent || options.isCurrent()) recordChange(res, method);
   return payload.result;
 }
 

@@ -940,14 +940,20 @@ priv fn collect_markdown_media_names(field_md: str, mut seen: Map<str, bool>, mu
     }
 }
 
-/// Keep literal recordings from both sides, including sections that are
+/// Keep literal media from both sides, including sections that are
 /// currently hidden. A filename containing a field expression is not literal.
-priv fn collect_template_sounds(bundles: [NoteTypeBundle], mut seen: Map<str, bool>, mut out: Vec<str>) {
+priv fn collect_template_media(bundles: [NoteTypeBundle], mut seen: Map<str, bool>, mut out: Vec<str>) {
+    let image_seen: Map<str, bool> = Map.new()
     for bundle in bundles {
         for t in bundle.templates {
             for format in [t.qfmt.clone(), t.afmt.clone()] {
                 let sounds = recolo.domain.extract_sound_tags(format)
-                for name in sounds.sound_files {
+                let names = sounds.sound_files
+                if sounds.text_without_sounds.contains("<") {
+                    let html = recolo.domain.sanitize_anki_html(sounds.text_without_sounds)
+                    collect_field_media_names(html, mut image_seen, mut names)
+                }
+                for name in names {
                     if !name.contains("{{") && !seen.contains(name) {
                         seen.insert(name.clone(), true)
                         out.push(name.clone())
