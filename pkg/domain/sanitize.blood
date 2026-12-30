@@ -295,6 +295,125 @@ pub fn extract_sound_tags(input: str) -> ExtractedSounds {
     }
 }
 
+priv fn san_map_html5_numeric_cp(val: u64) -> u32 {
+    if val == 0 || val > 0x10_FFFF || (val >= 0xD800 && val <= 0xDFFF) {
+        return 0xFFFDu32
+    }
+    match val {
+        0x80 => 0x20ACu32,
+        0x82 => 0x201Au32,
+        0x83 => 0x0192u32,
+        0x84 => 0x201Eu32,
+        0x85 => 0x2026u32,
+        0x86 => 0x2020u32,
+        0x87 => 0x2021u32,
+        0x88 => 0x02C6u32,
+        0x89 => 0x2030u32,
+        0x8A => 0x0160u32,
+        0x8B => 0x2039u32,
+        0x8C => 0x0152u32,
+        0x8E => 0x017Du32,
+        0x91 => 0x2018u32,
+        0x92 => 0x2019u32,
+        0x93 => 0x201Cu32,
+        0x94 => 0x201Du32,
+        0x95 => 0x2022u32,
+        0x96 => 0x2013u32,
+        0x97 => 0x2014u32,
+        0x98 => 0x02DCu32,
+        0x99 => 0x2122u32,
+        0x9A => 0x0161u32,
+        0x9B => 0x203Au32,
+        0x9C => 0x0153u32,
+        0x9E => 0x017Eu32,
+        0x9F => 0x0178u32,
+        _ => val.to_u32(),
+    }
+}
+
+priv fn san_lookup_named_entity(name: str) -> Option<str> {
+    match name {
+        "Alpha" => return .Some("Α"),
+        "Beta" => return .Some("Β"),
+        "Gamma" => return .Some("Γ"),
+        "Delta" => return .Some("Δ"),
+        "Theta" => return .Some("Θ"),
+        "Lambda" => return .Some("Λ"),
+        "Pi" => return .Some("Π"),
+        "Sigma" => return .Some("Σ"),
+        "Phi" => return .Some("Φ"),
+        "Psi" => return .Some("Ψ"),
+        "Omega" => return .Some("Ω"),
+        "alpha" => return .Some("α"),
+        "beta" => return .Some("β"),
+        "gamma" => return .Some("γ"),
+        "delta" => return .Some("δ"),
+        "epsilon" => return .Some("ε"),
+        "zeta" => return .Some("ζ"),
+        "eta" => return .Some("η"),
+        "theta" => return .Some("θ"),
+        "kappa" => return .Some("κ"),
+        "lambda" => return .Some("λ"),
+        "mu" => return .Some("μ"),
+        "nu" => return .Some("ν"),
+        "xi" => return .Some("ξ"),
+        "pi" => return .Some("π"),
+        "rho" => return .Some("ρ"),
+        "sigma" => return .Some("σ"),
+        "tau" => return .Some("τ"),
+        "phi" => return .Some("φ"),
+        "chi" => return .Some("χ"),
+        "psi" => return .Some("ψ"),
+        "omega" => return .Some("ω"),
+        _ => (),
+    }
+    let lower = san_ascii_lowercase(name)
+    match lower {
+        "amp" => .Some("&"),
+        "lt" => .Some("<"),
+        "gt" => .Some(">"),
+        "quot" => .Some("\""),
+        "apos" => .Some("'"),
+        "nbsp" => .Some(" "),
+        "colon" => .Some(":"),
+        "tab" => .Some("\t"),
+        "newline" => .Some("\n"),
+        "ndash" => .Some("–"),
+        "mdash" => .Some("—"),
+        "lsquo" => .Some("‘"),
+        "rsquo" => .Some("’"),
+        "ldquo" => .Some("“"),
+        "rdquo" => .Some("”"),
+        "hellip" => .Some("…"),
+        "middot" => .Some("·"),
+        "bull" => .Some("•"),
+        "times" => .Some("×"),
+        "divide" => .Some("÷"),
+        "minus" => .Some("−"),
+        "plusmn" => .Some("±"),
+        "le" => .Some("≤"),
+        "ge" => .Some("≥"),
+        "ne" => .Some("≠"),
+        "approx" => .Some("≈"),
+        "equiv" => .Some("≡"),
+        "infin" => .Some("∞"),
+        "rarr" => .Some("→"),
+        "larr" => .Some("←"),
+        "harr" => .Some("↔"),
+        "rarr2" => .Some("⇒"),
+        "deg" => .Some("°"),
+        "micro" => .Some("µ"),
+        "copy" => .Some("©"),
+        "reg" => .Some("®"),
+        "trade" => .Some("™"),
+        "euro" => .Some("€"),
+        "pound" => .Some("£"),
+        "yen" => .Some("¥"),
+        "cent" => .Some("¢"),
+        _ => .None,
+    }
+}
+
 /// Decodes HTML character references (named and numeric decimal/hex, with or without `;`)
 /// into a UTF-8 string. Used for attribute validation and plain-text extraction.
 priv fn san_decode_html_entities(s: str) -> str {
@@ -309,52 +428,7 @@ priv fn san_decode_html_entities(s: str) -> str {
     while i < n {
         let matched = false
         let next_i = i
-        if slice_matches_ci_at(s, i, "&amp;") {
-            if i > seg_start { out.push(s[seg_start..i]) }
-            out.push("&")
-            next_i = i + 5
-            matched = true
-        } else if slice_matches_ci_at(s, i, "&lt;") {
-            if i > seg_start { out.push(s[seg_start..i]) }
-            out.push("<")
-            next_i = i + 4
-            matched = true
-        } else if slice_matches_ci_at(s, i, "&gt;") {
-            if i > seg_start { out.push(s[seg_start..i]) }
-            out.push(">")
-            next_i = i + 4
-            matched = true
-        } else if slice_matches_ci_at(s, i, "&quot;") {
-            if i > seg_start { out.push(s[seg_start..i]) }
-            out.push("\"")
-            next_i = i + 6
-            matched = true
-        } else if slice_matches_ci_at(s, i, "&apos;") {
-            if i > seg_start { out.push(s[seg_start..i]) }
-            out.push("'")
-            next_i = i + 6
-            matched = true
-        } else if slice_matches_ci_at(s, i, "&nbsp;") {
-            if i > seg_start { out.push(s[seg_start..i]) }
-            out.push(" ")
-            next_i = i + 6
-            matched = true
-        } else if slice_matches_ci_at(s, i, "&colon;") {
-            if i > seg_start { out.push(s[seg_start..i]) }
-            out.push(":")
-            next_i = i + 7
-            matched = true
-        } else if slice_matches_ci_at(s, i, "&tab;") {
-            if i > seg_start { out.push(s[seg_start..i]) }
-            std.text.push_byte(mut out, 9)
-            next_i = i + 5
-            matched = true
-        } else if slice_matches_ci_at(s, i, "&newline;") {
-            if i > seg_start { out.push(s[seg_start..i]) }
-            std.text.push_byte(mut out, 10)
-            next_i = i + 9
-            matched = true
-        } else if i + 2 < n && std.text.byte(s, i + 1) == 35 {
+        if i + 2 < n && std.text.byte(s, i + 1) == 35 {
             let is_hex = i + 3 < n
                 && (std.text.byte(s, i + 2) == 120 || std.text.byte(s, i + 2) == 88)
             let j = if is_hex { i + 3 } else { i + 2 }
@@ -383,15 +457,23 @@ priv fn san_decode_html_entities(s: str) -> str {
             }
             if digits > 0 {
                 if i > seg_start { out.push(s[seg_start..i]) }
-                if val == 0 {
-                    std.text.push_byte(mut out, 0)
-                } else if val <= 0x10_FFFF && !(val >= 0xD800 && val <= 0xDFFF) {
-                    std.text.push_scalar(mut out, val.to_u32())
-                } else {
-                    std.text.push_scalar(mut out, 0xFFFDu32)
-                }
+                std.text.push_scalar(mut out, san_map_html5_numeric_cp(val))
                 next_i = if j < n && std.text.byte(s, j) == 59 { j + 1 } else { j }
                 matched = true
+            }
+        } else if i + 2 < n && std.text.is_ascii_alpha(std.text.byte(s, i + 1)) {
+            let k = i + 1
+            while k < n && k - (i + 1) < 16 && std.text.is_ascii_alnum(std.text.byte(s, k)) {
+                k = k + 1
+            }
+            if k < n && std.text.byte(s, k) == 59 {
+                let ename: view str = s[(i + 1)..k]
+                if san_lookup_named_entity(ename.to_owned()) is .Some(repl) {
+                    if i > seg_start { out.push(s[seg_start..i]) }
+                    out.push(repl)
+                    next_i = k + 1
+                    matched = true
+                }
             }
         }
         if matched {
@@ -766,14 +848,35 @@ priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<s
     }
 
     // Pass 2: Replace `.card`, standalone `body`, `html`, `:root` with `scope_selector`.
+    // Track `paren_depth` and top-level sibling combinators (`+`/`~`) so functional
+    // pseudo-classes like `:not(.card)` or `:is(.card, *)` and sibling selectors like
+    // `.card + div` cannot bypass `.recolo-note-scope` prefixing and style the host UI.
     let m = after_night.len()
     let replaced = std.text.with_capacity(m + scope_selector.len() + 16)
     let seg_start: u64 = 0
     let j: u64 = 0
-    let has_scope = false
+    let paren_depth: u64 = 0
+    let has_root_scope = false
     let did_replace = false
+    let replaced_at_root = false
+    let has_top_sibling_combinator = false
     while j < m {
         let b = std.text.byte(after_night, j)
+        if b == 40 {
+            paren_depth = paren_depth + 1
+            j = j + 1
+            continue
+        }
+        if b == 41 {
+            if paren_depth > 0 {
+                paren_depth = paren_depth - 1
+            }
+            j = j + 1
+            continue
+        }
+        if paren_depth == 0 && (b == 43 || b == 126) {
+            has_top_sibling_combinator = true
+        }
         let matched_len: u64 = 0
         if b == 46 && slice_matches_ci_at(after_night, j, ".card") && san_is_word_boundary_after(after_night, j + 5) {
             matched_len = 5
@@ -796,9 +899,14 @@ priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<s
             if j > seg_start {
                 replaced.push(after_night[seg_start..j])
             }
-            if !has_scope {
+            if paren_depth == 0 {
+                if !has_root_scope {
+                    replaced.push(scope_selector)
+                    has_root_scope = true
+                }
+                replaced_at_root = true
+            } else {
                 replaced.push(scope_selector)
-                has_scope = true
             }
             did_replace = true
             j = j + matched_len
@@ -816,8 +924,8 @@ priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<s
         san_collapse_ws(replaced)
     }
     let already_scoped = !scope_selector.is_empty()
-        && slice_matches_at(body, 0, scope_selector)
-        && san_is_word_boundary_after(body, scope_selector.len())
+        && !has_top_sibling_combinator
+        && (replaced_at_root || (slice_matches_at(body, 0, scope_selector) && san_is_word_boundary_after(body, scope_selector.len())))
 
     if is_night {
         if body.is_empty() {
@@ -2253,4 +2361,110 @@ pub fn strip_html_to_plain_text(html: str) -> str {
     }
     let decoded = san_decode_html_entities(raw_text)
     san_collapse_ws(decoded)
+}
+
+priv fn san_unwrap_clozes_depth(raw: str, depth: u32) -> str {
+    if depth >= 8u32 {
+        return raw.clone()
+    }
+    let n = raw.len()
+    let first_brace = std.text.find_byte_in(raw, 0, n, 123)
+    if first_brace == n {
+        return raw.clone()
+    }
+    let out = std.text.with_capacity(n)
+    let seg_start: u64 = 0
+    let i = first_brace
+    while i < n {
+        match parse_cloze_open(raw, i) {
+            .Some((_, body_start)) => {
+                match scan_cloze_body_checked(raw, body_start) {
+                    .Found { ans_end, after_close, .. } => {
+                        if i > seg_start {
+                            out.push(raw[seg_start..i])
+                        }
+                        let ans_view: view str = raw[body_start..ans_end]
+                        out.push(san_unwrap_clozes_depth(ans_view.to_owned(), depth + 1u32))
+                        seg_start = after_close
+                        if seg_start >= n {
+                            break
+                        }
+                        i = std.text.find_byte_in(raw, seg_start, n, 123)
+                        continue
+                    }
+                    .NoCloseAnywhere => break,
+                    .UnclosedHere => (),
+                }
+            }
+            .None => ()
+        }
+        i = std.text.find_byte_in(raw, i + 1, n, 123)
+    }
+    if seg_start == 0 {
+        return raw.clone()
+    }
+    if seg_start < n {
+        out.push(raw[seg_start..n])
+    }
+    out
+}
+
+/// Recursively unwraps Anki Cloze markers (`{{c1::answer::hint}}` -> `answer`).
+pub fn unwrap_cloze_markers(raw: str) -> str {
+    san_unwrap_clozes_depth(raw, 0u32)
+}
+
+/// Strips `[sound:...]`, Cloze wrappers, HTML/Markdown formatting, and raw `$$` math delimiters
+/// into a clean, single-line UTF-8 snippet truncated to `max_chars` codepoints.
+pub fn clean_plain_snippet(raw: str, is_markdown: bool, max_chars: u64) -> str {
+    let trimmed_in = san_trim_ascii_ws(raw)
+    if trimmed_in.is_empty() {
+        return ""
+    }
+    let no_sound = extract_sound_tags(trimmed_in).text_without_sounds
+    let unwrapped = unwrap_cloze_markers(no_sound)
+    let plain_html = if is_markdown && !unwrapped.contains("<") {
+        strip_html_to_plain_text(render_safe_html(unwrapped))
+    } else {
+        strip_html_to_plain_text(unwrapped)
+    }
+    // Strip stray `$` math delimiters and Markdown table pipes `|` via UTF-8 safe span-copying.
+    let cleaned = std.text.with_capacity(plain_html.len())
+    let n = plain_html.len()
+    let span_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(plain_html, i)
+        if b == 36u8 || b == 124u8 {
+            if i > span_start {
+                let seg: view str = plain_html[span_start..i]
+                cleaned.push(seg)
+            }
+            if b == 124u8 {
+                std.text.push_byte(mut cleaned, 32u8)
+            }
+            span_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if span_start < n {
+        let tail: view str = plain_html[span_start..n]
+        cleaned.push(tail)
+    }
+    let collapsed = san_collapse_ws(cleaned)
+    if max_chars == 0u64 || collapsed.is_empty() {
+        return collapsed
+    }
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < collapsed.len() && count < max_chars {
+        let dec = std.text.decode_char(collapsed, pos)
+        pos = pos + dec.len
+        count = count + 1u64
+    }
+    if pos >= collapsed.len() {
+        return collapsed
+    }
+    let cut: view str = collapsed[0u64..pos]
+    "${cut.to_owned()}…"
 }

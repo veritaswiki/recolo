@@ -120,8 +120,56 @@ priv fn must_field_has_cloze_ord(field_val: str, ord: u32) -> bool {
     false
 }
 
-/// Renders Anki `{{cN::answer[::hint]}}` deletions inside a field value.
-priv fn must_render_cloze_field(field_val: str, active_ordinal: u32, is_answer: bool) -> str {
+priv fn must_unwrap_all_clozes(raw: str, depth: u32) -> str {
+    if depth >= 8u32 {
+        return raw.clone()
+    }
+    let n = raw.len()
+    let first_brace = std.text.find_byte_in(raw, 0, n, 123)
+    if first_brace == n {
+        return raw.clone()
+    }
+    let out = std.text.with_capacity(n)
+    let seg_start: u64 = 0
+    let i = first_brace
+    while i < n {
+        match parse_cloze_open(raw, i) {
+            .Some((_, body_start)) => {
+                match scan_cloze_body_checked(raw, body_start) {
+                    .Found { ans_end, after_close, .. } => {
+                        if i > seg_start {
+                            out.push(raw[seg_start..i])
+                        }
+                        let ans_view: view str = raw[body_start..ans_end]
+                        out.push(must_unwrap_all_clozes(ans_view.to_owned(), depth + 1u32))
+                        seg_start = after_close
+                        if seg_start >= n {
+                            break
+                        }
+                        i = std.text.find_byte_in(raw, seg_start, n, 123)
+                        continue
+                    }
+                    .NoCloseAnywhere => break,
+                    .UnclosedHere => (),
+                }
+            }
+            .None => ()
+        }
+        i = std.text.find_byte_in(raw, i + 1, n, 123)
+    }
+    if seg_start == 0 {
+        return raw.clone()
+    }
+    if seg_start < n {
+        out.push(raw[seg_start..n])
+    }
+    out
+}
+
+priv fn must_render_cloze_field_depth(field_val: str, active_ordinal: u32, is_answer: bool, depth: u32) -> str {
+    if depth >= 8u32 {
+        return field_val.clone()
+    }
     let n = field_val.len()
     let first_brace = std.text.find_byte_in(field_val, 0, n, 123)
     if first_brace == n {
@@ -139,18 +187,27 @@ priv fn must_render_cloze_field(field_val: str, active_ordinal: u32, is_answer: 
                             out.push(field_val[seg_start..i])
                         }
                         let ans_view: view str = field_val[body_start..ans_end]
+                        let has_inner = std.text.find_byte_in(ans_view, 0, ans_view.len(), 123) != ans_view.len()
                         if active_ordinal == 0 {
                             out.push("<span class=\"cloze recolo-cloze\" data-cloze=\"")
                             std.text.push_u64(mut out, ord.to_u64())
                             out.push("\">")
-                            out.push(ans_view)
+                            if has_inner {
+                                out.push(must_render_cloze_field_depth(ans_view.to_owned(), 0u32, is_answer, depth + 1u32))
+                            } else {
+                                out.push(ans_view)
+                            }
                             out.push("</span>")
                         } else if ord == active_ordinal {
                             if is_answer {
                                 out.push("<span class=\"cloze recolo-cloze recolo-cloze-reveal\" data-cloze=\"")
                                 std.text.push_u64(mut out, ord.to_u64())
                                 out.push("\">")
-                                out.push(ans_view)
+                                if has_inner {
+                                    out.push(must_unwrap_all_clozes(ans_view.to_owned(), depth + 1u32))
+                                } else {
+                                    out.push(ans_view)
+                                }
                                 out.push("</span>")
                             } else {
                                 out.push("<span class=\"cloze recolo-cloze recolo-cloze-active\" data-cloze=\"")
@@ -170,6 +227,8 @@ priv fn must_render_cloze_field(field_val: str, active_ordinal: u32, is_answer: 
                                 }
                                 out.push("]</span>")
                             }
+                        } else if has_inner {
+                            out.push(must_render_cloze_field_depth(ans_view.to_owned(), active_ordinal, is_answer, depth + 1u32))
                         } else {
                             out.push(ans_view)
                         }
@@ -197,15 +256,17 @@ priv fn must_render_cloze_field(field_val: str, active_ordinal: u32, is_answer: 
     out
 }
 
-/// Extracts the expected plain-text answer from a `{{type:cloze:Field}}` value for `active_ordinal`.
-priv fn must_extract_cloze_expected(field_val: str, active_ordinal: u32) -> str {
+/// Renders Anki `{{cN::answer[::hint]}}` deletions inside a field value (including nested clozes).
+priv fn must_render_cloze_field(field_val: str, active_ordinal: u32, is_answer: bool) -> str {
+    must_render_cloze_field_depth(field_val, active_ordinal, is_answer, 0u32)
+}
+
+priv fn must_collect_cloze_expected_depth(field_val: str, mut target_ord: u32, mut out: str, depth: u32) {
+    if depth >= 8u32 {
+        return
+    }
     let n = field_val.len()
     let i = std.text.find_byte_in(field_val, 0, n, 123)
-    if i == n {
-        return ""
-    }
-    let out = std.text.with_capacity(64)
-    let target_ord = active_ordinal
     while i < n {
         match parse_cloze_open(field_val, i) {
             .Some((ord, body_start)) => {
@@ -214,9 +275,10 @@ priv fn must_extract_cloze_expected(field_val: str, active_ordinal: u32) -> str 
                         if target_ord == 0 {
                             target_ord = ord
                         }
+                        let ans_view: view str = field_val[body_start..ans_end]
                         if ord == target_ord {
-                            let ans_view: view str = field_val[body_start..ans_end]
-                            let no_snd = extract_sound_tags(ans_view.to_owned()).text_without_sounds
+                            let unwrapped = must_unwrap_all_clozes(ans_view.to_owned(), depth + 1u32)
+                            let no_snd = extract_sound_tags(unwrapped).text_without_sounds
                             let plain = strip_html_to_plain_text(no_snd)
                             if !plain.is_empty() {
                                 if !out.is_empty() {
@@ -224,6 +286,8 @@ priv fn must_extract_cloze_expected(field_val: str, active_ordinal: u32) -> str 
                                 }
                                 out.push(plain)
                             }
+                        } else if std.text.find_byte_in(ans_view, 0, ans_view.len(), 123) != ans_view.len() {
+                            must_collect_cloze_expected_depth(ans_view.to_owned(), mut target_ord, mut out, depth + 1u32)
                         }
                         if after_close >= n {
                             break
@@ -239,62 +303,74 @@ priv fn must_extract_cloze_expected(field_val: str, active_ordinal: u32) -> str 
         }
         i = std.text.find_byte_in(field_val, i + 1, n, 123)
     }
+}
+
+/// Extracts the expected plain-text answer from a `{{type:cloze:Field}}` value for `active_ordinal`.
+priv fn must_extract_cloze_expected(field_val: str, active_ordinal: u32) -> str {
+    let out = std.text.with_capacity(64)
+    let target_ord = active_ordinal
+    must_collect_cloze_expected_depth(field_val, mut target_ord, mut out, 0u32)
     out
 }
 
-priv fn must_to_scalars(s: str) -> Vec<u32> {
+priv fn must_is_combining_extend(cp: u32) -> bool {
+    if unicode_ccc(cp) > 0u8 {
+        return true
+    }
+    // Combining enclosing marks, Variation Selectors, and Zero-Width Joiner
+    (cp >= 0x20DDu32 && cp <= 0x20E0u32)
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || (cp >= 0xE0100u32 && cp <= 0xE01EFu32)
+        || cp == 0x200Du32
+}
+
+/// Segments an NFC string into extended grapheme clusters so combining marks never tear across diff spans.
+priv fn must_to_graphemes(s: str) -> Vec<str> {
     let n = s.len()
-    let out: Vec<u32> = Vec.with_capacity(n)
+    let out: Vec<str> = Vec.with_capacity(n)
     let i: u64 = 0
     while i < n {
-        let b = std.text.byte(s, i)
-        if b < 128 {
-            out.push(b.to_u32())
-            i = i + 1
-            continue
-        }
+        let start = i
         let dec = std.text.decode_char(s, i)
-        out.push(std.text.scalar_at(s, i))
+        let first_cp = std.text.scalar_at(s, i)
         i = i + dec.len
+        let prev_zwj = first_cp == 0x200Du32
+        while i < n {
+            let next_dec = std.text.decode_char(s, i)
+            let next_cp = std.text.scalar_at(s, i)
+            if prev_zwj || must_is_combining_extend(next_cp) {
+                prev_zwj = next_cp == 0x200Du32
+                i = i + next_dec.len
+            } else {
+                break
+            }
+        }
+        let cluster: view str = s[start..i]
+        out.push(cluster.to_owned())
     }
     out
 }
 
-priv fn must_push_escaped_scalar(mut out: str, cp: u32) {
-    if cp == 38u32 {
-        out.push("&amp;")
-    } else if cp == 60u32 {
-        out.push("&lt;")
-    } else if cp == 62u32 {
-        out.push("&gt;")
-    } else if cp == 34u32 {
-        out.push("&quot;")
-    } else if cp == 39u32 {
-        out.push("&#39;")
-    } else {
-        std.text.push_scalar(mut out, cp)
-    }
-}
-
-/// Renders Anki-compatible character-level type-answer diff using `.typeGood`, `.typeBad`, `.typeMissed`.
+/// Renders Anki-compatible character-level type-answer diff using `.typeGood`, `.typeBad`, `.typeMissed`
+/// with full Unicode NFC normalization and combining-mark-safe grapheme segmentation.
 priv fn must_render_type_diff(expected: str, typed_opt: Option<str>) -> str {
-    let typed = match typed_opt {
+    let raw_typed = match typed_opt {
         .Some(t) => san_trim_ascii_ws(t),
         .None => "",
     }
-    let exp = san_trim_ascii_ws(expected)
-    if typed.is_empty() {
+    let exp = normalize_nfc(san_trim_ascii_ws(expected))
+    if raw_typed.is_empty() {
         return "<div class=\"recolo-type-diff\"><span class=\"typeMissed\">${san_html_escape(exp)}</span></div>"
     }
+    let typed = normalize_nfc(raw_typed)
     if typed == exp {
         return "<div class=\"recolo-type-diff\"><span class=\"typeGood\">${san_html_escape(exp)}</span></div>"
     }
-    let a = must_to_scalars(typed)
-    let b = must_to_scalars(exp)
+    let a = must_to_graphemes(typed)
+    let b = must_to_graphemes(exp)
     let m = a.len()
     let n = b.len()
 
-    // Bounded LCS for clean character-level alignment.
     let typed_good: Vec<bool> = Vec.with_capacity(m)
     let exp_good: Vec<bool> = Vec.with_capacity(n)
     let ti: u64 = 0
@@ -349,7 +425,6 @@ priv fn must_render_type_diff(expected: str, typed_opt: Option<str>) -> str {
             }
         }
     } else {
-        // Fallback for very long inputs: common prefix + common suffix.
         let pref: u64 = 0
         while pref < m && pref < n && a[pref] == b[pref] {
             typed_good[pref] = true
@@ -366,25 +441,23 @@ priv fn must_render_type_diff(expected: str, typed_opt: Option<str>) -> str {
 
     let out = std.text.with_capacity((typed.len() + exp.len()) * 2 + 128)
     out.push("<div class=\"recolo-type-diff\">")
-    // Emit typed line (typeGood / typeBad)
     let i: u64 = 0
     while i < m {
         let is_g = typed_good[i]
         out.push(if is_g { "<span class=\"typeGood\">" } else { "<span class=\"typeBad\">" })
         while i < m && typed_good[i] == is_g {
-            must_push_escaped_scalar(mut out, a[i])
+            san_push_html_escaped(mut out, a[i])
             i = i + 1
         }
         out.push("</span>")
     }
     out.push("<br>")
-    // Emit expected line (typeGood / typeMissed)
     let j: u64 = 0
     while j < n {
         let is_g = exp_good[j]
         out.push(if is_g { "<span class=\"typeGood\">" } else { "<span class=\"typeMissed\">" })
         while j < n && exp_good[j] == is_g {
-            must_push_escaped_scalar(mut out, b[j])
+            san_push_html_escaped(mut out, b[j])
             j = j + 1
         }
         out.push("</span>")
@@ -465,9 +538,101 @@ priv fn must_key_is_truthy_slices(
         return must_has_non_ws(meta.front_side_html)
     }
     match must_lookup_field_index(fields, key) {
-        .Some(idx) => must_has_non_ws(fields[idx].value),
+        .Some(idx) => {
+            let v = fields[idx].value
+            if !must_has_non_ws(v) {
+                return false
+            }
+            if std.text.find_byte_in(v, 0, v.len(), 60) != v.len() || std.text.find_byte_in(v, 0, v.len(), 38) != v.len() {
+                if !v.contains("<img") && !v.contains("<IMG") && !v.contains("<svg") && !v.contains("<SVG") && !v.contains("<audio") && !v.contains("<video") {
+                    return !strip_html_to_plain_text(v).is_empty()
+                }
+            }
+            true
+        }
         .None => false,
     }
+}
+
+/// Renders Anki Japanese `漢字[かんじ]` bracket notation into `<ruby>` (`mode == 0`),
+/// kanji-only (`mode == 1`), or kana-only (`mode == 2`).
+priv fn must_render_japanese_brackets(raw: str, mode: u8) -> str {
+    let n = raw.len()
+    if std.text.find_byte_in(raw, 0, n, 91) == n {
+        return raw.clone()
+    }
+    let out = std.text.with_capacity(n + 64)
+    let i: u64 = 0
+    let base_start: u64 = 0
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if b == 60 {
+            if i > base_start {
+                out.push(raw[base_start..i])
+            }
+            let gt = std.text.find_byte_in(raw, i + 1, n, 62)
+            let end_tag = if gt < n { gt + 1 } else { n }
+            out.push(raw[i..end_tag])
+            i = end_tag
+            base_start = i
+            continue
+        }
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            if i > base_start {
+                out.push(raw[base_start..i])
+            }
+            // In Anki furigana notation, an ASCII space right before base text separates words without outputting extra space before ruby.
+            let next_i = i + 1
+            let has_upcoming_bracket = false
+            let scan = next_i
+            while scan < n {
+                let sb = std.text.byte(raw, scan)
+                if sb == 91 {
+                    has_upcoming_bracket = true
+                    break
+                }
+                if sb == 32 || sb == 9 || sb == 10 || sb == 13 || sb == 60 {
+                    break
+                }
+                scan = scan + 1
+            }
+            if !has_upcoming_bracket {
+                std.text.push_byte(mut out, b)
+            }
+            i = next_i
+            base_start = i
+            continue
+        }
+        if b == 91 {
+            let close = std.text.find_byte_in(raw, i + 1, n, 93)
+            if close < n && i > base_start {
+                let base_view: view str = raw[base_start..i]
+                let reading_view: view str = raw[(i + 1)..close]
+                // Do not treat `[sound:...]` as furigana.
+                if !slice_matches_ci_at(raw, i, "[sound:") {
+                    if mode == 0u8 {
+                        out.push("<ruby>")
+                        out.push(base_view)
+                        out.push("<rt>")
+                        san_push_html_escaped(mut out, reading_view)
+                        out.push("</rt></ruby>")
+                    } else if mode == 1u8 {
+                        out.push(base_view)
+                    } else {
+                        out.push(reading_view)
+                    }
+                    i = close + 1
+                    base_start = i
+                    continue
+                }
+            }
+        }
+        i = i + 1
+    }
+    if base_start < n {
+        out.push(raw[base_start..n])
+    }
+    out
 }
 
 @derive(Copy, Eq, Show)
@@ -610,7 +775,7 @@ priv fn must_eval_simple_tag_into(
 
     // Fast path: if tag contains no `:`, skip all filter-prefix checks and go straight to field lookup.
     if std.text.find_byte_in(tag, 0, tag.len(), 58) != tag.len() {
-        // Filter prefixes: `type:cloze:`, `type:`, `cloze:`, `text:`, `hint:`
+        // Filter prefixes: `type:cloze:`, `type:`, `cloze:`, `text:`, `hint:`, `furigana:`, `kanji:`, `kana:`
         match must_strip_prefix_ci(tag, "type:cloze:") {
             .Some(fname) => {
                 if !meta.is_answer {
@@ -649,6 +814,36 @@ priv fn must_eval_simple_tag_into(
             .Some(fname) => {
                 match must_lookup_field_index(fields, fname) {
                     .Some(idx) => out.push(must_render_cloze_field(fields[idx].value, meta.cloze_ordinal, meta.is_answer)),
+                    .None => (),
+                }
+                return
+            }
+            .None => ()
+        }
+        match must_strip_prefix_ci(tag, "furigana:") {
+            .Some(fname) => {
+                match must_lookup_field_index(fields, fname) {
+                    .Some(idx) => out.push(must_render_japanese_brackets(fields[idx].value, 0u8)),
+                    .None => (),
+                }
+                return
+            }
+            .None => ()
+        }
+        match must_strip_prefix_ci(tag, "kanji:") {
+            .Some(fname) => {
+                match must_lookup_field_index(fields, fname) {
+                    .Some(idx) => out.push(must_render_japanese_brackets(fields[idx].value, 1u8)),
+                    .None => (),
+                }
+                return
+            }
+            .None => ()
+        }
+        match must_strip_prefix_ci(tag, "kana:") {
+            .Some(fname) => {
+                match must_lookup_field_index(fields, fname) {
+                    .Some(idx) => out.push(must_render_japanese_brackets(fields[idx].value, 2u8)),
                     .None => (),
                 }
                 return
@@ -1402,17 +1597,24 @@ priv fn must_collect_cloze_field_names(templates: [(u32, str)]) -> Vec<str> {
     names
 }
 
-/// Extracts all positive cloze ordinals from `s` (for Anki HTML fields where cloze syntax
-/// can appear anywhere, including inside `<code>` elements).
-priv fn must_extract_anki_cloze_ords(s: str, mut dst: Vec<u32>) {
+priv fn must_extract_anki_cloze_ords_depth(s: str, mut dst: Vec<u32>, depth: u32) {
+    if depth >= 8u32 {
+        return
+    }
     let n = s.len()
     let i = std.text.find_byte_in(s, 0, n, 123)
     while i < n {
         match parse_cloze_open(s, i) {
             .Some((ord, body_start)) => {
                 match scan_cloze_body_checked(s, body_start) {
-                    .Found { after_close, .. } => {
+                    .Found { ans_end, after_close, .. } => {
                         dst.push(ord)
+                        if ans_end > body_start {
+                            let inner: view str = s[body_start..ans_end]
+                            if std.text.find_byte_in(inner, 0, inner.len(), 123) != inner.len() {
+                                must_extract_anki_cloze_ords_depth(inner.to_owned(), mut dst, depth + 1u32)
+                            }
+                        }
                         if after_close >= n {
                             break
                         }
@@ -1427,6 +1629,11 @@ priv fn must_extract_anki_cloze_ords(s: str, mut dst: Vec<u32>) {
         }
         i = std.text.find_byte_in(s, i + 1, n, 123)
     }
+}
+
+/// Extracts all positive cloze ordinals from `s` (including nested clozes).
+priv fn must_extract_anki_cloze_ords(s: str, mut dst: Vec<u32>) {
+    must_extract_anki_cloze_ords_depth(s, mut dst, 0u32)
 }
 
 priv fn must_sort_dedup_u32(mut vals: Vec<u32>) -> Vec<u32> {

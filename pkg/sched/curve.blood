@@ -490,27 +490,32 @@ pub fn rwkv_counterfactual_preview(
     prev_fsrs: Option<Fsrs7State>,
 ) -> CurvePreviewSet needs { blas.Blas } fails { Error } {
     let ratings: [recolo.domain.Rating; 4] = [.Again, .Hard, .Good, .Easy]
+    let first_input = ReviewInput {
+        card_uid: base_input.card_uid.clone(),
+        note_uid: base_input.note_uid.clone(),
+        deck_uid: base_input.deck_uid.clone(),
+        preset_uid: base_input.preset_uid.clone(),
+        state_before: base_input.state_before,
+        elapsed: base_input.elapsed,
+        mode: EvalMode.CounterfactualPreview {
+            rating: .Again,
+            duration: DurationPolicy.EstimatedMs { ms: estimated_ms },
+        },
+    }
+    let base_f = try { build_rwkv_features(first_input, ctx)? } catch {
+        _ => return fsrs_fallback_preview(
+            fsrs_model, prev_fsrs, review_target_from_input(base_input),
+            base_input.state_before, base_input.elapsed, estimated_ms, target_retention,
+        )?,
+    }
     let feats: Vec<[f32; 92]> = Vec.with_capacity(4u64)
-    for rating in ratings {
-        let input = ReviewInput {
-            card_uid: base_input.card_uid.clone(),
-            note_uid: base_input.note_uid.clone(),
-            deck_uid: base_input.deck_uid.clone(),
-            preset_uid: base_input.preset_uid.clone(),
-            state_before: base_input.state_before,
-            elapsed: base_input.elapsed,
-            mode: EvalMode.CounterfactualPreview {
-                rating,
-                duration: DurationPolicy.EstimatedMs { ms: estimated_ms },
-            },
-        }
-        let f = try { build_rwkv_features(input, ctx)? } catch {
-            _ => return fsrs_fallback_preview(
-                fsrs_model, prev_fsrs, review_target_from_input(base_input),
-                base_input.state_before, base_input.elapsed, estimated_ms, target_retention,
-            )?,
-        }
-        feats.push(f)
+    for r_idx in 0u64..4u64 {
+        let row_f = base_f
+        row_f[9u64] = if r_idx == 0u64 { 1.0f32 } else { 0.0f32 }
+        row_f[10u64] = if r_idx == 1u64 { 1.0f32 } else { 0.0f32 }
+        row_f[11u64] = if r_idx == 2u64 { 1.0f32 } else { 0.0f32 }
+        row_f[12u64] = if r_idx == 3u64 { 1.0f32 } else { 0.0f32 }
+        feats.push(row_f)
     }
     let outs = try { rwkv_step_preview_batch(model, backend, feats.view_of(), states)? } catch {
         _ => return fsrs_fallback_preview(

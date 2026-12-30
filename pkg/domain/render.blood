@@ -208,6 +208,13 @@ priv fn find_inline_math_end(s: str, content_start: u64) -> Option<u64> {
             if prev == 32 || prev == 9 {
                 return .None
             }
+            // Reject closing `$` immediately followed by an ASCII digit (e.g. "$5 ($10)", "$5-$10").
+            if i + 1 < n {
+                let next_b = std.text.byte(s, i + 1)
+                if next_b >= 48 && next_b <= 57 {
+                    return .None
+                }
+            }
             return .Some(i)
         }
         i = i + 1
@@ -534,8 +541,16 @@ pub fn extract_cloze_ordinals(markdown: str) -> Vec<u32> {
             match parse_cloze_open(markdown, i) {
                 .Some((ord, body_start)) => {
                     match scan_cloze_body_checked(markdown, body_start) {
-                        .Found { after_close, .. } => {
+                        .Found { ans_end, after_close, .. } => {
                             ords.push(ord)
+                            if ans_end > body_start {
+                                let inner_view: view str = markdown[body_start..ans_end]
+                                if std.text.find_byte_in(inner_view, 0, inner_view.len(), 123) != inner_view.len() {
+                                    for sub_ord in extract_cloze_ordinals(inner_view.to_owned()) {
+                                        ords.push(sub_ord)
+                                    }
+                                }
+                            }
                             i = after_close
                             continue
                         }
@@ -888,6 +903,12 @@ priv fn is_safe_restored_url(url: str) -> bool {
     let first = true
     while i < n {
         let b = std.text.byte(url, i)
+        if b == 0 {
+            return false
+        }
+        if b == 0xEF && i + 2 < n && std.text.byte(url, i + 1) == 0xBF && std.text.byte(url, i + 2) == 0xBD {
+            return false
+        }
         if b == 58 {
             // Colon found: only allow `http://`, `https://`, or `mailto:`.
             if too_long {

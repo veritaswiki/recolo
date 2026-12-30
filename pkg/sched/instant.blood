@@ -712,16 +712,28 @@ priv fn scored_tail_before(a: ScoredTailCard, b: ScoredTailCard) -> bool {
 }
 
 priv fn sort_scored_tail(move items: Vec<ScoredTailCard>) -> Vec<ScoredTailCard> {
-    for i in 1u64..items.len() {
-        let value = clone_scored_tail_card(items[i])
+    let n = items.len()
+    if n <= 1u64 {
+        return items
+    }
+    let perm: Vec<u64> = Vec.with_capacity(n)
+    for k in 0u64..n {
+        perm.push(k)
+    }
+    for i in 1u64..n {
+        let key_idx = perm[i]
         let j: i64 = i.to_i64() - 1
-        while j >= 0 && scored_tail_before(value, items[j.to_u64()]) {
-            items[j.to_u64() + 1u64] = clone_scored_tail_card(items[j.to_u64()])
+        while j >= 0 && scored_tail_before(items[key_idx], items[perm[j.to_u64()]]) {
+            perm[j.to_u64() + 1u64] = perm[j.to_u64()]
             j = j - 1
         }
-        items[(j + 1).to_u64()] = value
+        perm[(j + 1).to_u64()] = key_idx
     }
-    items
+    let sorted: Vec<ScoredTailCard> = Vec.with_capacity(n)
+    for k in 0u64..n {
+        sorted.push(clone_scored_tail_card(items[perm[k]]))
+    }
+    sorted
 }
 
 /// Strictly applies a background `InstantRerankResult` to `queue`:

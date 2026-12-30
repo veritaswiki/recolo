@@ -864,6 +864,148 @@ pub fn unpack_anki_package(zip_bytes: [u8]) -> AnkiPackageUnpacked fails { AnkiC
     AnkiPackageUnpacked { db_sqlite_bytes, media_files }
 }
 
+/// Returns `true` when `bytes` begins with the 16-byte SQLite 3 file header `"SQLite format 3\0"`.
+pub fn sqlite3_has_magic(bytes: [u8]) -> bool {
+    let magic: [u8; 16] = [
+        83u8, 81u8, 76u8, 105u8, 116u8, 101u8, 32u8, 102u8,
+        111u8, 114u8, 109u8, 97u8, 116u8, 32u8, 51u8, 0u8,
+    ]
+    if bytes.len() < 16u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if bytes[i] != magic[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Unpacks either a modern Anki 23.10+ v3 `.apkg`/`.colpkg` (`collection.anki21b`) OR a genuine
+/// SQLite 3 legacy Anki 2.0/2.1 `.apkg` (`collection.anki21` / `collection.anki2` + JSON `media`
+/// map). Stub or empty `collection.anki2` entries without a valid SQLite 3 header still fail with
+/// `AnkiCodecError.UnsupportedLegacyFormat`.
+pub fn unpack_anki_package_universal(zip_bytes: [u8]) -> AnkiPackageUnpacked fails { AnkiCodecError } {
+    if zip_bytes.len() > ANKI_MAX_PACKAGE_BYTES {
+        fail AnkiCodecError.SizeLimitExceeded
+    }
+    let archive = try {
+        zip.Archive.from_bytes_with(zip_bytes, anki_archive_zip_options())?
+    } catch {
+        e => fail map_zip_error(e),
+    }
+    if archive.find("collection.anki21b") is .Some(_) {
+        return unpack_anki_package(zip_bytes)?
+    }
+    let legacy_idx = match archive.find("collection.anki21") {
+        .Some(idx) => idx,
+        .None => match archive.find("collection.anki2") {
+            .Some(idx2) => idx2,
+            .None => fail AnkiCodecError.MissingCollectionDb,
+        },
+    }
+
+    let zip_scratch = zip.DecodeScratch.new()
+    let raw_buf: Vec<u8> = Vec.new<u8>()
+    let _ = try {
+        archive.bytes_at_into(legacy_idx, anki_db_zip_options(), mut zip_scratch, mut raw_buf)?
+    } catch {
+        e => fail map_zip_error(e),
+    }
+    let db_sqlite_bytes = if zstd_has_magic(raw_buf.view_of()) {
+        zstd_decompress_bounded(raw_buf.view_of(), ANKI_MAX_DB_BYTES)?
+    } else {
+        if raw_buf.len() > ANKI_MAX_DB_BYTES {
+            fail AnkiCodecError.SizeLimitExceeded
+        }
+        let copy: Vec<u8> = Vec.with_capacity<u8>(raw_buf.len())
+        copy.append_copy(raw_buf)
+        copy
+    }
+    if !sqlite3_has_magic(db_sqlite_bytes.view_of()) {
+        fail AnkiCodecError.UnsupportedLegacyFormat
+    }
+
+    let media_files: Vec<AnkiMediaFile> = Vec.new<AnkiMediaFile>()
+    let media_zip_opts = anki_media_zip_options()
+    if archive.find("media") is .Some(media_idx) {
+        raw_buf.clear()
+        let _ = try {
+            archive.bytes_at_into(media_idx, media_zip_opts, mut zip_scratch, mut raw_buf)?
+        } catch {
+            e => fail map_zip_error(e),
+        }
+        if raw_buf.len() > 0u64 {
+            let media_payload: Vec<u8> = if zstd_has_magic(raw_buf.view_of()) {
+                zstd_decompress_bounded(raw_buf.view_of(), ANKI_MAX_MEDIA_FILE_BYTES)?
+            } else {
+                let c: Vec<u8> = Vec.with_capacity<u8>(raw_buf.len())
+                c.append_copy(raw_buf)
+                c
+            }
+            let parsed_val = try {
+                std.json.decode_value_bytes(media_payload.view_of(), 8u64)?
+            } catch {
+                std.json.Bad { .. } => fail AnkiCodecError.InvalidMediaEntry,
+            }
+            match parsed_val {
+                .Object { keys, values } => {
+                    if keys.len() > ANKI_MAX_ZIP_ENTRIES {
+                        fail AnkiCodecError.SizeLimitExceeded
+                    }
+                    let seen_names: std.Map<str, bool> = std.Map.new()
+                    let total_media_unpacked: u64 = 0u64
+                    let i: u64 = 0u64
+                    while i < keys.len() && i < values.len() {
+                        let entry_key = keys[i]
+                        let raw_name = values[i].as_str() ?? ""
+                        let name = match sanitize_anki_media_filename(raw_name) {
+                            .Some(safe) => safe,
+                            .None => fail AnkiCodecError.InvalidMediaEntry,
+                        }
+                        let folded = san_ascii_lowercase(name)
+                        if seen_names.contains(folded) {
+                            fail AnkiCodecError.InvalidMediaEntry
+                        }
+                        let _ = seen_names.insert(folded, true)
+                        let blob_idx = match archive.find(entry_key) {
+                            .Some(idx) => idx,
+                            .None => fail AnkiCodecError.InvalidMediaEntry,
+                        }
+                        raw_buf.clear()
+                        let _ = try {
+                            archive.bytes_at_into(blob_idx, media_zip_opts, mut zip_scratch, mut raw_buf)?
+                        } catch {
+                            e => fail map_zip_error(e),
+                        }
+                        let file_bytes = if zstd_has_magic(raw_buf.view_of()) {
+                            zstd_decompress_bounded(raw_buf.view_of(), ANKI_MAX_MEDIA_FILE_BYTES)?
+                        } else {
+                            if raw_buf.len() > ANKI_MAX_MEDIA_FILE_BYTES {
+                                fail AnkiCodecError.SizeLimitExceeded
+                            }
+                            let c: Vec<u8> = Vec.with_capacity<u8>(raw_buf.len())
+                            c.append_copy(raw_buf)
+                            c
+                        }
+                        if file_bytes.len() > ANKI_MAX_PACKAGE_BYTES - total_media_unpacked {
+                            fail AnkiCodecError.SizeLimitExceeded
+                        }
+                        total_media_unpacked = total_media_unpacked + file_bytes.len()
+                        media_files.push(AnkiMediaFile { name, bytes: file_bytes })
+                        i = i + 1u64
+                    }
+                }
+                _ => fail AnkiCodecError.InvalidMediaEntry,
+            }
+        }
+    }
+
+    AnkiPackageUnpacked { db_sqlite_bytes, media_files }
+}
+
 /// Packs a SQLite collection database and validated media files into a modern Anki 23.10+
 /// v3 `.apkg`/`.colpkg` archive (`meta` v3, Zstd-compressed `collection.anki21b`, Zstd-compressed
 /// Protobuf `media` manifest, and Zstd-compressed `"0"`, `"1"`, ... entries using `zip.Method.Stored`).
@@ -948,4 +1090,39 @@ pub fn pack_anki_package(db_sqlite_bytes: [u8], media_files: [AnkiMediaFile]) ->
         fail AnkiCodecError.SizeLimitExceeded
     }
     out
+}
+
+/// Packs an uncompressed legacy Anki 2.1 SQLite collection (`collection.anki21`) and raw JSON
+/// `media` manifest (`{"0": "name", ...}`) into a Stored ZIP `.apkg` archive.
+pub fn pack_legacy_anki21_package(db_sqlite_bytes: [u8], media_files: [AnkiMediaFile]) -> Vec<u8> fails { AnkiCodecError } {
+    let archive = zip.Archive.new()
+    try {
+        archive.put("collection.anki21", db_sqlite_bytes, zip.Method.Stored)?
+    } catch {
+        e => fail map_zip_error(e),
+    }
+    let obj = std.json.object()
+    let i: u64 = 0u64
+    while i < media_files.len() {
+        let name = match sanitize_anki_media_filename(media_files[i].name) {
+            .Some(safe) => safe,
+            .None => fail AnkiCodecError.InvalidMediaEntry,
+        }
+        let key = u64_to_decimal(i)
+        obj.push(key, std.json.Value.Str { value: name })
+        try {
+            archive.put(key, media_files[i].bytes.view_of(), zip.Method.Stored)?
+        } catch {
+            e => fail map_zip_error(e),
+        }
+        i = i + 1u64
+    }
+    let media_json_str = std.json.Value.encode(obj.finish())
+    let media_json_bytes: [u8] = media_json_str
+    try {
+        archive.put("media", media_json_bytes, zip.Method.Stored)?
+    } catch {
+        e => fail map_zip_error(e),
+    }
+    archive.to_bytes()
 }

@@ -1441,3 +1441,32 @@ test "Layer A [BREAKS] Wave 3A safety and liveness mutation gates catch every qu
         verify.breaks("wave3a_r_stale_rwkv_write", r_stale_rwkv, op: Option.Some("scheduler"), kind: Option.Some(verify.FailureKind.Custom("no_rwkv_write_during_rebuild"))),
     ])
 }
+
+test "FSRS-7 calibration and parameter optimizer reduce log-loss safely and compute retention interval ratios" {
+    let default_model = Fsrs7Model.default()
+    let steps: Vec<Fsrs7ReplayStep> = Vec.with_capacity(60u64)
+    // Simulate a user with higher-than-default retention at 10-day gaps (consistently recalling after 10d).
+    for c_idx in 0u64..20u64 {
+        steps.push(Fsrs7ReplayStep { is_first_for_card: true, rating: .Good, elapsed_days: 0.0f32 })
+        let second_rating: recolo.domain.Rating = if c_idx % 10u64 == 0u64 { .Again } else { .Good }
+        steps.push(Fsrs7ReplayStep { is_first_for_card: false, rating: second_rating, elapsed_days: 10.0f32 })
+        steps.push(Fsrs7ReplayStep { is_first_for_card: false, rating: .Good, elapsed_days: 25.0f32 })
+    }
+    let base_cal = fsrs7_evaluate_calibration(default_model, steps.view_of())
+    assert base_cal.evaluated_reviews == 40u64
+    assert base_cal.log_loss > 0.0
+    assert base_cal.empirical_retention > 0.90
+
+    let (opt_model, opt_cal) = fsrs7_optimize_parameters(default_model, steps.view_of())
+    assert opt_cal.evaluated_reviews == 40u64
+    assert opt_cal.log_loss <= base_cal.log_loss
+    assert opt_model.params[0u64] <= opt_model.params[1u64]
+    assert opt_model.params[1u64] <= opt_model.params[2u64]
+    assert opt_model.params[2u64] <= opt_model.params[3u64]
+
+    let ratio_low = fsrs7_retention_interval_ratio(default_model, 0.85f32)
+    let ratio_90 = fsrs7_retention_interval_ratio(default_model, 0.90f32)
+    let ratio_high = fsrs7_retention_interval_ratio(default_model, 0.95f32)
+    assert ratio_low > ratio_90 && std.f32.abs(ratio_90 - 1.0f32) < 1e-4f32 && ratio_high < ratio_90
+}
+

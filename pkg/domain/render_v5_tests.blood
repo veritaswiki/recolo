@@ -542,5 +542,82 @@ test "render_v5 render_card_html and extract_cloze_ordinals stay linear on unclo
     assert empty_then_disp_anki.front_html.contains("data-latex=\"x^2\"")
 }
 
+test "wave1 domain upgrades: HTML5 entities, NUL/C1 safety, compound .card CSS, currency $, nested cloze, NFC diff, furigana, snippet" {
+    // 1. HTML5 named entities, &#0; -> U+FFFD (zero raw NUL bytes), and Windows-1252 C1 remapping.
+    let decoded_txt = strip_html_to_plain_text("A&ndash;B &mdash; &times; &hellip; &#0; &#150; &#146;")
+    assert decoded_txt.contains("A–B — × …")
+    assert decoded_txt.contains("\u{FFFD}")
+    assert !decoded_txt.contains("\u{0000}")
+    assert decoded_txt.contains("–")
+    assert decoded_txt.contains("’")
+    // Ensure java&#0;script: inside restored Markdown URLs stays blocked.
+    assert !render_safe_html("[x]({{c1::java&#0;script:alert(1)}})").contains("javascript")
 
+    // 2. Compound `.card` CSS selectors (`div.card`, `.wrapper .card`) do not double-prepend `.recolo-note-scope`,
+    //    while functional pseudo-classes (`:not(.card)`, `:is(.card, *)`) and sibling selectors (`.card + div`)
+    //    MUST stay prefixed with `.recolo-note-scope` so untrusted `.apkg` CSS cannot style the host UI.
+    let scoped_compound = sanitize_and_scope_css("div.card { color: red; } .wrapper .card { font-weight: bold; }", ".recolo-note-scope")
+    assert scoped_compound.contains("div.recolo-note-scope { color: red; }")
+    assert !scoped_compound.contains(".recolo-note-scope div.recolo-note-scope")
+    assert scoped_compound.contains(".wrapper .recolo-note-scope { font-weight: bold; }")
+    let scoped_escape = sanitize_and_scope_css(":not(.card) { display: none; } :is(.card, *) { color: red; } .card + div { color: blue; }", ".recolo-note-scope")
+    assert scoped_escape.contains(".recolo-note-scope :not(.recolo-note-scope)")
+    assert scoped_escape.contains(".recolo-note-scope :is(.recolo-note-scope, *)")
+    assert scoped_escape.contains(".recolo-note-scope .recolo-note-scope + div")
 
+    // 3. Multi-currency `$5 ($10)` and `$5-$10` are not misparsed as inline LaTeX.
+    let currency_html = render_safe_html(r#"Price is $5 ($10) or $5-$10, while $x + y$ is math."#)
+    assert !currency_html.contains("data-latex=\"5 (\"")
+    assert !currency_html.contains("data-latex=\"5-\"")
+    assert currency_html.contains("data-latex=\"x + y\"")
+
+    // 4. Nested Cloze ordinal discovery & rendering (`{{c1::outer {{c2::inner}}}}`).
+    assert extract_cloze_ordinals("Test {{c1::outer {{c2::inner}}}}!") == [1u32, 2u32]
+    let nested_fields: Vec<TemplateField> = [
+        TemplateField { name: "Text", value: "Nested {{c1::alpha {{c2::beta}}}}" },
+    ]
+    let nested_tmpls: Vec<(u32, str)> = [(0u32, "{{cloze:Text}}")]
+    assert compute_note_card_ordinals("cloze", nested_fields.view_of(), nested_tmpls.view_of()) == [1u32, 2u32]
+    let c1_card = render_note_card("{{cloze:Text}}", "{{cloze:Text}}", "", nested_fields.view_of(), [], "Deck", "Cloze", "Cloze 1", 1u32, .None)
+    assert c1_card.back_html.contains("alpha beta")
+    let c2_card = render_note_card("{{cloze:Text}}", "{{cloze:Text}}", "", nested_fields.view_of(), [], "Deck", "Cloze", "Cloze 2", 2u32, .None)
+    assert c2_card.front_html.contains("alpha")
+    assert c2_card.front_html.contains("[...]")
+
+    // 5. NFC normalization + grapheme-cluster-safe type-answer diffing.
+    let nfd_fields: Vec<TemplateField> = [
+        TemplateField { name: "Front", value: "Coffee in French" },
+        TemplateField { name: "Back", value: "cafe\u{0301}" },
+    ]
+    let nfc_match = render_note_card("{{Front}}{{type:Back}}", "{{FrontSide}}<hr id=answer>{{type:Back}}", "", nfd_fields.view_of(), [], "Deck", "Type", "Card 1", 0u32, .Some("caf\u{00E9}"))
+    assert nfc_match.back_html.contains("typeGood")
+    assert !nfc_match.back_html.contains("typeBad")
+
+    // 6. Empty HTML residue (`<br>`, `<div><br></div>`) treated as falsy in Mustache conditionals + furigana/kanji/kana filters.
+    let residue_fields: Vec<TemplateField> = [
+        TemplateField { name: "Front", value: "一期一会[いちごいちえ]" },
+        TemplateField { name: "Optional", value: "<div><br></div>" },
+    ]
+    let furi_card = render_note_card(
+        "{{furigana:Front}}{{#Optional}}SHOULD_NOT_APPEAR{{/Optional}}",
+        "{{kanji:Front}} / {{kana:Front}}",
+        "",
+        residue_fields.view_of(),
+        [],
+        "JP",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert furi_card.front_html.contains("<ruby>一期一会<rt>いちごいちえ</rt></ruby>")
+    assert !furi_card.front_html.contains("SHOULD_NOT_APPEAR")
+    assert furi_card.back_html.contains("一期一会 / いちごいちえ")
+
+    // 7. `clean_plain_snippet` strips sound tags, nested clozes, HTML, and `$` delimiters cleanly.
+    let snip = clean_plain_snippet(r#"<p>Matrix $$A = U\Sigma V^\top$$ {{c1::SVD::decomp}} [sound:a.mp3]</p>"#, false, 40u64)
+    assert snip.contains(r#"Matrix A = U\Sigma V^\top SVD"#)
+    assert !snip.contains("sound:")
+    assert !snip.contains("{{")
+    assert !snip.contains(r#"$"#)
+}

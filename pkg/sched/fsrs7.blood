@@ -375,6 +375,9 @@ priv fn fsrs7_next_interval_bisection_with_coeffs(
     if desired_retention >= FSRS7_DR_MAX {
         return 0.0
     }
+    if fsrs7_eval_curve_with_coeffs(coeffs, FSRS7_S_MAX) >= desired_retention {
+        return FSRS7_S_MAX
+    }
     let low: f32 = 0.0
     let high = std.f32.max(std.f32.max(state.stability, state.stability_fast), 1.0)
     while fsrs7_eval_curve_with_coeffs(coeffs, high) > desired_retention && high < FSRS7_S_MAX {
@@ -614,4 +617,147 @@ pub fn fsrs7_preview_all(
         (.Some(_), ElapsedKind.FirstReview) => fail Error.InvalidInput,
     }
     out
+}
+
+/// One chronological review observation for on-device FSRS-7 calibration & parameter optimization.
+@derive(Copy, Show)
+pub struct Fsrs7ReplayStep {
+    pub is_first_for_card: bool,
+    pub rating: recolo.domain.Rating,
+    pub elapsed_days: f32,
+}
+
+@derive(Copy, Show)
+pub struct Fsrs7CalibrationMetrics {
+    pub evaluated_reviews: u64,
+    pub log_loss: f64,
+    pub rmse: f64,
+    pub empirical_retention: f64,
+    pub predicted_retention: f64,
+}
+
+/// Evaluates binary cross-entropy log-loss, RMSE, and empirical vs predicted retention of `model`
+/// over grouped chronological card review sequences (`steps` sorted by `(card, time)` with `is_first_for_card`).
+pub fn fsrs7_evaluate_calibration(model: Fsrs7Model, steps: [Fsrs7ReplayStep]) -> Fsrs7CalibrationMetrics {
+    let params = clip_fsrs7_parameters(model.params)
+    let cur_state: Option<Fsrs7State> = .None
+    let count: u64 = 0u64
+    let loss_sum: f64 = 0.0
+    let sq_err_sum: f64 = 0.0
+    let emp_sum: f64 = 0.0
+    let pred_sum: f64 = 0.0
+
+    for step in steps {
+        if step.is_first_for_card || cur_state is .None {
+            cur_state = .Some(fsrs7_init_state(Fsrs7Model { params }, step.rating))
+            continue
+        }
+        if cur_state is .Some(st) {
+            let dt = if std.f32.is_finite(step.elapsed_days) && step.elapsed_days > 0.0f32 {
+                step.elapsed_days
+            } else {
+                0.0f32
+            }
+            let coeffs = fsrs7_curve_coeffs(params, st)
+            let (r_f32, r_fast_f32) = fsrs7_eval_curve_components(coeffs, dt)
+            if dt >= 0.01f32 {
+                let p = clamp_f32(r_f32, 1e-5f32, 1.0f32 - 1e-5f32).to_f64()
+                let y: f64 = if step.rating == .Again { 0.0 } else { 1.0 }
+                let bce = -(y * std.f64.ln(p) + (1.0 - y) * std.f64.ln(1.0 - p))
+                let diff = p - y
+                loss_sum = loss_sum + bce
+                sq_err_sum = sq_err_sum + diff * diff
+                emp_sum = emp_sum + y
+                pred_sum = pred_sum + p
+                count = count + 1u64
+            }
+            cur_state = .Some(fsrs7_next_state_with_recall(params, st, r_f32, r_fast_f32, step.rating))
+        }
+    }
+
+    if count == 0u64 {
+        return Fsrs7CalibrationMetrics {
+            evaluated_reviews: 0u64,
+            log_loss: 0.0,
+            rmse: 0.0,
+            empirical_retention: 0.90,
+            predicted_retention: 0.90,
+        }
+    }
+    let denom = count.to_f64()
+    Fsrs7CalibrationMetrics {
+        evaluated_reviews: count,
+        log_loss: loss_sum / denom,
+        rmse: std.f64.sqrt(sq_err_sum / denom),
+        empirical_retention: emp_sum / denom,
+        predicted_retention: pred_sum / denom,
+    }
+}
+
+/// Optimizes key FSRS-7 initial-stability, difficulty, and growth weights via L2-regularized
+/// coordinate pattern search against `FSRS7_DEFAULT_PARAMS` prior. Strictly fail-safe: only
+/// accepts parameter updates that strictly reduce regularized BCE log-loss on `steps`.
+pub fn fsrs7_optimize_parameters(base_model: Fsrs7Model, steps: [Fsrs7ReplayStep]) -> (Fsrs7Model, Fsrs7CalibrationMetrics) {
+    let best_params = clip_fsrs7_parameters(base_model.params)
+    let base_metrics = fsrs7_evaluate_calibration(Fsrs7Model { params: best_params }, steps)
+    if base_metrics.evaluated_reviews < 16u64 {
+        return (Fsrs7Model { params: best_params }, base_metrics)
+    }
+
+    let l2_weight: f64 = 0.0015
+    let default_p = Fsrs7Model.default().params
+    // Focus coordinate search on highest-sensitivity FSRS-7 parameters:
+    // w[0..3] initial stabilities, w[4..7] difficulty init/update, w[8] recall growth, w[11] post-lapse stability.
+    let active_indices: [u64; 10] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 11u64]
+
+    let best_metrics = base_metrics
+    let best_obj = best_metrics.log_loss
+    for idx in active_indices {
+        let diff0 = (best_params[idx] - default_p[idx]).to_f64()
+        best_obj = best_obj + l2_weight * diff0 * diff0
+    }
+
+    let scales: [f32; 3] = [0.18f32, 0.07f32, 0.025f32]
+    for scale in scales {
+        for idx in active_indices {
+            let cur_v = best_params[idx]
+            let step_sz = std.f32.max(std.f32.abs(cur_v) * scale, 0.02f32)
+            let dirs: [f32; 2] = [1.0f32, -1.0f32]
+            for dir in dirs {
+                let cand = best_params
+                cand[idx] = cur_v + dir * step_sz
+                cand = clip_fsrs7_parameters(cand)
+                // Enforce monotone initial stabilities w[0] <= w[1] <= w[2] <= w[3].
+                if cand[0u64] > cand[1u64] || cand[1u64] > cand[2u64] || cand[2u64] > cand[3u64] {
+                    continue
+                }
+                let m = fsrs7_evaluate_calibration(Fsrs7Model { params: cand }, steps)
+                let reg: f64 = 0.0
+                for r_idx in active_indices {
+                    let d = (cand[r_idx] - default_p[r_idx]).to_f64()
+                    reg = reg + l2_weight * d * d
+                }
+                let obj = m.log_loss + reg
+                if obj + 1e-6 < best_obj {
+                    best_obj = obj
+                    best_params = cand
+                    best_metrics = m
+                }
+            }
+        }
+    }
+
+    (Fsrs7Model { params: best_params }, best_metrics)
+}
+
+/// Computes the relative scheduled-interval multiplier at `desired_retention` compared to `0.90`
+/// for a typical mature card (`S = 21d, D = 5.0`), useful for live retention slider workload previews.
+pub fn fsrs7_retention_interval_ratio(model: Fsrs7Model, desired_retention: f32) -> f32 {
+    let probe = Fsrs7State { stability: 21.0f32, stability_fast: 21.0f32, difficulty: 5.0f32 }
+    let base_ivl = fsrs7_next_interval(model, probe, 0.90f32)
+    let target_ivl = fsrs7_next_interval(model, probe, clamp_f32(desired_retention, 0.70f32, 0.98f32))
+    if base_ivl <= 1e-3f32 {
+        return 1.0f32
+    }
+    target_ivl / base_ivl
 }
