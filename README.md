@@ -8,6 +8,12 @@ Recolo 是一款本地优先的间隔复习应用。桌面版和本地 Web 版�
 
 *图为 0.5.4 候选版在 Linux 桌面上运行的合成学习库。[v0.5.3 安装包](https://github.com/veritaswiki/recolo/releases/tag/v0.5.3)不含下文介绍的源码版统计页和 Web 入口。*
 
+## 当前进展 · 2026-12-30
+
+- **最新源码：** [本轮合并](https://github.com/veritaswiki/recolo/commit/f936349cf5e3009ac7918e12dd4d1b27124084d1) 已纳入学习库完整性、恢复保护与多标签页并发编辑冲突检查；具体功能、测试样本及边界见[项目进展与验收状态](docs/PROJECT-STATUS.md)。
+- **验证状态：** [最新 GitHub CI](https://github.com/veritaswiki/recolo/actions/runs/52682379057) 的 macOS ARM64 与 Linux 作业均止于锁定 Blood 依赖下载，后续检查、测试及构建未运行。此前本地回归有记录，但不能视为此次干净环境通过；物理 Apple Silicon Mac 的验收仍待完成。
+- **已发布版：** [v0.5.3](https://github.com/veritaswiki/recolo/releases/tag/v0.5.3)；0.5.4 候选和 `0.6.0-web` 网关属于源码进展，并非新正式安装包。Web 为本地使用设计，不可直接公开无验证网关。
+
 ## 在浏览器试用
 
 从仓库根目录运行以下命令。需要 Node.js 22 或更高版本和原生核心。首次构建需要 Blood 0.0.26、Clang，以及 Linux 上的 OpenBLAS 开发库或 macOS 上的 Xcode 命令行工具。
