@@ -64,8 +64,8 @@ priv fn draw_answer_input(mut v: ui.View<Msg>, state: AppState, card: ReviewCard
         return
     }
     let expected = match card.type_answer_expected { .Some(e) => e.clone(), .None => "" }
-    let typed_t = state.typed_answer.trim()
-    let expect_t = expected.trim()
+    let typed_t = recolo.domain.normalize_nfc(state.typed_answer.trim())
+    let expect_t = recolo.domain.normalize_nfc(expected.trim())
     let exact = typed_t == expect_t
     let bar_st = v.style(ui.Style {
         bg: .Some(if exact { p.ok_soft } else { p.warn_soft }),

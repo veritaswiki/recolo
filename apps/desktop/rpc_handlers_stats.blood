@@ -1,0 +1,451 @@
+namespace recolo.app
+
+// ============================================================================
+// Statistics Report Handler (`stats.report`) — 5-Key Maturity + 7-State +
+// 6-Window True Retention + 4 FSRS Histograms + Calendar Month Navigation
+// ============================================================================
+
+priv fn rpc_recall_cell(rate: recolo.domain.RecallRate) -> RpcTrueRetentionCell {
+    let pct: Option<f64> = if rate.seen > 0u64 {
+        let tenths = (rate.remembered.to_f64() * 1000.0 / rate.seen.to_f64() + 0.5).to_u64()
+        .Some(tenths.to_f64() / 10.0)
+    } else {
+        .None
+    }
+    RpcTrueRetentionCell {
+        passed: rate.remembered,
+        total: rate.seen,
+        pct,
+    }
+}
+
+priv fn rpc_round_1dp(val: f64) -> f64 {
+    if !std.f64.is_finite(val) || val <= 0.0 { return 0.0 }
+    let tenths = (val * 10.0 + 0.5).to_u64()
+    tenths.to_f64() / 10.0
+}
+
+priv fn rpc_build_calendar_month(
+    epoch_day: i64,
+    today_offset: i64,
+    req_year: Option<i64>,
+    req_month: Option<i64>,
+    days: [recolo.domain.StudyDay],
+    days_by_offset: Map<i64, u64>,
+) -> RpcCalendarMonth {
+    let today_date = recolo.ui.calendar_date(epoch_day + today_offset)
+    let year = match req_year {
+        .Some(y) => if y < 1970 { 1970 } else if y > 2100 { 2100 } else { y },
+        .None => today_date.year,
+    }
+    let month = match req_month {
+        .Some(m) => if m < 1 { 1 } else if m > 12 { 12 } else { m },
+        .None => today_date.month,
+    }
+    let first_civil = rpc_civil_day_from_ymd(year, month, 1)
+    let m_len = recolo.ui.month_length(year, month)
+    let last_civil = first_civil + m_len - 1
+    // Civil day 0 (1970-01-01) was a Thursday (weekday 3 where Monday=0 .. Sunday=6).
+    let shifted = first_civil + 3
+    let first_dow = shifted - recolo.domain.floor_div_i64(shifted, 7) * 7
+    let grid_start_civil = first_civil - first_dow
+
+    let active_days = 0u64
+    let total_reviews = 0u64
+    let total_ms = 0u64
+    let cells: Vec<RpcCalendarDayCell> = Vec.with_capacity(42u64)
+
+    for i in 0u64..42u64 {
+        let cur_civil = grid_start_civil + i.to_i64()
+        let cur_offset = cur_civil - epoch_day
+        let cur_date = recolo.ui.calendar_date(cur_civil)
+        let in_month = cur_civil >= first_civil && cur_civil <= last_civil
+        let (revs, ms) = match days_by_offset.lookup(cur_offset) {
+            .Some(idx) => (days[idx].totals.answers, days[idx].totals.duration_ms),
+            .None => (0u64, 0u64),
+        }
+        if in_month {
+            if revs > 0u64 { active_days = active_days + 1u64 }
+            total_reviews = total_reviews + revs
+            total_ms = total_ms + ms
+        }
+        cells.push(RpcCalendarDayCell {
+            day_iso: "${rpc_pad4(cur_date.year)}-${rpc_pad2(cur_date.month)}-${rpc_pad2(cur_date.day)}",
+            day_num: cur_date.day,
+            in_month,
+            reviews: revs,
+            total_ms: ms,
+        })
+    }
+
+    RpcCalendarMonth {
+        year,
+        month,
+        active_days,
+        total_reviews,
+        total_ms,
+        cells,
+    }
+}
+
+fn rpc_handle_stats_report(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error, std.json.Bad, recolo.sched.Error }
+{
+    let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
+    let period_days_opt = rpc_param_opt_i64(params, "period_days")?
+    let selected_iso_opt = rpc_param_opt_nonempty_str(params, "selected_day_iso")?
+    let cal_year_opt = rpc_param_opt_i64(params, "cal_year")?
+    let cal_month_opt = rpc_param_opt_i64(params, "cal_month")?
+
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    s.epoch_day = meta.epoch_day_utc
+    s.ui.rollover_hour = meta.day_rollover_hour
+    let clock = s.report_clock()
+    let raw_report = recolo.storage.study_report(mut s.db, clock, deck_prefix)?
+
+    let st = recolo.ui.StatisticsState {}
+    recolo.ui.set_statistics(mut st, move raw_report)
+    let epoch_day = st.report.epoch_day
+    let today = st.report.today
+    let today_iso = rpc_format_day_iso(epoch_day, today)
+
+    ensure_presets_loaded(mut s, false)?
+    let desired_retention_pct = if !s.cached_presets.is_empty() {
+        rpc_round_1dp(s.cached_presets[0u64].desired_retention * 100.0)
+    } else {
+        90.0
+    }
+
+    let days_by_offset: Map<i64, u64> = Map.new()
+    let tr_today = recolo.domain.FirstAnswers {}
+    let tr_yesterday = recolo.domain.FirstAnswers {}
+    let tr_7d = recolo.domain.FirstAnswers {}
+    let tr_30d = recolo.domain.FirstAnswers {}
+    let tr_365d = recolo.domain.FirstAnswers {}
+    let tr_all = recolo.domain.FirstAnswers {}
+
+    for i in 0u64..st.report.days.len() {
+        let sd = st.report.days[i]
+        days_by_offset.insert(sd.day, i)
+        if sd.day <= today {
+            tr_all.include(sd.totals.recall)
+            let age = today - sd.day
+            if age == 0 { tr_today.include(sd.totals.recall) }
+            if age == 1 { tr_yesterday.include(sd.totals.recall) }
+            if age < 7 { tr_7d.include(sd.totals.recall) }
+            if age < 30 { tr_30d.include(sd.totals.recall) }
+            if age < 365 { tr_365d.include(sd.totals.recall) }
+        }
+    }
+
+    let true_retention: Vec<RpcTrueRetentionWindow> = [
+        RpcTrueRetentionWindow {
+            key: "today",
+            short_gap: rpc_recall_cell(tr_today.short_gap),
+            long_gap: rpc_recall_cell(tr_today.long_gap),
+            all: rpc_recall_cell(tr_today.all),
+        },
+        RpcTrueRetentionWindow {
+            key: "yesterday",
+            short_gap: rpc_recall_cell(tr_yesterday.short_gap),
+            long_gap: rpc_recall_cell(tr_yesterday.long_gap),
+            all: rpc_recall_cell(tr_yesterday.all),
+        },
+        RpcTrueRetentionWindow {
+            key: "last_7d",
+            short_gap: rpc_recall_cell(tr_7d.short_gap),
+            long_gap: rpc_recall_cell(tr_7d.long_gap),
+            all: rpc_recall_cell(tr_7d.all),
+        },
+        RpcTrueRetentionWindow {
+            key: "last_30d",
+            short_gap: rpc_recall_cell(tr_30d.short_gap),
+            long_gap: rpc_recall_cell(tr_30d.long_gap),
+            all: rpc_recall_cell(tr_30d.all),
+        },
+        RpcTrueRetentionWindow {
+            key: "last_365d",
+            short_gap: rpc_recall_cell(tr_365d.short_gap),
+            long_gap: rpc_recall_cell(tr_365d.long_gap),
+            all: rpc_recall_cell(tr_365d.all),
+        },
+        RpcTrueRetentionWindow {
+            key: "all_time",
+            short_gap: rpc_recall_cell(tr_all.short_gap),
+            long_gap: rpc_recall_cell(tr_all.long_gap),
+            all: rpc_recall_cell(tr_all.all),
+        },
+    ]
+
+    let adds_by_offset: Map<i64, u64> = Map.new()
+    for a in st.report.additions {
+        adds_by_offset.insert(a.day, a.notes)
+    }
+
+    let today_stats = match days_by_offset.lookup(today) {
+        .Some(i) => {
+            let d = st.report.days[i]
+            let avg = if d.totals.timed > 0u64 { d.totals.duration_ms / d.totals.timed } else { 0u64 }
+            RpcStatsToday {
+                reviews: d.totals.answers,
+                cards: d.distinct_cards,
+                total_ms: d.totals.duration_ms,
+                avg_ms: avg,
+            }
+        }
+        .None => RpcStatsToday { reviews: 0u64, cards: 0u64, total_ms: 0u64, avg_ms: 0u64 },
+    }
+
+    let span_days: i64 = match period_days_opt {
+        .Some(n) => if n <= 0 {
+            let oldest = recolo.ui.oldest_day(st.report)
+            let diff = today - oldest + 1
+            if diff < 1 { 1 } else if diff > 3650 { 3650 } else { diff }
+        } else if n > 3650 {
+            3650
+        } else {
+            n
+        },
+        .None => 30,
+    }
+    let first_day = today - span_days + 1
+
+    let daily: Vec<RpcStatsDailyRow> = Vec.with_capacity(span_days.to_u64())
+    let hours_reviews: [u64; 24] = [0u64; 24]
+    let hours_passed: [u64; 24] = [0u64; 24]
+    let btn_again = 0u64
+    let btn_hard = 0u64
+    let btn_good = 0u64
+    let btn_easy = 0u64
+
+    let d_cur = first_day
+    while d_cur <= today {
+        let added = adds_by_offset.lookup(d_cur) ?? 0u64
+        match days_by_offset.lookup(d_cur) {
+            .Some(idx) => {
+                let d = st.report.days[idx]
+                btn_again = btn_again + d.totals.ratings[0u64]
+                btn_hard = btn_hard + d.totals.ratings[1u64]
+                btn_good = btn_good + d.totals.ratings[2u64]
+                btn_easy = btn_easy + d.totals.ratings[3u64]
+                for h in 0u64..24u64 {
+                    hours_reviews[h] = hours_reviews[h] + d.hours[h]
+                    hours_passed[h] = hours_passed[h] + d.passed[h]
+                }
+                daily.push(RpcStatsDailyRow {
+                    day_iso: rpc_format_day_iso(epoch_day, d_cur),
+                    reviews: d.totals.answers,
+                    total_ms: d.totals.duration_ms,
+                    new_cards: d.totals.new_cards,
+                    added_notes: added,
+                    again: d.totals.ratings[0u64],
+                    hard: d.totals.ratings[1u64],
+                    good: d.totals.ratings[2u64],
+                    easy: d.totals.ratings[3u64],
+                })
+            }
+            .None => {
+                daily.push(RpcStatsDailyRow {
+                    day_iso: rpc_format_day_iso(epoch_day, d_cur),
+                    reviews: 0u64,
+                    total_ms: 0u64,
+                    new_cards: 0u64,
+                    added_notes: added,
+                    again: 0u64,
+                    hard: 0u64,
+                    good: 0u64,
+                    easy: 0u64,
+                })
+            }
+        }
+        d_cur = d_cur + 1
+    }
+
+    let forecast: Vec<RpcStatsForecastRow> = Vec.with_capacity(90u64)
+    for i in 0u64..90u64 {
+        let off = i.to_i64()
+        forecast.push(RpcStatsForecastRow {
+            day_offset: off,
+            day_iso: rpc_format_day_iso(epoch_day, today + off),
+            count: st.report.cards.due[i],
+        })
+    }
+
+    let year_activity: Vec<RpcStatsYearRow> = Vec.with_capacity(365u64)
+    let year_start = today - 364
+    for i in 0u64..365u64 {
+        let day_off = year_start + i.to_i64()
+        year_activity.push(RpcStatsYearRow {
+            day_iso: rpc_format_day_iso(epoch_day, day_off),
+            reviews: st.year_counts[i],
+        })
+    }
+
+    let hours: Vec<RpcStatsHourRow> = Vec.with_capacity(24u64)
+    for h in 0u64..24u64 {
+        let rev = hours_reviews[h]
+        let pct = if rev > 0u64 {
+            let tenths = (hours_passed[h].to_f64() * 1000.0 / rev.to_f64() + 0.5).to_u64()
+            tenths.to_f64() / 10.0
+        } else {
+            0.0
+        }
+        hours.push(RpcStatsHourRow { hour: h, reviews: rev, retention_pct: pct })
+    }
+
+    let selected_offset = match selected_iso_opt {
+        .Some(iso) => match rpc_parse_day_iso(iso) {
+            .Some(unix_day) => unix_day - epoch_day,
+            .None => today,
+        },
+        .None => today,
+    }
+    let selected_day_iso = rpc_format_day_iso(epoch_day, selected_offset)
+    let selected_day = match days_by_offset.lookup(selected_offset) {
+        .Some(idx) => {
+            let d = st.report.days[idx]
+            RpcStatsSelectedDay {
+                day_iso: selected_day_iso,
+                reviews: d.totals.answers,
+                cards: d.distinct_cards,
+                total_ms: d.totals.duration_ms,
+                again: d.totals.ratings[0u64],
+                hard: d.totals.ratings[1u64],
+                good: d.totals.ratings[2u64],
+                easy: d.totals.ratings[3u64],
+                new_cards: d.totals.new_cards,
+            }
+        }
+        .None => RpcStatsSelectedDay {
+            day_iso: selected_day_iso,
+            reviews: 0u64,
+            cards: 0u64,
+            total_ms: 0u64,
+            again: 0u64,
+            hard: 0u64,
+            good: 0u64,
+            easy: 0u64,
+            new_cards: 0u64,
+        },
+    }
+
+    let calendar_month = rpc_build_calendar_month(
+        epoch_day,
+        today,
+        cal_year_opt,
+        cal_month_opt,
+        st.report.days.view_of(),
+        days_by_offset,
+    )
+
+    let c = st.report.cards
+    let states_7 = RpcStatsStates7 {
+        new_count: c.counts[0u64],
+        learning: c.counts[1u64],
+        relearning: c.counts[2u64],
+        young: c.counts[3u64],
+        mature: c.counts[4u64],
+        suspended: c.counts[5u64],
+        buried: c.counts[6u64],
+    }
+
+    let hist_intervals: Vec<u64> = Vec.with_capacity(8u64)
+    let hist_stability: Vec<u64> = Vec.with_capacity(8u64)
+    for b in 0u64..8u64 {
+        hist_intervals.push(c.intervals[b])
+        hist_stability.push(c.stability[b])
+    }
+    let hist_difficulty: Vec<u64> = Vec.with_capacity(10u64)
+    let hist_retrievability: Vec<u64> = Vec.with_capacity(10u64)
+    for b in 0u64..10u64 {
+        hist_difficulty.push(c.difficulty[b])
+        hist_retrievability.push(c.probability[b])
+    }
+    let mean_ivl = if c.interval_count > 0u64 { rpc_round_1dp(c.interval_days / c.interval_count.to_f64()) } else { 0.0 }
+    let mean_s = if c.modeled > 0u64 { rpc_round_1dp(c.stability_days / c.modeled.to_f64()) } else { 0.0 }
+    let mean_d = if c.modeled > 0u64 { rpc_round_1dp(c.difficulty_sum / c.modeled.to_f64()) } else { 0.0 }
+    let mean_r = if c.modeled > 0u64 { rpc_round_1dp((c.probability_sum * 100.0) / c.modeled.to_f64()) } else { 0.0 }
+
+    let histograms = RpcStatsHistograms {
+        intervals: hist_intervals,
+        stability: hist_stability,
+        difficulty: hist_difficulty,
+        retrievability: hist_retrievability,
+        interval_cards: c.interval_count,
+        modeled_cards: c.modeled,
+        mean_interval_days: mean_ivl,
+        mean_stability_days: mean_s,
+        mean_difficulty: mean_d,
+        mean_retrievability_pct: mean_r,
+    }
+
+    let maturity = RpcStatsMaturity {
+        new_count: c.counts[0u64],
+        learning: c.counts[1u64] + c.counts[2u64],
+        young: c.counts[3u64],
+        mature: c.counts[4u64],
+        suspended: c.counts[5u64],
+    }
+    if c.counts[6u64] > 0u64 {
+        rpc_fold_buried_maturity(mut s.db, today, deck_prefix, mut maturity)?
+    }
+    std.json.encode<RpcStatsReport>(RpcStatsReport {
+        loaded: true,
+        day_iso: today_iso,
+        streak_days: st.streak,
+        today: today_stats,
+        daily,
+        forecast,
+        overdue_count: c.overdue,
+        tomorrow_count: c.due[1u64],
+        year_activity,
+        hours,
+        buttons: RpcStatsButtons { again: btn_again, hard: btn_hard, good: btn_good, easy: btn_easy },
+        maturity,
+        states_7,
+        true_retention,
+        histograms,
+        desired_retention_pct,
+        calendar_month,
+        total_cards: c.total,
+        selected_day,
+    })
+}
+
+/// Maps buried non-suspended cards into their underlying maturity state (`new_count`, `learning`,
+/// `young`, `mature`) using the exact same state & 21-day interval rule as `recolo.storage.study_report`,
+/// ensuring `sum(maturity) == total_cards` so Donut Legend and Breakdown Table percentages match 100%.
+priv fn rpc_fold_buried_maturity(
+    mut db: bsqlite.Database,
+    today: i64,
+    deck_prefix: Option<str>,
+    mut mat: RpcStatsMaturity,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = r#"SELECT c.state, c.due_at_ms, c.last_review_ms
+                   FROM cards c JOIN decks d ON d.uid = c.deck_uid
+                  WHERE c.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL
+                    AND c.suspended = 0 AND c.buried_until_day >= 0 AND c.buried_until_day >= ?"#
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(today)]
+    if deck_prefix is .Some(p) && !p.is_empty() {
+        sql.push(" AND (d.full_path = ? OR (d.full_path >= ? AND d.full_path < ?))")
+        params.push(bsqlite.OwnedVal.text(p))
+        params.push(bsqlite.OwnedVal.text("${p}::"))
+        params.push(bsqlite.OwnedVal.text("${p}:;"))
+    }
+    let rows = db.query_params(sql, params.view_of())?
+    for i in 0u64..rows.len() {
+        let state = match rows.cell(i, 0u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let due = match rows.cell(i, 1u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let last: Option<i64> = match rows.cell(i, 2u64) { .Some(v) => v.as_i64(), .None => .None }
+        if state == 0 {
+            mat.new_count = mat.new_count + 1u64
+        } else if state == 1 || state == 3 {
+            mat.learning = mat.learning + 1u64
+        } else if last is .Some(stamp) && due >= stamp && ((due.to_f64() - stamp.to_f64()) / 86_400_000.0) >= 21.0 {
+            mat.mature = mat.mature + 1u64
+        } else {
+            mat.young = mat.young + 1u64
+        }
+    }
+}

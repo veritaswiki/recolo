@@ -1186,3 +1186,30 @@ test "Browser page, deck picker and delete confirmation buttons dispatch through
     assert app.browser.deck_picker == .Closed
     assert app.browser.offset == 0u64
 }
+
+test "Preview tenths disambiguation, CmdComma/Edit surface keys, and explicit NoticeTone" {
+    // 2.6d Good vs 3.4d Easy must disambiguate instead of both showing "3d".
+    let rows: Vec<recolo.sched.Fsrs7PreviewRow> = [
+        recolo.sched.Fsrs7PreviewRow { rating: .Again, next_state: recolo.sched.Fsrs7State { stability: 0.2, stability_fast: 0.2, difficulty: 6.0 }, interval_days: 0.007, used_bisection: false },
+        recolo.sched.Fsrs7PreviewRow { rating: .Hard, next_state: recolo.sched.Fsrs7State { stability: 1.2, stability_fast: 1.2, difficulty: 5.5 }, interval_days: 1.0, used_bisection: false },
+        recolo.sched.Fsrs7PreviewRow { rating: .Good, next_state: recolo.sched.Fsrs7State { stability: 2.6, stability_fast: 2.6, difficulty: 5.0 }, interval_days: 2.6, used_bisection: false },
+        recolo.sched.Fsrs7PreviewRow { rating: .Easy, next_state: recolo.sched.Fsrs7State { stability: 3.4, stability_fast: 3.4, difficulty: 4.5 }, interval_days: 3.4, used_bisection: false },
+    ]
+    let pvs = preview_items_from_fsrs7(rows.view_of())
+    assert pvs[1u64].interval_label == "1d"
+    assert pvs[2u64].interval_label == "2.6d"
+    assert pvs[3u64].interval_label == "3.4d"
+
+    let app = sample_review_state()?
+    app.chinese = true
+    assert interval_copy(app, pvs[2u64].interval_label) == "2.6天"
+    assert interval_copy(app, pvs[3u64].interval_label) == "3.4天"
+    assert msg_from_surface_key(app, .CmdComma) == .Some(.Navigate { route: .SettingsAndStats })
+    assert msg_from_surface_key(app, .Edit) == .Some(.EditCurrentCard)
+
+    // Explicit NoticeTone overrides English substring heuristics.
+    let warn_saved = notice_warn("注意：未开启备份", "Saved locally without backup")
+    assert notice_tone(warn_saved) == .Warn
+    let ok_err_word = notice_ok("错误检查通过", "Zero error findings")
+    assert notice_tone(ok_err_word) == .Ok
+}

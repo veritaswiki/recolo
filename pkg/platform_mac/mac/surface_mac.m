@@ -770,6 +770,8 @@ static void recolo_return_focus_to_metal(void) {
     else if ([token isEqualToString:@"escape"]) code = RECOLO_KEY_ESCAPE;
     else if ([token isEqualToString:@"@"]) code = RECOLO_KEY_SUSPEND;
     else if ([token isEqualToString:@"-"]) code = RECOLO_KEY_BURY;
+    else if ([token isEqualToString:@"cmd+,"]) code = RECOLO_KEY_CMD_COMMA;
+    else if ([token isEqualToString:@"e"]) code = RECOLO_KEY_EDIT;
 
     if (code != RECOLO_KEY_NONE) {
         recolo_key_ring_push(code);
@@ -967,11 +969,11 @@ static void recolo_prepare_webview_main(void) {
         @"    var k = (e.key || '').toLowerCase(), action = '';\n"
         @"    if (e.metaKey) {\n"
         @"      if (e.shiftKey && k === 'f') action = 'cmd+shift+f';\n"
-        @"      else if (!e.shiftKey && (['s','k','z','b','n','i','[',']'].includes(k) || /^[1-6]$/.test(k))) action = 'cmd+' + k;\n"
+        @"      else if (!e.shiftKey && (['s','k','z','b','n','i','[',']',','].includes(k) || /^[1-6]$/.test(k))) action = 'cmd+' + k;\n"
         @"    } else if (k === ' ' && !e.shiftKey) {\n"
         @"      if (t && t.closest && t.closest('button,summary')) return;\n"
         @"      action = 'space';\n"
-        @"    } else if (k === 'r' || k === '@' || k === '-' || /^[1-4]$/.test(k) || k === 'escape') {\n"
+        @"    } else if (k === 'r' || k === 'e' || k === '@' || k === '-' || /^[1-4]$/.test(k) || k === 'escape') {\n"
         @"      action = k;\n"
         @"    }\n"
         @"    if (!action) return;\n"

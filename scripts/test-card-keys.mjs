@@ -32,10 +32,10 @@ function press(key, extra = {}) {
 
 const meta = {metaKey: true};
 const mappings = [
-  [' ', {}, 'space'], ['R', {}, 'r'], ['@', {shiftKey: true}, '@'], ['-', {}, '-'],
+  [' ', {}, 'space'], ['R', {}, 'r'], ['E', {}, 'e'], ['@', {shiftKey: true}, '@'], ['-', {}, '-'],
   ['Escape', {}, 'escape'], ['F', {...meta, shiftKey: true}, 'cmd+shift+f'],
   ...[...'1234'].map(k => [k, {}, k]),
-  ...[...'123456nkbsiz[]'].map(k => [k, meta, 'cmd+' + k]),
+  ...[...'123456nkbsiz[],'].map(k => [k, meta, 'cmd+' + k]),
 ];
 for (const [key, mods, token] of mappings) {
   assert.equal(press(key, mods), true);

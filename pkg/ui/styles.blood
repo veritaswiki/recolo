@@ -818,8 +818,15 @@ priv fn deck_count_color(th: ui.tokens.Theme, n: u64, tone: Tone) -> ui.Color {
     if n == 0u64 { palette(th).subtle } else { tone_color(th, tone) }
 }
 
-/// Infer a semantic notice tone from bilingual feedback copy without changing `Notice`'s public API.
+/// Respect explicit `NoticeTone` first, falling back to bilingual copy heuristics for `.Auto`.
 priv fn notice_tone(n: Notice) -> ui.kit.BadgeTone {
+    match n.tone {
+        .Accent => return .Accent,
+        .Ok => return .Ok,
+        .Warn => return .Warn,
+        .Danger => return .Danger,
+        .Auto => (),
+    }
     let en = n.en
     if en.contains("Could not") || en.contains("failed") || en.contains("Failed")
         || en.contains("missing") || en.contains("Missing") || en.contains("Unknown")

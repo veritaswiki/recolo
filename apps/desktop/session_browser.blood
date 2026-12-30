@@ -73,9 +73,7 @@ fn run_browser_query_into_ui(
             "in ${recolo.ui.format_interval_seconds(secs)}"
         }
         let local = local_basic_type(r.note_type_uid)
-        let front = if local && r.sort_field_preview.contains("**") {
-            recolo.domain.strip_html_to_plain_text(recolo.domain.render_safe_html(r.sort_field_preview))
-        } else { r.sort_field_preview.clone() }
+        let front = r.sort_field_preview.clone()
         items.push(recolo.ui.BrowserCardItem {
             builtin: local || r.note_type_uid == recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID,
             review_count: r.review_count, lapses: r.lapses,

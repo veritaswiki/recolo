@@ -120,6 +120,8 @@ priv fn decode_surface_key(code: i32) -> recolo.ui.SurfaceKeyEvent {
         22 => recolo.ui.SurfaceKeyEvent.CmdShiftF,
         23 => recolo.ui.SurfaceKeyEvent.Escape,
         24 => recolo.ui.SurfaceKeyEvent.Cmd6,
+        25 => recolo.ui.SurfaceKeyEvent.CmdComma,
+        26 => recolo.ui.SurfaceKeyEvent.Edit,
         _ => recolo.ui.SurfaceKeyEvent.None,
     }
 }

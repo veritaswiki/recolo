@@ -53,6 +53,8 @@ pub enum SurfaceKeyEvent {
     Escape,
     Suspend,
     Bury,
+    CmdComma,
+    Edit,
 }
 
 /// Narrow error surface for cross-platform host services (no native handles or OS types leak out).
@@ -886,6 +888,53 @@ pub fn format_interval_seconds(seconds: f32) -> str {
     "${whole}.${frac}y"
 }
 
+/// Formats a rating preview interval with `.1d` tenths precision in `[1.0d, 10.0d)` when fractional
+/// so adjacent ratings (e.g. `2.6d` Good vs `3.4d` Easy) never collapse into identical `"3d"` labels.
+pub fn format_preview_interval_seconds(seconds: f32) -> str {
+    if std.f32.is_finite(seconds) && seconds >= 86_400.0f32 {
+        let days_f = seconds / 86_400.0f32
+        if days_f < 10.0f32 {
+            let tenths = (days_f * 10.0f32 + 0.5f32).to_u64()
+            let whole = tenths / 10u64
+            let frac = tenths % 10u64
+            if frac == 0u64 {
+                let d = if whole == 0u64 { 1u64 } else { whole }
+                return "${d}d"
+            }
+            return "${whole}.${frac}d"
+        }
+    }
+    format_interval_seconds(seconds)
+}
+
+priv fn format_subday_tenths_hours(seconds: f32) -> str {
+    let tenths = ((seconds / 3600.0f32) * 10.0f32 + 0.5f32).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    if frac == 0u64 {
+        let h = if whole == 0u64 { 1u64 } else { whole }
+        "${h}h"
+    } else {
+        "${whole}.${frac}h"
+    }
+}
+
+priv fn disambiguate_preview_items(mut items: Vec<ReviewPreviewItem>) {
+    if items.len() < 2u64 { return }
+    let i = 0u64
+    while i + 1u64 < items.len() {
+        let a = items[i].interval_seconds
+        let b = items[i + 1u64].interval_seconds
+        if items[i].interval_label == items[i + 1u64].interval_label && std.f32.abs(a - b) >= 300.0f32 {
+            if a >= 3600.0f32 && a < 86_400.0f32 && b >= 3600.0f32 && b < 86_400.0f32 {
+                items[i].interval_label = format_subday_tenths_hours(a)
+                items[i + 1u64].interval_label = format_subday_tenths_hours(b)
+            }
+        }
+        i = i + 1u64
+    }
+}
+
 /// Converts real `recolo.sched.Fsrs7PreviewRow` rows into pure UI preview items.
 pub fn preview_items_from_fsrs7(rows: [recolo.sched.Fsrs7PreviewRow]) -> Vec<ReviewPreviewItem> {
     let out: Vec<ReviewPreviewItem> = Vec.with_capacity(rows.len())
@@ -894,11 +943,12 @@ pub fn preview_items_from_fsrs7(rows: [recolo.sched.Fsrs7PreviewRow]) -> Vec<Rev
         out.push(ReviewPreviewItem {
             rating: row.rating,
             interval_seconds: secs,
-            interval_label: format_interval_seconds(secs),
+            interval_label: format_preview_interval_seconds(secs),
             is_estimated: true,
             engine_label: "FSRS-7",
         })
     }
+    disambiguate_preview_items(mut out)
     out
 }
 
@@ -913,11 +963,12 @@ pub fn preview_items_from_curve(set: recolo.sched.CurvePreviewSet) -> Vec<Review
         out.push(ReviewPreviewItem {
             rating: row.rating,
             interval_seconds: row.interval_seconds,
-            interval_label: format_interval_seconds(row.interval_seconds),
+            interval_label: format_preview_interval_seconds(row.interval_seconds),
             is_estimated: row.is_estimated,
             engine_label,
         })
     }
+    disambiguate_preview_items(mut out)
     out
 }
 
@@ -933,7 +984,7 @@ pub fn badge_from_active_scheduler(active: recolo.sched.ActiveScheduler) -> (Sch
     }
 }
 
-/// Review single-key shortcuts (`Space`, `1-4`, `R`, `@`, `-`) are strictly enabled ONLY in
+/// Review single-key shortcuts (`Space`, `1-4`, `R`, `E`, `@`, `-`) are strictly enabled ONLY in
 /// `ReviewSession` when no blocking modal is open and no text input holds focus.
 pub fn answering_in_field(state: AppState) -> bool {
     if state.route is .ReviewSession && !state.card_revealed && state.current_card is .Some(card) {
@@ -962,6 +1013,7 @@ pub fn msg_from_surface_key(state: AppState, key: SurfaceKeyEvent, width: f32 = 
         SurfaceKeyEvent.Cmd4 => .Some(.Navigate { route: .CardEditor }),
         SurfaceKeyEvent.Cmd5 => .Some(.Navigate { route: .SettingsAndStats }),
         SurfaceKeyEvent.Cmd6 => .Some(.Navigate { route: .Statistics }),
+        SurfaceKeyEvent.CmdComma => .Some(.Navigate { route: .SettingsAndStats }),
         SurfaceKeyEvent.CmdN => .Some(.StartNewNote),
         SurfaceKeyEvent.CmdB => .Some(sidebar_action(state, width)),
         SurfaceKeyEvent.CmdI => .Some(.ToggleInspector { separate: width < 812.0 }),
@@ -995,6 +1047,9 @@ pub fn msg_from_surface_key(state: AppState, key: SurfaceKeyEvent, width: f32 = 
         }
         SurfaceKeyEvent.ReplayAudio => {
             if review_hotkeys_enabled(state) { .Some(.ReplayAudio) } else { .None }
+        }
+        SurfaceKeyEvent.Edit => {
+            if review_hotkeys_enabled(state) && state.current_card is .Some(_) { .Some(.EditCurrentCard) } else { .None }
         }
         SurfaceKeyEvent.Suspend => {
             if review_hotkeys_enabled(state) { .Some(.SuspendCurrentCard) } else { .None }

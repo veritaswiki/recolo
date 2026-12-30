@@ -547,14 +547,7 @@ fn handle_undo_last_review(mut s: DesktopSession)
 {
     let target_uid: Option<str> = match s.queue_progress.latest_event_uid() {
         .Some(u) => .Some(u),
-        .None => {
-            let evs = recolo.storage.list_effective_events(mut s.db)?
-            if evs.is_empty() {
-                .None
-            } else {
-                .Some(evs[evs.len() - 1u64].event_uid.clone())
-            }
-        }
+        .None => recolo.storage.latest_effective_event_uid(mut s.db)?,
     }
     match target_uid {
         .Some(uid) => {

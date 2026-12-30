@@ -1,0 +1,732 @@
+namespace recolo.app
+
+// ============================================================================
+// Card Browser, Tags, Editor, Duplicate Check & Vault Media Health Handlers
+// ============================================================================
+
+priv fn rpc_parse_browser_state_filter(raw: Option<str>) -> recolo.storage.CardBrowserStateFilter fails { RpcErr } {
+    let .Some(s) = raw else { return .All }
+    match rpc_ascii_lower_str(s.trim()) {
+        "" | "all" => .All,
+        "new" => .New,
+        "learning" => .Learning,
+        "review" => .Review,
+        "relearning" => .Relearning,
+        "due" => .Due,
+        "suspended" => .Suspended,
+        "buried" => .Buried,
+        _ => fail RpcErr { code: "INVALID_PARAMS", message: "Unknown browser state filter '${s}'." },
+    }
+}
+
+fn rpc_handle_browser_query(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error }
+{
+    let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
+    let query = rpc_param_opt_str(params, "query")? ?? ""
+    let state_filter = rpc_parse_browser_state_filter(rpc_param_opt_str(params, "state")?)?
+    let tag_filter = rpc_param_opt_nonempty_str(params, "tag")?
+    let sort_by = rpc_param_opt_nonempty_str(params, "sort_by")? ?? "due"
+    let sort_dir = rpc_param_opt_nonempty_str(params, "sort_dir")? ?? ""
+    let offset = rpc_param_opt_u64(params, "offset")? ?? 0u64
+    let raw_limit = rpc_param_opt_u64(params, "limit")? ?? 50u64
+    let limit = if raw_limit == 0u64 { 50u64 } else if raw_limit > 500u64 { 500u64 } else { raw_limit }
+
+    let now_ms = now_unix_ms()
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    let current_day = recolo.domain.day_offset_since_epoch(now_ms, meta.epoch_day_utc, s.tz_offset_s, meta.day_rollover_hour)
+
+    let filter = recolo.storage.CardBrowserFilter {
+        search_query: query,
+        deck_prefix,
+        tag_filter,
+        state_filter,
+        now_ms,
+        current_day,
+        limit,
+        offset,
+        sort_by: sort_by.clone(),
+        sort_dir: sort_dir.clone(),
+    }
+    let page = recolo.storage.query_card_browser_with_total(mut s.db, filter)?
+    let rows: Vec<RpcBrowserRow> = Vec.with_capacity(page.rows.len())
+    for r in page.rows {
+        let buried = card_is_buried_on_day(r.buried_until_day, current_day)
+        let (due_en, due_zh) = if r.suspended {
+            ("Suspended", "已暂停")
+        } else if buried {
+            ("Buried", "已搁置")
+        } else if r.state == 0 {
+            ("New", "新卡")
+        } else if r.due_at_ms <= now_ms {
+            ("Due now", "已到期")
+        } else {
+            let secs = ((r.due_at_ms - now_ms).to_f64() / 1000.0).to_f32()
+            let ivl_en = recolo.ui.format_interval_seconds(secs)
+            let ivl_zh = rpc_interval_label_zh(ivl_en)
+            ("in ${ivl_en}", "${ivl_zh}后")
+        }
+        // Zero N+1 queries: `sort_field_preview` & `secondary_preview` are already projected & sanitized by SQL JOIN.
+        let title = recolo.domain.clean_plain_snippet(r.sort_field_preview, false, 64u64)
+        let preview = if !r.secondary_preview.is_empty() {
+            r.secondary_preview.clone()
+        } else {
+            r.sort_field_preview.clone()
+        }
+        let interval_days: Option<f64> = match r.last_review_ms {
+            .Some(last_ms) => if r.state > 0 && r.due_at_ms >= last_ms {
+                .Some((r.due_at_ms - last_ms).to_f64() / 86_400_000.0)
+            } else { .None },
+            .None => .None,
+        }
+        rows.push(RpcBrowserRow {
+            card_uid: r.card_uid.clone(),
+            note_uid: r.note_uid.clone(),
+            deck_uid: r.deck_uid.clone(),
+            deck_path: r.deck_full_path.clone(),
+            note_type_name: r.note_type_name.clone(),
+            template_name: r.template_name.clone(),
+            ordinal: r.ordinal,
+            title,
+            preview,
+            state: rpc_state_lower(r.state),
+            due_label_zh: due_zh,
+            due_label_en: due_en,
+            due_at_ms: r.due_at_ms,
+            reps: r.review_count,
+            lapses: r.lapses,
+            suspended: r.suspended,
+            buried,
+            is_leech: r.lapses >= 4,
+            fsrs_s: r.fsrs_s,
+            fsrs_d: r.fsrs_d,
+            interval_days,
+            created_at_ms: r.created_at_ms,
+            updated_at_ms: r.updated_at_ms,
+            tags: r.tags.clone(),
+        })
+    }
+    std.json.encode<RpcBrowserQueryResult>(RpcBrowserQueryResult {
+        total: page.total_matching,
+        offset,
+        limit,
+        sort_by,
+        sort_dir,
+        rows,
+    })
+}
+
+priv fn rpc_load_card_detail_history(
+    mut s: DesktopSession,
+    card: recolo.storage.CardRecord,
+    epoch_day: i64,
+    history_offset: u64,
+    history_limit: u64,
+) -> (Vec<RpcCardHistoryRow>, u64)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(card.uid)]
+    let rows = s.db.query_params(
+        r#"SELECT e.reviewed_at_ms, e.day_offset, e.rating, e.duration_ms,
+                  e.elapsed_days, e.elapsed_seconds, e.state_before, e.is_first_review, e.preset_uid
+           FROM review_events e
+           WHERE e.card_uid = ?
+             AND NOT EXISTS (SELECT 1 FROM event_retractions r WHERE r.target_event_uid = e.event_uid)
+           ORDER BY e.hlc_ms ASC, e.hlc_counter ASC, e.device_uid ASC, e.event_uid ASC"#,
+        params.view_of(),
+    )?
+    if rows.is_empty() { return (Vec.new(), 0u64) }
+
+    ensure_presets_loaded(mut s, false)?
+    let fsrs_state: Option<recolo.sched.Fsrs7State> = .None
+    let asc: Vec<RpcCardHistoryRow> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        let reviewed_at_ms = match rows.cell(i, 0u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let day_offset = match rows.cell(i, 1u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let rating_i64 = match rows.cell(i, 2u64) { .Some(v) => v.as_i64() ?? 3, .None => 3 }
+        let duration_ms = match rows.cell(i, 3u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let elapsed_days: Option<f64> = match rows.cell(i, 4u64) { .Some(v) => v.as_f64(), .None => .None }
+        let elapsed_secs: Option<f64> = match rows.cell(i, 5u64) { .Some(v) => v.as_f64(), .None => .None }
+        let state_before_i64 = match rows.cell(i, 6u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let is_first = (match rows.cell(i, 7u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }) != 0
+        let preset_uid = match rows.cell(i, 8u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+
+        let (desired_ret, model) = match find_preset_by_uid(s.cached_presets.view_of(), preset_uid) {
+            .Some(p) => {
+                let parsed = try { recolo.storage.parse_fsrs7_params_json(p.fsrs7_params_json)? } catch {
+                    std.json.Bad { .. } | recolo.sched.Error.InvalidElapsed | recolo.sched.Error.InvalidParameters
+                    | recolo.sched.Error.InvalidRetention | recolo.sched.Error.InvalidState
+                    | recolo.sched.Error.InvalidInput => recolo.sched.Fsrs7Model.default(),
+                }
+                (p.desired_retention.to_f32(), parsed)
+            }
+            .None => (0.90f32, recolo.sched.Fsrs7Model.default()),
+        }
+
+        let sched_days: Option<f64> = .None
+        if recolo.domain.Rating.from_i64(rating_i64) is .Some(rating_enum) {
+            let elapsed_kind = if is_first || fsrs_state is .None {
+                recolo.sched.ElapsedKind.FirstReview
+            } else {
+                let secs = match elapsed_secs {
+                    .Some(s_val) => if s_val < 0.0 { 0.0f32 } else { s_val.to_f32() },
+                    .None => match elapsed_days {
+                        .Some(d_val) => if d_val < 0.0 { 0.0f32 } else { (d_val * 86_400.0).to_f32() },
+                        .None => 0.0f32,
+                    },
+                }
+                recolo.sched.ElapsedKind.Subsequent { seconds: secs, days: secs / recolo.sched.SECONDS_PER_DAY_F32 }
+            }
+            let dur_u32 = if duration_ms <= 0 { 0u32 } else if duration_ms > 4_294_967_295 { 4_294_967_295u32 } else { duration_ms.to_u32() }
+            let eval_res = try recolo.sched.fsrs7_evaluate(
+                model,
+                fsrs_state,
+                recolo.sched.ReviewInput {
+                    card_uid: card.uid.clone(),
+                    note_uid: card.note_uid.clone(),
+                    deck_uid: card.deck_uid.clone(),
+                    preset_uid: preset_uid.clone(),
+                    state_before: recolo.domain.CardState.from_i64(state_before_i64) ?? .New,
+                    elapsed: elapsed_kind,
+                    mode: .CommittedReview { rating: rating_enum, duration: .ActualMs { ms: dur_u32 } },
+                },
+                desired_ret,
+            )
+            if eval_res is .Ok(out) {
+                fsrs_state = out.next_state
+                sched_days = .Some(out.interval_days.to_f64())
+            }
+        }
+
+        let state_after_i64 = rpc_next_card_state_i64(state_before_i64, rating_i64)
+        asc.push(RpcCardHistoryRow {
+            reviewed_at_ms,
+            day_iso: rpc_format_day_iso(epoch_day, day_offset),
+            rating: rating_i64,
+            duration_ms,
+            elapsed_days,
+            scheduled_days: sched_days,
+            state_before: rpc_state_lower(state_before_i64),
+            state_after: rpc_state_lower(state_after_i64),
+        })
+    }
+
+    let total_history = asc.len()
+    if history_offset >= total_history || history_limit == 0u64 {
+        return (Vec.new(), total_history)
+    }
+    let start_from_end = total_history - history_offset
+    let cap = if start_from_end > history_limit { history_limit } else { start_from_end }
+    let desc: Vec<RpcCardHistoryRow> = Vec.with_capacity(cap)
+    let idx = start_from_end
+    while idx > 0u64 && desc.len() < history_limit {
+        idx = idx - 1u64
+        desc.push(asc[idx].clone())
+    }
+    (desc, total_history)
+}
+
+fn rpc_handle_browser_card_detail(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error }
+{
+    let card_uid = rpc_param_req_str(params, "card_uid")?
+    let history_offset = rpc_param_opt_u64(params, "history_offset")? ?? 0u64
+    let raw_hlimit = rpc_param_opt_u64(params, "history_limit")? ?? 64u64
+    let history_limit = if raw_hlimit == 0u64 { 64u64 } else if raw_hlimit > 256u64 { 256u64 } else { raw_hlimit }
+
+    let .Some(card) = recolo.storage.get_card(mut s.db, card_uid)? else {
+        fail RpcErr { code: "NOT_FOUND", message: "Card '${card_uid}' not found." }
+    }
+    if card.deleted_at_ms is .Some(_) {
+        fail RpcErr { code: "NOT_FOUND", message: "Card '${card_uid}' not found." }
+    }
+    let .Some(note) = recolo.storage.get_note(mut s.db, card.note_uid)? else {
+        fail RpcErr { code: "NOT_FOUND", message: "Note '${card.note_uid}' not found." }
+    }
+    ensure_presets_loaded(mut s, false)?
+    let (deck_path, preset_uid) = match recolo.storage.get_deck(mut s.db, card.deck_uid)? {
+        .Some(d) => (d.full_path, d.preset_uid),
+        .None => ("Default", s.default_preset_uid.clone()),
+    }
+    let fsrs_model = match find_preset_by_uid(s.cached_presets.view_of(), preset_uid) {
+        .Some(p) => try { recolo.storage.parse_fsrs7_params_json(p.fsrs7_params_json)? } catch {
+            std.json.Bad { .. } | recolo.sched.Error.InvalidElapsed | recolo.sched.Error.InvalidParameters
+            | recolo.sched.Error.InvalidRetention | recolo.sched.Error.InvalidState
+            | recolo.sched.Error.InvalidInput => recolo.sched.Fsrs7Model.default(),
+        },
+        .None => recolo.sched.Fsrs7Model.default(),
+    }
+
+    let now_ms = now_unix_ms()
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    let current_day = recolo.domain.day_offset_since_epoch(
+        now_ms, meta.epoch_day_utc, s.tz_offset_s, meta.day_rollover_hour,
+    )
+    let (stability, difficulty, retrievability, interval_days) = rpc_card_memory_telemetry(card, fsrs_model, now_ms)
+
+    let nt_uid = resolve_note_type_uid(note)
+    let bundle_opt = lookup_note_type_bundle_cached(mut s, nt_uid)?
+    let css = match bundle_opt {
+        .Some(b) => b.note_type.css.clone(),
+        .None => "",
+    }
+    let (rendered, note_type_name, template_name) = render_card_with_bundle(
+        note,
+        card,
+        deck_path,
+        bundle_opt,
+        .None,
+    )
+    let (front_audio, back_audio) = rpc_collect_card_audio(rendered, note.media_refs_json)
+    let tags: Vec<str> = try { recolo.storage.decode_str_list_json(note.tags_json)? } catch {
+        std.json.Bad { .. } => Vec.new(),
+    }
+    let (history, total_history) = rpc_load_card_detail_history(
+        mut s, card, meta.epoch_day_utc, history_offset, history_limit,
+    )?
+    std.json.encode<RpcBrowserCardDetail>(RpcBrowserCardDetail {
+        card_uid: card.uid.clone(),
+        note_uid: card.note_uid.clone(),
+        deck_uid: card.deck_uid.clone(),
+        deck_path,
+        note_type_name,
+        template_name,
+        ordinal: card.ordinal,
+        state: rpc_state_lower(card.state),
+        due_at_ms: card.due_at_ms,
+        reps: card.review_count,
+        lapses: card.lapses,
+        suspended: card.suspended,
+        buried: card_is_buried_on_day(card.buried_until_day, current_day),
+        is_leech: card.lapses >= 4,
+        stability,
+        difficulty,
+        retrievability,
+        interval_days,
+        created_at_ms: note.created_at_ms,
+        updated_at_ms: card.updated_at_ms,
+        front_html: rendered.front_html,
+        back_html: rendered.back_html,
+        css,
+        front_audio,
+        back_audio,
+        tags,
+        total_history,
+        history,
+    })
+}
+
+fn rpc_handle_browser_bulk(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails {
+        RpcErr,
+        bsqlite.Error,
+        std.os.Errno,
+        recolo.storage.Error,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.domain.HlcError,
+    }
+{
+    let action = rpc_param_req_str(params, "action")?
+    let card_uids = rpc_param_str_list(params, "card_uids", true)?
+    let ts = now_unix_ms()
+    let affected = match action {
+        "add_tag" | "remove_tag" => {
+            let raw_tag = rpc_param_req_str(params, "tag")?
+            let parsed_tags = split_csv_tags(raw_tag)
+            if parsed_tags.is_empty() {
+                fail RpcErr { code: "INVALID_PARAMS", message: "Tag cannot be empty." }
+            }
+            let note_uids: Vec<str> = Vec.new()
+            let seen: Map<str, bool> = Map.new()
+            for cuid in card_uids {
+                if recolo.storage.get_card(mut s.db, cuid)? is .Some(c) {
+                    if !seen.contains(c.note_uid) {
+                        seen.insert(c.note_uid.clone(), true)
+                        note_uids.push(c.note_uid)
+                    }
+                }
+            }
+            let empty_tags: Vec<str> = Vec.new()
+            if action == "remove_tag" {
+                recolo.storage.bulk_add_remove_note_tags(
+                    mut s.db, note_uids.view_of(), empty_tags.view_of(), parsed_tags.view_of(), ts,
+                )?
+            } else {
+                recolo.storage.bulk_add_remove_note_tags(
+                    mut s.db, note_uids.view_of(), parsed_tags.view_of(), empty_tags.view_of(), ts,
+                )?
+            }
+        }
+        "move_deck" => {
+            let target_deck_uid = rpc_param_req_str(params, "target_deck_uid")?
+            recolo.storage.bulk_move_cards_to_deck(mut s.db, card_uids.view_of(), target_deck_uid, ts)?
+        }
+        "suspend" => recolo.storage.bulk_set_suspended(mut s.db, card_uids.view_of(), true, ts)?,
+        "unsuspend" => recolo.storage.bulk_set_suspended(mut s.db, card_uids.view_of(), false, ts)?,
+        "bury" => {
+            let meta = recolo.storage.read_vault_meta(mut s.db)?
+            let today_day = recolo.domain.day_offset_since_epoch(ts, meta.epoch_day_utc, s.tz_offset_s, meta.day_rollover_hour)
+            recolo.storage.bulk_set_buried(mut s.db, card_uids.view_of(), bury_until_day_for_today(today_day), ts)?
+        }
+        "unbury" => recolo.storage.bulk_set_buried(mut s.db, card_uids.view_of(), -1, ts)?,
+        "reset" => {
+            let count = recolo.storage.bulk_reset_cards(mut s.db, card_uids.view_of(), ts, s.tz_offset_s)?
+            s.card_cache = ActiveCardCache {}
+            count
+        }
+        "set_due" => {
+            let days = rpc_param_opt_i64(params, "days")? ?? 0
+            let meta = recolo.storage.read_vault_meta(mut s.db)?
+            let today_day = recolo.domain.day_offset_since_epoch(ts, meta.epoch_day_utc, s.tz_offset_s, meta.day_rollover_hour)
+            recolo.storage.bulk_set_due_days(mut s.db, card_uids.view_of(), days, ts, today_day)?
+        }
+        "delete" => recolo.storage.bulk_soft_delete_cards(mut s.db, card_uids.view_of(), ts)?,
+        _ => fail RpcErr { code: "INVALID_PARAMS", message: "Unknown bulk action '${action}'." },
+    }
+    s.record_write_commit()?
+    std.json.encode<RpcBulkResult>(RpcBulkResult { affected })
+}
+
+fn rpc_handle_tag_list(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs }
+    fails { RpcErr, bsqlite.Error }
+{
+    let deck_prefix = rpc_param_opt_nonempty_str(params, "deck_prefix")?
+    let pairs = recolo.storage.list_note_tag_counts(mut s.db, deck_prefix)?
+    let tags: Vec<RpcTagCountItem> = Vec.with_capacity(pairs.len())
+    for (tag, count) in pairs {
+        tags.push(RpcTagCountItem { tag: tag.clone(), count })
+    }
+    std.json.encode<RpcTagListResult>(RpcTagListResult { tags })
+}
+
+fn rpc_handle_editor_load_note(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs }
+    fails { RpcErr, bsqlite.Error }
+{
+    let note_uid = rpc_param_req_str(params, "note_uid")?
+    let .Some(note) = recolo.storage.get_note(mut s.db, note_uid)? else {
+        fail RpcErr { code: "NOT_FOUND", message: "Note '${note_uid}' not found." }
+    }
+    if note.deleted_at_ms is .Some(_) {
+        fail RpcErr { code: "NOT_FOUND", message: "Note '${note_uid}' not found." }
+    }
+    let nt_uid = resolve_note_type_uid(note)
+    let bundle_opt = lookup_note_type_bundle_cached(mut s, nt_uid)?
+    let raw_vals = recolo.storage.note_field_values(note)
+    let tags: Vec<str> = try { recolo.storage.decode_str_list_json(note.tags_json)? } catch {
+        std.json.Bad { .. } => Vec.new(),
+    }
+
+    let field_values: Vec<str> = Vec.new()
+    let t_fields: Vec<recolo.domain.TemplateField> = Vec.new()
+    let (nt_kind, qfmt) = match bundle_opt {
+        .Some(b) => {
+            for i in 0u64..b.fields.len() {
+                let v = if i < raw_vals.len() { raw_vals[i].clone() } else { "" }
+                field_values.push(v.clone())
+                t_fields.push(recolo.domain.TemplateField { name: b.fields[i].name.clone(), value: v })
+            }
+            while field_values.len() < raw_vals.len() {
+                let idx = field_values.len()
+                let v = raw_vals[idx].clone()
+                field_values.push(v.clone())
+                t_fields.push(recolo.domain.TemplateField {
+                    name: if idx == 2u64 { "Extra" } else { "Field ${idx + 1u64}" },
+                    value: v,
+                })
+            }
+            let qf = if !b.templates.is_empty() { b.templates[0u64].qfmt.clone() } else { "" }
+            (b.note_type.kind.clone(), qf)
+        }
+        .None => {
+            field_values.push(note.front_md.clone())
+            field_values.push(note.back_md.clone())
+            field_values.push(note.extra_md.clone())
+            t_fields.push(recolo.domain.TemplateField { name: "Front", value: note.front_md.clone() })
+            t_fields.push(recolo.domain.TemplateField { name: "Back", value: note.back_md.clone() })
+            t_fields.push(recolo.domain.TemplateField { name: "Extra", value: note.extra_md.clone() })
+            (if note.note_kind == "cloze" { "cloze" } else { "normal" }, "{{Front}}")
+        }
+    }
+    let cloze_ordinals: Vec<u32> = if nt_kind == "cloze" {
+        let specs: Vec<(u32, str)> = if !qfmt.is_empty() { [(0u32, qfmt)] } else { Vec.new() }
+        recolo.domain.compute_note_card_ordinals("cloze", t_fields.view_of(), specs.view_of())
+    } else {
+        Vec.new()
+    }
+    std.json.encode<RpcEditorLoadNoteResult>(RpcEditorLoadNoteResult {
+        note_uid: note.uid,
+        deck_uid: note.deck_uid,
+        note_type_uid: nt_uid,
+        field_values,
+        tags,
+        cloze_ordinals,
+    })
+}
+
+fn rpc_handle_editor_preview(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs }
+    fails { RpcErr, bsqlite.Error }
+{
+    let note_type_uid = rpc_param_req_str(params, "note_type_uid")?
+    let field_values = rpc_param_str_list(params, "field_values", true)?
+    let template_ordinal = rpc_param_opt_i64(params, "template_ordinal")? ?? 0
+    let cloze_ordinal_opt = rpc_param_opt_u64(params, "cloze_ordinal")?
+    let qfmt_override = rpc_param_opt_str(params, "qfmt")?
+    let afmt_override = rpc_param_opt_str(params, "afmt")?
+    let css_override = rpc_param_opt_str(params, "css")?
+    let tags = rpc_param_str_list(params, "tags", false)?
+
+    let bundle_opt = lookup_note_type_bundle_cached(mut s, note_type_uid)?
+    let t_fields: Vec<recolo.domain.TemplateField> = Vec.new()
+    let (nt_kind, nt_name, tmpl_name, base_qfmt, base_afmt, base_css) = match bundle_opt {
+        .Some(b) => {
+            for i in 0u64..b.fields.len() {
+                let v = if i < field_values.len() { field_values[i].clone() } else { "" }
+                t_fields.push(recolo.domain.TemplateField { name: b.fields[i].name.clone(), value: v })
+            }
+            let chosen: Option<recolo.storage.NoteTypeTemplateRecord> = .None
+            for t in b.templates {
+                if t.ord == template_ordinal {
+                    chosen = .Some(t.clone())
+                    break
+                }
+            }
+            if chosen is .None && !b.templates.is_empty() {
+                chosen = .Some(b.templates[0u64].clone())
+            }
+            let (tn, qf, af) = match chosen {
+                .Some(t) => (t.name.clone(), t.qfmt.clone(), t.afmt.clone()),
+                .None => ("Card 1", "{{Front}}", "{{FrontSide}}<hr id=answer>{{Back}}"),
+            }
+            (b.note_type.kind.clone(), b.note_type.name.clone(), tn, qf, af, b.note_type.css.clone())
+        }
+        .None => {
+            let defaults: [str; 3] = ["Front", "Back", "Extra"]
+            for i in 0u64..3u64 {
+                let v = if i < field_values.len() { field_values[i].clone() } else { "" }
+                t_fields.push(recolo.domain.TemplateField { name: defaults[i].clone(), value: v })
+            }
+            ("normal", "Basic", "Card 1", "{{Front}}", "{{FrontSide}}<hr id=answer>{{Back}}", "")
+        }
+    }
+    let qfmt = qfmt_override ?? base_qfmt
+    let afmt = afmt_override ?? base_afmt
+    let css = css_override ?? base_css
+
+    let cloze_ordinals: Vec<u32> = if nt_kind == "cloze" {
+        let specs: Vec<(u32, str)> = if !qfmt.is_empty() { [(0u32, qfmt.clone())] } else { Vec.new() }
+        recolo.domain.compute_note_card_ordinals("cloze", t_fields.view_of(), specs.view_of())
+    } else {
+        Vec.new()
+    }
+    let active_cloze = if nt_kind == "cloze" {
+        match cloze_ordinal_opt {
+            .Some(o) => if o > 0u64 && o <= 4_294_967_295u64 { o.to_u32() } else if !cloze_ordinals.is_empty() { cloze_ordinals[0u64] } else { 1u32 },
+            .None => if !cloze_ordinals.is_empty() { cloze_ordinals[0u64] } else { 1u32 },
+        }
+    } else {
+        0u32
+    }
+
+    let rendered = recolo.domain.render_note_card(
+        qfmt,
+        afmt,
+        css.clone(),
+        t_fields.view_of(),
+        tags.view_of(),
+        "",
+        nt_name,
+        tmpl_name,
+        active_cloze,
+        .None,
+        local_basic_type(note_type_uid),
+    )
+    std.json.encode<RpcEditorPreviewResult>(RpcEditorPreviewResult {
+        front_html: rendered.front_html,
+        back_html: rendered.back_html,
+        css,
+        cloze_ordinals,
+    })
+}
+
+priv fn rpc_merge_media_refs(base: [str], detected: [str]) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = Vec.new()
+    for r in base {
+        if !r.is_empty() && !seen.contains(r) {
+            seen.insert(r.clone(), true)
+            out.push(r.clone())
+        }
+    }
+    for r in detected {
+        if !r.is_empty() && !seen.contains(r) {
+            seen.insert(r.clone(), true)
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+fn rpc_handle_editor_save_note(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { RpcErr, bsqlite.Error, std.os.Errno, recolo.storage.Error }
+{
+    let note_uid_opt = rpc_param_opt_nonempty_str(params, "note_uid")?
+    let deck_uid = rpc_param_req_str(params, "deck_uid")?
+    let raw_nt_uid = rpc_param_opt_str(params, "note_type_uid")? ?? ""
+    let field_values = rpc_param_str_list(params, "field_values", true)?
+    let tags = rpc_param_str_list(params, "tags", false)?
+    let explicit_media = rpc_param_str_list(params, "media_refs", false)?
+
+    let nt_uid = if !raw_nt_uid.trim().is_empty() {
+        raw_nt_uid.trim()
+    } else if !field_values.is_empty() && !recolo.domain.extract_cloze_ordinals(field_values[0u64]).is_empty() {
+        recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID
+    } else {
+        recolo.storage.BUILTIN_NOTETYPE_BASIC_UID
+    }
+    let detected_media = recolo.storage.extract_existing_vault_media_refs(s.vault_dir, field_values.view_of())
+    let combined_detected = rpc_merge_media_refs(explicit_media.view_of(), detected_media.view_of())
+
+    let ts = now_unix_ms()
+    let outcome = match note_uid_opt {
+        .Some(nuid) => {
+            if recolo.storage.get_note(mut s.db, nuid)?.is_none() {
+                fail RpcErr { code: "NOT_FOUND", message: "Note '${nuid}' not found." }
+            }
+            recolo.storage.update_typed_note_with_cards(mut s.db, nuid, recolo.storage.UpdateTypedNote {
+                deck_uid,
+                note_type_uid: nt_uid,
+                fields: field_values,
+                tags,
+                media_refs: combined_detected,
+                updated_at_ms: ts,
+                require_cards: true,
+            })?
+        }
+        .None => recolo.storage.create_typed_note_with_cards(mut s.db, recolo.storage.NewTypedNote {
+            deck_uid,
+            note_type_uid: nt_uid,
+            fields: field_values,
+            tags,
+            media_refs: combined_detected,
+            created_at_ms: ts,
+            require_cards: true,
+        })?,
+    }
+    s.card_cache = ActiveCardCache {}
+    s.record_write_commit()?
+    std.json.encode<RpcEditorSaveNoteResult>(RpcEditorSaveNoteResult {
+        note_uid: outcome.note.uid,
+        card_count: outcome.cards.len(),
+    })
+}
+
+fn rpc_handle_editor_save_template(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { RpcErr, bsqlite.Error, std.os.Errno, recolo.storage.Error }
+{
+    let note_type_uid = rpc_param_req_str(params, "note_type_uid")?
+    let template_ordinal = rpc_param_opt_i64(params, "template_ordinal")? ?? 0
+    let qfmt = rpc_param_req_str(params, "qfmt")?
+    let afmt = rpc_param_req_str(params, "afmt")?
+    let css = rpc_param_opt_str(params, "css")? ?? ""
+    let ts = now_unix_ms()
+    let _ = recolo.storage.update_note_type_template(
+        mut s.db, note_type_uid, template_ordinal, qfmt, afmt, css, ts,
+    )?
+    let _ = recolo.storage.sync_cards_for_note_type(mut s.db, note_type_uid, ts)?
+    s.note_types_loaded = false
+    s.card_cache = ActiveCardCache {}
+    s.record_write_commit()?
+    std.json.encode<RpcOkResult>(RpcOkResult { ok: true })
+}
+
+fn rpc_handle_editor_delete_note(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { RpcErr, bsqlite.Error, recolo.storage.Error }
+{
+    let note_uid = rpc_param_req_str(params, "note_uid")?
+    let .Some(note) = recolo.storage.get_note(mut s.db, note_uid)? else {
+        fail RpcErr { code: "NOT_FOUND", message: "Note '${note_uid}' not found." }
+    }
+    if note.deleted_at_ms is .Some(_) {
+        fail RpcErr { code: "NOT_FOUND", message: "Note '${note_uid}' not found." }
+    }
+    let ts = now_unix_ms()
+    s.db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let p_cards: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(ts),
+            bsqlite.OwnedVal.Int(ts),
+            bsqlite.OwnedVal.text(note_uid.clone()),
+        ]
+        let _ = tx.exec_params(
+            "UPDATE cards SET deleted_at_ms = ?, updated_at_ms = ? WHERE note_uid = ? AND deleted_at_ms IS NULL",
+            p_cards.view_of(),
+        )?
+        recolo.storage.soft_delete_note(mut tx, note_uid.clone(), ts)?
+    })?
+    s.card_cache = ActiveCardCache {}
+    s.record_write_commit()?
+    std.json.encode<RpcOkResult>(RpcOkResult { ok: true })
+}
+
+fn rpc_handle_editor_check_duplicate(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs }
+    fails { RpcErr, bsqlite.Error }
+{
+    let front = rpc_param_opt_str(params, "front")? ?? ""
+    let exclude_note_uid = rpc_param_opt_nonempty_str(params, "exclude_note_uid")?
+    let (dup_count, first_uid, first_deck) = recolo.storage.check_duplicate_note_front(
+        mut s.db, front, exclude_note_uid,
+    )?
+    std.json.encode<RpcDuplicateCheckResult>(RpcDuplicateCheckResult {
+        duplicate_count: dup_count,
+        first_note_uid: first_uid,
+        first_deck_path: first_deck,
+    })
+}
+
+fn rpc_handle_media_check(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs }
+    fails { RpcErr, bsqlite.Error }
+{
+    let delete_unused = rpc_param_opt_bool(params, "delete_unused")? ?? false
+    let initial = recolo.storage.check_vault_media_health(mut s.db, s.vault_dir)?
+    let deleted_unused = 0u64
+    if delete_unused && !initial.unused_files.is_empty() {
+        let media_dir = std.path.join(s.vault_dir, "media")
+        for fname in initial.unused_files {
+            if recolo.domain.sanitize_anki_media_filename(fname) is .Some(clean) && clean == fname {
+                let target = std.path.join(media_dir, clean)
+                let ok_del = match try std.sys.Fs.remove(target) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+                if ok_del {
+                    deleted_unused = deleted_unused + 1u64
+                }
+            }
+        }
+    }
+    let final_rep = if deleted_unused > 0u64 {
+        recolo.storage.check_vault_media_health(mut s.db, s.vault_dir)?
+    } else {
+        initial
+    }
+    std.json.encode<RpcMediaCheckResult>(RpcMediaCheckResult {
+        total_files_on_disk: final_rep.total_files_on_disk,
+        total_bytes_on_disk: final_rep.total_bytes_on_disk,
+        referenced_count: final_rep.referenced_count,
+        missing_files: final_rep.missing_files,
+        unused_files: final_rep.unused_files,
+        deleted_unused,
+    })
+}

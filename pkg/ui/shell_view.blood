@@ -200,6 +200,8 @@ priv fn bind_keys(mut v: ui.View<Msg>, state: AppState) {
     }
     v.key(.Char { ch: 114u32 }, ui.Mods {}, .ReplayAudio)
     v.key(.Char { ch: 82u32 }, ui.Mods {}, .ReplayAudio)
+    v.key(.Char { ch: 101u32 }, ui.Mods {}, .EditCurrentCard)
+    v.key(.Char { ch: 69u32 }, ui.Mods {}, .EditCurrentCard)
     v.key(.Char { ch: 64u32 }, ui.Mods {}, .SuspendCurrentCard)
     v.key(.Char { ch: 64u32 }, ui.Mods { shift: true }, .SuspendCurrentCard)
     v.key(.Char { ch: 45u32 }, ui.Mods {}, .BuryCurrentCard)

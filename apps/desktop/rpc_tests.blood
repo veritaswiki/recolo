@@ -488,3 +488,112 @@ test "RPC QA invariants: buried maturity sum == total_cards, zero raw demo **, c
     }
 }
 
+test "RPC v2 extensions: Search DSL, sorting, deck.move, custom_study, FSRS optimizer, tag/duplicate/media, and stats histograms" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        blas.Ref,
+        RpcSurfaceHost,
+        RpcAudioPlayer,
+        RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/mem-rpc-v2", 0, false)?
+        defer srv.close()
+
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":1,\"method\":\"demo.seed\",\"params\":{}}")?
+
+        // 1. vault.state exposes presets and enriched deck fields.
+        let st = rpc_test_ok_result(mut srv, "{\"id\":2,\"method\":\"vault.state\",\"params\":{}}")?
+        assert st.get("presets")?.len() >= 1u64
+        assert st.get("decks")?.at(0u64)?.get("own_total_count")?.as_u64() is .Some(_)
+
+        // 2. browser.query supports Anki Search DSL (`is:suspended`, `tag:katex`) and dynamic sorting.
+        let b_susp = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":3,\"method\":\"browser.query\",\"params\":{\"query\":\"is:suspended\",\"sort_by\":\"reps\",\"sort_dir\":\"desc\"}}",
+        )?
+        assert (b_susp.get("total")?.as_u64() ?? 0u64) == 1u64
+        let b_katex = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":4,\"method\":\"browser.query\",\"params\":{\"query\":\"tag:katex -is:suspended\",\"sort_by\":\"stability\",\"sort_dir\":\"desc\"}}",
+        )?
+        assert (b_katex.get("total")?.as_u64() ?? 0u64) >= 2u64
+        let first_card_uid = b_katex.get("rows")?.at(0u64)?.get("card_uid")?.as_str() ?? ""
+        assert !first_card_uid.is_empty()
+
+        // 3. tag.list, editor.check_duplicate, and media.check.
+        let tags_res = rpc_test_ok_result(mut srv, "{\"id\":5,\"method\":\"tag.list\",\"params\":{}}")?
+        assert tags_res.get("tags")?.len() >= 5u64
+
+        let dup_res = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":6,\"method\":\"editor.check_duplicate\",\"params\":{\"front\":\"什么是并发编程中的 False Sharing（伪共享）？如何消除？\"}}",
+        )?
+        assert (dup_res.get("duplicate_count")?.as_u64() ?? 0u64) == 1u64
+
+        let media_res = rpc_test_ok_result(mut srv, "{\"id\":7,\"method\":\"media.check\",\"params\":{}}")?
+        assert (media_res.get("total_files_on_disk")?.as_u64() ?? 0u64) >= 1u64
+        assert media_res.get("missing_files")?.len() == 0u64
+
+        // 4. deck.move reparents a deck cleanly.
+        let created_d = rpc_test_ok_result(mut srv, "{\"id\":8,\"method\":\"deck.create\",\"params\":{\"name\":\"SubTopic\"}}")?
+        let sub_uid = created_d.get("deck_uid")?.as_str() ?? ""
+        let moved_d = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":9,\"method\":\"deck.move\",\"params\":{\"deck_uid\":\"${sub_uid}\",\"target_parent_path\":\"计算机\"}}",
+        )?
+        assert moved_d.get("full_path")?.as_str() == .Some("计算机::SubTopic")
+
+        // 5. preset.update & preset.evaluate_fsrs (calibration + optimization).
+        let p_upd = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":10,\"method\":\"preset.update\",\"params\":{\"desired_retention\":0.88,\"max_interval_days\":3650}}",
+        )?
+        assert (p_upd.get("preset")?.get("max_interval_days")?.as_i64() ?? 0) == 3650
+
+        let fsrs_eval = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":11,\"method\":\"preset.evaluate_fsrs\",\"params\":{\"optimize\":true,\"apply\":true}}",
+        )?
+        assert (fsrs_eval.get("evaluated_reviews")?.as_u64() ?? 0u64) >= 20u64
+        assert fsrs_eval.get("applied")?.as_bool() == .Some(true)
+        let loss_before = fsrs_eval.get("log_loss_before")?.as_f64() ?? 1.0
+        let loss_after = fsrs_eval.get("log_loss_after")?.as_f64() ?? 2.0
+        assert loss_after <= loss_before + 1e-6
+
+        // 6. stats.report exposes states_7, true_retention (6 windows), histograms, and calendar_month.
+        let stats = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":12,\"method\":\"stats.report\",\"params\":{\"period_days\":30,\"cal_year\":2026,\"cal_month\":12}}",
+        )?
+        assert stats.get("true_retention")?.len() == 6u64
+        assert stats.get("histograms")?.get("intervals")?.len() == 8u64
+        assert stats.get("histograms")?.get("difficulty")?.len() == 10u64
+        assert stats.get("calendar_month")?.get("year")?.as_i64() == .Some(2026)
+        assert stats.get("calendar_month")?.get("month")?.as_i64() == .Some(12)
+        assert stats.get("calendar_month")?.get("cells")?.len() == 42u64
+
+        // 7. browser.bulk set_due & reset + review.custom_study.
+        let bulk_due = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":13,\"method\":\"browser.bulk\",\"params\":{\"action\":\"set_due\",\"card_uids\":[\"${first_card_uid}\"],\"days\":5}}",
+        )?
+        assert (bulk_due.get("affected")?.as_u64() ?? 0u64) == 1u64
+
+        let cstudy = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":14,\"method\":\"review.custom_study\",\"params\":{\"mode\":\"study_ahead\",\"ahead_days\":7,\"count\":5}}",
+        )?
+        assert (cstudy.get("affected")?.as_u64() ?? 0u64) >= 1u64
+
+        let bulk_rst = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":15,\"method\":\"browser.bulk\",\"params\":{\"action\":\"reset\",\"card_uids\":[\"${first_card_uid}\"]}}",
+        )?
+        assert (bulk_rst.get("affected")?.as_u64() ?? 0u64) == 1u64
+    }
+}
+
+

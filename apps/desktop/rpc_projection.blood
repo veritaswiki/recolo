@@ -1,0 +1,638 @@
+namespace recolo.app
+
+// ============================================================================
+// Core Vault & Review Projections (Zero Duplicated Scheduling/Rendering Logic)
+// ============================================================================
+
+fn rpc_build_meta(mut s: DesktopSession) -> RpcVaultMeta
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error }
+{
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    s.epoch_day = meta.epoch_day_utc
+    s.ui.rollover_hour = meta.day_rollover_hour
+    if s.follow_system_zone {
+        if recolo.storage.local_offset_at(now_unix_ms()) is .Some(tz) {
+            s.tz_offset_s = tz
+            s.ui.zone_offset_s = tz
+            s.ui.zone_available = true
+            recolo.storage.sync_db_clock(mut s.db, tz)
+        }
+    }
+    let active_str = match s.active_scheduler {
+        .Fsrs7 => "fsrs7",
+        .RwkvCurve { .. } => "rwkv_curve",
+        .RwkvHybrid { .. } => "rwkv_hybrid",
+        .RwkvRebuildingFallbackFsrs7 { .. } => "rwkv_rebuilding",
+    }
+    let (rwkv_status, rebuild_done, rebuild_total) = match s.active_scheduler {
+        .RwkvRebuildingFallbackFsrs7 { done, total, .. } => ("rebuilding", done, total),
+        _ => if s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
+            ("ready", 0u64, 0u64)
+        } else {
+            ("not_loaded", 0u64, 0u64)
+        },
+    }
+    let model_name = if s.rwkv_model is .Some(_) {
+        match recolo.storage.get_meta(mut s.db, "last_rwkv_gguf_path")? {
+            .Some(p) => rpc_basename(p),
+            .None => "srswkv.gguf",
+        }
+    } else { "" }
+
+    RpcVaultMeta {
+        language: if s.ui.chinese { "zh" } else { "en" },
+        theme: if s.ui.theme is .Dark { "dark" } else { "light" },
+        reduced_motion: s.ui.reduce_motion,
+        rollover_hour: meta.day_rollover_hour,
+        follow_system_zone: s.follow_system_zone,
+        tz_offset_s: s.tz_offset_s,
+        active_scheduler: active_str,
+        rwkv_status,
+        rwkv_model_name: model_name,
+        rwkv_rebuild_done: rebuild_done,
+        rwkv_rebuild_total: rebuild_total,
+    }
+}
+
+fn rpc_build_note_types(mut s: DesktopSession) -> Vec<RpcNoteTypeItem>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    ensure_note_types_loaded(mut s, false)?
+    let out: Vec<RpcNoteTypeItem> = Vec.with_capacity(s.cached_note_types.len())
+    for b in s.cached_note_types {
+        let fields: Vec<str> = Vec.with_capacity(b.fields.len())
+        for f in b.fields {
+            fields.push(f.name.clone())
+        }
+        let templates: Vec<RpcNoteTypeTemplate> = Vec.with_capacity(b.templates.len())
+        for t in b.templates {
+            templates.push(RpcNoteTypeTemplate {
+                ordinal: t.ord,
+                name: t.name.clone(),
+                qfmt: t.qfmt.clone(),
+                afmt: t.afmt.clone(),
+            })
+        }
+        out.push(RpcNoteTypeItem {
+            uid: b.note_type.uid.clone(),
+            name: b.note_type.name.clone(),
+            kind: b.note_type.kind.clone(),
+            fields,
+            css: b.note_type.css.clone(),
+            templates,
+        })
+    }
+    out
+}
+
+fn rpc_preset_to_wire(p: recolo.storage.PresetRecord) -> RpcPresetItem {
+    let model = try { recolo.storage.parse_fsrs7_params_json(p.fsrs7_params_json)? } catch {
+        std.json.Bad { .. } | recolo.sched.Error.InvalidElapsed | recolo.sched.Error.InvalidParameters
+        | recolo.sched.Error.InvalidRetention | recolo.sched.Error.InvalidState
+        | recolo.sched.Error.InvalidInput => recolo.sched.Fsrs7Model.default(),
+    }
+    let params_vec: Vec<f64> = Vec.with_capacity(34u64)
+    for w in model.params {
+        params_vec.push(w.to_f64())
+    }
+    let ratio = recolo.sched.fsrs7_retention_interval_ratio(model, p.desired_retention.to_f32()).to_f64()
+    RpcPresetItem {
+        uid: p.uid.clone(),
+        name: p.name.clone(),
+        desired_retention: p.desired_retention,
+        max_interval_days: p.max_interval_days,
+        rwkv_instant_on: p.rwkv_instant_on,
+        instant_pool_size: p.instant_pool_size,
+        fsrs7_params: params_vec,
+        interval_ratio_vs_90: ratio,
+    }
+}
+
+fn rpc_build_presets(mut s: DesktopSession) -> Vec<RpcPresetItem>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    ensure_presets_loaded(mut s, false)?
+    let out: Vec<RpcPresetItem> = Vec.with_capacity(s.cached_presets.len())
+    for p in s.cached_presets {
+        out.push(rpc_preset_to_wire(p))
+    }
+    out
+}
+
+fn rpc_intervals_from_previews(items: [recolo.ui.ReviewPreviewItem]) -> Vec<RpcIntervalOption> {
+    let out: Vec<RpcIntervalOption> = Vec.with_capacity(items.len())
+    for pv in items {
+        let label_en = pv.interval_label.clone()
+        out.push(RpcIntervalOption {
+            rating: pv.rating.to_i64(),
+            label_zh: rpc_interval_label_zh(label_en),
+            label_en,
+            secs: pv.interval_seconds.to_f64(),
+        })
+    }
+    out
+}
+
+/// Computes `(stability, difficulty, retrievability_pct_0_to_1, interval_days)` for a live `CardRecord`.
+fn rpc_card_memory_telemetry(
+    card: recolo.storage.CardRecord,
+    model: recolo.sched.Fsrs7Model,
+    now_ms: i64,
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+    let ivl_days: Option<f64> = match card.last_review_ms {
+        .Some(last_ms) => if card.state > 0 && card.due_at_ms >= last_ms {
+            .Some((card.due_at_ms - last_ms).to_f64() / 86_400_000.0)
+        } else { .None },
+        .None => .None,
+    }
+    let prev_fsrs = fsrs_state_from_card(card)
+    match prev_fsrs {
+        .Some(st) => {
+            let dt_days = match card.last_review_ms {
+                .Some(last_ms) => if now_ms > last_ms {
+                    ((now_ms - last_ms).to_f64() / 86_400_000.0).to_f32()
+                } else { 0.0f32 },
+                .None => 0.0f32,
+            }
+            let r_val = recolo.sched.fsrs7_forgetting_curve(model, dt_days, st).to_f64()
+            (.Some(st.stability.to_f64()), .Some(st.difficulty.to_f64()), .Some(r_val), ivl_days)
+        }
+        .None => (card.fsrs_s, card.fsrs_d, .None, ivl_days),
+    }
+}
+
+/// Selects the head card of the study queue in O(1) (`apply_instant_rerank` strictly preserves `queue[0]`,
+/// so running synchronous 48-card RWKV instant reranking to discard `queue[1..]` was pure wasted latency).
+priv fn rpc_select_next_card_uid(
+    s: DesktopSession,
+    snapshot: recolo.sched.QueueSnapshot,
+    policy: recolo.sched.QueuePolicy,
+) -> Option<str> {
+    match recolo.sched.next_fair_card(
+        snapshot, policy, s.queue_progress.history, s.queue_progress.reviews_since_new,
+    ) {
+        .Some(card) => .Some(card.card_uid),
+        .None => .None,
+    }
+}
+
+priv fn rpc_build_active_card(
+    mut s: DesktopSession,
+    card_uid: str,
+    decks: [recolo.storage.DeckRecord],
+    plan: recolo.storage.StudyPlan,
+    now_ms: i64,
+    current_day: i64,
+    cum_new_global: i64,
+    cum_rev_global: i64,
+    new_today: u64,
+    reviewed_today: u64,
+    queue_remaining: RpcQueueRemaining,
+) -> Option<RpcActiveCard>
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error }
+{
+    let .Some(card) = recolo.storage.get_card(mut s.db, card_uid)? else { return .None }
+    let .Some(note) = recolo.storage.get_note(mut s.db, card.note_uid)? else { return .None }
+    ensure_presets_loaded(mut s, false)?
+
+    let (deck_path, preset): (str, Option<recolo.storage.PresetRecord>) = match plan.indices.lookup(card.deck_uid) {
+        .Some(idx) => {
+            let d = decks[idx]
+            let found: Option<recolo.storage.PresetRecord> = match find_preset_by_uid(s.cached_presets.view_of(), d.preset_uid) {
+                .Some(p) => .Some(p),
+                .None => {
+                    ensure_presets_loaded(mut s, true)?
+                    find_preset_by_uid(s.cached_presets.view_of(), d.preset_uid)
+                }
+            }
+            (d.full_path.clone(), found)
+        }
+        .None => (
+            "Default",
+            if !s.cached_presets.is_empty() { .Some(s.cached_presets[0u64].clone()) } else { .None },
+        ),
+    }
+    let (preset_uid, desired_ret, fsrs_model) = match preset {
+        .Some(p) => (
+            p.uid.clone(),
+            p.desired_retention.to_f32(),
+            recolo.storage.parse_fsrs7_params_json(p.fsrs7_params_json)?,
+        ),
+        .None => (s.default_preset_uid.clone(), 0.90f32, recolo.sched.Fsrs7Model.default()),
+    }
+
+    let card_state = recolo.domain.CardState.from_i64(card.state) ?? .New
+    let nt_uid = resolve_note_type_uid(note)
+    let bundle_opt = lookup_note_type_bundle_cached(mut s, nt_uid)?
+    let css = match bundle_opt {
+        .Some(b) => b.note_type.css.clone(),
+        .None => "",
+    }
+    let (rendered, note_type_name, template_name) = render_card_with_bundle(
+        note,
+        card,
+        deck_path,
+        bundle_opt,
+        .None,
+    )
+    let (front_audio, back_audio) = rpc_collect_card_audio(rendered, note.media_refs_json)
+
+    let prev_fsrs = fsrs_state_from_card(card)
+    let elapsed = elapsed_for_card(card, now_ms)
+    let (stability, difficulty, retrievability, interval_days) = rpc_card_memory_telemetry(card, fsrs_model, now_ms)
+    let target = recolo.sched.ReviewTarget {
+        card_uid: card.uid.clone(),
+        note_uid: card.note_uid.clone(),
+        deck_uid: card.deck_uid.clone(),
+        preset_uid: preset_uid.clone(),
+    }
+
+    let has_rwkv = s.active_scheduler is .RwkvCurve { .. } || s.active_scheduler is .RwkvHybrid { .. }
+    let preview_items = if has_rwkv && s.rwkv_model is .Some(_) {
+        let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+        let states = match move taken_store {
+            .Some(st) => {
+                let st_mut = move st
+                let loaded_st = try {
+                    recolo.storage.StateStore.load_five_state(mut st_mut, target)?
+                } catch {
+                    recolo.storage.StateStoreError.Io { .. }
+                    | recolo.storage.StateStoreError.CorruptHeader { .. }
+                    | recolo.storage.StateStoreError.CorruptPayload { .. }
+                    | recolo.storage.StateStoreError.UidHashMismatch { .. }
+                    | recolo.storage.StateStoreError.CorruptSlotIndex { .. }
+                    | recolo.storage.StateStoreError.CorruptManifest { .. }
+                    | recolo.storage.StateStoreError.CorruptUndoRing { .. }
+                    | recolo.storage.StateStoreError.IdentityMismatch
+                    | recolo.storage.StateStoreError.CheckpointNotFound { .. }
+                    | recolo.storage.StateStoreError.CorruptCheckpoint { .. }
+                    | recolo.storage.StateStoreError.SlotOutOfRange { .. }
+                    | recolo.storage.StateStoreError.InvalidArgument { .. }
+                    | recolo.storage.StateStoreError.RwkvEngine { .. }
+                    | recolo.storage.StateStoreError.Scheduler { .. } => {
+                        recolo.sched.RwkvFiveState.fresh()
+                    }
+                }
+                s.rwkv_store = .Some(move st_mut)
+                loaded_st
+            }
+            .None => recolo.sched.RwkvFiveState.fresh(),
+        }
+        let base_input = recolo.sched.ReviewInput {
+            card_uid: card.uid.clone(),
+            note_uid: card.note_uid.clone(),
+            deck_uid: card.deck_uid.clone(),
+            preset_uid: preset_uid.clone(),
+            state_before: card_state,
+            elapsed,
+            mode: .CounterfactualPreview {
+                rating: .Good,
+                duration: .EstimatedMs { ms: DEFAULT_ESTIMATED_REVIEW_MS },
+            },
+        }
+        let day_diff = match card.last_review_day {
+            .Some(prev_day) => if current_day > prev_day { current_day - prev_day } else { 0 },
+            .None => 0,
+        }
+        let diff_new = if cum_new_global > card.last_global_new_seen {
+            (cum_new_global - card.last_global_new_seen).to_u64()
+        } else { 0u64 }
+        let diff_rev = if cum_rev_global > card.last_global_rev_seen {
+            (cum_rev_global - card.last_global_rev_seen).to_u64()
+        } else { 0u64 }
+        let ctx = recolo.sched.RwkvFeatureContext {
+            elapsed_days_cumulative: card.cum_elapsed_days,
+            elapsed_seconds_cumulative: card.cum_elapsed_seconds,
+            day_offset: current_day,
+            day_offset_diff: day_diff,
+            first_review_day: card.first_review_day,
+            diff_new_cards: diff_new,
+            diff_reviews: diff_rev,
+            cum_new_cards_today: new_today,
+            cum_reviews_today: reviewed_today,
+            note_id_is_nan: false,
+            deck_id_is_nan: false,
+            preset_id_is_nan: false,
+        }
+        let set = recolo.sched.counterfactual_preview(
+            s.active_scheduler,
+            s.rwkv_model,
+            s.rwkv_backend,
+            base_input,
+            ctx,
+            states,
+            desired_ret,
+            DEFAULT_MIN_INTERVAL_S,
+            DEFAULT_MAX_INTERVAL_S,
+            DEFAULT_ESTIMATED_REVIEW_MS,
+            fsrs_model,
+            prev_fsrs,
+        )?
+        recolo.ui.preview_items_from_curve(set)
+    } else {
+        let rows = recolo.sched.fsrs7_preview_all(
+            fsrs_model,
+            prev_fsrs,
+            target,
+            card_state,
+            elapsed,
+            DEFAULT_ESTIMATED_REVIEW_MS,
+            desired_ret,
+        )?
+        recolo.ui.preview_items_from_fsrs7(rows.view_of())
+    }
+
+    .Some(RpcActiveCard {
+        card_uid: card.uid.clone(),
+        note_uid: card.note_uid.clone(),
+        deck_uid: card.deck_uid.clone(),
+        deck_path,
+        note_type_uid: nt_uid,
+        note_type_name,
+        template_name,
+        ordinal: card.ordinal,
+        state: rpc_state_lower(card.state),
+        reps: card.review_count,
+        lapses: card.lapses,
+        suspended: card.suspended,
+        buried: card_is_buried_on_day(card.buried_until_day, current_day),
+        is_leech: card.lapses >= 4,
+        stability,
+        difficulty,
+        retrievability,
+        interval_days,
+        front_html: rendered.front_html,
+        back_html: rendered.back_html,
+        css,
+        front_audio,
+        back_audio,
+        has_type_answer: rendered.has_type_answer,
+        type_answer_expected: rendered.type_answer_expected,
+        intervals: rpc_intervals_from_previews(preview_items.view_of()),
+        queue_remaining,
+    })
+}
+
+struct RpcVaultProjection {
+    study_day: RpcStudyDay,
+    totals: RpcTotals,
+    decks: Vec<RpcDeckItem>,
+    can_undo: bool,
+    active_card: Option<RpcActiveCard>,
+}
+
+priv fn rpc_deck_matches_scope(full_path: str, prefix_opt: Option<str>) -> bool {
+    match prefix_opt {
+        .Some(p) => if p.is_empty() { true } else { full_path == p || full_path.starts_with("${p}::") },
+        .None => true,
+    }
+}
+
+fn rpc_compute_projection(
+    mut s: DesktopSession,
+    deck_prefix: Option<str>,
+    include_review: bool,
+) -> RpcVaultProjection
+    needs { std.sys.Fs, std.sys.Clock, blas.Blas }
+    fails { bsqlite.Error, std.json.Bad, recolo.sched.Error }
+{
+    let now_ms = now_unix_ms()
+    if s.follow_system_zone {
+        if recolo.storage.local_offset_at(now_ms) is .Some(tz) {
+            s.tz_offset_s = tz
+            s.ui.zone_offset_s = tz
+            s.ui.zone_available = true
+            recolo.storage.sync_db_clock(mut s.db, tz)
+        }
+    }
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    let epoch_day = meta.epoch_day_utc
+    let rollover_hour = meta.day_rollover_hour
+    let current_day = recolo.domain.day_offset_since_epoch(now_ms, epoch_day, s.tz_offset_s, rollover_hour)
+    if s.study_day is .Some(prev_day) && prev_day != current_day {
+        s.queue_progress = recolo.sched.QueueProgress.empty()
+    }
+    s.study_day = .Some(current_day)
+    s.epoch_day = epoch_day
+    s.ui.rollover_hour = rollover_hour
+
+    let decks = recolo.storage.list_decks(mut s.db, false)?
+    let daily = recolo.storage.list_daily_counters(mut s.db)?
+    let deck_counts = recolo.storage.deck_card_counts(mut s.db, now_ms, current_day, true)?
+    let total_notes = recolo.storage.count_live_notes(mut s.db)?
+    let total_effective_events = recolo.storage.count_effective_events_u64(mut s.db)?
+
+    let counts_by_deck: Map<str, recolo.storage.DeckCardCounts> = Map.new()
+    let total_cards = 0u64
+    for dc in deck_counts {
+        total_cards = total_cards + dc.total_count
+        counts_by_deck.insert(dc.deck_uid.clone(), dc.clone())
+    }
+    let deck_count = decks.len()
+    let plan = recolo.storage.study_plan(mut s.db, decks.view_of(), current_day)?
+    let policy = recolo.sched.QueuePolicy.default(now_ms, current_day)
+    let curves = recolo.storage.study_curves_for(s.active_scheduler)
+
+    let snapshot_opt: Option<recolo.sched.QueueSnapshot> = .None
+    let ready_ahead: Vec<u64> = if include_review || !(curves is .Disabled) {
+        let candidates = recolo.storage.project_study_queue(
+            mut s.db, policy, deck_prefix, plan, curves, s.queue_progress.history,
+        )?
+        let recolo.storage.StudyCandidates { snapshot, ahead_by_deck } = move candidates
+        snapshot_opt = .Some(move snapshot)
+        move ahead_by_deck
+    } else {
+        std.Vec.filled(deck_count, 0u64)
+    }
+
+    let own_due_vec: Vec<u64> = Vec.with_capacity(deck_count)
+    let own_new_vec: Vec<u64> = Vec.with_capacity(deck_count)
+    let own_total_vec: Vec<u64> = Vec.with_capacity(deck_count)
+    let ready_due: Vec<u64> = Vec.with_capacity(deck_count)
+    let ready_new: Vec<u64> = Vec.with_capacity(deck_count)
+    let sub_total: Vec<u64> = Vec.with_capacity(deck_count)
+    let all_ready_due = 0u64
+    let all_ready_ahead = 0u64
+    let all_ready_new = 0u64
+
+    for i in 0u64..deck_count {
+        let d = decks[i]
+        let (d_due, d_new, d_total) = match counts_by_deck.lookup(d.uid) {
+            .Some(dc) => (dc.due_count, dc.new_count, dc.total_count),
+            .None => (0u64, 0u64, 0u64),
+        }
+        own_due_vec.push(d_due)
+        own_new_vec.push(d_new)
+        own_total_vec.push(d_total)
+        ready_due.push(d_due)
+        ready_new.push(d_new)
+        sub_total.push(d_total)
+    }
+
+    let rev_i = deck_count
+    while rev_i > 0u64 {
+        rev_i = rev_i - 1u64
+        let balance = plan.balances[rev_i]
+        if ready_due[rev_i] > balance.review_left { ready_due[rev_i] = balance.review_left }
+        let spare = balance.review_left - ready_due[rev_i]
+        if ready_ahead[rev_i] > spare { ready_ahead[rev_i] = spare }
+        if ready_new[rev_i] > balance.new_left { ready_new[rev_i] = balance.new_left }
+        match balance.parent {
+            .Some(p_idx) => {
+                sub_total[p_idx] = sub_total[p_idx] + sub_total[rev_i]
+                ready_due[p_idx] = ready_due[p_idx] + ready_due[rev_i]
+                ready_ahead[p_idx] = ready_ahead[p_idx] + ready_ahead[rev_i]
+                ready_new[p_idx] = ready_new[p_idx] + ready_new[rev_i]
+            }
+            .None => {
+                all_ready_due = all_ready_due + ready_due[rev_i]
+                all_ready_ahead = all_ready_ahead + ready_ahead[rev_i]
+                all_ready_new = all_ready_new + ready_new[rev_i]
+            }
+        }
+    }
+
+    let scoped_ready_due = 0u64
+    let scoped_ready_new = 0u64
+    let deck_items: Vec<RpcDeckItem> = Vec.with_capacity(deck_count)
+    for i in 0u64..deck_count {
+        let d = decks[i]
+        let bal = plan.balances[i]
+        let d_due_total = ready_due[i] + ready_ahead[i]
+        if rpc_deck_matches_scope(d.full_path, deck_prefix) {
+            let parent_in_scope = match bal.parent {
+                .Some(p_idx) => rpc_deck_matches_scope(decks[p_idx].full_path, deck_prefix),
+                .None => false,
+            }
+            if !parent_in_scope {
+                scoped_ready_due = scoped_ready_due + d_due_total
+                scoped_ready_new = scoped_ready_new + ready_new[i]
+            }
+        }
+        deck_items.push(RpcDeckItem {
+            uid: d.uid.clone(),
+            name: d.name.clone(),
+            full_path: d.full_path.clone(),
+            depth: d.depth,
+            parent_uid: d.parent_uid.clone(),
+            preset_uid: d.preset_uid.clone(),
+            new_limit: d.daily_new_limit,
+            review_limit: d.daily_review_limit,
+            due_count: d_due_total,
+            new_count: ready_new[i],
+            total_count: sub_total[i],
+            own_due_count: own_due_vec[i],
+            own_new_count: own_new_vec[i],
+            own_total_count: own_total_vec[i],
+            new_left: bal.new_left,
+            review_left: bal.review_left,
+            ready_ahead: ready_ahead[i],
+            reviewed_today: plan.usage[i].reviewed,
+            new_today: plan.usage[i].learned,
+        })
+    }
+
+    let cum_new_global: i64 = 0
+    let cum_rev_global: i64 = 0
+    let reviewed_today: u64 = 0u64
+    let new_today: u64 = 0u64
+    for row in daily {
+        if row.cum_new_cards_global > cum_new_global { cum_new_global = row.cum_new_cards_global }
+        if row.cum_reviews_global > cum_rev_global { cum_rev_global = row.cum_reviews_global }
+        if row.day_offset == current_day {
+            if row.reviews_today > 0 { reviewed_today = row.reviews_today.to_u64() }
+            if row.new_cards_today > 0 { new_today = row.new_cards_today.to_u64() }
+        }
+    }
+
+    let total_ready_due = all_ready_due + all_ready_ahead
+    let remaining_today = total_ready_due + all_ready_new
+    let daily_goal = if reviewed_today + remaining_today > 0u64 {
+        reviewed_today + remaining_today
+    } else {
+        20u64
+    }
+
+    let study_day = RpcStudyDay {
+        day_offset: current_day,
+        day_iso: rpc_format_day_iso(epoch_day, current_day),
+        reset_label: rpc_format_reset_label(rollover_hour),
+        studied_today: reviewed_today,
+        daily_goal,
+    }
+    let totals = RpcTotals {
+        decks: deck_count,
+        notes: total_notes,
+        cards: total_cards,
+        due: total_ready_due,
+        new_cards: all_ready_new,
+        events: total_effective_events,
+    }
+
+    let active_card: Option<RpcActiveCard> = if include_review {
+        if move snapshot_opt is .Some(snapshot) {
+            let snap_learning = 0u64
+            let snap_due = 0u64
+            for qc in snapshot.candidate_pool {
+                if qc.state == .Learning || qc.state == .Relearning {
+                    snap_learning = snap_learning + 1u64
+                } else {
+                    snap_due = snap_due + 1u64
+                }
+            }
+            // Report true scoped remaining due/new totals instead of LIMIT 48/20 truncated snapshot sizes.
+            let true_due_total = if scoped_ready_due > snap_due + snap_learning {
+                scoped_ready_due
+            } else {
+                snap_due + snap_learning
+            }
+            let true_due_only = if true_due_total >= snap_learning {
+                true_due_total - snap_learning
+            } else {
+                0u64
+            }
+            let true_new_total = if scoped_ready_new > snapshot.new_cards.len() {
+                scoped_ready_new
+            } else {
+                snapshot.new_cards.len()
+            }
+            let queue_remaining = RpcQueueRemaining {
+                due: true_due_only,
+                new_cards: true_new_total,
+                learning: snap_learning,
+            }
+            match rpc_select_next_card_uid(s, snapshot, policy) {
+                .Some(cid) => rpc_build_active_card(
+                    mut s,
+                    cid,
+                    decks.view_of(),
+                    plan,
+                    now_ms,
+                    current_day,
+                    cum_new_global,
+                    cum_rev_global,
+                    new_today,
+                    reviewed_today,
+                    queue_remaining,
+                )?,
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    RpcVaultProjection {
+        study_day,
+        totals,
+        decks: move deck_items,
+        can_undo: total_effective_events > 0u64,
+        active_card,
+    }
+}

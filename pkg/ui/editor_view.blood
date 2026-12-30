@@ -153,7 +153,7 @@ priv fn draw_preview(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) 
             fill_text(mut v, "preview-label", tr(state, "实时预览", "Live preview"), 15.0, ui.FACE_SEMIBOLD, p.text, .Left)
             if state.editor.cloze_ordinals_preview.len() > 1u64 {
                 let current_ord = active_editor_cloze_ord(state)
-                let limit = if state.editor.cloze_ordinals_preview.len() > 5u64 { 5u64 } else { state.editor.cloze_ordinals_preview.len() }
+                let limit = if state.editor.cloze_ordinals_preview.len() > 12u64 { 12u64 } else { state.editor.cloze_ordinals_preview.len() }
                 v.row("cloze-switch", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
                     for i in 0u64..limit {
                         let ord = state.editor.cloze_ordinals_preview[i]

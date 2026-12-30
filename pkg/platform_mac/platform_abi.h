@@ -50,7 +50,9 @@ enum {
     RECOLO_KEY_CMD_SHIFT_F = 22,
     RECOLO_KEY_ESCAPE = 23,
     RECOLO_KEY_CMD_6 = 24,
-    RECOLO_KEY_LAST = RECOLO_KEY_CMD_6,
+    RECOLO_KEY_CMD_COMMA = 25,
+    RECOLO_KEY_EDIT = 26,
+    RECOLO_KEY_LAST = RECOLO_KEY_EDIT,
 };
 
 /* GUI initialization is never called by --smoke, data tools, or platform tests.

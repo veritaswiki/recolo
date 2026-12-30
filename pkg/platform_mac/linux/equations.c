@@ -71,16 +71,34 @@ static bool worker_ensure(void) {
         if (g_subprocess_get_identifier(g_worker) != NULL) return true;
         worker_shutdown();
     }
-    if (!g_file_test(RECOLO_MATHJAX_ROOT "/mathjax.js", G_FILE_TEST_IS_REGULAR)) return false;
-    if (!g_file_test(RECOLO_NODE_BIN, G_FILE_TEST_IS_EXECUTABLE)) return false;
+    const char *env_mj = g_getenv("RECOLO_MATHJAX_ROOT");
+    const char *mj_root = (env_mj && env_mj[0] == '/') ? env_mj : RECOLO_MATHJAX_ROOT;
+    char *mj_entry = g_build_filename(mj_root, "mathjax.js", NULL);
+    bool mj_ok = g_file_test(mj_entry, G_FILE_TEST_IS_REGULAR);
+    g_free(mj_entry);
+    if (!mj_ok && mj_root != RECOLO_MATHJAX_ROOT) {
+        mj_root = RECOLO_MATHJAX_ROOT;
+        mj_ok = g_file_test(RECOLO_MATHJAX_ROOT "/mathjax.js", G_FILE_TEST_IS_REGULAR);
+    }
+    if (!mj_ok) return false;
+
+    const char *env_node = g_getenv("RECOLO_NODE_BIN");
+    const char *node_bin = (env_node && env_node[0] == '/') ? env_node : RECOLO_NODE_BIN;
+    bool node_ok = g_file_test(node_bin, G_FILE_TEST_IS_EXECUTABLE);
+    if (!node_ok && node_bin != RECOLO_NODE_BIN) {
+        node_bin = RECOLO_NODE_BIN;
+        node_ok = g_file_test(RECOLO_NODE_BIN, G_FILE_TEST_IS_EXECUTABLE);
+    }
+    if (!node_ok) return false;
+
     GSubprocessLauncher *l = g_subprocess_launcher_new(
         G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
     g_subprocess_launcher_set_cwd(l, "/");
     char *env[] = {"PATH=/usr/bin:/bin", "LANG=C.UTF-8", NULL};
     g_subprocess_launcher_set_environ(l, env);
     g_worker = g_subprocess_launcher_spawn(
-        l, NULL, RECOLO_NODE_BIN, "--max-old-space-size=96", "--no-addons",
-        "-e", worker_script, RECOLO_MATHJAX_ROOT, NULL);
+        l, NULL, node_bin, "--max-old-space-size=96", "--no-addons",
+        "-e", worker_script, mj_root, NULL);
     g_object_unref(l);
     return g_worker != NULL;
 }

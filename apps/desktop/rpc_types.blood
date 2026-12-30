@@ -1,0 +1,977 @@
+namespace recolo.app
+
+// ============================================================================
+// Headless Platform Layers for `--rpc` and `--seed-demo`
+// ============================================================================
+
+/// No-op `SurfaceHost` provider for headless `--rpc` daemon mode (never touches GTK/WebKit).
+pub layer RpcSurfaceHost: recolo.ui.SurfaceHost {
+    fn set_vault_root(_vault_root: str) fails { recolo.ui.PlatformError } {}
+    fn set_katex_root(_katex_root: str) fails { recolo.ui.PlatformError } {}
+    fn attach(_win_handle: u64, _slot_id: u32) fails { recolo.ui.PlatformError } {}
+    fn sync_placement(
+        _slot_id: u32,
+        _rect: recolo.ui.SurfaceRect,
+        _corner_radius: f32,
+        _visible: bool,
+        _interactive: bool,
+    ) fails { recolo.ui.PlatformError } {}
+    fn render_document(_doc_rev: u64, _html: str, _theme_mode: recolo.ui.ThemeMode) fails { recolo.ui.PlatformError } {}
+    fn set_modal_blocked(_blocked: bool) fails { recolo.ui.PlatformError } {}
+    fn is_visible() -> bool { false }
+    fn poll_key() -> recolo.ui.SurfaceKeyEvent { .None }
+    fn capture_snapshot(_external_slot: u32) fails { recolo.ui.PlatformError } {}
+    fn dispose() {}
+}
+
+/// No-op `AudioPlayer` provider for headless `--rpc` daemon mode (browser plays `/media/*`).
+pub layer RpcAudioPlayer: recolo.ui.AudioPlayer {
+    fn set_vault_root(_vault_root: str) fails { recolo.ui.PlatformError } {}
+    fn play_vault_media(_rel_path: str, _rate: f32) fails { recolo.ui.PlatformError } {}
+    fn stop() {}
+    fn poll_state() -> recolo.ui.AudioState { .Idle }
+}
+
+/// No-op `FileDialog` provider for headless `--rpc` daemon mode (paths arrive over JSON-RPC).
+pub layer RpcFileDialog: recolo.ui.FileDialog {
+    fn pick_folder(_purpose: recolo.ui.FolderPurpose, _start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } { .None }
+    fn pick_gguf_file(_start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } { .None }
+    fn pick_export_dir(_start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } { .None }
+    fn pick_anki_package(_start_dir: Option<str>) -> Option<str> fails { recolo.ui.PlatformError } { .None }
+    fn pick_save_anki_package(_start_dir: Option<str>, _default_name: str) -> Option<str> fails { recolo.ui.PlatformError } { .None }
+}
+
+// ============================================================================
+// Wire Protocol Types (`recolo.rpc.v2`, 100% additive-compatible with `v1`)
+// ============================================================================
+
+/// Structured RPC error mapped onto `{"id": ..., "ok": false, "error": {"code", "message"}}`.
+@derive(Eq, Show)
+pub struct RpcErr {
+    pub code: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+struct RpcErrorWire {
+    code: str,
+    message: str,
+}
+
+@derive(Copy, std.Json)
+struct RpcOkResult {
+    ok: bool,
+}
+
+@derive(std.Json)
+struct RpcVaultMeta {
+    language: str,
+    theme: str,
+    reduced_motion: bool,
+    rollover_hour: i64,
+    follow_system_zone: bool,
+    tz_offset_s: i64,
+    active_scheduler: str,
+    rwkv_status: str,
+    rwkv_model_name: str,
+    rwkv_rebuild_done: u64,
+    rwkv_rebuild_total: u64,
+}
+
+@derive(std.Json)
+struct RpcMetaEnvelope {
+    meta: RpcVaultMeta,
+}
+
+@derive(std.Json)
+struct RpcStudyDay {
+    day_offset: i64,
+    day_iso: str,
+    reset_label: str,
+    studied_today: u64,
+    daily_goal: u64,
+}
+
+@derive(Copy, std.Json)
+struct RpcTotals {
+    decks: u64,
+    notes: u64,
+    cards: u64,
+    due: u64,
+    @std.Json(rename: "new")
+    new_cards: u64,
+    events: u64,
+}
+
+@derive(std.Json)
+struct RpcPresetItem {
+    uid: str,
+    name: str,
+    desired_retention: f64,
+    max_interval_days: i64,
+    rwkv_instant_on: bool,
+    instant_pool_size: i64,
+    fsrs7_params: Vec<f64>,
+    interval_ratio_vs_90: f64,
+}
+
+@derive(std.Json)
+struct RpcDeckItem {
+    uid: str,
+    name: str,
+    full_path: str,
+    depth: i64,
+    parent_uid: Option<str>,
+    preset_uid: str,
+    new_limit: i64,
+    review_limit: i64,
+    due_count: u64,
+    new_count: u64,
+    total_count: u64,
+    own_due_count: u64,
+    own_new_count: u64,
+    own_total_count: u64,
+    new_left: u64,
+    review_left: u64,
+    ready_ahead: u64,
+    reviewed_today: u64,
+    new_today: u64,
+}
+
+@derive(std.Json)
+struct RpcNoteTypeTemplate {
+    ordinal: i64,
+    name: str,
+    qfmt: str,
+    afmt: str,
+}
+
+@derive(std.Json)
+struct RpcNoteTypeItem {
+    uid: str,
+    name: str,
+    kind: str,
+    fields: Vec<str>,
+    css: str,
+    templates: Vec<RpcNoteTypeTemplate>,
+}
+
+@derive(std.Json)
+struct RpcIntervalOption {
+    rating: i64,
+    label_zh: str,
+    label_en: str,
+    secs: f64,
+}
+
+@derive(Copy, std.Json)
+struct RpcQueueRemaining {
+    due: u64,
+    @std.Json(rename: "new")
+    new_cards: u64,
+    learning: u64,
+}
+
+@derive(std.Json)
+struct RpcActiveCard {
+    card_uid: str,
+    note_uid: str,
+    deck_uid: str,
+    deck_path: str,
+    note_type_uid: str,
+    note_type_name: str,
+    template_name: str,
+    ordinal: i64,
+    state: str,
+    reps: i64,
+    lapses: i64,
+    suspended: bool,
+    buried: bool,
+    is_leech: bool,
+    stability: Option<f64>,
+    difficulty: Option<f64>,
+    retrievability: Option<f64>,
+    interval_days: Option<f64>,
+    front_html: str,
+    back_html: str,
+    css: str,
+    front_audio: Vec<str>,
+    back_audio: Vec<str>,
+    has_type_answer: bool,
+    type_answer_expected: Option<str>,
+    intervals: Vec<RpcIntervalOption>,
+    queue_remaining: RpcQueueRemaining,
+}
+
+@derive(std.Json)
+struct RpcVaultState {
+    vault_path: str,
+    meta: RpcVaultMeta,
+    study_day: RpcStudyDay,
+    totals: RpcTotals,
+    presets: Vec<RpcPresetItem>,
+    decks: Vec<RpcDeckItem>,
+    note_types: Vec<RpcNoteTypeItem>,
+    can_undo: bool,
+    active_card: Option<RpcActiveCard>,
+}
+
+@derive(std.Json)
+struct RpcReviewSlice {
+    can_undo: bool,
+    study_day: RpcStudyDay,
+    totals: RpcTotals,
+    decks: Vec<RpcDeckItem>,
+    active_card: Option<RpcActiveCard>,
+}
+
+@derive(std.Json)
+struct RpcReviewUndoResult {
+    undone_card_uid: str,
+    can_undo: bool,
+    study_day: RpcStudyDay,
+    totals: RpcTotals,
+    decks: Vec<RpcDeckItem>,
+    active_card: Option<RpcActiveCard>,
+}
+
+@derive(std.Json)
+struct RpcCustomStudyResult {
+    mode: str,
+    affected: u64,
+    can_undo: bool,
+    study_day: RpcStudyDay,
+    totals: RpcTotals,
+    decks: Vec<RpcDeckItem>,
+    active_card: Option<RpcActiveCard>,
+}
+
+@derive(std.Json)
+struct RpcReviewRenderResult {
+    front_html: str,
+    back_html: str,
+    css: str,
+    front_audio: Vec<str>,
+    back_audio: Vec<str>,
+    type_answer_expected: Option<str>,
+    exact_match: bool,
+}
+
+@derive(std.Json)
+struct RpcDeckCreateResult {
+    deck_uid: str,
+    full_path: str,
+}
+
+@derive(std.Json)
+struct RpcDeckRenameResult {
+    ok: bool,
+    deck_uid: str,
+    name: str,
+    full_path: str,
+}
+
+@derive(std.Json)
+struct RpcDeckLimitsResult {
+    ok: bool,
+    deck_uid: str,
+    new_limit: i64,
+    review_limit: i64,
+}
+
+@derive(std.Json)
+struct RpcPresetUpdateResult {
+    preset: RpcPresetItem,
+    presets: Vec<RpcPresetItem>,
+}
+
+@derive(std.Json)
+struct RpcFsrsEvaluateResult {
+    preset_uid: str,
+    evaluated_reviews: u64,
+    log_loss_before: f64,
+    log_loss_after: f64,
+    rmse_before: f64,
+    rmse_after: f64,
+    empirical_retention: f64,
+    predicted_retention_before: f64,
+    predicted_retention_after: f64,
+    optimized: bool,
+    applied: bool,
+    params_before: Vec<f64>,
+    params_after: Vec<f64>,
+}
+
+@derive(std.Json)
+struct RpcBrowserRow {
+    card_uid: str,
+    note_uid: str,
+    deck_uid: str,
+    deck_path: str,
+    note_type_name: str,
+    template_name: str,
+    ordinal: i64,
+    title: str,
+    preview: str,
+    state: str,
+    due_label_zh: str,
+    due_label_en: str,
+    due_at_ms: i64,
+    reps: i64,
+    lapses: i64,
+    suspended: bool,
+    buried: bool,
+    is_leech: bool,
+    fsrs_s: Option<f64>,
+    fsrs_d: Option<f64>,
+    interval_days: Option<f64>,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    tags: Vec<str>,
+}
+
+@derive(std.Json)
+struct RpcBrowserQueryResult {
+    total: u64,
+    offset: u64,
+    limit: u64,
+    sort_by: str,
+    sort_dir: str,
+    rows: Vec<RpcBrowserRow>,
+}
+
+@derive(std.Json)
+struct RpcCardHistoryRow {
+    reviewed_at_ms: i64,
+    day_iso: str,
+    rating: i64,
+    duration_ms: i64,
+    elapsed_days: Option<f64>,
+    scheduled_days: Option<f64>,
+    state_before: str,
+    state_after: str,
+}
+
+@derive(std.Json)
+struct RpcBrowserCardDetail {
+    card_uid: str,
+    note_uid: str,
+    deck_uid: str,
+    deck_path: str,
+    note_type_name: str,
+    template_name: str,
+    ordinal: i64,
+    state: str,
+    due_at_ms: i64,
+    reps: i64,
+    lapses: i64,
+    suspended: bool,
+    buried: bool,
+    is_leech: bool,
+    stability: Option<f64>,
+    difficulty: Option<f64>,
+    retrievability: Option<f64>,
+    interval_days: Option<f64>,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    front_html: str,
+    back_html: str,
+    css: str,
+    front_audio: Vec<str>,
+    back_audio: Vec<str>,
+    tags: Vec<str>,
+    total_history: u64,
+    history: Vec<RpcCardHistoryRow>,
+}
+
+@derive(Copy, std.Json)
+struct RpcBulkResult {
+    affected: u64,
+}
+
+@derive(std.Json)
+struct RpcTagCountItem {
+    tag: str,
+    count: u64,
+}
+
+@derive(std.Json)
+struct RpcTagListResult {
+    tags: Vec<RpcTagCountItem>,
+}
+
+@derive(std.Json)
+struct RpcDuplicateCheckResult {
+    duplicate_count: u64,
+    first_note_uid: Option<str>,
+    first_deck_path: Option<str>,
+}
+
+@derive(std.Json)
+struct RpcMediaCheckResult {
+    total_files_on_disk: u64,
+    total_bytes_on_disk: u64,
+    referenced_count: u64,
+    missing_files: Vec<str>,
+    unused_files: Vec<str>,
+    deleted_unused: u64,
+}
+
+@derive(std.Json)
+struct RpcEditorLoadNoteResult {
+    note_uid: str,
+    deck_uid: str,
+    note_type_uid: str,
+    field_values: Vec<str>,
+    tags: Vec<str>,
+    cloze_ordinals: Vec<u32>,
+}
+
+@derive(std.Json)
+struct RpcEditorPreviewResult {
+    front_html: str,
+    back_html: str,
+    css: str,
+    cloze_ordinals: Vec<u32>,
+}
+
+@derive(std.Json)
+struct RpcEditorSaveNoteResult {
+    note_uid: str,
+    card_count: u64,
+}
+
+@derive(Copy, std.Json)
+struct RpcStatsToday {
+    reviews: u64,
+    cards: u64,
+    total_ms: u64,
+    avg_ms: u64,
+}
+
+@derive(std.Json)
+struct RpcStatsDailyRow {
+    day_iso: str,
+    reviews: u64,
+    total_ms: u64,
+    new_cards: u64,
+    added_notes: u64,
+    again: u64,
+    hard: u64,
+    good: u64,
+    easy: u64,
+}
+
+@derive(std.Json)
+struct RpcStatsForecastRow {
+    day_offset: i64,
+    day_iso: str,
+    count: u64,
+}
+
+@derive(std.Json)
+struct RpcStatsYearRow {
+    day_iso: str,
+    reviews: u64,
+}
+
+@derive(Copy, std.Json)
+struct RpcStatsHourRow {
+    hour: u64,
+    reviews: u64,
+    retention_pct: f64,
+}
+
+@derive(Copy, std.Json)
+struct RpcStatsButtons {
+    again: u64,
+    hard: u64,
+    good: u64,
+    easy: u64,
+}
+
+@derive(Copy, std.Json)
+struct RpcStatsMaturity {
+    new_count: u64,
+    learning: u64,
+    young: u64,
+    mature: u64,
+    suspended: u64,
+}
+
+@derive(Copy, std.Json)
+struct RpcStatsStates7 {
+    new_count: u64,
+    learning: u64,
+    relearning: u64,
+    young: u64,
+    mature: u64,
+    suspended: u64,
+    buried: u64,
+}
+
+@derive(Copy, std.Json)
+struct RpcTrueRetentionCell {
+    passed: u64,
+    total: u64,
+    pct: Option<f64>,
+}
+
+@derive(std.Json)
+struct RpcTrueRetentionWindow {
+    key: str,
+    short_gap: RpcTrueRetentionCell,
+    long_gap: RpcTrueRetentionCell,
+    all: RpcTrueRetentionCell,
+}
+
+@derive(std.Json)
+struct RpcStatsHistograms {
+    intervals: Vec<u64>,
+    stability: Vec<u64>,
+    difficulty: Vec<u64>,
+    retrievability: Vec<u64>,
+    interval_cards: u64,
+    modeled_cards: u64,
+    mean_interval_days: f64,
+    mean_stability_days: f64,
+    mean_difficulty: f64,
+    mean_retrievability_pct: f64,
+}
+
+@derive(std.Json)
+struct RpcCalendarDayCell {
+    day_iso: str,
+    day_num: i64,
+    in_month: bool,
+    reviews: u64,
+    total_ms: u64,
+}
+
+@derive(std.Json)
+struct RpcCalendarMonth {
+    year: i64,
+    month: i64,
+    active_days: u64,
+    total_reviews: u64,
+    total_ms: u64,
+    cells: Vec<RpcCalendarDayCell>,
+}
+
+@derive(std.Json)
+struct RpcStatsSelectedDay {
+    day_iso: str,
+    reviews: u64,
+    cards: u64,
+    total_ms: u64,
+    again: u64,
+    hard: u64,
+    good: u64,
+    easy: u64,
+    new_cards: u64,
+}
+
+@derive(std.Json)
+struct RpcStatsReport {
+    loaded: bool,
+    day_iso: str,
+    streak_days: u64,
+    today: RpcStatsToday,
+    daily: Vec<RpcStatsDailyRow>,
+    forecast: Vec<RpcStatsForecastRow>,
+    overdue_count: u64,
+    tomorrow_count: u64,
+    year_activity: Vec<RpcStatsYearRow>,
+    hours: Vec<RpcStatsHourRow>,
+    buttons: RpcStatsButtons,
+    maturity: RpcStatsMaturity,
+    states_7: RpcStatsStates7,
+    true_retention: Vec<RpcTrueRetentionWindow>,
+    histograms: RpcStatsHistograms,
+    desired_retention_pct: f64,
+    calendar_month: RpcCalendarMonth,
+    total_cards: u64,
+    selected_day: RpcStatsSelectedDay,
+}
+
+@derive(std.Json)
+struct RpcFingerprint {
+    loaded: bool,
+    model_sha256: str,
+    manifest_sha256: str,
+    feature_schema_sha256: str,
+    converter_version: str,
+    sentinel_check_status: str,
+}
+
+@derive(std.Json)
+struct RpcImportGgufResult {
+    meta: RpcVaultMeta,
+    fingerprint: RpcFingerprint,
+}
+
+@derive(std.Json)
+struct RpcStepRebuildResult {
+    meta: RpcVaultMeta,
+    done: u64,
+    total: u64,
+    completed: bool,
+    rwkv_status: str,
+}
+
+@derive(std.Json)
+struct RpcAnkiImportResult {
+    note_type_count: u64,
+    preset_count: u64,
+    deck_count: u64,
+    note_count: u64,
+    card_count: u64,
+    notes_imported: u64,
+    cards_imported: u64,
+    notes_skipped_duplicate: u64,
+    revlog_count: u64,
+    replayed_events: u64,
+    media_files_imported: u64,
+    media_files_skipped: u64,
+}
+
+@derive(std.Json)
+struct RpcAnkiExportResult {
+    path: str,
+    note_type_count: u64,
+    deck_count: u64,
+    note_count: u64,
+    card_count: u64,
+    revlog_count: u64,
+    media_files_exported: u64,
+    package_bytes: u64,
+}
+
+@derive(std.Json)
+struct RpcBackupResult {
+    path: str,
+    cards: u64,
+    events: u64,
+    files: u64,
+    media_bytes: u64,
+    includes_media: bool,
+}
+
+@derive(Copy, std.Json)
+pub struct RpcDemoSeedResult {
+    pub seeded: bool,
+    pub decks: u64,
+    pub notes: u64,
+    pub cards: u64,
+    pub events: u64,
+}
+
+// ============================================================================
+// Formatting, Date & Parameter Extraction Helpers
+// ============================================================================
+
+fn rpc_pad2(n: i64) -> str {
+    let v = if n < 0 { 0 } else { n }
+    if v < 10 { "0${v}" } else { "${v}" }
+}
+
+fn rpc_pad4(n: i64) -> str {
+    let v = if n < 0 { 0 } else { n }
+    if v < 10 { "000${v}" }
+    else if v < 100 { "00${v}" }
+    else if v < 1000 { "0${v}" }
+    else { "${v}" }
+}
+
+/// Formats `epoch_day + day_offset` as canonical Gregorian ISO `"YYYY-MM-DD"`.
+pub fn rpc_format_day_iso(epoch_day: i64, day_offset: i64) -> str {
+    let d = recolo.ui.calendar_date(epoch_day + day_offset)
+    "${rpc_pad4(d.year)}-${rpc_pad2(d.month)}-${rpc_pad2(d.day)}"
+}
+
+/// Converts a Gregorian `(year, month, day)` triple into a civil day number (`1970-01-01 = 0`).
+fn rpc_civil_day_from_ymd(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = recolo.domain.floor_div_i64(y, 400)
+    let yoe = y - era * 400
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+/// Parses `"YYYY-MM-DD"` into a civil day number (`1970-01-01 = 0`).
+pub fn rpc_parse_day_iso(iso: str) -> Option<i64> {
+    let trimmed = iso.trim()
+    let parts = trimmed.split("-")
+    if parts.len() != 3u64 { return .None }
+    let year = try { std.num.parse_i64(parts[0u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let month = try { std.num.parse_i64(parts[1u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let day = try { std.num.parse_i64(parts[2u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if month < 1 || month > 12 { return .None }
+    let max_day = recolo.ui.month_length(year, month)
+    if day < 1 || day > max_day { return .None }
+    .Some(rpc_civil_day_from_ymd(year, month, day))
+}
+
+fn rpc_format_reset_label(rollover_hour: i64) -> str {
+    let h = if rollover_hour < 0 { 0 } else if rollover_hour > 23 { 23 } else { rollover_hour }
+    "${rpc_pad2(h)}:00"
+}
+
+fn rpc_state_lower(state: i64) -> str {
+    match state {
+        0 => "new",
+        1 => "learning",
+        2 => "review",
+        3 => "relearning",
+        _ => "new",
+    }
+}
+
+fn rpc_next_card_state_i64(state_before: i64, rating: i64) -> i64 {
+    match state_before {
+        0 => if rating == 1 { 1 } else { 2 },
+        1 => if rating == 1 { 1 } else { 2 },
+        2 => if rating == 1 { 3 } else { 2 },
+        3 => if rating == 1 { 3 } else { 2 },
+        _ => 2,
+    }
+}
+
+fn rpc_interval_label_zh(en: str) -> str {
+    if en.is_empty() { return "" }
+    if en == "<1m" { return "<1分" }
+    let n = en.len()
+    if en.ends_with("m") { let prefix: view str = en[0u64..(n - 1u64)]; return "${prefix.to_owned()}分" }
+    if en.ends_with("h") { let prefix: view str = en[0u64..(n - 1u64)]; return "${prefix.to_owned()}时" }
+    if en.ends_with("d") { let prefix: view str = en[0u64..(n - 1u64)]; return "${prefix.to_owned()}天" }
+    if en.ends_with("y") { let prefix: view str = en[0u64..(n - 1u64)]; return "${prefix.to_owned()}年" }
+    en.clone()
+}
+
+fn rpc_basename(path: str) -> str {
+    if path.is_empty() { return "" }
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        let b = std.text.byte(path, i)
+        if b == 47u8 || b == 92u8 {
+            let tail: view str = path[(i + 1u64)..n]
+            return tail.to_owned()
+        }
+    }
+    path.clone()
+}
+
+fn rpc_parent_dir(path: str) -> Option<str> {
+    try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn rpc_strip_media_prefix(rel: str) -> str {
+    if rel.starts_with("media/") {
+        let tail: view str = rel[6u64..rel.len()]
+        return tail.to_owned()
+    }
+    rel.clone()
+}
+
+priv fn rpc_push_unique_str(mut dst: Vec<str>, item: str) {
+    if item.is_empty() { return }
+    for existing in dst {
+        if existing == item { return }
+    }
+    dst.push(item.clone())
+}
+
+priv fn rpc_is_audio_filename(name: str) -> bool {
+    for suffix in [".mp3", ".m4a", ".wav", ".flac", ".opus", ".ogg", ".webm"] {
+        if name.len() < suffix.len() { continue }
+        let start = name.len() - suffix.len()
+        let matches = for i in 0u64..suffix.len() {
+            if std.text.ascii_lower(std.text.byte(name, start + i)) != std.text.byte(suffix, i) {
+                break false
+            }
+        } else { true }
+        if matches { return true }
+    }
+    false
+}
+
+/// Collects clean vault-relative media filenames (e.g. `"chime.wav"`) for front and back audio.
+fn rpc_collect_card_audio(
+    rendered: recolo.domain.RenderedCard,
+    media_refs_json: str,
+) -> (Vec<str>, Vec<str>) {
+    let front_audio: Vec<str> = Vec.new()
+    let back_audio: Vec<str> = Vec.new()
+    for s in rendered.front_sounds {
+        rpc_push_unique_str(mut front_audio, rpc_strip_media_prefix(s))
+    }
+    for s in rendered.back_sounds {
+        rpc_push_unique_str(mut back_audio, rpc_strip_media_prefix(s))
+    }
+    if front_audio.is_empty() && back_audio.is_empty() {
+        let refs: Vec<str> = try { recolo.storage.decode_str_list_json(media_refs_json)? } catch {
+            std.json.Bad { .. } => Vec.new(),
+        }
+        for item in refs {
+            if !rpc_is_audio_filename(item) { continue }
+            let path_res = try recolo.storage.media_ref_path(item)
+            if path_res is .Ok(clean) {
+                rpc_push_unique_str(mut front_audio, rpc_strip_media_prefix(clean))
+            }
+        }
+    }
+    (front_audio, back_audio)
+}
+
+fn rpc_ascii_lower_str(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i = 0u64
+    let span_start = 0u64
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b >= 65u8 && b <= 90u8 {
+            if i > span_start { out.push(s[span_start..i]) }
+            out.push_byte(b + 32u8)
+            i = i + 1u64
+            span_start = i
+        } else {
+            i = i + 1u64
+        }
+    }
+    if span_start == 0u64 { return s.clone() }
+    if span_start < s.len() { out.push(s[span_start..s.len()]) }
+    out
+}
+
+fn rpc_ok_line(id_json: str, result_json: str) -> str {
+    "{\"id\":${id_json},\"ok\":true,\"result\":${result_json}}"
+}
+
+fn rpc_err_line(id_json: str, code: str, message: str) -> str {
+    let err_json = std.json.encode<RpcErrorWire>(RpcErrorWire { code: code.clone(), message: message.clone() })
+    "{\"id\":${id_json},\"ok\":false,\"error\":${err_json}}"
+}
+
+fn rpc_param_opt_str(params: std.json.Value, key: str) -> Option<str> fails { RpcErr } {
+    let .Some(v) = params.get_view(key) else { return .None }
+    match v {
+        .Null => .None,
+        .Str { value } => .Some(value.clone()),
+        _ => fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' must be a string." },
+    }
+}
+
+fn rpc_param_opt_nonempty_str(params: std.json.Value, key: str) -> Option<str> fails { RpcErr } {
+    match rpc_param_opt_str(params, key)? {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+fn rpc_param_req_str(params: std.json.Value, key: str) -> str fails { RpcErr } {
+    match rpc_param_opt_str(params, key)? {
+        .Some(s) => s,
+        .None => fail RpcErr { code: "INVALID_PARAMS", message: "Missing required string parameter '${key}'." },
+    }
+}
+
+fn rpc_param_opt_bool(params: std.json.Value, key: str) -> Option<bool> fails { RpcErr } {
+    let .Some(v) = params.get_view(key) else { return .None }
+    match v {
+        .Null => .None,
+        .Bool { value } => .Some(value),
+        _ => fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' must be a boolean." },
+    }
+}
+
+fn rpc_param_opt_f64(params: std.json.Value, key: str) -> Option<f64> fails { RpcErr } {
+    let .Some(v) = params.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    if v.as_f64() is .Some(f) && std.f64.is_finite(f) { return .Some(f) }
+    if v.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+    fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' must be a finite number." }
+}
+
+fn rpc_param_opt_i64(params: std.json.Value, key: str) -> Option<i64> fails { RpcErr } {
+    let .Some(v) = params.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    if v.as_f64() is .Some(f) && std.f64.is_finite(f) {
+        let rounded = if f >= 0.0 { f + 0.5 } else { f - 0.5 }
+        return .Some(rounded.to_i64())
+    }
+    fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' must be a number." }
+}
+
+fn rpc_param_req_i64(params: std.json.Value, key: str) -> i64 fails { RpcErr } {
+    match rpc_param_opt_i64(params, key)? {
+        .Some(n) => n,
+        .None => fail RpcErr { code: "INVALID_PARAMS", message: "Missing required integer parameter '${key}'." },
+    }
+}
+
+fn rpc_param_opt_u64(params: std.json.Value, key: str) -> Option<u64> fails { RpcErr } {
+    match rpc_param_opt_i64(params, key)? {
+        .Some(n) => {
+            if n < 0 {
+                fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' must be non-negative." }
+            }
+            .Some(n.to_u64())
+        }
+        .None => .None,
+    }
+}
+
+fn rpc_param_str_list(params: std.json.Value, key: str, required: bool) -> Vec<str> fails { RpcErr } {
+    let .Some(v) = params.get_view(key) else {
+        if required {
+            fail RpcErr { code: "INVALID_PARAMS", message: "Missing required array parameter '${key}'." }
+        }
+        return Vec.new()
+    }
+    if v.is_null() {
+        if required {
+            fail RpcErr { code: "INVALID_PARAMS", message: "Missing required array parameter '${key}'." }
+        }
+        return Vec.new()
+    }
+    if !v.is_array() {
+        fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' must be a string array." }
+    }
+    let out: Vec<str> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() {
+        let .Some(elem) = v.at_view(i) else { continue }
+        match elem {
+            .Str { value } => out.push(value.clone()),
+            _ => fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}[${i}]' must be a string." },
+        }
+    }
+    out
+}
+
+fn rpc_param_opt_f64_list(params: std.json.Value, key: str) -> Option<Vec<f64>> fails { RpcErr } {
+    let .Some(v) = params.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    if !v.is_array() {
+        fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' must be a numeric array." }
+    }
+    let out: Vec<f64> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() {
+        let .Some(elem) = v.at_view(i) else { continue }
+        if elem.as_f64() is .Some(f) && std.f64.is_finite(f) {
+            out.push(f)
+        } else if elem.as_i64() is .Some(n) {
+            out.push(n.to_f64())
+        } else {
+            fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}[${i}]' must be a finite number." }
+        }
+    }
+    .Some(out)
+}

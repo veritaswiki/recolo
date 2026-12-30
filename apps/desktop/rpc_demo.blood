@@ -1,0 +1,508 @@
+namespace recolo.app
+
+// ============================================================================
+// Showcase Bilingual Demo Vault Seeder (`--seed-demo` & `demo.seed`)
+// ============================================================================
+
+priv const DEMO_TYPE_ANSWER_NOTETYPE_UID: str = "01900000-0000-7000-8000-000000000004"
+
+/// Fast sine approximation for phase in `[0, 1)` (smooth, zero external math dep).
+priv fn demo_sin_unit(phase: f64) -> f64 {
+    let p = phase - (phase.to_i64()).to_f64()
+    if p < 0.0 { p = p + 1.0 }
+    // Convert [0, 1) -> [-pi, pi] using Bhaskara-style parabolic sine with cubic refinement.
+    let x = if p < 0.5 { p * 2.0 } else { (p - 0.5) * 2.0 }
+    let s = 4.0 * x * (1.0 - x)
+    let refined = 0.225 * (s * s - s) + s
+    if p < 0.5 { refined } else { -refined }
+}
+
+/// Synthesizes a clean 0.36s 22050Hz 16-bit mono PCM WAV harmonic chime (C5+E5+G5 chord).
+priv fn demo_chime_wav_bytes() -> Vec<u8> {
+    let sample_rate: u32 = 22_050u32
+    let num_samples: u64 = 7_938u64 // ~0.36 seconds
+    let data_bytes: u32 = (num_samples * 2u64).to_u32()
+    let chunk_size: u32 = 36u32 + data_bytes
+
+    let b = std.bytes.Bytes.with_capacity(44u64 + num_samples * 2u64)
+    b.push_str("RIFF")
+    b.push_u32_le(chunk_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)        // PCM fmt chunk size
+    b.push_u16_le(1u16)         // PCM format
+    b.push_u16_le(1u16)         // Mono
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(sample_rate * 2u32) // ByteRate
+    b.push_u16_le(2u16)         // BlockAlign
+    b.push_u16_le(16u16)        // BitsPerSample
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+
+    let sr_f = sample_rate.to_f64()
+    let total_f = num_samples.to_f64()
+    for i in 0u64..num_samples {
+        let t = i.to_f64() / sr_f
+        let progress = i.to_f64() / total_f
+        let attack = if i < 220u64 { i.to_f64() / 220.0 } else { 1.0 }
+        let decay = (1.0 - progress) * (1.0 - progress)
+        let env = attack * decay * 0.26
+        let wave = 0.55 * demo_sin_unit(t * 523.25)
+            + 0.30 * demo_sin_unit(t * 659.25)
+            + 0.15 * demo_sin_unit(t * 783.99)
+        let scaled = wave * env * 32_767.0
+        let sample_i32 = if scaled >= 32_767.0 {
+            32_767i32
+        } else if scaled <= -32_767.0 {
+            -32_767i32
+        } else {
+            scaled.to_i32()
+        }
+        let sample_u16: u16 = if sample_i32 < 0 {
+            (65_536i32 + sample_i32).to_u16()
+        } else {
+            sample_i32.to_u16()
+        }
+        b.push_u16_le(sample_u16)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn demo_ensure_type_answer_note_type(mut db: bsqlite.Database, now_ms: i64) -> str
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, recolo.storage.Error }
+{
+    if recolo.storage.get_note_type_bundle(mut db, DEMO_TYPE_ANSWER_NOTETYPE_UID)? is .Some(_) {
+        return DEMO_TYPE_ANSWER_NOTETYPE_UID
+    }
+    let fields: Vec<recolo.storage.NewNoteTypeField> = [
+        recolo.storage.NewNoteTypeField { ord: 0, name: "Front" },
+        recolo.storage.NewNoteTypeField { ord: 1, name: "Back" },
+        recolo.storage.NewNoteTypeField { ord: 2, name: "Extra" },
+    ]
+    let templates: Vec<recolo.storage.NewNoteTypeTemplate> = [
+        recolo.storage.NewNoteTypeTemplate {
+            ord: 0,
+            name: "Type Answer",
+            qfmt: "{{Front}}<div class=\"recolo-type-prompt\">{{type:Back}}</div>",
+            afmt: "{{Front}}<hr id=answer>{{type:Back}}{{#Extra}}<div class=\"extra\">{{Extra}}</div>{{/Extra}}",
+        },
+    ]
+    let created = recolo.storage.create_note_type(mut db, recolo.storage.NewNoteType {
+        uid: .Some(DEMO_TYPE_ANSWER_NOTETYPE_UID),
+        name: "Basic (type in the answer)",
+        kind: "normal",
+        css: ".jp-term { font-size: 1.85rem; font-weight: 600; letter-spacing: 0.04em; margin: 0 0 0.5rem; }\nruby rt { font-size: 0.52em; opacity: 0.78; }",
+        sort_field_ord: 0,
+        fields,
+        templates,
+        updated_at_ms: now_ms,
+    })?
+    created.note_type.uid
+}
+
+priv struct DemoNoteSeed {
+    deck_uid: str,
+    note_type_uid: str,
+    fields: Vec<str>,
+    tags: Vec<str>,
+    media_refs: Vec<str>,
+    days_ago: i64,
+}
+
+@derive(Copy)
+priv struct DemoReviewEventSeed {
+    card_idx: u64,
+    days_ago: i64,
+    hour_local: i64,
+    minute_offset: i64,
+    rating: recolo.domain.Rating,
+    duration_ms: u32,
+}
+
+/// Seeds a rich bilingual showcase vault (idempotent unless `force == true`).
+pub fn seed_demo_vault(mut s: DesktopSession, force: bool) -> RpcDemoSeedResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails {
+        std.sys.IoError,
+        bsqlite.Error,
+        std.os.Errno,
+        recolo.storage.Error,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.domain.HlcError,
+    }
+{
+    let existing_decks = recolo.storage.list_decks(mut s.db, false)?
+    if !force && !existing_decks.is_empty() {
+        return RpcDemoSeedResult {
+            seeded: false,
+            decks: existing_decks.len(),
+            notes: recolo.storage.count_live_notes(mut s.db)?,
+            cards: recolo.storage.count_live_cards(mut s.db)?,
+            events: recolo.storage.count_effective_events_u64(mut s.db)?,
+        }
+    }
+
+    let now_ms = now_unix_ms()
+    let day_ms: i64 = recolo.domain.MS_PER_DAY
+    let meta = recolo.storage.read_vault_meta(mut s.db)?
+    let existing_events = recolo.storage.count_effective_events_u64(mut s.db)?
+
+    // Anchor epoch 60 days earlier on a fresh vault so 45-day seeded offsets stay cleanly positive.
+    if existing_events == 0u64 {
+        let today_abs = recolo.domain.study_day_index(now_ms, s.tz_offset_s, meta.day_rollover_hour)
+        let new_epoch = today_abs - 60
+        recolo.storage.set_meta(mut s.db, "epoch_day_utc", "${new_epoch}")?
+        recolo.storage.set_meta(mut s.db, "hlc_last_ms", "0")?
+        recolo.storage.set_meta(mut s.db, "hlc_last_counter", "0")?
+        s.epoch_day = new_epoch
+    }
+
+    // Write real audible WAV chime to `<vault_dir>/media/chime.wav`.
+    let media_dir = std.path.join(s.vault_dir, "media")
+    std.sys.Fs.make_dir_all(media_dir)?
+    std.sys.Fs.write(std.path.join(media_dir, "chime.wav"), demo_chime_wav_bytes())?
+
+    // Create nested showcase decks.
+    let preset_uid = s.default_preset_uid.clone()
+    let d_jp = recolo.storage.ensure_deck_path(mut s.db, "外语::日语", preset_uid, now_ms - 45 * day_ms)?
+    let d_en = recolo.storage.ensure_deck_path(mut s.db, "外语::英语词源", preset_uid, now_ms - 44 * day_ms)?
+    let d_cs = recolo.storage.ensure_deck_path(mut s.db, "计算机::系统架构", preset_uid, now_ms - 43 * day_ms)?
+    let d_math = recolo.storage.ensure_deck_path(mut s.db, "数学::线性代数", preset_uid, now_ms - 42 * day_ms)?
+
+    let nt_basic = recolo.storage.BUILTIN_NOTETYPE_BASIC_UID
+    let nt_cloze = recolo.storage.BUILTIN_NOTETYPE_CLOZE_UID
+    let nt_type = demo_ensure_type_answer_note_type(mut s.db, now_ms - 45 * day_ms)?
+    s.note_types_loaded = false
+
+    let seeds: Vec<DemoNoteSeed> = [
+        DemoNoteSeed {
+            deck_uid: d_math.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                r#"计算 **高斯积分（Gaussian Integral）** 的解析值：
+
+$$\int_0^\infty e^{-x^2}\,dx = \;?$$"#,
+                r#"$$\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}$$
+
+**极坐标推导要点**：令 $I = \int_0^\infty e^{-x^2}\,dx$，则
+
+$$I^2 = \int_0^{\pi/2}\int_0^\infty e^{-r^2} r\,dr\,d\theta = \frac{\pi}{4} \implies I = \frac{\sqrt{\pi}}{2}$$"#,
+                r#"正态分布归一化系数 $\frac{1}{\sqrt{2\pi}\sigma}$ 直接由此积分导出。"#,
+            ],
+            tags: ["calculus", "katex", "math"],
+            media_refs: Vec.new(),
+            days_ago: 1,
+        },
+        DemoNoteSeed {
+            deck_uid: d_jp.uid.clone(),
+            note_type_uid: nt_type.clone(),
+            fields: [
+                "<p class=\"jp-term\"><ruby>一期一会<rt>いちごいちえ</rt></ruby></p><p>请输入该成语的平假名读音（Hiragana） [sound:chime.wav]</p>",
+                "いちごいちえ",
+                "<p><strong>词义：</strong>一生仅有一次的相会，源自日本茶道（千利休）。</p><blockquote>茶の湯の交会において、主客ともに誠意を尽くすべきこと。</blockquote>",
+            ],
+            tags: ["jlpt-n1", "idiom", "audio"],
+            media_refs: ["media/chime.wav"],
+            days_ago: 2,
+        },
+        DemoNoteSeed {
+            deck_uid: d_cs.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                "SQLite **WAL（Write-Ahead Logging）** 模式相比传统 Rollback Journal 为什么能实现读写并发？",
+                "WAL 将修改顺序追加写入独立的 `-wal` 文件，而不直接覆写主数据库页：\n\n```sql\nPRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;\nPRAGMA wal_checkpoint(PASSIVE);\n```\n\n- **读者**：锁定快照时的 WAL 尾标，不阻塞写者。\n- **写者**：顺序追加新帧，不阻塞正在读取的查询。\n\n> Recolo 采用单写者 + 只读 WAL 读者，统计查询与复习提交零互锁。",
+                "关闭连接时执行 `TRUNCATE` checkpoint 回收 WAL 空间。",
+            ],
+            tags: ["sqlite", "storage", "systems"],
+            media_refs: Vec.new(),
+            days_ago: 3,
+        },
+        DemoNoteSeed {
+            deck_uid: d_en.uid.clone(),
+            note_type_uid: nt_type.clone(),
+            fields: [
+                "<p>Which English word from Latin <em>paene</em> (almost) + <em>umbra</em> (shadow) denotes <strong>the partially shaded outer region of a shadow</strong>?</p>",
+                "penumbra",
+                "<p>Also used in constitutional law and solar eclipses; contrast with <em>umbra</em> (darkest core shadow).</p>",
+            ],
+            tags: ["etymology", "latin", "type-answer"],
+            media_refs: Vec.new(),
+            days_ago: 4,
+        },
+        DemoNoteSeed {
+            deck_uid: d_jp.uid.clone(),
+            note_type_uid: nt_cloze.clone(),
+            fields: [
+                "日本語の敬語では、相手の動作を高める{{c1::<ruby>尊敬語<rt>そんけいご</rt></ruby>::敬称}}と、自分の動作を低める{{c2::<ruby>謙譲語<rt>けんじょうご</rt></ruby>::自谦}}を使い分ける。[sound:chime.wav]",
+                "例：「いらっしゃる」（尊敬語）vs「参る・伺う」（謙譲語）。",
+            ],
+            tags: ["jlpt-n2", "keigo", "audio"],
+            media_refs: ["media/chime.wav"],
+            days_ago: 44,
+        },
+        DemoNoteSeed {
+            deck_uid: d_jp.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                "日语五段动词（う段）变形为「**て形**」的音变规则是什么？",
+                "| 词尾 | 音变 | 示例 |\n| :--- | :--- | :--- |\n| う・つ・る | **って** | 買う → 買って |\n| む・ぶ・ぬ | **んで** | 読む → 読んで |\n| く / ぐ | **いて / いで** | 書く → 書いて |\n| す | **して** | 話す → 話して |\n\n> 唯一常见例外：**行く → 行って**（促音变）。",
+                "掌握て形后可直接导出 た形、ている、てください。",
+            ],
+            tags: ["jlpt-n4", "grammar", "table"],
+            media_refs: Vec.new(),
+            days_ago: 43,
+        },
+        DemoNoteSeed {
+            deck_uid: d_jp.uid.clone(),
+            note_type_uid: nt_type.clone(),
+            fields: [
+                "<p class=\"jp-term\"><ruby>木漏れ日<rt>こもれび</rt></ruby></p><p>Type the romaji for <em>sunlight filtering through leaves</em>:</p>",
+                "komorebi",
+                "<p>木（こ）+ 漏れ（もれ）+ 日（び）— 穿过树叶缝隙洒落的微光。</p>",
+            ],
+            tags: ["vocabulary", "type-answer"],
+            media_refs: Vec.new(),
+            days_ago: 41,
+        },
+        DemoNoteSeed {
+            deck_uid: d_en.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                "拉丁词根 **`spect` / `spic`** (*specere*) 的核心意象是什么？列举 3 个高频派生词。[sound:chime.wav]",
+                "核心意象：**to look / observe**（看、审视）。\n\n| 单词 | 构词拆解 | 释义 |\n| :--- | :--- | :--- |\n| **retrospect** | retro (back) + spect | 回顾、追溯 |\n| **perspicacious** | per (through) + spic | 洞察力敏锐的 |\n| **circumspect** | circum (around) + spect | 慎重的、周全的 |\n\n> *\"To be circumspect is literally to look around before stepping.\"*",
+                "同源词：inspect, prospect, spectacle, conspicuous。",
+            ],
+            tags: ["etymology", "latin", "audio"],
+            media_refs: ["media/chime.wav"],
+            days_ago: 39,
+        },
+        DemoNoteSeed {
+            deck_uid: d_en.uid.clone(),
+            note_type_uid: nt_cloze.clone(),
+            fields: [
+                "From Greek <em>chronos</em> (time): {{c1::anachronism::era mismatch}} places something in the wrong century, while {{c2::synchronic::single-point}} analysis studies a system at one frozen moment.",
+                "Contrast <strong>diachronic</strong> (evolving across time) with <strong>synchronic</strong>.",
+            ],
+            tags: ["etymology", "greek", "cloze"],
+            media_refs: Vec.new(),
+            days_ago: 37,
+        },
+        DemoNoteSeed {
+            deck_uid: d_cs.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                "对比 **FSRS-7** 与 **RWKV-Hybrid** 调度器在 Recolo 中的架构权衡。",
+                r#"| 维度 | FSRS-7 | RWKV-Hybrid |
+| :--- | :--- | :--- |
+| 状态表示 | $(S, S_{\text{fast}}, D)$ 标量 | 5 实体循环隐状态 |
+| 单步延迟 | $< 5\,\mu\text{s}$ | $< 1\,\text{ms}$ (CBLAS) |
+| 外部权重 | 内置零依赖 | BYO GGUF v3 校验加载 |
+
+```text
+Review Event Log (SQLite) --> Deterministic Replay --> FSRS-7 / RWKV StateStore
+```"#,
+                "不可变事件日志始终是唯一真相源，随时可无损切换调度引擎。",
+            ],
+            tags: ["srs", "architecture", "fsrs"],
+            media_refs: Vec.new(),
+            days_ago: 35,
+        },
+        DemoNoteSeed {
+            deck_uid: d_cs.uid.clone(),
+            note_type_uid: nt_cloze.clone(),
+            fields: [
+                "In a Hybrid Logical Clock (HLC), local advancement keeps physical time monotonic via {{c1::max(last.ms, now_ms)::physical clock}} and increments {{c2::hlc_counter::logical counter}} on same-millisecond bursts.",
+                "Deterministic global total order: <code>(hlc_ms, hlc_counter, device_uid, event_uid)</code>.",
+            ],
+            tags: ["distributed", "hlc", "systems"],
+            media_refs: Vec.new(),
+            days_ago: 32,
+        },
+        DemoNoteSeed {
+            deck_uid: d_cs.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                "什么是并发编程中的 **False Sharing**（伪共享）？如何消除？",
+                "当多个 CPU 核心高频修改位于 **同一条 64 B Cache Line** 中的不同变量时，MESI 一致性协议会不断使缓存行失效：\n\n```c\nstruct alignas(64) PaddedCounter {\n    _Atomic uint64_t count;\n};\n```\n\n> 按缓存行（64 B）对齐隔离每核热点计数器，可避免乒乓失效。",
+                "Linux 上可用 `perf c2c` 直接定位跨核 HITM 伪共享热点。",
+            ],
+            tags: ["cpu", "performance", "systems"],
+            media_refs: Vec.new(),
+            days_ago: 28,
+        },
+        DemoNoteSeed {
+            deck_uid: d_math.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                r#"实矩阵 $A \in \mathbb{R}^{m \times n}$ 的 **奇异值分解（SVD）** 形式及几何直觉是什么？"#,
+                r#"$$A = U \Sigma V^\top$$
+
+| 因子 | 维度 | 性质 |
+| :--- | :--- | :--- |
+| $U$ | $m \times m$ | 左奇异向量（正交矩阵） |
+| $\Sigma$ | $m \times n$ | 非负奇异值 $\sigma_1 \ge \sigma_2 \ge \dots \ge 0$ |
+| $V^\top$ | $n \times n$ | 右奇异向量（正交矩阵） |
+
+> 几何上等价于：**旋转** ($V^\top$) → **沿轴缩放** ($\Sigma$) → **再旋转** ($U$)。"#,
+                r#"Eckart–Young 定理保证截断前 $k$ 项为最优秩-$k$ 近似。"#,
+            ],
+            tags: ["linear-algebra", "svd", "katex"],
+            media_refs: Vec.new(),
+            days_ago: 25,
+        },
+        DemoNoteSeed {
+            deck_uid: d_math.uid.clone(),
+            note_type_uid: nt_cloze.clone(),
+            fields: [
+                r#"实对称矩阵 $A = A^\top$ 满足谱定理：所有特征值均为{{c1::实数::数域}}，且不同特征空间彼此{{c2::正交::几何性质}}，可正交对角化为 $A = Q\Lambda Q^\top$。"#,
+                r#"若进一步满足所有特征值 $\lambda_i > 0$，则矩阵对称正定。"#,
+            ],
+            tags: ["linear-algebra", "spectral", "katex"],
+            media_refs: Vec.new(),
+            days_ago: 21,
+        },
+        DemoNoteSeed {
+            deck_uid: d_math.uid.clone(),
+            note_type_uid: nt_basic.clone(),
+            fields: [
+                r#"写出矩阵 **迹（Trace）** 与 **行列式（Determinant）** 同特征值 $\{\lambda_i\}_{i=1}^n$ 的恒等式。"#,
+                r#"$$\operatorname{tr}(A) = \sum_{i=1}^n \lambda_i, \qquad \det(A) = \prod_{i=1}^n \lambda_i$$
+
+> 循环不变性 $\operatorname{tr}(AB) = \operatorname{tr}(BA)$ 是矩阵微积分的常用利器。"#,
+                "分别对应特征多项式的次高次项系数与常数项。",
+            ],
+            tags: ["linear-algebra", "eigenvalues", "katex"],
+            media_refs: Vec.new(),
+            days_ago: 18,
+        },
+    ]
+
+    let all_card_uids: Vec<str> = Vec.new()
+    for seed in move seeds {
+        let created_ms = now_ms - seed.days_ago * day_ms
+        let outcome = recolo.storage.create_typed_note_with_cards(mut s.db, recolo.storage.NewTypedNote {
+            deck_uid: seed.deck_uid,
+            note_type_uid: seed.note_type_uid,
+            fields: seed.fields,
+            tags: seed.tags,
+            media_refs: seed.media_refs,
+            created_at_ms: created_ms,
+            require_cards: true,
+        })?
+        for c in outcome.cards {
+            all_card_uids.push(c.uid.clone())
+        }
+    }
+
+    let review_plan: Vec<DemoReviewEventSeed> = [
+        DemoReviewEventSeed { card_idx: 4u64, days_ago: 44, hour_local: 9, minute_offset: 12, rating: .Good, duration_ms: 4200u32 },
+        DemoReviewEventSeed { card_idx: 5u64, days_ago: 44, hour_local: 9, minute_offset: 18, rating: .Again, duration_ms: 6100u32 },
+        DemoReviewEventSeed { card_idx: 5u64, days_ago: 44, hour_local: 9, minute_offset: 25, rating: .Good, duration_ms: 3900u32 },
+        DemoReviewEventSeed { card_idx: 6u64, days_ago: 43, hour_local: 20, minute_offset: 10, rating: .Good, duration_ms: 5100u32 },
+        DemoReviewEventSeed { card_idx: 7u64, days_ago: 41, hour_local: 8, minute_offset: 40, rating: .Easy, duration_ms: 2800u32 },
+        DemoReviewEventSeed { card_idx: 4u64, days_ago: 40, hour_local: 21, minute_offset: 5, rating: .Good, duration_ms: 3600u32 },
+        DemoReviewEventSeed { card_idx: 8u64, days_ago: 39, hour_local: 14, minute_offset: 22, rating: .Hard, duration_ms: 7400u32 },
+        DemoReviewEventSeed { card_idx: 5u64, days_ago: 38, hour_local: 9, minute_offset: 30, rating: .Good, duration_ms: 4100u32 },
+        DemoReviewEventSeed { card_idx: 9u64, days_ago: 37, hour_local: 21, minute_offset: 15, rating: .Good, duration_ms: 4900u32 },
+        DemoReviewEventSeed { card_idx: 10u64, days_ago: 37, hour_local: 21, minute_offset: 20, rating: .Good, duration_ms: 4300u32 },
+        DemoReviewEventSeed { card_idx: 6u64, days_ago: 35, hour_local: 10, minute_offset: 8, rating: .Again, duration_ms: 6800u32 },
+        DemoReviewEventSeed { card_idx: 6u64, days_ago: 35, hour_local: 10, minute_offset: 16, rating: .Good, duration_ms: 3700u32 },
+        DemoReviewEventSeed { card_idx: 11u64, days_ago: 34, hour_local: 15, minute_offset: 40, rating: .Good, duration_ms: 5500u32 },
+        DemoReviewEventSeed { card_idx: 12u64, days_ago: 32, hour_local: 20, minute_offset: 50, rating: .Good, duration_ms: 4800u32 },
+        DemoReviewEventSeed { card_idx: 13u64, days_ago: 31, hour_local: 9, minute_offset: 15, rating: .Easy, duration_ms: 3100u32 },
+        DemoReviewEventSeed { card_idx: 4u64, days_ago: 29, hour_local: 8, minute_offset: 55, rating: .Easy, duration_ms: 2600u32 },
+        DemoReviewEventSeed { card_idx: 8u64, days_ago: 28, hour_local: 19, minute_offset: 30, rating: .Good, duration_ms: 5200u32 },
+        DemoReviewEventSeed { card_idx: 14u64, days_ago: 27, hour_local: 21, minute_offset: 12, rating: .Good, duration_ms: 4700u32 },
+        DemoReviewEventSeed { card_idx: 5u64, days_ago: 26, hour_local: 9, minute_offset: 10, rating: .Good, duration_ms: 3400u32 },
+        DemoReviewEventSeed { card_idx: 15u64, days_ago: 25, hour_local: 14, minute_offset: 5, rating: .Hard, duration_ms: 6900u32 },
+        DemoReviewEventSeed { card_idx: 9u64, days_ago: 24, hour_local: 20, minute_offset: 45, rating: .Good, duration_ms: 3800u32 },
+        DemoReviewEventSeed { card_idx: 7u64, days_ago: 23, hour_local: 8, minute_offset: 20, rating: .Good, duration_ms: 2900u32 },
+        DemoReviewEventSeed { card_idx: 10u64, days_ago: 22, hour_local: 22, minute_offset: 10, rating: .Again, duration_ms: 7200u32 },
+        DemoReviewEventSeed { card_idx: 10u64, days_ago: 22, hour_local: 22, minute_offset: 18, rating: .Good, duration_ms: 4100u32 },
+        DemoReviewEventSeed { card_idx: 16u64, days_ago: 21, hour_local: 10, minute_offset: 33, rating: .Good, duration_ms: 4600u32 },
+        DemoReviewEventSeed { card_idx: 17u64, days_ago: 20, hour_local: 16, minute_offset: 12, rating: .Good, duration_ms: 4900u32 },
+        DemoReviewEventSeed { card_idx: 11u64, days_ago: 19, hour_local: 20, minute_offset: 5, rating: .Easy, duration_ms: 3200u32 },
+        DemoReviewEventSeed { card_idx: 12u64, days_ago: 18, hour_local: 9, minute_offset: 40, rating: .Good, duration_ms: 4400u32 },
+        DemoReviewEventSeed { card_idx: 14u64, days_ago: 17, hour_local: 21, minute_offset: 25, rating: .Hard, duration_ms: 5800u32 },
+        DemoReviewEventSeed { card_idx: 15u64, days_ago: 16, hour_local: 14, minute_offset: 50, rating: .Good, duration_ms: 4300u32 },
+        DemoReviewEventSeed { card_idx: 6u64, days_ago: 13, hour_local: 9, minute_offset: 15, rating: .Good, duration_ms: 3500u32 },
+        DemoReviewEventSeed { card_idx: 8u64, days_ago: 13, hour_local: 9, minute_offset: 22, rating: .Good, duration_ms: 4200u32 },
+        DemoReviewEventSeed { card_idx: 13u64, days_ago: 12, hour_local: 20, minute_offset: 18, rating: .Good, duration_ms: 3100u32 },
+        DemoReviewEventSeed { card_idx: 16u64, days_ago: 12, hour_local: 20, minute_offset: 26, rating: .Hard, duration_ms: 5600u32 },
+        DemoReviewEventSeed { card_idx: 17u64, days_ago: 11, hour_local: 8, minute_offset: 45, rating: .Good, duration_ms: 4000u32 },
+        DemoReviewEventSeed { card_idx: 10u64, days_ago: 10, hour_local: 15, minute_offset: 10, rating: .Good, duration_ms: 3800u32 },
+        DemoReviewEventSeed { card_idx: 4u64, days_ago: 9, hour_local: 21, minute_offset: 30, rating: .Easy, duration_ms: 2500u32 },
+        DemoReviewEventSeed { card_idx: 5u64, days_ago: 8, hour_local: 9, minute_offset: 5, rating: .Good, duration_ms: 3300u32 },
+        DemoReviewEventSeed { card_idx: 14u64, days_ago: 8, hour_local: 9, minute_offset: 14, rating: .Good, duration_ms: 4500u32 },
+        DemoReviewEventSeed { card_idx: 9u64, days_ago: 7, hour_local: 20, minute_offset: 40, rating: .Easy, duration_ms: 2900u32 },
+        DemoReviewEventSeed { card_idx: 15u64, days_ago: 7, hour_local: 20, minute_offset: 48, rating: .Again, duration_ms: 6300u32 },
+        DemoReviewEventSeed { card_idx: 15u64, days_ago: 7, hour_local: 20, minute_offset: 56, rating: .Good, duration_ms: 3900u32 },
+        DemoReviewEventSeed { card_idx: 12u64, days_ago: 6, hour_local: 10, minute_offset: 20, rating: .Good, duration_ms: 4100u32 },
+        DemoReviewEventSeed { card_idx: 11u64, days_ago: 5, hour_local: 14, minute_offset: 35, rating: .Good, duration_ms: 3600u32 },
+        DemoReviewEventSeed { card_idx: 7u64, days_ago: 4, hour_local: 21, minute_offset: 10, rating: .Easy, duration_ms: 2400u32 },
+        DemoReviewEventSeed { card_idx: 16u64, days_ago: 4, hour_local: 21, minute_offset: 18, rating: .Good, duration_ms: 3700u32 },
+        DemoReviewEventSeed { card_idx: 6u64, days_ago: 3, hour_local: 9, minute_offset: 25, rating: .Hard, duration_ms: 5100u32 },
+        DemoReviewEventSeed { card_idx: 17u64, days_ago: 3, hour_local: 9, minute_offset: 34, rating: .Good, duration_ms: 3800u32 },
+        DemoReviewEventSeed { card_idx: 8u64, days_ago: 2, hour_local: 20, minute_offset: 15, rating: .Good, duration_ms: 3400u32 },
+        DemoReviewEventSeed { card_idx: 10u64, days_ago: 2, hour_local: 20, minute_offset: 24, rating: .Hard, duration_ms: 4900u32 },
+        DemoReviewEventSeed { card_idx: 15u64, days_ago: 1, hour_local: 8, minute_offset: 50, rating: .Hard, duration_ms: 4800u32 },
+        DemoReviewEventSeed { card_idx: 14u64, days_ago: 1, hour_local: 21, minute_offset: 5, rating: .Again, duration_ms: 5900u32 },
+        DemoReviewEventSeed { card_idx: 13u64, days_ago: 0, hour_local: 9, minute_offset: 10, rating: .Good, duration_ms: 3200u32 },
+        DemoReviewEventSeed { card_idx: 11u64, days_ago: 0, hour_local: 9, minute_offset: 16, rating: .Easy, duration_ms: 2700u32 },
+        DemoReviewEventSeed { card_idx: 16u64, days_ago: 0, hour_local: 9, minute_offset: 24, rating: .Good, duration_ms: 3900u32 },
+    ]
+
+    let today_utc_midnight_ms = recolo.domain.floor_div_i64(now_ms + s.tz_offset_s * 1000, day_ms) * day_ms - s.tz_offset_s * 1000
+    for ev in review_plan {
+        if ev.card_idx >= all_card_uids.len() { continue }
+        let target_ms = today_utc_midnight_ms - ev.days_ago * day_ms
+            + ev.hour_local * recolo.domain.MS_PER_HOUR
+            + ev.minute_offset * 60_000
+        let ts = if target_ms > now_ms - 60_000 { now_ms - 60_000 } else { target_ms }
+        let _ = recolo.storage.commit_review(mut s.db, recolo.storage.CommitReviewRequest {
+            card_uid: all_card_uids[ev.card_idx].clone(),
+            rating: ev.rating,
+            duration_ms: ev.duration_ms,
+            reviewed_at_ms: ts,
+            tz_offset_s: s.tz_offset_s,
+            scheduler_kind: "fsrs7",
+        })?
+    }
+
+    if all_card_uids.len() > 18u64 {
+        let susp: Vec<str> = [all_card_uids[18u64].clone()]
+        let _ = recolo.storage.bulk_set_suspended(mut s.db, susp.view_of(), true, now_ms)?
+    }
+
+    recolo.storage.sync_db_clock(mut s.db, s.tz_offset_s)
+    let _ = recolo.storage.checkpoint_wal_passive(mut s.db)?
+    s.commits_since_checkpoint = 0u64
+
+    RpcDemoSeedResult {
+        seeded: true,
+        decks: recolo.storage.list_decks(mut s.db, false)?.len(),
+        notes: recolo.storage.count_live_notes(mut s.db)?,
+        cards: recolo.storage.count_live_cards(mut s.db)?,
+        events: recolo.storage.count_effective_events_u64(mut s.db)?,
+    }
+}
+
+fn rpc_handle_demo_seed(mut s: DesktopSession, params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails {
+        RpcErr,
+        std.sys.IoError,
+        bsqlite.Error,
+        std.os.Errno,
+        recolo.storage.Error,
+        std.json.Bad,
+        recolo.sched.Error,
+        recolo.domain.HlcError,
+    }
+{
+    let force = rpc_param_opt_bool(params, "force")? ?? false
+    let res = seed_demo_vault(mut s, force)?
+    std.json.encode<RpcDemoSeedResult>(res)
+}

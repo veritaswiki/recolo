@@ -54,11 +54,11 @@ fn card_status(s: AppState, value: str) -> str {
 
 fn interval_copy(s: AppState, value: str) -> str {
     if !s.chinese || value.is_empty() { return value.clone() }
-    let prefix: view str = value[0u64..(value.len() - 1u64)]
-    if value.ends_with("m") { return "${prefix.to_owned()}分" }
-    if value.ends_with("h") { return "${prefix.to_owned()}时" }
-    if value.ends_with("d") { return "${prefix.to_owned()}天" }
-    if value.ends_with("y") { return "${prefix.to_owned()}年" }
+    let n = value.len()
+    if value.ends_with("m") { let prefix: view str = value[0u64..(n - 1u64)]; return "${prefix.to_owned()}分" }
+    if value.ends_with("h") { let prefix: view str = value[0u64..(n - 1u64)]; return "${prefix.to_owned()}时" }
+    if value.ends_with("d") { let prefix: view str = value[0u64..(n - 1u64)]; return "${prefix.to_owned()}天" }
+    if value.ends_with("y") { let prefix: view str = value[0u64..(n - 1u64)]; return "${prefix.to_owned()}年" }
     value.clone()
 }
 
@@ -99,15 +99,29 @@ fn note_type_copy(s: AppState, name: str, local: bool) -> str {
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum NoticeTone {
+    Auto,
+    Accent,
+    Ok,
+    Warn,
+    Danger,
+}
+
 /// Keep translations alongside one another, so a status delivered by a
 /// background worker follows the current display language even after arrival.
 @derive(Eq, Show)
 pub struct Notice {
     pub zh: str = "",
     pub en: str = "",
+    pub tone: NoticeTone = .Auto,
 }
 
-pub fn notice(move zh: str, move en: str) -> Notice { Notice { zh, en } }
+pub fn notice(move zh: str, move en: str) -> Notice { Notice { zh, en, tone: .Auto } }
+pub fn notice_ok(move zh: str, move en: str) -> Notice { Notice { zh, en, tone: .Ok } }
+pub fn notice_warn(move zh: str, move en: str) -> Notice { Notice { zh, en, tone: .Warn } }
+pub fn notice_danger(move zh: str, move en: str) -> Notice { Notice { zh, en, tone: .Danger } }
+pub fn notice_accent(move zh: str, move en: str) -> Notice { Notice { zh, en, tone: .Accent } }
 
 pub fn Notice.is_empty(n: Notice) -> bool { n.zh.is_empty() && n.en.is_empty() }
 
