@@ -14,10 +14,100 @@ export async function downloadApkg(ctx,io,prefix) {
   return exportPackage(await initSqlJs(),ctx,io,prefix);
 }
 
+const IDENT_START = /[A-Za-z_]/;
+const IDENT = /[A-Za-z0-9_$]/;
+const WS = /\s/;
+const MODERN_UNICASE_SCHEMA =
+  "SELECT rowid, sql FROM sqlite_master WHERE type IN ('table','index')" +
+  " AND tbl_name IN ('notetypes','fields','templates','decks') AND sql IS NOT NULL";
+
+export function normalizeUnicase(sql) {
+  let out = '', i = 0;
+  const n = sql.length;
+  const scanUntil = (from, delim) => {
+    const end = sql.indexOf(delim, from);
+    return end === -1 ? n : end + delim.length;
+  };
+  while (i < n) {
+    const ch = sql[i];
+    if (ch === '-' && sql[i + 1] === '-') {
+      const stop = scanUntil(i + 2, '\n');
+      out += sql.slice(i, stop);
+      i = stop;
+    } else if (ch === '/' && sql[i + 1] === '*') {
+      const stop = scanUntil(i + 2, '*/');
+      out += sql.slice(i, stop);
+      i = stop;
+    } else if (ch === "'" || ch === '"' || ch === '`') {
+      const start = i++;
+      while (i < n) {
+        if (sql[i++] === ch) {
+          if (sql[i] === ch) { i++; continue; }
+          break;
+        }
+      }
+      out += sql.slice(start, i);
+    } else if (ch === '[') {
+      const stop = scanUntil(i + 1, ']');
+      out += sql.slice(i, stop);
+      i = stop;
+    } else if (IDENT_START.test(ch)) {
+      const start = i++;
+      while (i < n && IDENT.test(sql[i])) i++;
+      const word = sql.slice(start, i);
+      if (word.toLowerCase() === 'collate') {
+        let j = i;
+        while (j < n && WS.test(sql[j])) j++;
+        const ws = sql.slice(i, j);
+        let k = -1;
+        if (ws.length && j < n && IDENT_START.test(sql[j])) {
+          let e = j + 1;
+          while (e < n && IDENT.test(sql[e])) e++;
+          if (sql.slice(j, e).toLowerCase() === 'unicase') k = e;
+        } else if (j < n && (sql[j] === '"' || sql[j] === "'" || sql[j] === '`' || sql[j] === '[')) {
+          const close = sql[j] === '[' ? ']' : sql[j];
+          if (sql.slice(j + 1, j + 8).toLowerCase() === 'unicase' &&
+              sql[j + 8] === close && (close === ']' || sql[j + 9] !== close)) k = j + 9;
+        }
+        if (k !== -1) {
+          out += 'COLLATE' + (ws || ' ') + 'NOCASE';
+          i = k;
+          continue;
+        }
+      }
+      out += word;
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  return out;
+}
+
 function readRows(SQL, input, modern) {
   const db = new SQL.Database(input);
   try {
-    db.run('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;');
+    db.run('PRAGMA trusted_schema=OFF;');
+    if (modern) {
+      const master = db.exec(MODERN_UNICASE_SCHEMA)[0]?.values || [];
+      const updates = [];
+      for (const [rowid, sql] of master) {
+        if (typeof sql !== 'string') continue;
+        const next = normalizeUnicase(sql);
+        if (next !== sql) updates.push([rowid, next]);
+      }
+      if (updates.length) {
+        db.run('PRAGMA writable_schema=ON;');
+        try {
+          for (const [rowid, next] of updates) {
+            db.run('UPDATE sqlite_master SET sql = ? WHERE rowid = ?', [next, rowid]);
+          }
+        } finally {
+          db.run('PRAGMA writable_schema=RESET;');
+        }
+      }
+    }
+    db.run('PRAGMA query_only=ON;');
     function rows(sql,max=512) {
       const result = db.exec(sql + ' LIMIT ' + (max+1))[0]?.values || [];
       if (result.length > max) throw tooLarge();

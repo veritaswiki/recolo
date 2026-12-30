@@ -75,7 +75,7 @@ function collection(db,ctx,prefix) {
     const id = ctx.now+cardIds.size;
     cardIds.set(c.uid,id);
     const isCloze = ctx.types.get(ctx.notes.get(c.note_uid).note_type_uid).note_type.kind === 'cloze';
-    const queue = c.suspended ? -1 : ctx.buried(c) ? -2 : c.state;
+    const queue = c.suspended ? -1 : ctx.buried(c) ? -2 : c.state === 3 ? 1 : c.state;
     const due = c.state === 2 ? c.due_day : c.state ? Math.floor(c.due_at_ms/1000) : cardIds.size;
     const ivl = c.last_review_ms ? Math.max(1,Math.round((c.due_at_ms-c.last_review_ms)/DAY)) : 0;
     db.run('INSERT INTO cards VALUES (?,?,?,?,?,0,?,?,?,?,2500,?,?,0,0,0,0,?)',

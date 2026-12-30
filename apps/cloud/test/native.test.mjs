@@ -819,3 +819,111 @@ test('literal template images remain referenced through native restore and scope
   assert.doesNotMatch(card.back_html,/conditional\.png/);
   assert.deepEqual((await copy.rpc('media.check')).missing_files,[]);
 });
+
+test('Anki export maps relearning cards to queue 1 with Unix-second due while keeping negative queues',async t => {
+  const {rpc,bytes} = client('anki-relearning-queue');
+  const {deck_uid} = await rpc('deck.create',{name:'States'});
+  const labels = ['New','Learning','Review','Relearning','SuspendedRelearning','BuriedRelearning'];
+  for (const label of labels) await rpc('editor.save_note',{deck_uid,field_values:[label,'Answer']});
+  const byTitle = Object.fromEntries((await rpc('browser.query',{})).rows.map(c=>[c.title,c.card_uid]));
+  const rate = (label,rating) => rpc('review.commit',{card_uid:byTitle[label],rating});
+  await rate('Learning',1);
+  await rate('Review',3);
+  for (const label of ['Relearning','SuspendedRelearning','BuriedRelearning']) {
+    await rate(label,3);
+    await rate(label,1);
+  }
+  await rpc('review.suspend',{card_uid:byTitle.SuspendedRelearning,suspended:true});
+  await rpc('review.bury',{card_uid:byTitle.BuriedRelearning});
+
+  const SQL = await initSqlJs();
+  function readExport(pkg) {
+    const db = new SQL.Database(readPackage(pkg).db);
+    try {
+      const [cards] = db.exec('SELECT n.flds,c.type,c.queue,c.due FROM cards c JOIN notes n ON n.id=c.nid');
+      const revlogs = db.exec('SELECT count(*) FROM revlog')[0].values[0][0];
+      return {
+        revlogs,
+        byFront: Object.fromEntries(cards.values.map(([flds,type,queue,due])=>[flds.split('\x1f')[0],{type,queue,due}])),
+      };
+    } finally { db.close(); }
+  }
+  const snapshotCards = snapshot => {
+    const notes = new Map(snapshot.notes.map(n=>[n.uid,JSON.parse(n.fields_json)[0]]));
+    return Object.fromEntries(snapshot.cards.map(c=>[notes.get(c.note_uid),c]));
+  };
+  const specs = [
+    ['New',0,0,0],
+    ['Learning',1,1,1],
+    ['Review',2,2,2],
+    ['Relearning',3,1,1],
+    ['SuspendedRelearning',3,-1,-1],
+    ['BuriedRelearning',3,-2,-3],
+  ];
+  const check = (exported,snap,nativeMode=false) => {
+    assert.equal(Object.keys(exported.byFront).length,labels.length);
+    for (const [label,state,cloudQueue,nativeQueue] of specs) {
+      const card = snap[label], row = exported.byFront[label];
+      assert.equal(card.state,state,label);
+      assert.equal(row.type,state,label);
+      assert.equal(row.queue,nativeMode ? nativeQueue : cloudQueue,label);
+      if (state === 0) {
+        assert.ok(Number.isInteger(row.due) && row.due >= 1 && row.due <= labels.length,label);
+      } else if (state === 2) {
+        assert.equal(row.due,card.due_day,label);
+        assert.ok(row.due >= 0 && row.due < 1_000_000,label);
+      } else {
+        const dueSec = Math.floor(card.due_at_ms / 1000);
+        assert.ok(dueSec > 1_700_000_000,label);
+        assert.equal(row.due,dueSec,label);
+      }
+    }
+  };
+
+  const backup = unpack(gunzipSync(await bytes('/api/download/backup')));
+  const cloudSnap = snapshotCards(JSON.parse(new TextDecoder().decode(backup.get('records/snapshot.json'))));
+  const cloudExport = readExport(await bytes('/api/download/apkg'));
+  check(cloudExport,cloudSnap,false);
+  assert.equal(cloudExport.revlogs,8);
+
+  if (bin) {
+    const root = await mkdtemp(join(tmpdir(),'recolo-relearning-queue-'));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    const path = await extractBackup(bytes,join(root,'cloud'));
+    const nativeBackup = join(root,'native-backup');
+    const scheduled = join(root,'scheduled.apkg');
+    const unscheduled = join(root,'unscheduled.apkg');
+    const details = labels.map(label=>['browser.card_detail',{card_uid:byTitle[label]}]);
+    const [, ...results] = native(join(root,'vault'),[
+      ['backup.restore',{path}],
+      ...details,
+      ['backup.export',{path:nativeBackup}],
+      ['anki.export',{path:scheduled,include_scheduling:true}],
+      ['anki.export',{path:unscheduled,include_scheduling:false}],
+    ]);
+    const nativeSnap = snapshotCards(JSON.parse(await readFile(join(nativeBackup,'records/snapshot.json'),'utf8')));
+    const nativeScheduled = readExport(await readFile(scheduled));
+    check(nativeScheduled,nativeSnap,true);
+    assert.equal(nativeScheduled.revlogs,8);
+    for (const [i,label] of labels.entries()) {
+      const detail = results[i], row = nativeScheduled.byFront[label];
+      if (row.type === 1 || row.type === 3) {
+        assert.equal(row.due,Math.floor(detail.due_at_ms / 1000),label);
+        const cloudDue = cloudExport.byFront[label].due;
+        const tol = Math.max(2,Math.ceil(Math.abs(cloudDue - cloudSnap[label].last_review_ms / 1000) * 0.002));
+        assert.ok(Math.abs(row.due - cloudDue) <= tol,`${label}: ${row.due} vs ${cloudDue}`);
+      }
+    }
+    const nativeUnscheduled = readExport(await readFile(unscheduled));
+    assert.equal(nativeUnscheduled.revlogs,0);
+    assert.equal(Object.keys(nativeUnscheduled.byFront).length,labels.length);
+    for (const row of Object.values(nativeUnscheduled.byFront)) {
+      assert.equal(row.type,0);
+      assert.equal(row.queue,0);
+    }
+    assert.deepEqual(
+      Object.values(nativeUnscheduled.byFront).map(r=>r.due).sort((a,b)=>a-b),
+      labels.map((_,i)=>i+1),
+    );
+  }
+});

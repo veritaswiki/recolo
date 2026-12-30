@@ -3019,6 +3019,8 @@ priv fn populate_anki_export_db(
                             -1i64
                         } else if card_is_buried_on_day(c.buried_until_day, today_offset) {
                             -3i64
+                        } else if c.state == 3 {
+                            1i64
                         } else {
                             c.state
                         }
