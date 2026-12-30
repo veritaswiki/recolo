@@ -9,6 +9,7 @@ const LONG_TIMEOUT_METHODS = new Set([
   'backup.restore',
   'scheduler.import_gguf',
   'scheduler.step_rebuild',
+  'preset.evaluate_fsrs',
   'demo.seed',
 ]);
 
@@ -26,6 +27,14 @@ const INTERNAL_ERROR_CODES = new Set([
   'BRIDGE_CLOSED',
 ]);
 
+function mapRpcStatusCode(code) {
+  if (code === 'QUEUE_FULL') return 503;
+  if (INTERNAL_ERROR_CODES.has(code)) return 500;
+  if (code === 'NOT_FOUND' || code === 'METHOD_NOT_FOUND') return 404;
+  if (code === 'CONFLICT' || code === 'INVALID_STATE') return 409;
+  return 400;
+}
+
 export class RpcError extends Error {
   /**
    * @param {string} code
@@ -37,7 +46,7 @@ export class RpcError extends Error {
     this.name = 'RpcError';
     this.isRpcError = true;
     this.code = String(code || 'RPC_ERROR');
-    this.statusCode = opts.statusCode ?? (INTERNAL_ERROR_CODES.has(this.code) ? 500 : 400);
+    this.statusCode = opts.statusCode ?? mapRpcStatusCode(this.code);
     this.coreMs = typeof opts.coreMs === 'number' ? opts.coreMs : 0;
     if (opts.cause !== undefined) {
       this.cause = opts.cause;
@@ -50,8 +59,9 @@ export class RpcError extends Error {
  *
  * Guarantees strict FIFO request serialization (safe for SQLite single-writer
  * and deterministic NDJSON correlation), bounded-backoff auto-restart on
- * unexpected exits, per-request timeouts, latency telemetry, and graceful
- * EOF-first shutdown so SQLite closes cleanly.
+ * unexpected exits, bounded request queueing, O(1) incremental stdout line-size
+ * tracking, per-request timeouts, latency telemetry, and graceful EOF-first
+ * shutdown so SQLite closes cleanly.
  */
 export class RpcBridge {
   /**
@@ -63,6 +73,7 @@ export class RpcBridge {
    *   baseBackoffMs?: number,
    *   maxBackoffMs?: number,
    *   maxConsecutiveFailures?: number,
+   *   maxQueueSize?: number,
    *   shutdownGraceMs?: number,
    *   maxLineBytes?: number,
    *   extraArgs?: string[],
@@ -84,6 +95,7 @@ export class RpcBridge {
     this.baseBackoffMs = options.baseBackoffMs ?? 200;
     this.maxBackoffMs = options.maxBackoffMs ?? 5_000;
     this.maxConsecutiveFailures = options.maxConsecutiveFailures ?? 8;
+    this.maxQueueSize = options.maxQueueSize ?? 256;
     this.shutdownGraceMs = options.shutdownGraceMs ?? 4_000;
     this.maxLineBytes = options.maxLineBytes ?? 64 * 1024 * 1024;
     this.extraArgs = Array.isArray(options.extraArgs) ? [...options.extraArgs] : [];
@@ -91,7 +103,8 @@ export class RpcBridge {
 
     this._child = null;
     this._childStartedAt = 0;
-    this._state = 'idle'; // 'idle' | 'starting' | 'running' | 'restarting' | 'closing' | 'closed'
+    this._state = 'idle'; // 'idle' | 'starting' | 'running' | 'restarting' | 'failed' | 'closing' | 'closed'
+    this._permanentFailure = null;
     this._nextId = 1;
     this._queue = [];
     this._inFlight = null;
@@ -122,6 +135,7 @@ export class RpcBridge {
       clearTimeout(this._restartTimer);
       this._restartTimer = null;
     }
+    this._permanentFailure = null;
     this._spawnChild();
   }
 
@@ -140,6 +154,11 @@ export class RpcBridge {
     if (this._state === 'closing' || this._state === 'closed') {
       return Promise.reject(new RpcError('BRIDGE_CLOSED', 'RPC bridge is shutting down', { statusCode: 500 }));
     }
+    if (this._queue.length >= this.maxQueueSize) {
+      return Promise.reject(
+        new RpcError('QUEUE_FULL', `RPC queue reached limit (${this.maxQueueSize})`, { statusCode: 503 }),
+      );
+    }
 
     const timeoutMs =
       typeof options.timeoutMs === 'number' && options.timeoutMs > 0
@@ -148,7 +167,7 @@ export class RpcBridge {
           ? this.longTimeoutMs
           : this.defaultTimeoutMs;
 
-    if (this._state === 'idle') {
+    if (this._state === 'idle' || this._state === 'failed') {
       this._consecutiveFailures = 0;
       this.start();
     }
@@ -188,6 +207,8 @@ export class RpcBridge {
     const uptimeMs = this._child && this._childStartedAt ? Math.max(0, now - this._childStartedAt) : 0;
     return {
       status: this._state,
+      failed: this._state === 'failed',
+      failure_reason: this._permanentFailure,
       pid: this._child?.pid ?? null,
       uptime: Math.floor(uptimeMs / 1000),
       uptime_ms: uptimeMs,
@@ -227,7 +248,6 @@ export class RpcBridge {
       this._stabilityTimer = null;
     }
 
-    // Reject all unsent queued requests immediately.
     const queued = this._queue.splice(0, this._queue.length);
     for (const item of queued) {
       item.reject(new RpcError('BRIDGE_CLOSED', 'RPC bridge closed before request was dispatched', { statusCode: 500 }));
@@ -299,9 +319,10 @@ export class RpcBridge {
 
   _spawnChild() {
     this._state = 'starting';
-    let stdoutDecoder = new StringDecoder('utf8');
+    const stdoutDecoder = new StringDecoder('utf8');
     let stdoutBuf = '';
-    let stderrDecoder = new StringDecoder('utf8');
+    let stdoutByteLen = 0;
+    const stderrDecoder = new StringDecoder('utf8');
     let stderrBuf = '';
 
     const flushStderr = () => {
@@ -330,7 +351,6 @@ export class RpcBridge {
     this._childStartedAt = Date.now();
     this._state = 'running';
 
-    // Reset backoff counter if the child remains healthy for 5 seconds.
     if (this._stabilityTimer) {
       clearTimeout(this._stabilityTimer);
     }
@@ -349,7 +369,6 @@ export class RpcBridge {
     };
 
     child.stdin.on('error', (err) => {
-      // Prevent uncaught EPIPE when child exits mid-write.
       if (this._state !== 'closing' && this._state !== 'closed') {
         this._logError(`stdin error: ${err.code || err.message}`);
       }
@@ -357,11 +376,16 @@ export class RpcBridge {
 
     child.stdout.on('data', (chunk) => {
       if (this._child !== child) return;
+      stdoutByteLen += chunk.length;
       stdoutBuf += stdoutDecoder.write(chunk);
 
-      if (Buffer.byteLength(stdoutBuf, 'utf8') > this.maxLineBytes) {
+      if (stdoutByteLen > this.maxLineBytes && stdoutBuf.indexOf('\n') === -1) {
         this._logError(`stdout line exceeded ${this.maxLineBytes} bytes; restarting core`);
         stdoutBuf = '';
+        stdoutByteLen = 0;
+        if (this._state === 'running') {
+          this._state = 'restarting';
+        }
         this._rejectInFlight(
           new RpcError('RESPONSE_TOO_LARGE', 'Core RPC response exceeded safety limit', { statusCode: 500 }),
         );
@@ -374,7 +398,9 @@ export class RpcBridge {
       }
 
       let newlineIdx = stdoutBuf.indexOf('\n');
+      let consumedAny = false;
       while (newlineIdx !== -1) {
+        consumedAny = true;
         const rawLine = stdoutBuf.slice(0, newlineIdx);
         stdoutBuf = stdoutBuf.slice(newlineIdx + 1);
         const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
@@ -382,6 +408,9 @@ export class RpcBridge {
           this._handleStdoutLine(line);
         }
         newlineIdx = stdoutBuf.indexOf('\n');
+      }
+      if (consumedAny) {
+        stdoutByteLen = stdoutBuf.length === 0 ? 0 : Buffer.byteLength(stdoutBuf, 'utf8');
       }
     });
 
@@ -477,6 +506,9 @@ export class RpcBridge {
       this._inFlight = null;
       this._errors += 1;
       this._lastCoreMs = coreMs;
+      if (this._state === 'running') {
+        this._state = 'restarting';
+      }
       this._logError(`RPC "${req.method}" (id=${req.id}) timed out after ${req.timeoutMs}ms; restarting core`);
       req.reject(
         new RpcError('RPC_TIMEOUT', `RPC method "${req.method}" timed out after ${req.timeoutMs}ms`, {
@@ -484,7 +516,6 @@ export class RpcBridge {
           coreMs,
         }),
       );
-      // Restart wedged process so subsequent queued requests are not blocked.
       try {
         this._child?.kill('SIGKILL');
       } catch {
@@ -508,6 +539,7 @@ export class RpcBridge {
             cause: err,
           }),
         );
+        this._pump();
       });
     } catch (err) {
       clearTimeout(timer);
@@ -520,6 +552,7 @@ export class RpcBridge {
           cause: err,
         }),
       );
+      this._pump();
     }
   }
 
@@ -543,7 +576,6 @@ export class RpcBridge {
       this._childStartedAt = 0;
     }
 
-    // Ignore unexpected-exit logic during planned shutdown.
     if (this._state === 'closing' || this._state === 'closed') {
       return;
     }
@@ -566,7 +598,8 @@ export class RpcBridge {
 
     if (fatalSpawn || this._consecutiveFailures > this.maxConsecutiveFailures) {
       this._logError(`core failed permanently (${detail}); aborting auto-restart after ${this._consecutiveFailures} failures`);
-      this._state = 'idle';
+      this._state = 'failed';
+      this._permanentFailure = detail;
       const queued = this._queue.splice(0, this._queue.length);
       for (const item of queued) {
         this._errors += 1;

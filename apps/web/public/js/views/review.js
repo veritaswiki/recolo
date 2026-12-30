@@ -1,14 +1,15 @@
 /**
  * Recolo Active Review Studio
- * Pure card surface with KaTeX + custom audio pills, Type-Answer diff feedback,
- * True Focus Mode, tactile FSRS-7/RWKV rating dock, and earned Session Complete screen.
+ * Pure card surface with KaTeX + custom audio pills, Auto-Play Audio preference,
+ * Live FSRS-7 memory telemetry (S / D / R% + Leech indicator), Type-Answer diff feedback,
+ * True Focus Mode, tactile FSRS-7/RWKV rating dock, and Session Complete + Custom Study.
  */
 
 import { store } from '../store.js';
 import { t, pick, formatDeckPath, formatIntervalSecs } from '../i18n.js';
 import { icon } from '../icons.js';
 import { renderCardInto, replayCardAudio, stopCardAudio, renderTypeDiffHtml } from '../card_renderer.js';
-import { escapeHtml, escapeAttr, deckColorVar, modKeyLabel } from './shell.js';
+import { escapeHtml, escapeAttr, deckColorVar, modKeyLabel, openCustomStudyModal } from './shell.js';
 
 let wiredContainer = null;
 let currentActions = null;
@@ -16,6 +17,7 @@ let lastShellMode = ''; // 'card' | 'complete' | 'loading'
 let lastCompleteSig = '';
 let lastCardSurfaceKey = '';
 let lastHeaderSig = '';
+let lastTelemetrySig = '';
 let lastToolsSig = '';
 let lastDockSig = '';
 let lastTypeFeedbackSig = '';
@@ -51,6 +53,25 @@ function getIntervalLabel(card, ratingNum, lang) {
   return formatIntervalSecs(lang, fallbackSecs[ratingNum] || 86400);
 }
 
+function formatMemoryBadgesHtml(card, lang) {
+  const badges = [];
+  if (card.is_leech) {
+    badges.push(`<span class="pill pill-sm pill-warn" title="${escapeAttr(pick(lang, `遗忘 ${card.lapses || 4} 次`, `${card.lapses || 4} lapses`))}">${icon('alert', 11)} ${escapeHtml(t(lang, 'review.leech'))}</span>`);
+  }
+  if (typeof card.stability === 'number' && Number.isFinite(card.stability)) {
+    const sVal = card.stability >= 10 ? Math.round(card.stability) : Math.round(card.stability * 10) / 10;
+    badges.push(`<span class="telemetry-badge" title="${escapeAttr(t(lang, 'inspector.stability'))}">S ${sVal}${lang === 'en' ? 'd' : '天'}</span>`);
+  }
+  if (typeof card.difficulty === 'number' && Number.isFinite(card.difficulty)) {
+    badges.push(`<span class="telemetry-badge" title="${escapeAttr(t(lang, 'inspector.difficulty'))}">D ${card.difficulty.toFixed(1)}</span>`);
+  }
+  if (typeof card.retrievability === 'number' && Number.isFinite(card.retrievability)) {
+    const rPct = Math.round(card.retrievability * 1000) / 10;
+    badges.push(`<span class="telemetry-badge" title="${escapeAttr(t(lang, 'inspector.retrievability'))}">R ${rPct}%</span>`);
+  }
+  return badges.join('');
+}
+
 function wireReviewEvents(containerEl) {
   if (wiredContainer === containerEl) return;
   wiredContainer = containerEl;
@@ -83,6 +104,10 @@ function wireReviewEvents(containerEl) {
       replayActiveReviewAudio();
       return;
     }
+    if (target.closest('[data-action="toggle-auto-audio"]')) {
+      currentActions.setAutoPlayAudio(!state.autoPlayAudio);
+      return;
+    }
     if (target.closest('#btn-undo')) {
       currentActions.undoReview();
       return;
@@ -105,6 +130,14 @@ function wireReviewEvents(containerEl) {
       return;
     }
 
+    if (target.closest('#btn-session-custom-study')) {
+      openCustomStudyModal({
+        deckPrefix: state.selectedDeckPath || '',
+        lang: state.lang,
+        onStart: (params) => currentActions.runCustomStudy(params),
+      });
+      return;
+    }
     if (target.closest('[data-action="back-to-decks"]')) {
       store.set({ focusMode: false });
       currentActions.navigate('decks');
@@ -145,7 +178,7 @@ function renderSessionComplete(containerEl, state) {
   const lang = state.lang;
   const done = Number(state.review.sessionDone || 0);
   const good = Number(state.review.sessionGood || 0);
-  const acc = done > 0 ? `${Math.round((good / done) * 100)}%` : '—';
+  const acc = done > 0 ? `${Math.min(100, Math.round((good / done) * 100))}%` : '—';
   const todayTotal = Number(state.vault?.study_day?.studied_today || 0);
   const canUndo = Boolean(state.vault?.can_undo);
   const scope = state.selectedDeckPath ? formatDeckPath(state.selectedDeckPath) : t(lang, 'nav.allDecks');
@@ -191,11 +224,15 @@ function renderSessionComplete(containerEl, state) {
             ${icon('decks', 15)}
             <span>${escapeHtml(t(lang, 'review.backToDecks'))}</span>
           </button>
+          <button type="button" id="btn-session-custom-study" class="btn btn-soft btn-pill">
+            ${icon('zap', 15)}
+            <span>${escapeHtml(t(lang, 'decks.customStudy'))}</span>
+          </button>
           <button type="button" class="btn btn-secondary btn-pill" data-action="open-stats">
             ${icon('stats', 15)}
             <span>${escapeHtml(t(lang, 'decks.viewStats'))}</span>
           </button>
-          <button type="button" class="btn btn-soft btn-pill" data-action="create-card">
+          <button type="button" class="btn btn-ghost btn-pill" data-action="create-card">
             ${icon('plus', 15)}
             <span>${escapeHtml(t(lang, 'review.createCard'))}</span>
           </button>
@@ -251,12 +288,12 @@ export function renderReviewView(containerEl, state, actions) {
     return;
   }
 
-  // Ensure persistent card stage structure exists
   let shellEl = containerEl.querySelector('[data-review-mode="card"]');
   if (!shellEl || lastShellMode !== 'card') {
     lastShellMode = 'card';
     lastCardSurfaceKey = '';
     lastHeaderSig = '';
+    lastTelemetrySig = '';
     lastToolsSig = '';
     lastDockSig = '';
     lastTypeFeedbackSig = '';
@@ -265,6 +302,7 @@ export function renderReviewView(containerEl, state, actions) {
       <div class="review-shell" data-review-mode="card">
         <div data-review-header-slot></div>
         <div class="review-stage">
+          <div data-review-telemetry-slot></div>
           <div class="card-surface-shell" id="review-card-shell">
             <div id="review-card-surface" style="width:100%;"></div>
           </div>
@@ -287,7 +325,7 @@ export function renderReviewView(containerEl, state, actions) {
   const doneCount = Number(rev.sessionDone || 0);
   const progressPct = Math.min(100, Math.round((doneCount / Math.max(1, doneCount + totalRem)) * 100));
 
-  // 1. Header (Focus bar vs standard Review header)
+  // 1. Header
   const headerSig = `${state.focusMode}|${lang}|${card.deck_path}|${card.template_name}|${doneCount}|${dueCount}|${newCount}`;
   if (headerSig !== lastHeaderSig) {
     lastHeaderSig = headerSig;
@@ -338,7 +376,18 @@ export function renderReviewView(containerEl, state, actions) {
     }
   }
 
-  // 2. Card Surface transition classes + keyed mount
+  // 1b. Subtle FSRS-7 Memory Telemetry Strip (shown outside Focus Mode when card has memory metrics or is Leech)
+  const telemetrySig = `${state.focusMode}|${lang}|${card.card_uid}|${card.is_leech}|${card.stability}|${card.difficulty}|${card.retrievability}`;
+  if (telemetrySig !== lastTelemetrySig) {
+    lastTelemetrySig = telemetrySig;
+    const telSlot = shellEl.querySelector('[data-review-telemetry-slot]');
+    if (telSlot) {
+      const inner = state.focusMode ? '' : formatMemoryBadgesHtml(card, lang);
+      telSlot.innerHTML = inner ? `<div class="review-telemetry-strip">${inner}</div>` : '';
+    }
+  }
+
+  // 2. Card Surface
   const cardShellEl = shellEl.querySelector('#review-card-shell');
   if (cardShellEl) {
     cardShellEl.classList.toggle('is-flipping', Boolean(rev.flipping));
@@ -355,7 +404,7 @@ export function renderReviewView(containerEl, state, actions) {
     ? (rev.renderedBack?.back_audio ?? card.back_audio ?? [])
     : (card.front_audio ?? []);
 
-  const surfaceKey = `${card.card_uid}|${revealed ? 'back' : 'front'}|${activeHtml.length}|${activeHtml.slice(0, 64)}|${rev.renderedBack ? '1' : '0'}|${lang}`;
+  const surfaceKey = `${card.card_uid}|${revealed ? 'back' : 'front'}|${rev.renderedBack ? '1' : '0'}|${lang}|${activeHtml}|${activeCss}`;
   if (surfaceKey !== lastCardSurfaceKey) {
     lastCardSurfaceKey = surfaceKey;
     const surfaceEl = shellEl.querySelector('#review-card-surface');
@@ -365,10 +414,11 @@ export function renderReviewView(containerEl, state, actions) {
       audio: activeAudio,
       lang,
       side: revealed ? 'back' : 'front',
+      autoPlay: Boolean(state.autoPlayAudio),
     });
   }
 
-  // 3. Type-Answer Input Bar (keep mounted without clobbering user typing!)
+  // 3. Type-Answer Input Bar
   const typeSlot = shellEl.querySelector('[data-type-answer-slot]');
   const showTypeInput = Boolean(card.has_type_answer && !revealed);
   if (typeSlot) {
@@ -397,7 +447,7 @@ export function renderReviewView(containerEl, state, actions) {
     }
   }
 
-  // 4. Type-Answer Comparison Feedback Bar (when revealed on a type-answer card)
+  // 4. Type-Answer Comparison Feedback Bar
   const feedbackSlot = shellEl.querySelector('[data-type-feedback-slot]');
   const showFeedback = Boolean(card.has_type_answer && revealed);
   const expected = rev.renderedBack?.type_answer_expected ?? card.type_answer_expected ?? '';
@@ -427,7 +477,7 @@ export function renderReviewView(containerEl, state, actions) {
   // 5. Action Tools Strip
   const canUndo = Boolean(state.vault?.can_undo);
   const hasAudio = Array.isArray(activeAudio) && activeAudio.length > 0;
-  const toolsSig = `${state.focusMode}|${revealed}|${canUndo}|${hasAudio}|${card.suspended}|${lang}`;
+  const toolsSig = `${state.focusMode}|${revealed}|${canUndo}|${hasAudio}|${state.autoPlayAudio}|${card.suspended}|${lang}`;
   if (toolsSig !== lastToolsSig) {
     lastToolsSig = toolsSig;
     const toolsSlot = shellEl.querySelector('[data-review-tools-slot]');
@@ -453,6 +503,9 @@ export function renderReviewView(containerEl, state, actions) {
               <span>${escapeHtml(t(lang, 'review.replayAudio'))}</span>
               <kbd class="kbd">R</kbd>
             </button>
+            <button type="button" class="btn btn-ghost btn-sm${state.autoPlayAudio ? ' is-active' : ''}" data-action="toggle-auto-audio" aria-pressed="${state.autoPlayAudio ? 'true' : 'false'}">
+              <span>${escapeHtml(t(lang, 'review.autoAudio'))}</span>
+            </button>
           ` : ''}
           <span class="review-tools-sep" aria-hidden="true"></span>
           ${canUndo ? `
@@ -477,7 +530,7 @@ export function renderReviewView(containerEl, state, actions) {
     }
   }
 
-  // 6. Primary Review Dock (Show Answer vs 4 Tactile Rating Buttons)
+  // 6. Primary Review Dock
   const intervalsKey = (card.intervals || []).map((x) => `${x.rating}:${x.label_zh}:${x.label_en}:${x.secs}`).join(',');
   const dockSig = `${revealed}|${lang}|${card.card_uid}|${intervalsKey}`;
   if (dockSig !== lastDockSig) {

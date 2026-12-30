@@ -1,7 +1,8 @@
 /**
  * Recolo Decks Home View
- * Warm Editorial Hero, decoupled search capsule + primary Start Review CTA,
- * Grid & Collapsible Tree List views, Inline Deck Creator, Popover Menus & Empty State.
+ * Warm Editorial Hero with Custom Study & Start Review CTAs,
+ * Grid & Collapsible Tree List views, Inline Deck Creator,
+ * Viewport-clamped `#popover-root` Portal Menus & Empty State.
  */
 
 import { store, savePersistedPrefs } from '../store.js';
@@ -15,12 +16,17 @@ import {
   openConfirmModal,
   openPromptModal,
   openLimitsModal,
+  openCustomStudyModal,
 } from './shell.js';
 
 let creatingDeck = false;
 let openPopoverUid = '';
+let openPopoverAnchor = null;
+let openPopoverAt = 0;
+let openPopoverScrollTop = 0;
 let rootRef = null;
 let wiredContainer = null;
+let portalWired = false;
 let currentActions = null;
 let lastRenderedEmpty = null;
 let lastHeroSig = '';
@@ -38,7 +44,7 @@ export function isDeckPopoverOpen() {
 
 export function openDeckInlineForm() {
   creatingDeck = true;
-  openPopoverUid = '';
+  closeDeckPopover();
   if (rootRef && currentActions) {
     renderDecksView(rootRef, store.get(), currentActions);
     requestAnimationFrame(() => {
@@ -56,23 +62,165 @@ export function closeDeckInlineForm() {
   }
 }
 
+function clearPopoverPortal() {
+  if (typeof document === 'undefined') return;
+  const portal = document.getElementById('popover-root');
+  if (portal) portal.innerHTML = '';
+}
+
 export function closeDeckPopover() {
-  if (!openPopoverUid) return;
+  if (!openPopoverUid) {
+    clearPopoverPortal();
+    return;
+  }
+  const prevUid = openPopoverUid;
   openPopoverUid = '';
-  if (rootRef && currentActions) {
-    lastDecksBodySig = '';
-    renderDecksView(rootRef, store.get(), currentActions);
+  openPopoverAnchor = null;
+  openPopoverAt = 0;
+  clearPopoverPortal();
+  if (rootRef) {
+    rootRef.querySelectorAll(`[data-popover-toggle="${CSS.escape(prevUid)}"]`).forEach((btn) => {
+      btn.setAttribute('aria-expanded', 'false');
+    });
   }
 }
 
-// Close open deck popover on outside click
-if (typeof document !== 'undefined') {
+function positionPopoverMenu(menuEl, anchorEl) {
+  if (!(menuEl instanceof HTMLElement) || !(anchorEl instanceof Element)) return;
+  const anchorRect = anchorEl.getBoundingClientRect();
+  const menuRect = menuEl.getBoundingClientRect();
+  const margin = 10;
+  let left = anchorRect.right - menuRect.width;
+  let top = anchorRect.bottom + 5;
+
+  if (left < margin) left = margin;
+  if (left + menuRect.width > window.innerWidth - margin) {
+    left = Math.max(margin, window.innerWidth - margin - menuRect.width);
+  }
+  if (top + menuRect.height > window.innerHeight - margin && anchorRect.top - menuRect.height - 5 >= margin) {
+    top = anchorRect.top - menuRect.height - 5;
+  }
+
+  menuEl.style.left = `${Math.round(left)}px`;
+  menuEl.style.top = `${Math.round(top)}px`;
+}
+
+function mountPopoverPortal(deck, anchorEl, lang) {
+  if (typeof document === 'undefined' || !deck || !(anchorEl instanceof Element)) return;
+  const portal = document.getElementById('popover-root');
+  if (!portal) return;
+
+  portal.innerHTML = `
+    <div class="popover-menu" role="menu" data-deck-menu="${escapeAttr(deck.uid)}">
+      <button type="button" class="popover-item" role="menuitem" data-deck-act="custom" data-deck-uid="${escapeAttr(deck.uid)}">
+        ${icon('zap', 14)}
+        <span>${escapeHtml(t(lang, 'decks.customStudy'))}</span>
+      </button>
+      <button type="button" class="popover-item" role="menuitem" data-deck-act="rename" data-deck-uid="${escapeAttr(deck.uid)}">
+        ${icon('edit', 14)}
+        <span>${escapeHtml(t(lang, 'decks.rename'))}</span>
+      </button>
+      <button type="button" class="popover-item" role="menuitem" data-deck-act="limits" data-deck-uid="${escapeAttr(deck.uid)}">
+        ${icon('sliders', 14)}
+        <span>${escapeHtml(t(lang, 'decks.limits'))}</span>
+      </button>
+      <button type="button" class="popover-item" role="menuitem" data-deck-act="export" data-deck-uid="${escapeAttr(deck.uid)}">
+        ${icon('download', 14)}
+        <span>${escapeHtml(t(lang, 'decks.exportApkg'))}</span>
+      </button>
+      <div class="popover-sep"></div>
+      <button type="button" class="popover-item is-danger" role="menuitem" data-deck-act="delete" data-deck-uid="${escapeAttr(deck.uid)}">
+        ${icon('trash', 14)}
+        <span>${escapeHtml(t(lang, 'decks.deleteDeck'))}</span>
+      </button>
+    </div>
+  `;
+
+  const menuEl = portal.querySelector('.popover-menu');
+  if (!(menuEl instanceof HTMLElement)) return;
+  const scroller = anchorEl.closest('.main-viewport');
+  openPopoverAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  openPopoverScrollTop = scroller ? scroller.scrollTop : window.scrollY;
+  positionPopoverMenu(menuEl, anchorEl);
+}
+
+function handleDeckMenuAction(act, uid) {
+  const state = store.get();
+  const decks = state.vault?.decks || [];
+  const deck = decks.find((d) => d.uid === uid);
+  closeDeckPopover();
+  if (!deck || !currentActions) return;
+
+  const lang = state.lang;
+  if (act === 'custom') {
+    openCustomStudyModal({
+      deckPrefix: deck.full_path,
+      lang,
+      onStart: (params) => currentActions.runCustomStudy(params),
+    });
+  } else if (act === 'rename') {
+    openPromptModal({
+      title: t(lang, 'decks.rename'),
+      label: t(lang, 'decks.deckName'),
+      initialValue: deck.full_path || deck.name,
+      confirmLabel: t(lang, 'common.save'),
+      onConfirm: (newName) => currentActions.renameDeck(deck.uid, newName),
+    });
+  } else if (act === 'limits') {
+    openLimitsModal(deck, lang, (nl, rl) => currentActions.setDeckLimits(deck.uid, nl, rl));
+  } else if (act === 'export') {
+    currentActions.exportApkg(deck.full_path);
+  } else if (act === 'delete') {
+    openConfirmModal({
+      title: t(lang, 'decks.confirmDeleteTitle', { name: formatDeckPath(deck.full_path || deck.name) }),
+      description: t(lang, 'decks.confirmDeleteDesc'),
+      confirmLabel: t(lang, 'common.delete'),
+      danger: true,
+      onConfirm: () => currentActions.deleteDeck(deck.uid),
+    });
+  }
+}
+
+function wireGlobalPopoverPortal() {
+  if (portalWired || typeof document === 'undefined') return;
+  portalWired = true;
+
   document.addEventListener('click', (ev) => {
-    if (!openPopoverUid) return;
     const target = ev.target instanceof Element ? ev.target : null;
-    if (target && target.closest('.popover-wrap')) return;
+    if (!target) return;
+
+    const menuAct = target.closest('#popover-root [data-deck-act]');
+    if (menuAct) {
+      ev.stopPropagation();
+      const act = menuAct.getAttribute('data-deck-act') || '';
+      const uid = menuAct.getAttribute('data-deck-uid') || '';
+      handleDeckMenuAction(act, uid);
+      return;
+    }
+
+    if (!openPopoverUid) return;
+    if (target.closest('#popover-root .popover-menu') || target.closest('[data-popover-toggle]')) return;
     closeDeckPopover();
   });
+
+  window.addEventListener('resize', () => {
+    if (openPopoverUid) closeDeckPopover();
+  });
+  document.addEventListener('scroll', (ev) => {
+    if (!openPopoverUid) return;
+    if (ev.target instanceof Element && ev.target.closest('#popover-root')) return;
+    const nowTs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const scroller = openPopoverAnchor?.closest?.('.main-viewport');
+    const currTop = scroller ? scroller.scrollTop : window.scrollY;
+    if (nowTs - openPopoverAt < 220 || Math.abs(currTop - openPopoverScrollTop) < 24) {
+      const menuEl = document.querySelector('#popover-root .popover-menu');
+      if (menuEl instanceof HTMLElement && openPopoverAnchor?.isConnected) {
+        positionPopoverMenu(menuEl, openPopoverAnchor);
+        return;
+      }
+    }
+    closeDeckPopover();
+  }, true);
 }
 
 function getScopedMetrics(state) {
@@ -110,7 +258,6 @@ function getScopedMetrics(state) {
     };
   }
 
-  // Fallback aggregate for prefix
   let due = 0;
   let nw = 0;
   let done = 0;
@@ -129,30 +276,6 @@ function getScopedMetrics(state) {
     done,
     resetLabel: studyDay.reset_label || '04:00',
   };
-}
-
-function renderPopoverMenuHtml(deck, lang) {
-  return `
-    <div class="popover-menu" role="menu" data-deck-menu="${escapeAttr(deck.uid)}">
-      <button type="button" class="popover-item" role="menuitem" data-deck-act="rename" data-deck-uid="${escapeAttr(deck.uid)}">
-        ${icon('edit', 14)}
-        <span>${escapeHtml(t(lang, 'decks.rename'))}</span>
-      </button>
-      <button type="button" class="popover-item" role="menuitem" data-deck-act="limits" data-deck-uid="${escapeAttr(deck.uid)}">
-        ${icon('sliders', 14)}
-        <span>${escapeHtml(t(lang, 'decks.limits'))}</span>
-      </button>
-      <button type="button" class="popover-item" role="menuitem" data-deck-act="export" data-deck-uid="${escapeAttr(deck.uid)}">
-        ${icon('download', 14)}
-        <span>${escapeHtml(t(lang, 'decks.exportApkg'))}</span>
-      </button>
-      <div class="popover-sep"></div>
-      <button type="button" class="popover-item is-danger" role="menuitem" data-deck-act="delete" data-deck-uid="${escapeAttr(deck.uid)}">
-        ${icon('trash', 14)}
-        <span>${escapeHtml(t(lang, 'decks.deleteDeck'))}</span>
-      </button>
-    </div>
-  `;
 }
 
 function renderInlineCreateHtml(decks, lang) {
@@ -214,10 +337,9 @@ function renderDeckGridHtml(decks, state) {
                   ${icon('inspector', 14)}
                 </button>
                 <div class="popover-wrap">
-                  <button type="button" class="btn btn-ghost btn-icon btn-sm" data-popover-toggle="${escapeAttr(d.uid)}" aria-haspopup="menu" aria-expanded="${menuOpen ? 'true' : 'false'}" aria-label="Deck actions">
+                  <button type="button" class="btn btn-ghost btn-icon btn-sm" data-popover-toggle="${escapeAttr(d.uid)}" aria-haspopup="menu" aria-expanded="${menuOpen ? 'true' : 'false'}" aria-label="${escapeAttr(pick(lang, '卡组更多操作', 'Deck actions'))}">
                     ${icon('moreHorizontal', 15)}
                   </button>
-                  ${menuOpen ? renderPopoverMenuHtml(d, lang) : ''}
                 </div>
               </div>
             </div>
@@ -260,7 +382,7 @@ function renderDeckListHtml(decks, state) {
         const color = deckColorVar(d.full_path);
 
         const toggleHtml = hasChildren
-          ? `<button type="button" class="deck-tree-toggle" data-list-toggle="${escapeAttr(d.full_path)}" aria-label="Toggle subdecks">${icon(collapsed ? 'chevronRight' : 'chevronDown', 14)}</button>`
+          ? `<button type="button" class="deck-tree-toggle" data-list-toggle="${escapeAttr(d.full_path)}" aria-label="${escapeAttr(pick(lang, '展开/折叠子卡组', 'Toggle subdecks'))}">${icon(collapsed ? 'chevronRight' : 'chevronDown', 14)}</button>`
           : `<span class="deck-tree-toggle is-spacer"></span>`;
 
         return `
@@ -277,10 +399,9 @@ function renderDeckListHtml(decks, state) {
                 ${icon('arrowRight', 13)}
               </button>
               <div class="popover-wrap">
-                <button type="button" class="btn btn-ghost btn-icon btn-sm" data-popover-toggle="${escapeAttr(d.uid)}" aria-haspopup="menu" aria-expanded="${menuOpen ? 'true' : 'false'}" aria-label="Deck actions">
+                <button type="button" class="btn btn-ghost btn-icon btn-sm" data-popover-toggle="${escapeAttr(d.uid)}" aria-haspopup="menu" aria-expanded="${menuOpen ? 'true' : 'false'}" aria-label="${escapeAttr(pick(lang, '卡组更多操作', 'Deck actions'))}">
                   ${icon('moreHorizontal', 15)}
                 </button>
-                ${menuOpen ? renderPopoverMenuHtml(d, lang) : ''}
               </div>
             </div>
           </div>
@@ -291,6 +412,7 @@ function renderDeckListHtml(decks, state) {
 }
 
 function wireDecksEvents(containerEl) {
+  wireGlobalPopoverPortal();
   if (wiredContainer === containerEl) return;
   wiredContainer = containerEl;
 
@@ -302,6 +424,14 @@ function wireDecksEvents(containerEl) {
 
     if (target.closest('#btn-start-review')) {
       currentActions.startStudy(state.selectedDeckPath || '');
+      return;
+    }
+    if (target.closest('#btn-custom-study')) {
+      openCustomStudyModal({
+        deckPrefix: state.selectedDeckPath || '',
+        lang: state.lang,
+        onStart: (params) => currentActions.runCustomStudy(params),
+      });
       return;
     }
     if (target.closest('#btn-seed-demo')) {
@@ -342,6 +472,7 @@ function wireDecksEvents(containerEl) {
     if (viewBtn) {
       const mode = viewBtn.getAttribute('data-deck-view');
       if (mode === 'grid' || mode === 'list') {
+        closeDeckPopover();
         store.set({ deckViewMode: mode });
         savePersistedPrefs(store.get());
       }
@@ -358,6 +489,7 @@ function wireDecksEvents(containerEl) {
     const studyBtn = target.closest('[data-study-deck]');
     if (studyBtn) {
       ev.stopPropagation();
+      closeDeckPopover();
       currentActions.startStudy(studyBtn.getAttribute('data-study-deck') || '');
       return;
     }
@@ -366,44 +498,17 @@ function wireDecksEvents(containerEl) {
     if (popToggle) {
       ev.stopPropagation();
       const uid = popToggle.getAttribute('data-popover-toggle') || '';
-      openPopoverUid = openPopoverUid === uid ? '' : uid;
-      lastDecksBodySig = '';
-      renderDecksView(containerEl, store.get(), currentActions);
-      return;
-    }
-
-    const menuAct = target.closest('[data-deck-act]');
-    if (menuAct) {
-      ev.stopPropagation();
-      const act = menuAct.getAttribute('data-deck-act');
-      const uid = menuAct.getAttribute('data-deck-uid') || '';
-      const deck = decks.find((d) => d.uid === uid);
-      openPopoverUid = '';
-      lastDecksBodySig = '';
-      renderDecksView(containerEl, store.get(), currentActions);
-      if (!deck) return;
-
-      const lang = state.lang;
-      if (act === 'rename') {
-        openPromptModal({
-          title: t(lang, 'decks.rename'),
-          label: t(lang, 'decks.deckName'),
-          initialValue: deck.full_path || deck.name,
-          confirmLabel: t(lang, 'common.save'),
-          onConfirm: (newName) => currentActions.renameDeck(deck.uid, newName),
-        });
-      } else if (act === 'limits') {
-        openLimitsModal(deck, lang, (nl, rl) => currentActions.setDeckLimits(deck.uid, nl, rl));
-      } else if (act === 'export') {
-        currentActions.exportApkg(deck.full_path);
-      } else if (act === 'delete') {
-        openConfirmModal({
-          title: t(lang, 'decks.confirmDeleteTitle', { name: formatDeckPath(deck.full_path || deck.name) }),
-          description: t(lang, 'decks.confirmDeleteDesc'),
-          confirmLabel: t(lang, 'common.delete'),
-          danger: true,
-          onConfirm: () => currentActions.deleteDeck(deck.uid),
-        });
+      if (openPopoverUid === uid) {
+        closeDeckPopover();
+      } else {
+        closeDeckPopover();
+        const deck = decks.find((d) => d.uid === uid);
+        if (deck) {
+          openPopoverUid = uid;
+          openPopoverAnchor = popToggle;
+          popToggle.setAttribute('aria-expanded', 'true');
+          mountPopoverPortal(deck, popToggle, state.lang);
+        }
       }
       return;
     }
@@ -452,7 +557,6 @@ export function renderDecksView(containerEl, state, actions) {
 
   const lang = state.lang;
 
-  // Initial loading state before vault.state arrives
   if (!state.ready && !state.vault) {
     lastRenderedEmpty = null;
     containerEl.innerHTML = `
@@ -471,8 +575,8 @@ export function renderDecksView(containerEl, state, actions) {
   const decks = state.vault?.decks || [];
   const isEmpty = decks.length === 0;
 
-  // Empty Vault welcoming screen
   if (isEmpty) {
+    closeDeckPopover();
     const inlineHtml = renderInlineCreateHtml([], lang);
     const sig = `empty|${lang}|${creatingDeck}`;
     if (lastRenderedEmpty === true && lastDecksBodySig === sig && containerEl.querySelector('[data-decks-empty="1"]')) return;
@@ -509,7 +613,6 @@ export function renderDecksView(containerEl, state, actions) {
     return;
   }
 
-  // Mount persistent non-empty page skeleton once so `#deck-search` never loses focus
   let pageEl = containerEl.querySelector('[data-decks-page="1"]');
   if (!pageEl || lastRenderedEmpty !== false) {
     lastRenderedEmpty = false;
@@ -526,7 +629,7 @@ export function renderDecksView(containerEl, state, actions) {
             <div class="search-capsule">
               ${icon('search', 16)}
               <input id="deck-search" type="search" autocomplete="off" spellcheck="false" placeholder="${escapeAttr(t(lang, 'decks.searchPlaceholder'))}" value="${escapeAttr(state.deckSearch || '')}">
-              <button type="button" class="btn btn-ghost btn-icon btn-sm" data-action="clear-deck-search" aria-label="Clear" ${state.deckSearch ? '' : 'hidden'}>
+              <button type="button" class="btn btn-ghost btn-icon btn-sm" data-action="clear-deck-search" aria-label="${escapeAttr(pick(lang, '清空筛选', 'Clear'))}" ${state.deckSearch ? '' : 'hidden'}>
                 ${icon('x', 13)}
               </button>
             </div>
@@ -544,7 +647,6 @@ export function renderDecksView(containerEl, state, actions) {
     pageEl = containerEl.querySelector('[data-decks-page="1"]');
   }
 
-  // Keep search input synced cleanly without clobbering active typing
   const searchInp = pageEl.querySelector('#deck-search');
   const clearSearchBtn = pageEl.querySelector('[data-action="clear-deck-search"]');
   if (searchInp instanceof HTMLInputElement) {
@@ -557,14 +659,13 @@ export function renderDecksView(containerEl, state, actions) {
     clearSearchBtn.hidden = !(state.deckSearch || '').length;
   }
 
-  // Sync CTA button text on language switch
   const startBtn = pageEl.querySelector('#btn-start-review');
   if (startBtn) {
     const labelSpan = startBtn.querySelector('span');
     if (labelSpan) labelSpan.textContent = t(lang, 'decks.startReview');
   }
 
-  // 1. Update Hero Top/Headline/Metrics/Progress
+  // 1. Hero Top / Headline / Metrics / Progress + Custom Study button
   const metrics = getScopedMetrics(state);
   const heroPct = metrics.ready === 0 && metrics.done > 0
     ? 100
@@ -587,10 +688,16 @@ export function renderDecksView(containerEl, state, actions) {
             <span>${escapeHtml(t(lang, 'decks.resetAt', { time: metrics.resetLabel }))}</span>
             ${state.selectedDeckPath ? `<button type="button" class="btn btn-ghost btn-sm btn-pill" data-action="clear-deck-scope" style="height:22px;padding:0 8px;font-size:11.5px;">${icon('x', 11)} ${escapeHtml(t(lang, 'nav.allDecks'))}</button>` : ''}
           </div>
-          <button type="button" class="btn btn-ghost btn-sm btn-pill" data-action="view-stats">
-            <span>${escapeHtml(t(lang, 'decks.viewStats'))}</span>
-            ${icon('arrowRight', 13)}
-          </button>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button type="button" id="btn-custom-study" class="btn btn-soft btn-sm btn-pill">
+              ${icon('zap', 13)}
+              <span>${escapeHtml(t(lang, 'decks.customStudy'))}</span>
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm btn-pill" data-action="view-stats">
+              <span>${escapeHtml(t(lang, 'decks.viewStats'))}</span>
+              ${icon('arrowRight', 13)}
+            </button>
+          </div>
         </div>
         <h1 class="hero-headline" style="margin-top:12px;">${escapeHtml(headline)}</h1>
         <div class="hero-metrics" style="margin-top:12px;">
@@ -607,7 +714,6 @@ export function renderDecksView(containerEl, state, actions) {
     }
   }
 
-  // Filter decks by search and/or selected scope
   const q = (state.deckSearch || '').trim().toLowerCase();
   const filteredDecks = decks.filter((d) => {
     if (q) {
@@ -617,7 +723,7 @@ export function renderDecksView(containerEl, state, actions) {
     return true;
   });
 
-  // 2. Update Toolbar
+  // 2. Toolbar
   const toolbarSig = `${lang}|${filteredDecks.length}|${state.deckViewMode}`;
   if (toolbarSig !== lastToolbarSig) {
     lastToolbarSig = toolbarSig;
@@ -651,7 +757,7 @@ export function renderDecksView(containerEl, state, actions) {
     }
   }
 
-  // 3. Update Inline Create Deck Form (only re-render when toggled or deck options change)
+  // 3. Inline Create Deck Form
   const inlineSig = `${creatingDeck}|${lang}|${decks.map((d) => d.full_path).join(',')}`;
   if (inlineSig !== lastInlineSig) {
     lastInlineSig = inlineSig;
@@ -661,9 +767,9 @@ export function renderDecksView(containerEl, state, actions) {
     }
   }
 
-  // 4. Update Deck Grid / List Body
+  // 4. Deck Grid / List Body
   const collapsedKey = [...(state.collapsedDecks || [])].sort().join('|');
-  const bodySig = `${lang}|${state.deckViewMode}|${state.selectedDeckPath}|${openPopoverUid}|${collapsedKey}|${filteredDecks.map((d) => `${d.uid}:${d.full_path}:${d.due_count}:${d.new_count}:${d.reviewed_today}:${d.new_today}:${d.total_count}`).join(';')}`;
+  const bodySig = `${lang}|${state.deckViewMode}|${state.selectedDeckPath}|${collapsedKey}|${filteredDecks.map((d) => `${d.uid}:${d.full_path}:${d.due_count}:${d.new_count}:${d.reviewed_today}:${d.new_today}:${d.total_count}`).join(';')}`;
   if (bodySig !== lastDecksBodySig) {
     lastDecksBodySig = bodySig;
     const bodyEl = pageEl.querySelector('[data-decks-body]');
@@ -680,6 +786,9 @@ export function renderDecksView(containerEl, state, actions) {
       } else {
         bodyEl.innerHTML = renderDeckGridHtml(filteredDecks, state);
       }
+    }
+    if (openPopoverUid && (!openPopoverAnchor || !openPopoverAnchor.isConnected)) {
+      closeDeckPopover();
     }
   }
 }

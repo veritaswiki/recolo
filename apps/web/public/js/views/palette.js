@@ -1,20 +1,26 @@
 /**
  * Recolo Raycast-Grade Command Palette
  * Frosted glass overlay, fuzzy matching across Navigation / Actions / Decks,
- * hover-safe active tracking, full keyboard navigation, and zero-tofu hints.
+ * PLUS live debounced global card search via `browser.query`, focus restoration,
+ * Tab focus trap, hover-safe active tracking, and full keyboard navigation.
  */
 
 import { store } from '../store.js';
-import { t, pick, formatDeckPath } from '../i18n.js';
+import { rpc } from '../rpc.js';
+import { t, pick, formatDeckPath, localizeCardState } from '../i18n.js';
 import { icon } from '../icons.js';
-import { escapeHtml, escapeAttr, deckColorVar, modKeyLabel } from './shell.js';
+import { escapeHtml, escapeAttr, deckColorVar, modKeyLabel, openCustomStudyModal, openShortcutsModal } from './shell.js';
 
 let backdropEl = null;
 let inputEl = null;
 let listEl = null;
+let restoreFocusEl = null;
 let queryText = '';
 let activeIndex = 0;
 let flatItems = [];
+let remoteCards = [];
+let cardSearchTimer = null;
+let cardSearchSeq = 0;
 let lastPointerX = -1;
 let lastPointerY = -1;
 let currentActions = null;
@@ -23,13 +29,6 @@ export function isPaletteMounted() {
   return backdropEl !== null && backdropEl.isConnected;
 }
 
-/**
- * Simple, fast subsequence + word-boundary fuzzy score.
- * Returns -1 when query does not match.
- * @param {string} haystack
- * @param {string} needle
- * @returns {number}
- */
 function fuzzyScore(haystack, needle) {
   const q = needle.trim().toLowerCase();
   if (!q) return 1;
@@ -42,7 +41,6 @@ function fuzzyScore(haystack, needle) {
     return (boundary ? 800 : 600) - idx;
   }
 
-  // Subsequence match
   let qi = 0;
   let score = 0;
   let streak = 0;
@@ -59,6 +57,33 @@ function fuzzyScore(haystack, needle) {
     }
   }
   return qi === q.length ? score : -1;
+}
+
+function scheduleRemoteCardSearch(q) {
+  clearTimeout(cardSearchTimer);
+  const trimmed = q.trim();
+  if (trimmed.length < 2) {
+    if (remoteCards.length > 0) {
+      remoteCards = [];
+      renderList(store.get(), currentActions);
+    }
+    return;
+  }
+  const seq = ++cardSearchSeq;
+  cardSearchTimer = setTimeout(async () => {
+    try {
+      const res = await rpc('browser.query', {
+        query: trimmed,
+        limit: 8,
+        offset: 0,
+      });
+      if (seq !== cardSearchSeq || !isPaletteMounted()) return;
+      remoteCards = Array.isArray(res?.rows) ? res.rows : [];
+      renderList(store.get(), currentActions);
+    } catch (_err) {
+      /* ignore transient search error */
+    }
+  }, 130);
 }
 
 function buildCommands(state, actions) {
@@ -107,7 +132,7 @@ function buildCommands(state, actions) {
       id: 'nav-settings',
       group: 'nav',
       label: t(lang, 'nav.settings'),
-      keywords: 'settings preferences theme language backup scheduler 设置 偏好 主题',
+      keywords: 'settings preferences theme language backup scheduler fsrs 设置 偏好 主题',
       icon: 'settings',
       shortcut: 'Alt+5',
       run: () => actions.navigate('settings'),
@@ -116,7 +141,7 @@ function buildCommands(state, actions) {
       id: 'nav-statistics',
       group: 'nav',
       label: t(lang, 'nav.statistics'),
-      keywords: 'statistics stats charts heatmap calendar 统计 图表 热力图 日历',
+      keywords: 'statistics stats charts heatmap calendar retention 统计 图表 热力图 日历 保持率',
       icon: 'stats',
       shortcut: 'Alt+6',
       run: () => actions.navigate('statistics'),
@@ -132,6 +157,19 @@ function buildCommands(state, actions) {
       icon: 'plus',
       shortcut: 'N',
       run: () => actions.startNewNote(),
+    },
+    {
+      id: 'act-custom-study',
+      group: 'actions',
+      label: t(lang, 'decks.customStudy'),
+      keywords: 'custom study ahead cram lapsed limits 自定义学习 提前复习 强化遗忘',
+      icon: 'zap',
+      shortcut: '',
+      run: () => openCustomStudyModal({
+        deckPrefix: state.selectedDeckPath || '',
+        lang,
+        onStart: (params) => actions.runCustomStudy(params),
+      }),
     },
     {
       id: 'act-new-deck',
@@ -150,6 +188,15 @@ function buildCommands(state, actions) {
       icon: state.focusMode ? 'exitFocus' : 'focus',
       shortcut: 'F',
       run: () => actions.toggleFocusMode(),
+    },
+    {
+      id: 'act-shortcuts',
+      group: 'actions',
+      label: t(lang, 'shell.shortcuts'),
+      keywords: 'keyboard shortcuts hotkeys help 快捷键 帮助',
+      icon: 'keyboard',
+      shortcut: '?',
+      run: () => openShortcutsModal(lang),
     },
     {
       id: 'act-theme',
@@ -268,18 +315,46 @@ function renderList(state, actions) {
     matched.sort((a, b) => b.score - a.score);
   }
 
-  const groupOrder = ['nav', 'actions', 'decks'];
+  const cardItems = q.length >= 2
+    ? remoteCards.map((row) => ({
+        id: `card-${row.card_uid}`,
+        group: 'cards',
+        label: row.title || pick(lang, '(无标题)', '(Untitled)'),
+        sub: `${formatDeckPath(row.deck_path)} · ${localizeCardState(lang, row.suspended ? 'suspended' : (row.buried ? 'buried' : row.state))}`,
+        deckPath: row.deck_path,
+        shortcut: '',
+        run: () => {
+          store.set((prev) => ({
+            browser: {
+              ...prev.browser,
+              query: q,
+              deckPrefix: '',
+              state: 'all',
+              offset: 0,
+              selectedIds: new Set(),
+            },
+          }));
+          actions.navigate('browser');
+          actions.inspectBrowserCard(row.card_uid);
+        },
+      }))
+    : [];
+
+  const groupOrder = ['nav', 'actions', 'decks', 'cards'];
   const groupLabels = {
     nav: t(lang, 'palette.group.nav'),
     actions: t(lang, 'palette.group.actions'),
     decks: t(lang, 'palette.group.decks'),
+    cards: t(lang, 'palette.group.cards'),
   };
 
   flatItems = [];
   let html = '';
 
   for (const grp of groupOrder) {
-    const groupRows = matched.filter((m) => m.item.group === grp).map((m) => m.item);
+    const groupRows = grp === 'cards'
+      ? cardItems
+      : matched.filter((m) => m.item.group === grp).map((m) => m.item);
     if (groupRows.length === 0) continue;
 
     html += `<div class="palette-group-label">${escapeHtml(groupLabels[grp])}</div>`;
@@ -334,23 +409,31 @@ function syncActiveRow(scroll = true) {
 function executeIndex(idx) {
   const item = flatItems[idx];
   if (!item) return;
-  closePaletteDom();
+  closePaletteDom(false);
   store.set({ paletteOpen: false });
   if (typeof item.run === 'function') {
     item.run();
   }
 }
 
-function closePaletteDom() {
+function closePaletteDom(restoreFocus = true) {
+  clearTimeout(cardSearchTimer);
+  cardSearchSeq++;
   if (backdropEl && backdropEl.isConnected) {
     backdropEl.remove();
   }
+  const prevFocus = restoreFocusEl;
   backdropEl = null;
   inputEl = null;
   listEl = null;
+  restoreFocusEl = null;
   queryText = '';
+  remoteCards = [];
   activeIndex = 0;
   flatItems = [];
+  if (restoreFocus && prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
+    prevFocus.focus();
+  }
 }
 
 /**
@@ -361,7 +444,7 @@ function closePaletteDom() {
 export function renderPaletteOverlay(state, actions) {
   currentActions = actions;
   if (!state.paletteOpen) {
-    closePaletteDom();
+    closePaletteDom(true);
     return;
   }
 
@@ -369,7 +452,9 @@ export function renderPaletteOverlay(state, actions) {
   if (!root) return;
 
   if (!backdropEl || !backdropEl.isConnected) {
+    restoreFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     queryText = '';
+    remoteCards = [];
     activeIndex = 0;
     lastPointerX = -1;
     lastPointerY = -1;
@@ -410,10 +495,22 @@ export function renderPaletteOverlay(state, actions) {
       queryText = inputEl.value;
       activeIndex = 0;
       renderList(store.get(), currentActions);
+      scheduleRemoteCardSearch(queryText);
     });
 
-    inputEl.addEventListener('keydown', (ev) => {
+    backdropEl.addEventListener('keydown', (ev) => {
       if (ev.isComposing) return;
+      if (ev.key === 'Tab') {
+        ev.preventDefault();
+        if (flatItems.length > 0) {
+          activeIndex = ev.shiftKey
+            ? (activeIndex - 1 + flatItems.length) % flatItems.length
+            : (activeIndex + 1) % flatItems.length;
+          syncActiveRow(true);
+        }
+        inputEl?.focus();
+        return;
+      }
       if (ev.key === 'ArrowDown') {
         ev.preventDefault();
         if (flatItems.length > 0) {
@@ -443,7 +540,6 @@ export function renderPaletteOverlay(state, actions) {
       }
     });
 
-    // Hover-safe pointer tracking: only change highlight when pointer actually moved
     listEl.addEventListener('pointermove', (ev) => {
       if (Math.abs(ev.clientX - lastPointerX) < 2 && Math.abs(ev.clientY - lastPointerY) < 2) return;
       lastPointerX = ev.clientX;
@@ -466,10 +562,10 @@ export function renderPaletteOverlay(state, actions) {
 
     root.appendChild(backdropEl);
     renderList(state, actions);
+    inputEl?.focus();
     requestAnimationFrame(() => inputEl?.focus());
     return;
   }
 
-  // Already mounted: refresh list if vault/lang changed while open
   renderList(state, actions);
 }

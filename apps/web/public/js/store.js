@@ -23,6 +23,7 @@ function createInitialState() {
     theme: 'light', // 'light' | 'dark'
     lang: 'zh', // 'zh' | 'en'
     reducedMotion: false,
+    autoPlayAudio: false,
     selectedDeckPath: '',
     collapsedDecks: new Set(),
     deckViewMode: 'grid', // 'grid' | 'list'
@@ -37,6 +38,7 @@ function createInitialState() {
       sessionDone: 0,
       sessionAgain: 0,
       sessionGood: 0,
+      sessionHistory: [],
       flipping: false,
       animatingOut: false,
     },
@@ -45,10 +47,13 @@ function createInitialState() {
       state: 'all',
       tag: '',
       deckPrefix: '',
+      sortBy: 'due',
+      sortDir: '',
       offset: 0,
       limit: 50,
       total: 0,
       rows: [],
+      availableTags: [],
       loading: false,
       selectedIds: new Set(),
       activeCardUid: '',
@@ -60,10 +65,13 @@ function createInitialState() {
       deckUid: '',
       noteTypeUid: '',
       fieldValues: [],
+      pinnedFields: {},
+      mediaRefs: [],
+      duplicateInfo: null,
       tags: [],
       templateOrdinal: 0,
       clozeOrdinal: 1,
-      previewSide: 'front',
+      previewSide: 'front', // 'front' | 'back' | 'both'
       preview: null,
       tab: 'fields', // 'fields' | 'template'
       dirty: false,
@@ -81,6 +89,12 @@ function createInitialState() {
       data: null,
       loading: false,
       error: null,
+    },
+    settingsUi: {
+      fsrsEval: null,
+      fsrsBusy: false,
+      mediaHealth: null,
+      mediaBusy: false,
     },
     toasts: [],
   };
@@ -240,6 +254,7 @@ export function loadPersistedPrefs() {
         if (parsed.theme === 'light' || parsed.theme === 'dark') patch.theme = parsed.theme;
         if (parsed.lang === 'zh' || parsed.lang === 'en') patch.lang = parsed.lang;
         if (typeof parsed.reducedMotion === 'boolean') patch.reducedMotion = parsed.reducedMotion;
+        if (typeof parsed.autoPlayAudio === 'boolean') patch.autoPlayAudio = parsed.autoPlayAudio;
         if (typeof parsed.sidebarOpen === 'boolean') patch.sidebarOpen = parsed.sidebarOpen;
         if (Number.isFinite(parsed.sidebarWidth)) patch.sidebarWidth = clamp(parsed.sidebarWidth, 196, 340, 248);
         if (Number.isFinite(parsed.inspectorWidth)) patch.inspectorWidth = clamp(parsed.inspectorWidth, 280, 480, 340);
@@ -274,6 +289,7 @@ export function savePersistedPrefs(state = store.get()) {
       theme: state.theme === 'dark' ? 'dark' : 'light',
       lang: state.lang === 'en' ? 'en' : 'zh',
       reducedMotion: Boolean(state.reducedMotion),
+      autoPlayAudio: Boolean(state.autoPlayAudio),
       sidebarOpen: Boolean(state.sidebarOpen),
       sidebarWidth: clamp(state.sidebarWidth, 196, 340, 248),
       inspectorWidth: clamp(state.inspectorWidth, 280, 480, 340),

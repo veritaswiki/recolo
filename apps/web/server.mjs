@@ -4,11 +4,12 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import zlib from 'node:zlib';
+import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { RpcBridge, RpcError } from './rpc-bridge.mjs';
 
-export const GATEWAY_VERSION = '0.6.0-web';
+export const GATEWAY_VERSION = '0.7.0-web';
 
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SERVER_DIR, '..', '..');
@@ -17,12 +18,40 @@ const DEFAULT_KATEX_DIR = path.join(REPO_ROOT, 'assets', 'katex');
 const DEFAULT_FAVICON_PATH = path.join(REPO_ROOT, 'assets', 'icons', 'Recolo.svg');
 
 const MAX_RPC_BODY_BYTES = 8 * 1024 * 1024; // 8 MiB
+const MAX_MEDIA_UPLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB
 const MAX_APKG_UPLOAD_BYTES = 256 * 1024 * 1024; // 256 MiB
 const MAX_GGUF_UPLOAD_BYTES = 512 * 1024 * 1024; // 512 MiB
 const MAX_BACKUP_UPLOAD_BYTES = 512 * 1024 * 1024; // 512 MiB
 const MAX_BACKUP_EXTRACT_BYTES = 1024 * 1024 * 1024; // 1 GiB
 const MAX_BACKUP_EXTRACT_FILES = 20_000;
 const SSE_PING_INTERVAL_MS = 25_000;
+
+const APP_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+  "img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; " +
+  "connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'";
+
+const MEDIA_CSP =
+  "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox";
+
+const ALLOWED_MEDIA_UPLOAD_EXTS = [
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg',
+  '.mp3', '.wav', '.m4a', '.ogg', '.oga', '.opus', '.flac', '.aac', '.webm',
+];
+
+const DANGEROUS_MEDIA_SERVE_EXTS = new Set(['.html', '.htm', '.xhtml', '.js', '.mjs']);
+
+/**
+ * RPC methods that accept raw host filesystem paths are strictly forbidden over HTTP `POST /api/rpc`.
+ * Legitimate file imports/exports MUST pass through the gateway's confined `/api/upload/*` and `/api/download/*` routes.
+ */
+const FORBIDDEN_HTTP_RPC_METHODS = new Set([
+  'anki.import',
+  'anki.export',
+  'backup.export',
+  'backup.restore',
+  'scheduler.import_gguf',
+]);
 
 const MIME_TYPES = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -69,8 +98,12 @@ const MUTATING_EXACT_METHODS = new Set([
   'review.undo',
   'review.bury',
   'review.suspend',
+  'review.custom_study',
+  'preset.update',
+  'preset.evaluate_fsrs',
   'browser.bulk',
   'settings.update',
+  'media.check',
   'anki.import',
   'backup.restore',
   'demo.seed',
@@ -103,6 +136,7 @@ export function detectCoreBinary(repoRoot = REPO_ROOT) {
   }
   const candidates = [
     path.join(repoRoot, 'build', 'recolo-linux-desktop'),
+    path.join(repoRoot, 'build', 'recolo-linux'),
     path.join(repoRoot, 'build', 'recolo-linux-desktop-dev'),
     path.join(repoRoot, 'build', 'recolo-desktop'),
   ];
@@ -123,6 +157,7 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
     port: Number.parseInt(env.RECOLO_PORT || '4173', 10),
     host: env.RECOLO_HOST || '127.0.0.1',
     bin: env.RECOLO_BIN || '',
+    authToken: env.RECOLO_AUTH_TOKEN || '',
     demo: env.RECOLO_DEMO === '1' || env.RECOLO_DEMO === 'true',
     help: false,
   };
@@ -170,6 +205,9 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
       case '--bin':
         opts.bin = readValue();
         break;
+      case '--token':
+        opts.authToken = readValue();
+        break;
       default:
         throw new Error(`Unknown option: ${arg}`);
     }
@@ -185,10 +223,44 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
 }
 
 function isLocalHostname(hostname) {
-  const h = hostname.toLowerCase();
+  const h = String(hostname || '').toLowerCase();
   return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
 }
 
+function parseHostHeader(rawHost) {
+  if (!rawHost || typeof rawHost !== 'string') return null;
+  if (/[\s@/\\?#]/.test(rawHost)) return null;
+  try {
+    const u = new URL(`http://${rawHost}`);
+    return { hostname: u.hostname, port: u.port || '80', host: u.host };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Blocks DNS-rebinding attacks when bound to loopback by ensuring `Host` header
+ * matches the bound host/port or a local loopback alias on the exact bound port.
+ */
+function checkHostHeader(req, serverHost, serverPort) {
+  const rawHost = req.headers.host;
+  if (!rawHost) return true;
+  const parsed = parseHostHeader(rawHost);
+  if (!parsed) return false;
+  if (isLocalHostname(serverHost)) {
+    return isLocalHostname(parsed.hostname) && parsed.port === String(serverPort);
+  }
+  if (serverHost === '0.0.0.0' || serverHost === '::' || serverHost === '[::]') {
+    return true;
+  }
+  return parsed.hostname.toLowerCase() === serverHost.replace(/^\[|\]$/g, '').toLowerCase() &&
+    parsed.port === String(serverPort);
+}
+
+/**
+ * Validates `Origin` strictly against the exact host+port (preventing cross-port
+ * `http://localhost:9999` or external web page CORS reads/writes).
+ */
 function checkOrigin(req, serverHost, serverPort) {
   const origin = req.headers.origin;
   if (!origin) {
@@ -204,10 +276,28 @@ function checkOrigin(req, serverHost, serverPort) {
     return { allowed: false, reflectOrigin: null };
   }
   const reqHostHeader = req.headers.host || `${serverHost}:${serverPort}`;
-  if (parsed.host === reqHostHeader || isLocalHostname(parsed.hostname)) {
+  if (parsed.host === reqHostHeader) {
+    return { allowed: true, reflectOrigin: origin };
+  }
+  const originPort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+  if (isLocalHostname(serverHost) && isLocalHostname(parsed.hostname) && originPort === String(serverPort)) {
     return { allowed: true, reflectOrigin: origin };
   }
   return { allowed: false, reflectOrigin: null };
+}
+
+function verifyAuthToken(req, urlObj, expectedToken) {
+  if (!expectedToken) return true;
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const headerTok = typeof req.headers['x-recolo-token'] === 'string' ? req.headers['x-recolo-token'].trim() : '';
+  const queryTok = urlObj?.searchParams?.get('token') || '';
+  const candidate = bearer || headerTok || queryTok;
+  if (!candidate) return false;
+  const a = Buffer.from(candidate, 'utf8');
+  const b = Buffer.from(expectedToken, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 function applySecurityHeaders(res, reflectOrigin) {
@@ -253,15 +343,15 @@ class HttpError extends Error {
   }
 }
 
-async function readJsonBody(req, maxBytes) {
+async function readRawBody(req, maxBytes) {
   const contentLength = req.headers['content-length'];
   if (contentLength !== undefined) {
     const declared = Number.parseInt(contentLength, 10);
     if (Number.isFinite(declared) && declared > maxBytes) {
+      req.resume();
       throw new HttpError(413, 'PAYLOAD_TOO_LARGE', `Request body exceeds ${maxBytes} bytes`);
     }
   }
-
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
@@ -271,17 +361,69 @@ async function readJsonBody(req, maxBytes) {
     }
     chunks.push(chunk);
   }
-
   if (total === 0) {
     throw new HttpError(400, 'EMPTY_BODY', 'Request body is empty');
   }
+  return Buffer.concat(chunks, total);
+}
 
-  const text = Buffer.concat(chunks, total).toString('utf8');
+async function readJsonBody(req, maxBytes) {
+  const buf = await readRawBody(req, maxBytes);
+  const text = buf.toString('utf8');
   try {
     return JSON.parse(text);
   } catch {
     throw new HttpError(400, 'INVALID_JSON', 'Request body is not valid JSON');
   }
+}
+
+/**
+ * Extracts `{ filename, data }` from either a raw binary upload (using `X-Filename`)
+ * or a `multipart/form-data` single-file upload without external dependencies.
+ */
+function parseMultipartSingleFile(bodyBuf, contentType) {
+  const match = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
+  if (!match) {
+    throw new HttpError(400, 'INVALID_MULTIPART', 'Missing multipart boundary');
+  }
+  const boundary = `--${match[1] || match[2]}`;
+  const boundaryBytes = Buffer.from(boundary, 'utf8');
+  const firstIdx = bodyBuf.indexOf(boundaryBytes);
+  if (firstIdx === -1) {
+    throw new HttpError(400, 'INVALID_MULTIPART', 'Multipart boundary not found in body');
+  }
+
+  let cursor = firstIdx + boundaryBytes.length;
+  while (cursor < bodyBuf.length) {
+    if (bodyBuf[cursor] === 0x2d && bodyBuf[cursor + 1] === 0x2d) break; // '--' end
+    if (bodyBuf[cursor] === 0x0d && bodyBuf[cursor + 1] === 0x0a) cursor += 2;
+    else if (bodyBuf[cursor] === 0x0a) cursor += 1;
+
+    const headerEndCrlf = bodyBuf.indexOf(Buffer.from('\r\n\r\n'), cursor);
+    const headerEndLf = headerEndCrlf === -1 ? bodyBuf.indexOf(Buffer.from('\n\n'), cursor) : -1;
+    const headerEnd = headerEndCrlf !== -1 ? headerEndCrlf : headerEndLf;
+    const sepLen = headerEndCrlf !== -1 ? 4 : 2;
+    if (headerEnd === -1) break;
+
+    const headersText = bodyBuf.subarray(cursor, headerEnd).toString('utf8');
+    const dataStart = headerEnd + sepLen;
+    const nextBoundary = bodyBuf.indexOf(boundaryBytes, dataStart);
+    if (nextBoundary === -1) break;
+
+    let dataEnd = nextBoundary;
+    if (bodyBuf[dataEnd - 2] === 0x0d && bodyBuf[dataEnd - 1] === 0x0a) dataEnd -= 2;
+    else if (bodyBuf[dataEnd - 1] === 0x0a) dataEnd -= 1;
+
+    const fnMatch = /filename="([^"]*)"/i.exec(headersText);
+    if (fnMatch) {
+      return {
+        filename: fnMatch[1],
+        data: bodyBuf.subarray(dataStart, dataEnd),
+      };
+    }
+    cursor = nextBoundary + boundaryBytes.length;
+  }
+  throw new HttpError(400, 'INVALID_MULTIPART', 'No file part found in multipart upload');
 }
 
 async function streamBodyToFile(req, destPath, maxBytes) {
@@ -381,7 +523,6 @@ export async function resolveConfinedFile(rootDir, rawSubpath) {
     return { status: 403 };
   }
 
-  // 1. Reject raw traversal / null-byte / backslash encodings BEFORE decoding or URL normalization.
   if (
     rawSubpath.includes('\0') ||
     /%00/i.test(rawSubpath) ||
@@ -399,7 +540,6 @@ export async function resolveConfinedFile(rootDir, rawSubpath) {
     return { status: 400 };
   }
 
-  // 2. Re-check after percent-decoding (catches %2e%2e, %2f..%2f, encoded NUL/backslash).
   if (decoded.includes('\0') || decoded.includes('\\')) {
     return { status: 403 };
   }
@@ -432,7 +572,6 @@ export async function resolveConfinedFile(rootDir, rawSubpath) {
   }
   const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
 
-  // 3. Walk each component to detect symlinks escaping `realRoot` (including broken symlinks).
   let current = realRoot;
   for (const seg of segments) {
     current = path.join(current, seg);
@@ -450,7 +589,6 @@ export async function resolveConfinedFile(rootDir, rawSubpath) {
       try {
         resolvedLink = await fsp.realpath(current);
       } catch {
-        // Broken symlink inside confined directory is rejected as 403.
         return { status: 403 };
       }
       if (resolvedLink !== realRoot && !resolvedLink.startsWith(realRootPrefix)) {
@@ -491,7 +629,6 @@ function parseByteRange(rangeHeader, fileSize) {
   const trimmed = rangeHeader.trim();
   if (!trimmed.toLowerCase().startsWith('bytes=')) return { invalid: true };
   const spec = trimmed.slice(6).trim();
-  // Support single range (multiple comma-separated ranges return invalid/416 or first range).
   if (spec.includes(',')) return { invalid: true };
   const dashIdx = spec.indexOf('-');
   if (dashIdx === -1) return { invalid: true };
@@ -506,7 +643,6 @@ function parseByteRange(rangeHeader, fileSize) {
   let start;
   let end;
   if (startStr === '') {
-    // Suffix byte range: bytes=-500
     if (!/^\d+$/.test(endStr)) return { invalid: true };
     const suffixLen = Number.parseInt(endStr, 10);
     if (suffixLen <= 0) return { unsatisfiable: true };
@@ -531,7 +667,7 @@ function parseByteRange(rangeHeader, fileSize) {
 }
 
 async function serveFile(req, res, filePath, stat, options = {}) {
-  const { cacheControl = 'no-cache', allowRange = false } = options;
+  const { cacheControl = 'no-cache', allowRange = false, extraHeaders = {} } = options;
   const mimeType = getMimeType(filePath);
   const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
   const lastModified = stat.mtime.toUTCString();
@@ -542,6 +678,9 @@ async function serveFile(req, res, filePath, stat, options = {}) {
   res.setHeader('Cache-Control', cacheControl);
   if (allowRange) {
     res.setHeader('Accept-Ranges', 'bytes');
+  }
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    res.setHeader(k, v);
   }
 
   const isHead = req.method === 'HEAD';
@@ -634,7 +773,6 @@ function buildTarHeader(relPath, size, mtimeSec, typeFlag) {
   writeOctal(header, 124, 12, typeFlag === '5' ? 0 : size);
   writeOctal(header, 136, 12, mtimeSec);
 
-  // Fill checksum field with spaces before summing.
   header.fill(0x20, 148, 156);
   header[156] = typeFlag.charCodeAt(0);
   header.write('ustar\0', 257, 6, 'ascii');
@@ -859,7 +997,6 @@ async function extractTarSafe(tarFilePath, destDir) {
         throw new HttpError(400, 'INVALID_BACKUP_ARCHIVE', 'Truncated tar entry in backup');
       }
 
-      // Handle PAX extended header (path override) and GNU LongLink ('L') safely.
       if (typeFlag === 'x' || typeFlag === 'g' || typeFlag === 'L') {
         if (typeFlag === 'x' && entrySize <= 65_536) {
           const paxBuf = Buffer.alloc(entrySize);
@@ -889,7 +1026,6 @@ async function extractTarSafe(tarFilePath, destDir) {
         throw new HttpError(400, 'INVALID_BACKUP_ARCHIVE', `Unsupported tar entry type '${typeFlag}' (symlinks/special files are forbidden)`);
       }
 
-      // Ignore root '.' directory entries.
       if (rawName === '.' || rawName === './') {
         pos += dataBlocks;
         continue;
@@ -940,7 +1076,6 @@ async function extractTarSafe(tarFilePath, destDir) {
     await fh.close();
   }
 
-  // If backup.json lives inside a single top-level directory, unwrap it cleanly.
   const directIndex = path.join(resolvedDest, 'backup.json');
   try {
     await fsp.access(directIndex);
@@ -992,7 +1127,6 @@ async function prepareUploadedBackupPath(uploadPath, tmpDir) {
     return await extractTarSafe(uploadPath, path.join(tmpDir, 'extracted'));
   }
 
-  // Non-tar format (e.g. single-file archive handled directly by core).
   return uploadPath;
 }
 
@@ -1005,6 +1139,7 @@ export function createGatewayServer(options) {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 4173;
   const demo = Boolean(options.demo);
+  const authToken = options.authToken ? String(options.authToken) : '';
   const publicDir = path.resolve(options.publicDir ?? DEFAULT_PUBLIC_DIR);
   const katexDir = path.resolve(options.katexDir ?? DEFAULT_KATEX_DIR);
   const faviconPath = path.resolve(options.faviconPath ?? DEFAULT_FAVICON_PATH);
@@ -1075,6 +1210,11 @@ export function createGatewayServer(options) {
   }
 
   async function handleRpc(req, res) {
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    if (!ct.includes('application/json')) {
+      throw new HttpError(415, 'UNSUPPORTED_MEDIA_TYPE', 'POST /api/rpc requires Content-Type: application/json');
+    }
+
     const body = await readJsonBody(req, MAX_RPC_BODY_BYTES);
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       throw new HttpError(400, 'INVALID_REQUEST', 'RPC payload must be a JSON object');
@@ -1083,6 +1223,13 @@ export function createGatewayServer(options) {
     const params = body.params === undefined || body.params === null ? {} : body.params;
     if (typeof method !== 'string' || method.length === 0 || method.length > 128) {
       throw new HttpError(400, 'INVALID_METHOD', 'Field "method" must be a non-empty string');
+    }
+    if (FORBIDDEN_HTTP_RPC_METHODS.has(method)) {
+      throw new HttpError(
+        403,
+        'FORBIDDEN_RPC_METHOD',
+        `RPC method "${method}" cannot be invoked directly over HTTP; use /api/upload/* or /api/download/*.`,
+      );
     }
     if (typeof params !== 'object' || Array.isArray(params)) {
       throw new HttpError(400, 'INVALID_PARAMS', 'Field "params" must be a JSON object');
@@ -1096,13 +1243,103 @@ export function createGatewayServer(options) {
       sendJson(res, 200, { ok: true, result }, { 'X-Recolo-Core-Ms': coreMs.toFixed(2) });
     } catch (err) {
       if (err instanceof RpcError || err?.isRpcError) {
-        const status = err.statusCode === 500 ? 500 : 400;
+        const status = Number.isInteger(err.statusCode) ? err.statusCode : 400;
         const headers = typeof err.coreMs === 'number' ? { 'X-Recolo-Core-Ms': err.coreMs.toFixed(2) } : {};
         sendJson(res, status, { ok: false, error: { code: err.code, message: err.message } }, headers);
         return;
       }
       throw err;
     }
+  }
+
+  async function handleUploadMedia(req, res) {
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    let rawName = '';
+    let dataBuf;
+
+    if (ct.includes('multipart/form-data')) {
+      const fullBuf = await readRawBody(req, MAX_MEDIA_UPLOAD_BYTES);
+      const part = parseMultipartSingleFile(fullBuf, req.headers['content-type'] || '');
+      rawName = part.filename || '';
+      dataBuf = part.data;
+    } else {
+      rawName = typeof req.headers['x-filename'] === 'string' ? req.headers['x-filename'] : '';
+      dataBuf = await readRawBody(req, MAX_MEDIA_UPLOAD_BYTES);
+    }
+
+    if (!dataBuf || dataBuf.length === 0) {
+      throw new HttpError(400, 'EMPTY_BODY', 'Uploaded media file is empty');
+    }
+
+    let decodedName = rawName;
+    try {
+      decodedName = decodeURIComponent(rawName);
+    } catch {
+      decodedName = rawName;
+    }
+    const baseClean = path.basename(decodedName || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+    const ext = path.extname(baseClean).toLowerCase();
+    if (!ext || !ALLOWED_MEDIA_UPLOAD_EXTS.includes(ext)) {
+      throw new HttpError(
+        415,
+        'UNSUPPORTED_MEDIA_TYPE',
+        `Unsupported media file extension "${ext || '(none)'}" (allowed: ${ALLOWED_MEDIA_UPLOAD_EXTS.join(', ')})`,
+      );
+    }
+
+    const stemRaw = baseClean.slice(0, baseClean.length - ext.length) || 'media';
+    const stem = stemRaw.slice(0, 80);
+    const shaHex = crypto.createHash('sha256').update(dataBuf).digest('hex');
+
+    const mediaDir = path.join(vaultDir, 'media');
+    await fsp.mkdir(mediaDir, { recursive: true });
+
+    let finalName = `${stem}${ext}`;
+    const candidatePath = path.join(mediaDir, finalName);
+    try {
+      const existingBuf = await fsp.readFile(candidatePath);
+      const existingSha = crypto.createHash('sha256').update(existingBuf).digest('hex');
+      if (existingSha === shaHex) {
+        sendJson(res, 200, {
+          ok: true,
+          result: {
+            filename: finalName,
+            rel_path: `media/${finalName}`,
+            url: `/media/${encodeURIComponent(finalName)}`,
+            bytes: dataBuf.length,
+            mime: getMimeType(finalName),
+            deduplicated: true,
+          },
+        });
+        return;
+      }
+      finalName = `${stem}-${shaHex.slice(0, 8)}${ext}`;
+    } catch {
+      // File does not exist yet; keep `finalName`.
+    }
+
+    const finalPath = path.join(mediaDir, finalName);
+    const tmpPath = path.join(mediaDir, `.tmp-${process.pid}-${crypto.randomBytes(8).toString('hex')}`);
+    try {
+      await fsp.writeFile(tmpPath, dataBuf, { mode: 0o644, flag: 'wx' });
+      await fsp.rename(tmpPath, finalPath);
+    } catch (err) {
+      await fsp.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+
+    broadcastSse('vault-changed', { method: 'media.upload', filename: finalName, ts: Date.now() });
+    sendJson(res, 200, {
+      ok: true,
+      result: {
+        filename: finalName,
+        rel_path: `media/${finalName}`,
+        url: `/media/${encodeURIComponent(finalName)}`,
+        bytes: dataBuf.length,
+        mime: getMimeType(finalName),
+        deduplicated: false,
+      },
+    });
   }
 
   async function handleUploadApkg(req, res) {
@@ -1124,7 +1361,7 @@ export function createGatewayServer(options) {
     } catch (err) {
       await cleanup();
       if (err instanceof RpcError || err?.isRpcError) {
-        const status = err.statusCode === 500 ? 500 : 400;
+        const status = Number.isInteger(err.statusCode) ? err.statusCode : 400;
         sendJson(
           res,
           status,
@@ -1165,7 +1402,7 @@ export function createGatewayServer(options) {
         return;
       }
       if (err instanceof RpcError || err?.isRpcError) {
-        const status = err.statusCode === 500 ? 500 : 400;
+        const status = Number.isInteger(err.statusCode) ? err.statusCode : 400;
         sendJson(res, status, { ok: false, error: { code: err.code, message: err.message } });
         return;
       }
@@ -1194,7 +1431,7 @@ export function createGatewayServer(options) {
     } catch (err) {
       await cleanup();
       if (err instanceof RpcError || err?.isRpcError) {
-        const status = err.statusCode === 500 ? 500 : 400;
+        const status = Number.isInteger(err.statusCode) ? err.statusCode : 400;
         sendJson(
           res,
           status,
@@ -1212,7 +1449,6 @@ export function createGatewayServer(options) {
   async function handleDownloadBackup(req, res) {
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'recolo-backup-out-'));
     try {
-      // Pass a non-existent child path inside tmpDir (required by full_backup.blood).
       const exportTarget = path.join(tmpDir, 'backup');
       const { result, coreMs } = await bridge.callTimed('backup.export', { path: exportTarget });
 
@@ -1271,7 +1507,7 @@ export function createGatewayServer(options) {
         return;
       }
       if (err instanceof RpcError || err?.isRpcError) {
-        const status = err.statusCode === 500 ? 500 : 400;
+        const status = Number.isInteger(err.statusCode) ? err.statusCode : 400;
         sendJson(res, status, { ok: false, error: { code: err.code, message: err.message } });
         return;
       }
@@ -1302,7 +1538,7 @@ export function createGatewayServer(options) {
     } catch (err) {
       await cleanup();
       if (err instanceof RpcError || err?.isRpcError) {
-        const status = err.statusCode === 500 ? 500 : 400;
+        const status = Number.isInteger(err.statusCode) ? err.statusCode : 400;
         sendJson(
           res,
           status,
@@ -1318,7 +1554,6 @@ export function createGatewayServer(options) {
   }
 
   async function handleStatic(req, res, rawPath) {
-    // Reject obvious traversal/null-byte/backslash attempts even on trailing-slash paths.
     if (
       rawPath.includes('\0') ||
       /%00/i.test(rawPath) ||
@@ -1335,9 +1570,12 @@ export function createGatewayServer(options) {
     if (!isRoot) {
       const resolved = await resolveConfinedFile(publicDir, cleanRaw.slice(1));
       if (resolved.status === 200) {
+        const ext = path.extname(resolved.filePath).toLowerCase();
+        const extraHeaders = ext === '.html' || ext === '.htm' ? { 'Content-Security-Policy': APP_CSP } : {};
         await serveFile(req, res, resolved.filePath, resolved.stat, {
           cacheControl: 'no-cache',
           allowRange: false,
+          extraHeaders,
         });
         return;
       }
@@ -1345,7 +1583,6 @@ export function createGatewayServer(options) {
         sendText(res, resolved.status, resolved.status === 403 ? 'Forbidden' : 'Bad Request');
         return;
       }
-      // Missing static asset with a known asset extension returns 404 (avoid serving HTML as JS/CSS).
       const ext = path.extname(cleanRaw).toLowerCase();
       if (ASSET_EXTENSIONS.has(ext)) {
         sendText(res, 404, 'Not Found');
@@ -1353,7 +1590,6 @@ export function createGatewayServer(options) {
       }
     }
 
-    // SPA fallback to index.html
     const indexPath = path.join(publicDir, 'index.html');
     try {
       const stat = await fsp.stat(indexPath);
@@ -1361,6 +1597,7 @@ export function createGatewayServer(options) {
         await serveFile(req, res, indexPath, stat, {
           cacheControl: 'no-cache',
           allowRange: false,
+          extraHeaders: { 'Content-Security-Policy': APP_CSP },
         });
         return;
       }
@@ -1372,6 +1609,12 @@ export function createGatewayServer(options) {
 
   async function routeRequest(req, res) {
     const boundPort = server.address()?.port ?? port;
+    if (!checkHostHeader(req, host, boundPort)) {
+      applySecurityHeaders(res, null);
+      sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN_HOST', message: 'Disallowed Host header' } });
+      return;
+    }
+
     const { allowed, reflectOrigin } = checkOrigin(req, host, boundPort);
     applySecurityHeaders(res, reflectOrigin);
 
@@ -1382,14 +1625,9 @@ export function createGatewayServer(options) {
       }
       res.statusCode = 204;
       res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Filename');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Filename, Authorization, X-Recolo-Token');
       res.setHeader('Access-Control-Max-Age', '600');
       res.end();
-      return;
-    }
-
-    if (!allowed && req.method !== 'GET' && req.method !== 'HEAD') {
-      sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN_ORIGIN', message: 'Cross-origin request denied' } });
       return;
     }
 
@@ -1397,6 +1635,17 @@ export function createGatewayServer(options) {
     const rawUrl = req.url || '/';
     const qIdx = rawUrl.indexOf('?');
     const rawPath = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+
+    if (!allowed && (req.method !== 'GET' && req.method !== 'HEAD' || rawPath.startsWith('/api/'))) {
+      sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN_ORIGIN', message: 'Cross-origin request denied' } });
+      return;
+    }
+
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (secFetchSite === 'cross-site' && rawPath.startsWith('/api/')) {
+      sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN_ORIGIN', message: 'Cross-site API fetch denied' } });
+      return;
+    }
 
     let urlObj;
     try {
@@ -1408,7 +1657,14 @@ export function createGatewayServer(options) {
 
     const method = req.method || 'GET';
 
-    // 1. Confined vault media serving (with full HTTP Range support)
+    if (authToken && (rawPath.startsWith('/api/') && rawPath !== '/api/health' || rawPath.startsWith('/media/'))) {
+      if (!verifyAuthToken(req, urlObj, authToken)) {
+        sendJson(res, 401, { ok: false, error: { code: 'UNAUTHORIZED', message: 'Valid Recolo auth token required' } });
+        return;
+      }
+    }
+
+    // 1. Confined vault media serving (with full HTTP Range support + sandbox CSP)
     if (rawPath.startsWith('/media/') || rawPath === '/media') {
       if (method !== 'GET' && method !== 'HEAD') {
         sendText(res, 405, 'Method Not Allowed');
@@ -1420,9 +1676,15 @@ export function createGatewayServer(options) {
         sendText(res, resolved.status, resolved.status === 403 ? 'Forbidden' : resolved.status === 400 ? 'Bad Request' : 'Not Found');
         return;
       }
+      const ext = path.extname(resolved.filePath).toLowerCase();
+      const mediaHeaders = { 'Content-Security-Policy': MEDIA_CSP };
+      if (DANGEROUS_MEDIA_SERVE_EXTS.has(ext)) {
+        mediaHeaders['Content-Disposition'] = `attachment; filename="${path.basename(resolved.filePath).replace(/"/g, '_')}"`;
+      }
       await serveFile(req, res, resolved.filePath, resolved.stat, {
         cacheControl: 'private, max-age=3600',
         allowRange: true,
+        extraHeaders: mediaHeaders,
       });
       return;
     }
@@ -1470,22 +1732,26 @@ export function createGatewayServer(options) {
         sendJson(res, 405, { ok: false, error: { code: 'METHOD_NOT_ALLOWED', message: 'Use GET /api/health' } });
         return;
       }
+      const coreHealth = bridge.health();
+      const healthy = !coreHealth.failed;
+      const statusCode = healthy ? 200 : 503;
       const payload = {
-        ok: true,
+        ok: healthy,
         version: GATEWAY_VERSION,
         vault_path: vaultDir,
-        core: bridge.health(),
+        auth_required: Boolean(authToken),
+        core: coreHealth,
       };
       if (method === 'HEAD') {
         const bodyLen = Buffer.byteLength(JSON.stringify(payload), 'utf8');
-        res.statusCode = 200;
+        res.statusCode = statusCode;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Content-Length', bodyLen);
         res.setHeader('Cache-Control', 'no-store');
         res.end();
         return;
       }
-      sendJson(res, 200, payload);
+      sendJson(res, statusCode, payload);
       return;
     }
 
@@ -1504,6 +1770,15 @@ export function createGatewayServer(options) {
         return;
       }
       await handleRpc(req, res);
+      return;
+    }
+
+    if (rawPath === '/api/upload/media') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: { code: 'METHOD_NOT_ALLOWED', message: 'Use POST /api/upload/media' } });
+        return;
+      }
+      await handleUploadMedia(req, res);
       return;
     }
 
@@ -1580,7 +1855,6 @@ export function createGatewayServer(options) {
     });
   });
 
-  // Disable request timeout for long-lived SSE connections and large file transfers.
   server.requestTimeout = 0;
 
   let closing = false;
@@ -1664,7 +1938,8 @@ function printHelp() {
       '  --vault <dir>   Vault directory (default: $RECOLO_VAULT or ~/.recolo/vault)',
       '  --port <n>      HTTP listen port (default: $RECOLO_PORT or 4173)',
       '  --host <ip>     HTTP listen host (default: $RECOLO_HOST or 127.0.0.1)',
-      '  --bin <path>    Path to recolo native binary (default: auto-detected build/recolo-linux-desktop)',
+      '  --bin <path>    Path to recolo native binary (default: auto-detected build/recolo-linux[-desktop])',
+      '  --token <tok>   Optional shared secret token ($RECOLO_AUTH_TOKEN) for /api/* and /media/*',
       '  --demo          Seed demo vault via demo.seed on startup if vault has 0 decks',
       '  -h, --help      Show this help message',
       '',
@@ -1690,7 +1965,7 @@ async function main() {
     fs.accessSync(opts.bin, fs.constants.X_OK);
   } catch {
     console.error(`[recolo-web] Recolo core binary not found or not executable: ${opts.bin}`);
-    console.error('[recolo-web] Build it with `scripts/build-linux.sh --release` or pass `--bin <path>`.');
+    console.error('[recolo-web] Build it with `scripts/run-web.sh` or `scripts/build-linux.sh --release` or pass `--bin <path>`.');
     process.exit(1);
   }
 
@@ -1699,6 +1974,7 @@ async function main() {
     vaultDir: opts.vault,
     host: opts.host,
     port: opts.port,
+    authToken: opts.authToken,
     demo: opts.demo,
   });
 
@@ -1726,6 +2002,9 @@ async function main() {
     console.log(`  URL:    ${url}`);
     console.log(`  Vault:  ${opts.vault}`);
     console.log(`  Core:   ${opts.bin} (pid ${health.pid ?? 'starting'})`);
+    if (!isLocalHostname(opts.host) && !opts.authToken) {
+      console.warn('  WARN:   Bound to non-loopback host without --token / $RECOLO_AUTH_TOKEN!');
+    }
     if (opts.demo) {
       console.log(`  Demo:   ${demoSeeded ? 'seeded fresh showcase vault' : 'existing vault retained'}`);
     }

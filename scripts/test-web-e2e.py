@@ -38,7 +38,11 @@ from playwright.sync_api import Browser, Page, Response, sync_playwright
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SERVER = REPO_ROOT / "apps" / "web" / "server.mjs"
-DEFAULT_CORE_BIN = REPO_ROOT / "build" / "recolo-linux-desktop"
+DEFAULT_CORE_BIN = (
+    REPO_ROOT / "build" / "recolo-linux"
+    if (REPO_ROOT / "build" / "recolo-linux").exists()
+    else REPO_ROOT / "build" / "recolo-linux-desktop"
+)
 DEFAULT_SCREENSHOTS = Path("/tmp/recolo-web-qa")
 
 
@@ -300,6 +304,74 @@ def verify_http_endpoints(base_url: str, report: dict[str, Any]) -> None:
     assert status_kcss == 200 and len(kcss) > 5_000, f"Bad katex.min.css ({status_kcss}, {len(kcss)} bytes)"
     ep_metrics["GET /katex/katex.min.js"] = {"status": status_kjs, "bytes": len(kjs), "ms": round(ms_kjs, 2)}
 
+    # 6. Gateway CSP + DNS-rebinding Host + Cross-Port Origin + Forbidden Host-Path RPC hardening
+    status_root, hdrs_root, _, _ = http_request(f"{base_url}/")
+    assert status_root == 200, f"GET / returned {status_root}"
+    assert "script-src 'self'" in hdrs_root.get("content-security-policy", ""), (
+        f"Missing strict script-src 'self' CSP on /: {hdrs_root.get('content-security-policy')}"
+    )
+    status_m_csp, hdrs_m_csp, _, _ = http_request(f"{base_url}/media/chime.wav")
+    assert status_m_csp == 200 and "default-src 'none'" in hdrs_m_csp.get("content-security-policy", ""), (
+        f"Missing sandboxed MEDIA_CSP on /media/chime.wav: {hdrs_m_csp.get('content-security-policy')}"
+    )
+
+    status_host, _, _, _ = http_request(f"{base_url}/api/health", headers={"Host": "evil.example"})
+    assert status_host == 403, f"DNS-rebinding Host header should be 403, got {status_host}"
+    ep_metrics["GET /api/health (Host=evil.example)"] = {"status": status_host}
+
+    port_str = base_url.rsplit(":", 1)[-1]
+    status_host_at, _, _, _ = http_request(f"{base_url}/api/health", headers={"Host": f"evil@127.0.0.1:{port_str}"})
+    assert status_host_at == 403, f"Userinfo-spoofed Host header should be 403, got {status_host_at}"
+    ep_metrics["GET /api/health (Host=evil@127.0.0.1)"] = {"status": status_host_at}
+
+    status_orig, _, _, _ = http_request(
+        f"{base_url}/api/rpc",
+        method="POST",
+        headers={"Content-Type": "application/json", "Origin": "http://localhost:9999"},
+        body=b'{"method":"vault.state","params":{}}',
+    )
+    assert status_orig == 403, f"Cross-port Origin should be 403, got {status_orig}"
+    ep_metrics["POST /api/rpc (cross-port Origin)"] = {"status": status_orig}
+
+    status_sfs, _, _, _ = http_request(
+        f"{base_url}/api/rpc",
+        method="POST",
+        headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+        body=b'{"method":"vault.state","params":{}}',
+    )
+    assert status_sfs == 403, f"Sec-Fetch-Site: cross-site on /api/rpc should be 403, got {status_sfs}"
+    ep_metrics["POST /api/rpc (Sec-Fetch-Site=cross-site)"] = {"status": status_sfs}
+
+    status_forb, _, _, _ = http_request(
+        f"{base_url}/api/rpc",
+        method="POST",
+        headers={"Content-Type": "application/json"},
+        body=b'{"method":"anki.export","params":{"output_path":"/tmp/forbid.apkg"}}',
+    )
+    assert status_forb == 403, f"Host-path RPC method anki.export over HTTP should be 403, got {status_forb}"
+    ep_metrics["POST /api/rpc (forbidden host-path method)"] = {"status": status_forb}
+
+    # 7. POST /api/upload/media (SHA-256 deduplicating media upload + sandboxed delivery)
+    png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+        b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    status_up, _, raw_up, ms_up = http_request(
+        f"{base_url}/api/upload/media",
+        method="POST",
+        headers={"Content-Type": "image/png", "X-Filename": "e2e-pixel.png"},
+        body=png_1x1,
+    )
+    assert status_up == 200, f"POST /api/upload/media returned {status_up}: {raw_up!r}"
+    up_obj = json.loads(raw_up.decode("utf-8"))
+    assert up_obj.get("ok") is True and up_obj["result"]["filename"].endswith(".png"), f"Bad upload payload: {up_obj}"
+    up_name = up_obj["result"]["filename"]
+    status_up_get, hdrs_up_get, raw_up_get, _ = http_request(f"{base_url}/media/{up_name}")
+    assert status_up_get == 200 and raw_up_get == png_1x1, "Uploaded PNG roundtrip mismatch"
+    assert "default-src 'none'" in hdrs_up_get.get("content-security-policy", ""), "Missing MEDIA_CSP on uploaded PNG"
+    ep_metrics["POST /api/upload/media"] = {"status": status_up, "filename": up_name, "ms": round(ms_up, 2)}
+
     report["http_endpoints"] = ep_metrics
 
 
@@ -383,23 +455,18 @@ def run_engine_suite(
         page.reload(wait_until="domcontentloaded")
         page.locator(f'[data-deck-card="{test_deck_name}"]').wait_for(state="visible")
 
-        # Delete temporary E2E deck via popover + confirm modal (also checks popover z-index stacking)
-        deck_uid = page.locator(f'[data-deck-card="{test_deck_name}"]').get_attribute("data-deck-uid")
-        try:
-            page.locator(f'[data-deck-card="{test_deck_name}"] [data-popover-toggle]').click()
-            page.locator('.popover-menu [data-deck-act="delete"]').click(timeout=3500)
-            page.locator('.modal-dialog [data-action="confirm"]').click(timeout=3500)
-            page.locator(f'[data-deck-card="{test_deck_name}"]').wait_for(state="detached", timeout=5000)
-            results["decks_popover_delete"] = "PASS"
-        except Exception as pop_err:
-            results["decks_popover_delete"] = f"FAIL: {str(pop_err).splitlines()[0]}"
-            notes.append(f"{engine_name}: deck popover delete intercepted/failed: {pop_err}")
-            # Dismiss popover and clean up via RPC so remaining screens stay clean
-            page.keyboard.press("Escape")
-            if deck_uid:
-                rpc_http(base_url, "deck.delete", {"deck_uid": deck_uid})
-                page.reload(wait_until="domcontentloaded")
-                page.locator(".deck-card").first.wait_for(state="visible")
+        # Delete temporary E2E deck via #popover-root portal + confirm modal (hard assertion)
+        page.locator(f'[data-deck-card="{test_deck_name}"] [data-popover-toggle]').click()
+        page.locator('#popover-root .popover-menu [data-deck-act="delete"]').click(timeout=3500)
+        page.locator('.modal-dialog [data-action="confirm"]').click(timeout=3500)
+        page.locator(f'[data-deck-card="{test_deck_name}"]').wait_for(state="detached", timeout=5000)
+        results["decks_popover_delete"] = "PASS"
+
+        # Custom Study modal open + Escape close
+        page.locator("#btn-custom-study").click()
+        page.locator(".modal-dialog .custom-study-option").first.wait_for(state="visible")
+        page.keyboard.press("Escape")
+        page.locator(".modal-dialog").wait_for(state="detached")
         results["decks_home"] = "PASS"
 
         # =====================================================================
@@ -618,7 +685,20 @@ def run_engine_suite(
                 "() => document.querySelectorAll('tbody[data-browser-tbody] tr[data-card-uid]').length >= 1"
             )
 
-        # Click a row that has review history so Inspector shows live preview + history
+        # Anki Search DSL quick pill toggle + column header sorting
+        page.locator('[data-dsl-token="is:young"]').click()
+        page.locator('[data-dsl-token="is:young"].is-active').wait_for(state="visible")
+        page.locator('[data-dsl-token="is:young"]').click()
+        page.wait_for_function(
+            "(orig) => document.querySelectorAll('tbody[data-browser-tbody] tr[data-card-uid]').length === orig",
+            arg=all_rows_count,
+        )
+        page.locator('[data-sort-col="title"]').click()
+        page.locator('[data-sort-col="title"].is-sorted').wait_for(state="visible")
+        page.locator('[data-sort-col="due"]').click()
+        page.locator('[data-sort-col="due"].is-sorted').wait_for(state="visible")
+
+        # Click a row that has review history so Inspector shows live preview + FSRS telemetry + history
         # Look for a row with a non-new state (e.g. pill-ok)
         reviewed_row = page.locator("tbody[data-browser-tbody] tr[data-card-uid]:has(.pill-ok)").first
         if reviewed_row.count() == 0:
@@ -630,6 +710,7 @@ def run_engine_suite(
         page.wait_for_function(
             "() => (document.getElementById('inspector-card-surface')?.innerText || '').trim().length > 0"
         )
+        assert page.locator(".inspector-telemetry-tile").count() == 4, "Expected 4 FSRS-7 telemetry tiles in Inspector"
         hist_count = page.locator(".inspector-history-item").count()
         assert hist_count >= 1, "Expected chronological review history items in Inspector for reviewed card"
 
@@ -665,7 +746,7 @@ def run_engine_suite(
         results["browser_inspector"] = "PASS"
 
         # =====================================================================
-        # 4. LIVE SPLIT-PANE EDITOR (+ Cloze gating, KaTeX live preview, Save -> Browser)
+        # 4. LIVE SPLIT-PANE EDITOR (+ Cloze gating, KaTeX live preview, Stacked Both, Duplicate check, Save -> Browser)
         # =====================================================================
         page.locator("#btn-new-note").click()
         page.locator("#editor-field-0").wait_for(state="visible")
@@ -706,9 +787,8 @@ def run_engine_suite(
         page.wait_for_function("() => !document.getElementById('btn-insert-cloze')")
 
         unique_title = f"E2E质能方程-{engine_name}"
-        page.locator("#editor-field-0").fill(
-            f"**{unique_title}** — 狭义相对论质能等价关系：\n\n$$E = mc^2$$\n\n其中静止质量为 $m$，真空光速为 $c$。"
-        )
+        front_prompt = f"**{unique_title}** — 狭义相对论质能等价关系：\n\n$$E = mc^2$$\n\n其中静止质量为 $m$，真空光速为 $c$。"
+        page.locator("#editor-field-0").fill(front_prompt)
         page.locator("#editor-field-1").fill(
             "总相对论能量满足 $E^2 = (pc)^2 + (mc^2)^2$，当动量 $p = 0$ 时退化为 $E = mc^2$。"
         )
@@ -722,12 +802,25 @@ def run_engine_suite(
         )
         assert page.locator("#editor-preview-surface .katex-error").count() == 0, "KaTeX error in Editor live preview"
 
+        # Test Stacked Both preview mode
+        page.locator('[data-preview-side="both"]').click()
+        page.locator("#editor-preview-surface .editor-preview-stack").wait_for(state="visible")
+        page.locator('[data-preview-side="front"]').click()
+        page.wait_for_function("() => !document.querySelector('#editor-preview-surface .editor-preview-stack')")
+
         # Screenshot: editor-split.png
         snap(page, "editor-split.png")
 
-        # Save new note and confirm it appears in Browser
+        # Save new note and verify debounced duplicate-front warning when re-typing same prompt
         page.locator("#editor-save").click()
         page.wait_for_function("() => (document.getElementById('editor-field-0')?.value || '') === ''")
+
+        page.locator("#editor-field-0").fill(front_prompt)
+        page.locator(".editor-dup-banner").wait_for(state="visible")
+        page.locator("#editor-field-0").fill("")
+        page.evaluate(
+            "() => window.__RECOLO__.store.set(p => ({ ...p, editor: { ...p.editor, dirty: false, duplicateInfo: null } }))"
+        )
 
         page.locator("#nav-browser").click()
         page.locator("#browser-search").fill(unique_title)
@@ -739,7 +832,7 @@ def run_engine_suite(
         results["editor_split"] = "PASS"
 
         # =====================================================================
-        # 5. STATISTICS STUDIO (4 tabs, SVG charts, Tooltips, Clickable Calendar Day)
+        # 5. STATISTICS STUDIO (4 tabs, SVG charts, Retention Matrix, FSRS Histograms, Tooltips)
         # =====================================================================
         page.locator("#nav-statistics").click()
         page.locator(".stats-kpi-card").first.wait_for(state="visible")
@@ -788,9 +881,11 @@ def run_engine_suite(
         page.wait_for_timeout(120)
         snap(page, "stats-calendar.png")
 
-        # Performance tab
+        # Performance tab (True Retention matrix + Answer distribution + Hourly performance)
         page.locator('[data-stats-tab="performance"]').click()
         page.locator(".answer-dist-bar").wait_for(state="visible")
+        page.locator(".retention-matrix-table").wait_for(state="visible")
+        assert page.locator(".retention-matrix-table tbody tr").count() >= 3, "Expected >=3 True Retention matrix rows"
         assert page.locator(".answer-dist-seg").count() >= 1, "Empty answer distribution bar"
         assert page.locator(".chart-svg .chart-bar").count() >= 1, "Empty hourly performance chart"
         snap(page, "qa-stats-perf.png")
@@ -798,10 +893,11 @@ def run_engine_suite(
         page.locator('[data-hourly-mode="retention"].is-active').wait_for(state="visible")
         page.locator('[data-hourly-mode="reviews"]').click()
 
-        # Cards tab (Maturity Donut + exact sum == total_cards parity with buried card)
+        # Cards tab (Maturity Donut + 4 FSRS-7 Histograms + exact sum == total_cards parity with buried card)
         page.locator('[data-stats-tab="cards"]').click()
         page.locator(".donut-svg .donut-segment").first.wait_for(state="visible")
         assert page.locator(".donut-svg .donut-segment").count() >= 2, "Expected >=2 maturity donut segments"
+        assert page.locator(".chart-svg").count() >= 4, "Expected >=4 FSRS-7 memory distribution histograms on Cards tab"
         stats_data, _, _ = rpc_http(base_url, "stats.report", {"deck_prefix": "", "period_days": 30})
         mat = stats_data["maturity"]
         mat_sum = (
@@ -818,11 +914,25 @@ def run_engine_suite(
         results["statistics_studio"] = "PASS"
 
         # =====================================================================
-        # 6. SETTINGS (Dark/Light, EN/ZH, Reduced Motion + Reload Persistence)
-        #    + COMMAND PALETTE (Ctrl+K, filter, ArrowDown + Enter, Escape)
+        # 6. SETTINGS (FSRS-7 Calibration, Media Health Check, Dark/Light, EN/ZH, Reduced Motion)
+        #    + SHORTCUTS MODAL (?) + COMMAND PALETTE (Ctrl+K, live card search, ArrowDown + Enter)
         # =====================================================================
         page.locator("#nav-settings").click()
         page.locator('[data-settings-page="1"]').wait_for(state="visible")
+
+        # FSRS-7 on-device calibration evaluation & Vault Media Health Check
+        page.locator("#btn-fsrs-evaluate").click()
+        page.locator("[data-fsrs-eval-result]").wait_for(state="visible")
+        page.locator("#btn-media-check").click()
+        page.locator("[data-media-health-result]").wait_for(state="visible")
+        results["settings_fsrs_and_media"] = "PASS"
+
+        # Keyboard Shortcuts Cheat Sheet modal (#btn-shortcuts -> Escape)
+        page.locator("#btn-shortcuts").click()
+        page.locator(".modal-dialog .shortcuts-grid").wait_for(state="visible")
+        page.keyboard.press("Escape")
+        page.locator(".modal-dialog").wait_for(state="detached")
+        results["shortcuts_modal"] = "PASS"
 
         # Switch to Dark mode -> screenshot settings-dark.png
         page.locator('[data-set-theme="dark"]').click()
@@ -838,7 +948,13 @@ def run_engine_suite(
         total_palette_rows = page.locator(".palette-row").count()
         assert total_palette_rows >= 8, f"Expected >=8 command palette rows, got {total_palette_rows}"
 
-        # Filter rows by typing
+        # Live global card search in Command Palette ("SQLite")
+        page.locator("#palette-input").fill("SQLite")
+        page.wait_for_function(
+            "() => Array.from(document.querySelectorAll('.palette-row')).some(el => (el.textContent || '').includes('SQLite'))"
+        )
+
+        # Filter commands by typing
         page.locator("#palette-input").fill("browser")
         page.wait_for_function(
             "(orig) => { const n = document.querySelectorAll('.palette-row').length; return n >= 1 && n < orig; }",

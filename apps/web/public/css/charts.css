@@ -620,6 +620,49 @@
   color: var(--ink);
 }
 
+.retention-matrix-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.retention-matrix-table {
+  width: 100%;
+  min-width: 460px;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.retention-matrix-table th,
+.retention-matrix-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: right;
+}
+
+.retention-matrix-table th:first-child,
+.retention-matrix-table td:first-child {
+  text-align: left;
+  font-weight: 560;
+  color: var(--ink);
+}
+
+.retention-matrix-table th {
+  font-size: 11.5px;
+  font-weight: 620;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-subtle);
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border);
+}
+
+.retention-sub {
+  font-size: 11px;
+  color: var(--ink-subtle);
+  margin-left: 5px;
+}
+
 /* --------------------------------------------------------------------------
    Responsive Statistics Adjustments
    -------------------------------------------------------------------------- */

@@ -1,7 +1,10 @@
 /**
  * Recolo Interactive Statistics Studio
- * Sub-tabs: Overview, Calendar (Monthly + 365-day Heatmap), Performance (Hourly + Answer Buttons), Cards (Maturity Donut).
- * Smooth shimmer loading skeleton (never flashes error while loading!) and floating SVG tooltips.
+ * Sub-tabs:
+ *  - Overview: Streak, Today KPIs, Study Trend & Due Forecast
+ *  - Calendar: Monthly Calendar (with monthly summary stats) + 365-day Heatmap (scroll preserved)
+ *  - Performance: 6-Window True Retention Matrix + 24h Hourly Activity/Retention + Answer Buttons
+ *  - Cards: 5-Key Maturity Donut (sum == total_cards) + 7-State Breakdown + 4 FSRS-7 Memory Histograms
  */
 
 import { store } from '../store.js';
@@ -26,9 +29,20 @@ const MONTH_NAMES_EN = [
   'July', 'August', 'September', 'October', 'November', 'December',
 ];
 
+const INTERVAL_BINS_ZH = ['<1天', '1-3天', '3-7天', '7-14天', '14-21天', '21-30天', '30-90天', '90天+'];
+const INTERVAL_BINS_EN = ['<1d', '1-3d', '3-7d', '7-14d', '14-21d', '21-30d', '30-90d', '90d+'];
+const DIFF_BINS = ['1-2', '2-3', '3-4', '4-5', '5-6', '6-7', '7-8', '8-9', '9-10', '10'];
+const RET_BINS = ['0-10%', '10-20%', '20-30%', '30-40%', '40-50%', '50-60%', '60-70%', '70-80%', '80-90%', '90-100%'];
+
 function shortDateLabel(iso) {
   const m = /^\d{4}-(\d{2})-(\d{2})$/.exec(String(iso || ''));
   return m ? `${Number(m[1])}/${Number(m[2])}` : String(iso || '');
+}
+
+function hideFloatingTooltip() {
+  if (typeof document === 'undefined') return;
+  const tip = document.getElementById('tooltip-root');
+  if (tip) tip.hidden = true;
 }
 
 function wireStatsEvents(containerEl) {
@@ -58,6 +72,7 @@ function wireStatsEvents(containerEl) {
     if (tabBtn) {
       const tab = tabBtn.getAttribute('data-stats-tab');
       if (tab) {
+        hideFloatingTooltip();
         store.set((prev) => ({ stats: { ...prev.stats, tab } }));
       }
       return;
@@ -143,8 +158,16 @@ function wireStatsEvents(containerEl) {
     const browseStateBtn = target.closest('[data-browse-maturity]');
     if (browseStateBtn) {
       const filterState = browseStateBtn.getAttribute('data-browse-maturity') || 'all';
+      const dslQuery = browseStateBtn.getAttribute('data-browse-dsl') || '';
       store.set((prev) => ({
-        browser: { ...prev.browser, state: filterState, deckPrefix: st.deckPrefix || '', offset: 0 },
+        browser: {
+          ...prev.browser,
+          state: filterState,
+          query: dslQuery,
+          deckPrefix: st.deckPrefix || '',
+          offset: 0,
+          selectedIds: new Set(),
+        },
       }));
       currentActions.navigate('browser');
     }
@@ -315,6 +338,11 @@ function renderCalendarTab(data, st, lang) {
   for (const d of Array.isArray(data.daily) ? data.daily : []) {
     if (d?.day_iso) dailyMap.set(d.day_iso, { ...(dailyMap.get(d.day_iso) || {}), ...d });
   }
+  if (Array.isArray(data.calendar_month?.cells)) {
+    for (const c of data.calendar_month.cells) {
+      if (c?.day_iso) dailyMap.set(c.day_iso, { ...(dailyMap.get(c.day_iso) || {}), ...c });
+    }
+  }
 
   const selectedIso = st.selectedDayIso || data.selected_day?.day_iso || data.day_iso || '';
   const sel = data.selected_day && data.selected_day.day_iso === selectedIso
@@ -324,6 +352,15 @@ function renderCalendarTab(data, st, lang) {
   const monthTitle = lang === 'en'
     ? `${MONTH_NAMES_EN[(st.calMonth - 1 + 12) % 12]} ${st.calYear}`
     : `${st.calYear}年 ${st.calMonth}月`;
+
+  const cm = data.calendar_month || null;
+  const monthSummary = cm
+    ? pick(
+        lang,
+        `本月活跃 ${cm.active_days || 0} 天 · ${cm.total_reviews || 0} 次复习 · ${formatDurationMs(lang, cm.total_ms || 0)}`,
+        `${cm.active_days || 0} active days · ${cm.total_reviews || 0} reviews · ${formatDurationMs(lang, cm.total_ms || 0)}`
+      )
+    : '';
 
   const calendarHtml = renderCalendarHtml({
     year: st.calYear,
@@ -346,7 +383,7 @@ function renderCalendarTab(data, st, lang) {
       <div class="stats-panel-header">
         <div>
           <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.monthlyCalendar'))}</div>
-          <div class="stats-panel-sub">${escapeHtml(monthTitle)}</div>
+          <div class="stats-panel-sub">${escapeHtml(monthTitle)}${monthSummary ? ` · ${escapeHtml(monthSummary)}` : ''}</div>
         </div>
         <div class="stats-panel-controls">
           <button type="button" class="btn btn-secondary btn-icon btn-sm" data-cal-nav="prev" aria-label="Previous month">${icon('chevronLeft', 15)}</button>
@@ -378,6 +415,61 @@ function renderCalendarTab(data, st, lang) {
         <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.yearHeatmap'))}</div>
       </div>
       ${heatmapHtml}
+    </section>
+  `;
+}
+
+function formatRetentionCellHtml(cell) {
+  if (!cell || !cell.total || cell.pct === null || cell.pct === undefined) {
+    return `<span style="color:var(--ink-subtle);">—</span>`;
+  }
+  return `<strong>${Number(cell.pct).toFixed(1)}%</strong><span class="retention-sub">${cell.passed}/${cell.total}</span>`;
+}
+
+function renderTrueRetentionSection(data, lang) {
+  const rows = Array.isArray(data.true_retention) ? data.true_retention : [];
+  if (rows.length === 0) return '';
+  const targetPct = Number(data.desired_retention_pct || 90);
+  const windowLabels = {
+    today: pick(lang, '今天', 'Today'),
+    yesterday: pick(lang, '昨天', 'Yesterday'),
+    last_7d: pick(lang, '过去 7 天', 'Last 7 days'),
+    last_30d: pick(lang, '过去 30 天', 'Last 30 days'),
+    last_365d: pick(lang, '过去 1 年', 'Last 365 days'),
+    all_time: pick(lang, '历史累计', 'All time'),
+  };
+
+  return `
+    <section class="stats-panel">
+      <div class="stats-panel-header">
+        <div>
+          <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.trueRetention'))}</div>
+          <div class="stats-panel-sub">${escapeHtml(pick(lang, '仅统计已掌握卡片每日首次作答（不含同日重学步进）', 'First daily answer on existing review cards (excludes same-day learning steps)'))}</div>
+        </div>
+        <span class="pill pill-sm pill-accent">${escapeHtml(pick(lang, `目标 ${targetPct}%`, `Target ${targetPct}%`))}</span>
+      </div>
+      <div class="retention-matrix-wrap">
+        <table class="retention-matrix-table">
+          <thead>
+            <tr>
+              <th>${escapeHtml(pick(lang, '时间窗口', 'Window'))}</th>
+              <th>${escapeHtml(pick(lang, '短间隔 (<21天)', 'Young (<21d)'))}</th>
+              <th>${escapeHtml(pick(lang, '长间隔 (≥21天)', 'Mature (≥21d)'))}</th>
+              <th>${escapeHtml(pick(lang, '综合保持率', 'Overall'))}</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map((w) => `
+              <tr>
+                <td>${escapeHtml(windowLabels[w.key] || w.key)}</td>
+                <td>${formatRetentionCellHtml(w.short_gap)}</td>
+                <td>${formatRetentionCellHtml(w.long_gap)}</td>
+                <td>${formatRetentionCellHtml(w.all)}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
     </section>
   `;
 }
@@ -419,6 +511,8 @@ function renderPerformanceTab(data, lang) {
   ];
 
   return `
+    ${renderTrueRetentionSection(data, lang)}
+
     <section class="stats-panel">
       <div class="stats-panel-header">
         <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.hourlyPerformance'))}</div>
@@ -464,16 +558,86 @@ function renderPerformanceTab(data, lang) {
   `;
 }
 
+function renderFsrsHistogramsHtml(hist, lang) {
+  if (!hist) return '';
+  const ivlBins = lang === 'en' ? INTERVAL_BINS_EN : INTERVAL_BINS_ZH;
+  const toPoints = (counts, labels) =>
+    labels.map((lbl, idx) => ({ label: lbl, count: Number(counts?.[idx] || 0) }));
+
+  const ivlChart = renderBarChartSvg({
+    points: toPoints(hist.intervals, ivlBins),
+    valueKey: 'count',
+    labelKey: 'label',
+    accentVar: '--info',
+    emptyLabel: t(lang, 'stats.noData'),
+  });
+  const stabChart = renderBarChartSvg({
+    points: toPoints(hist.stability, ivlBins),
+    valueKey: 'count',
+    labelKey: 'label',
+    accentVar: '--ok',
+    emptyLabel: t(lang, 'stats.noData'),
+  });
+  const diffChart = renderBarChartSvg({
+    points: toPoints(hist.difficulty, DIFF_BINS),
+    valueKey: 'count',
+    labelKey: 'label',
+    accentVar: '--warn',
+    emptyLabel: t(lang, 'stats.noData'),
+  });
+  const retChart = renderBarChartSvg({
+    points: toPoints(hist.retrievability, RET_BINS),
+    valueKey: 'count',
+    labelKey: 'label',
+    accentVar: '--accent',
+    emptyLabel: t(lang, 'stats.noData'),
+  });
+
+  return `
+    <div class="stats-grid-2">
+      <section class="stats-panel">
+        <div class="stats-panel-header">
+          <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.hist.intervals'))}</div>
+          <span class="pill pill-sm pill-info">${escapeHtml(pick(lang, `均值 ${hist.mean_interval_days || 0}天`, `Mean ${hist.mean_interval_days || 0}d`))}</span>
+        </div>
+        ${ivlChart}
+      </section>
+      <section class="stats-panel">
+        <div class="stats-panel-header">
+          <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.hist.stability'))}</div>
+          <span class="pill pill-sm pill-ok">${escapeHtml(pick(lang, `均值 ${hist.mean_stability_days || 0}天`, `Mean ${hist.mean_stability_days || 0}d`))}</span>
+        </div>
+        ${stabChart}
+      </section>
+      <section class="stats-panel">
+        <div class="stats-panel-header">
+          <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.hist.difficulty'))}</div>
+          <span class="pill pill-sm pill-warn">${escapeHtml(pick(lang, `均值 D=${hist.mean_difficulty || 0}`, `Mean D=${hist.mean_difficulty || 0}`))}</span>
+        </div>
+        ${diffChart}
+      </section>
+      <section class="stats-panel">
+        <div class="stats-panel-header">
+          <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.hist.retrievability'))}</div>
+          <span class="pill pill-sm pill-accent">${escapeHtml(pick(lang, `均值 R=${hist.mean_retrievability_pct || 0}%`, `Mean R=${hist.mean_retrievability_pct || 0}%`))}</span>
+        </div>
+        ${retChart}
+      </section>
+    </div>
+  `;
+}
+
 function renderCardsTab(data, lang) {
   const mat = data.maturity || { new_count: 0, learning: 0, young: 0, mature: 0, suspended: 0 };
+  const s7 = data.states_7 || null;
   const total = Number(data.total_cards || 0);
 
   const segments = [
-    { label: t(lang, 'stats.maturity.new'), value: Number(mat.new_count || 0), color: '--info', browse: 'new' },
-    { label: t(lang, 'stats.maturity.learning'), value: Number(mat.learning || 0), color: '--warn', browse: 'due' },
-    { label: t(lang, 'stats.maturity.young'), value: Number(mat.young || 0), color: '--accent', browse: 'all' },
-    { label: t(lang, 'stats.maturity.mature'), value: Number(mat.mature || 0), color: '--ok', browse: 'all' },
-    { label: t(lang, 'stats.maturity.suspended'), value: Number(mat.suspended || 0), color: '--ink-subtle', browse: 'suspended' },
+    { label: t(lang, 'stats.maturity.new'), value: Number(mat.new_count || 0), color: '--info', browse: 'new', dsl: '' },
+    { label: t(lang, 'stats.maturity.learning'), value: Number(mat.learning || 0), color: '--warn', browse: 'learning', dsl: '' },
+    { label: t(lang, 'stats.maturity.young'), value: Number(mat.young || 0), color: '--accent', browse: 'all', dsl: 'is:young' },
+    { label: t(lang, 'stats.maturity.mature'), value: Number(mat.mature || 0), color: '--ok', browse: 'all', dsl: 'is:mature' },
+    { label: t(lang, 'stats.maturity.suspended'), value: Number(mat.suspended || 0), color: '--ink-subtle', browse: 'suspended', dsl: '' },
   ];
 
   const donutHtml = renderDonutSvg({
@@ -484,49 +648,65 @@ function renderCardsTab(data, lang) {
 
   const denom = Math.max(1, total);
 
-  return `
-    <section class="stats-panel">
-      <div class="stats-panel-header">
-        <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.cardMaturity'))}</div>
-        <span class="pill pill-sm pill-neutral">${escapeHtml(t(lang, 'decks.totalCards', { count: total }))}</span>
+  const s7Badges = s7
+    ? `
+      <div style="display:flex;flex-wrap:wrap;gap:6px;padding-top:4px;">
+        <span class="pill pill-sm pill-info">${escapeHtml(pick(lang, `新卡 ${s7.new_count}`, `New ${s7.new_count}`))}</span>
+        <span class="pill pill-sm pill-warn">${escapeHtml(pick(lang, `学习中 ${s7.learning}`, `Learning ${s7.learning}`))}</span>
+        <span class="pill pill-sm pill-warn">${escapeHtml(pick(lang, `重学 ${s7.relearning}`, `Relearning ${s7.relearning}`))}</span>
+        <span class="pill pill-sm pill-accent">${escapeHtml(pick(lang, `近期 ${s7.young}`, `Young ${s7.young}`))}</span>
+        <span class="pill pill-sm pill-ok">${escapeHtml(pick(lang, `熟记 ${s7.mature}`, `Mature ${s7.mature}`))}</span>
+        <span class="pill pill-sm pill-neutral">${escapeHtml(pick(lang, `已搁置 ${s7.buried}`, `Buried ${s7.buried}`))}</span>
+        <span class="pill pill-sm pill-danger">${escapeHtml(pick(lang, `已暂停 ${s7.suspended}`, `Suspended ${s7.suspended}`))}</span>
       </div>
-      ${donutHtml}
-    </section>
+    `
+    : '';
 
-    <section class="stats-panel">
-      <div class="stats-panel-header">
-        <div class="stats-panel-title">${escapeHtml(pick(lang, '成熟度明细', 'Maturity Breakdown'))}</div>
-      </div>
-      <div style="display:flex;flex-direction:column;gap:8px;">
-        ${segments.map((s) => {
-          const share = Math.round((s.value / denom) * 1000) / 10;
-          return `
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:var(--r-sm);background:var(--bg-canvas);border:1px solid var(--border-subtle);">
-              <span style="display:inline-flex;align-items:center;gap:9px;font-weight:560;">
-                <span class="donut-swatch" style="background:var(${s.color})"></span>
-                <span>${escapeHtml(s.label)}</span>
-              </span>
-              <div style="display:flex;align-items:center;gap:14px;">
-                <span class="tabular" style="font-weight:640;">${s.value}</span>
-                <span class="tabular" style="min-width:44px;text-align:right;font-size:12px;color:var(--ink-subtle);">${share}%</span>
-                <button type="button" class="btn btn-ghost btn-sm" data-browse-maturity="${s.browse}">
-                  <span>${escapeHtml(t(lang, 'nav.browser'))}</span>
-                  ${icon('arrowRight', 13)}
-                </button>
+  return `
+    <div class="stats-grid-2">
+      <section class="stats-panel">
+        <div class="stats-panel-header">
+          <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.cardMaturity'))}</div>
+          <span class="pill pill-sm pill-neutral">${escapeHtml(t(lang, 'decks.totalCards', { count: total }))}</span>
+        </div>
+        ${donutHtml}
+        ${s7Badges}
+      </section>
+
+      <section class="stats-panel">
+        <div class="stats-panel-header">
+          <div class="stats-panel-title">${escapeHtml(pick(lang, '成熟度明细', 'Maturity Breakdown'))}</div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          ${segments.map((s) => {
+            const share = Math.round((s.value / denom) * 1000) / 10;
+            return `
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:var(--r-sm);background:var(--bg-canvas);border:1px solid var(--border-subtle);">
+                <span style="display:inline-flex;align-items:center;gap:9px;font-weight:560;">
+                  <span class="donut-swatch" style="background:var(${s.color})"></span>
+                  <span>${escapeHtml(s.label)}</span>
+                </span>
+                <div style="display:flex;align-items:center;gap:14px;">
+                  <span class="tabular" style="font-weight:640;">${s.value}</span>
+                  <span class="tabular" style="min-width:44px;text-align:right;font-size:12px;color:var(--ink-subtle);">${share}%</span>
+                  <button type="button" class="btn btn-ghost btn-sm" data-browse-maturity="${s.browse}" data-browse-dsl="${escapeAttr(s.dsl)}">
+                    <span>${escapeHtml(t(lang, 'nav.browser'))}</span>
+                    ${icon('arrowRight', 13)}
+                  </button>
+                </div>
               </div>
-            </div>
-          `;
-        }).join('')}
-      </div>
-    </section>
+            `;
+          }).join('')}
+        </div>
+      </section>
+    </div>
+
+    ${renderFsrsHistogramsHtml(data.histograms, lang)}
   `;
 }
 
 /**
  * Render Interactive Statistics Studio into `containerEl`.
- * @param {HTMLElement} containerEl
- * @param {ReturnType<typeof store.get>} state
- * @param {Record<string, any>} actions
  */
 export function renderStatisticsView(containerEl, state, actions) {
   currentActions = actions;
@@ -535,9 +715,12 @@ export function renderStatisticsView(containerEl, state, actions) {
   const lang = state.lang;
   const st = state.stats;
   const decks = state.vault?.decks || [];
-  const sig = `${lang}|${st.tab}|${st.deckPrefix}|${st.periodDays}|${st.metric}|${st.forecastDays}|${st.calYear}|${st.calMonth}|${st.selectedDayIso}|${st.loading}|${Boolean(st.error)}|${hourlyMode}|${st.data ? `${st.data.day_iso}:${st.data.total_cards}:${st.data.today?.reviews}:${st.data.selected_day?.day_iso}:${st.data.selected_day?.reviews}:${(st.data.daily || []).length}` : 'null'}|${decks.length}`;
+  const sig = `${lang}|${st.tab}|${st.deckPrefix}|${st.periodDays}|${st.metric}|${st.forecastDays}|${st.calYear}|${st.calMonth}|${st.selectedDayIso}|${st.loading}|${Boolean(st.error)}|${hourlyMode}|${st.data ? `${st.data.day_iso}:${st.data.total_cards}:${st.data.today?.reviews}:${st.data.selected_day?.day_iso}:${st.data.selected_day?.reviews}:${(st.data.daily || []).length}:${st.data.calendar_month?.year}-${st.data.calendar_month?.month}` : 'null'}|${decks.length}`;
   if (sig === lastRenderSig && containerEl.querySelector('[data-stats-page="1"]')) return;
   lastRenderSig = sig;
+
+  hideFloatingTooltip();
+  const prevHeatmapScroll = containerEl.querySelector('.heatmap-wrap')?.scrollLeft || 0;
 
   const tabs = [
     { id: 'overview', icon: 'stats', label: t(lang, 'stats.tab.overview') },
@@ -599,4 +782,9 @@ export function renderStatisticsView(containerEl, state, actions) {
       </div>
     </div>
   `;
+
+  if (prevHeatmapScroll > 0) {
+    const nextHm = containerEl.querySelector('.heatmap-wrap');
+    if (nextHm) nextHm.scrollLeft = prevHeatmapScroll;
+  }
 }

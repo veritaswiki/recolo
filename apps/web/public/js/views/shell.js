@@ -7,7 +7,8 @@ import { store, dismissToast, applyThemeAndLang, savePersistedPrefs } from '../s
 import { getLastCoreMs } from '../rpc.js';
 import { t, pick, formatDeckPath } from '../i18n.js';
 import { icon } from '../icons.js';
-import { renderDecksView } from './decks.js';
+import { stopCardAudio } from '../card_renderer.js';
+import { renderDecksView, closeDeckPopover } from './decks.js';
 import { renderReviewView } from './review.js';
 import { renderBrowserView } from './browser.js';
 import { renderInspectorView } from './inspector.js';
@@ -55,7 +56,7 @@ export function modKeyLabel(key) {
 }
 
 /* --------------------------------------------------------------------------
-   Accessible Dialog Modal System (`#modal-root`)
+   Accessible Dialog Modal System (`#modal-root`) with Tab Focus Trap
    -------------------------------------------------------------------------- */
 
 let activeModal = null;
@@ -82,7 +83,7 @@ export function closeModal() {
 }
 
 /**
- * Open a dialog modal inside `#modal-root`.
+ * Open a dialog modal inside `#modal-root` with full ARIA focus trapping.
  * @param {{
  *   title: string,
  *   bodyHtml: string,
@@ -94,9 +95,11 @@ export function closeModal() {
  */
 export function openModal({ title, bodyHtml, footerHtml = '', size = 'sm', onMount, onClose }) {
   closeModal();
+  closeDeckPopover();
   const root = document.getElementById('modal-root');
   if (!root) return;
 
+  const lang = store.get().lang;
   const restoreFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
   const backdrop = document.createElement('div');
@@ -106,7 +109,7 @@ export function openModal({ title, bodyHtml, footerHtml = '', size = 'sm', onMou
     <div class="modal-dialog${size === 'md' ? ' modal-md' : ''}" role="dialog" aria-modal="true" aria-label="${escapeAttr(title)}">
       <div class="modal-header">
         <h3 class="modal-title">${escapeHtml(title)}</h3>
-        <button type="button" class="btn btn-ghost btn-icon btn-sm" data-modal-close aria-label="Close">
+        <button type="button" class="btn btn-ghost btn-icon btn-sm" data-modal-close aria-label="${escapeAttr(t(lang, 'common.close'))}">
           ${icon('x', 16)}
         </button>
       </div>
@@ -118,6 +121,30 @@ export function openModal({ title, bodyHtml, footerHtml = '', size = 'sm', onMou
   backdrop.addEventListener('click', (ev) => {
     if (ev.target === backdrop) {
       closeModal();
+    }
+  });
+
+  backdrop.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Tab') return;
+    const dlg = backdrop.querySelector('.modal-dialog');
+    if (!dlg) return;
+    const focusables = [...dlg.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )];
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (!dlg.contains(document.activeElement)) {
+      ev.preventDefault();
+      (ev.shiftKey ? last : first).focus();
+      return;
+    }
+    if (ev.shiftKey && document.activeElement === first) {
+      ev.preventDefault();
+      last.focus();
+    } else if (!ev.shiftKey && document.activeElement === last) {
+      ev.preventDefault();
+      first.focus();
     }
   });
 
@@ -138,7 +165,7 @@ export function openModal({ title, bodyHtml, footerHtml = '', size = 'sm', onMou
   requestAnimationFrame(() => {
     if (!dialogEl || !dialogEl.isConnected) return;
     if (!dialogEl.contains(document.activeElement)) {
-      const target = dialogEl.querySelector('input:not([type="hidden"]), select, textarea, button[data-autofocus], .modal-footer .btn-accent, .modal-footer .btn-primary, .modal-footer .btn-danger');
+      const target = dialogEl.querySelector('input:not([type="hidden"]), select, textarea, button[data-autofocus], .modal-footer .btn-accent, .modal-footer .btn-primary, .modal-footer .btn-danger, [data-modal-close]');
       if (target instanceof HTMLElement) target.focus();
     }
   });
@@ -279,6 +306,177 @@ export function openMoveDeckModal(decks, lang, onSelect) {
   });
 }
 
+export function openSetDueModal({ count = 1, lang = 'zh', onConfirm }) {
+  openModal({
+    title: `${t(lang, 'browser.bulkSetDue')} (${count})`,
+    bodyHtml: `
+      <form data-set-due-form class="field-group">
+        <label class="field-label" for="modal-due-days">${escapeHtml(pick(lang, '距今多少天后到期（0 = 立即到期）', 'Due in N days from today (0 = due now)'))}</label>
+        <input id="modal-due-days" class="input tabular" type="number" min="0" max="3650" value="0">
+      </form>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-secondary" data-action="cancel">${escapeHtml(t(lang, 'common.cancel'))}</button>
+      <button type="button" class="btn btn-accent" data-action="confirm">${escapeHtml(t(lang, 'common.confirm'))}</button>
+    `,
+    onMount(dialogEl, close) {
+      const inp = dialogEl.querySelector('#modal-due-days');
+      const submit = async () => {
+        const days = Math.max(0, Math.min(3650, parseInt(inp?.value || '0', 10) || 0));
+        close();
+        if (typeof onConfirm === 'function') await onConfirm(days);
+      };
+      dialogEl.querySelector('[data-action="cancel"]')?.addEventListener('click', close);
+      dialogEl.querySelector('[data-action="confirm"]')?.addEventListener('click', submit);
+      dialogEl.querySelector('[data-set-due-form]')?.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        submit();
+      });
+      if (inp instanceof HTMLInputElement) {
+        inp.focus();
+        inp.select();
+      }
+    },
+  });
+}
+
+export function openCustomStudyModal({ deckPrefix = '', lang = 'zh', onStart }) {
+  const scopeLabel = deckPrefix ? formatDeckPath(deckPrefix) : t(lang, 'nav.allDecks');
+  openModal({
+    title: `${t(lang, 'custom.title')} — ${scopeLabel}`,
+    size: 'md',
+    bodyHtml: `
+      <form data-custom-study-form style="display:flex;flex-direction:column;gap:12px;">
+        <label class="custom-study-option is-selected" data-cs-card="study_ahead">
+          <input type="radio" name="cs_mode" value="study_ahead" checked style="margin-top:3px;accent-color:var(--accent);">
+          <div style="flex:1;display:flex;flex-direction:column;gap:4px;">
+            <div style="font-weight:620;font-size:13.5px;color:var(--ink);">${escapeHtml(t(lang, 'custom.mode.ahead'))}</div>
+            <div style="font-size:12px;color:var(--ink-muted);">${escapeHtml(t(lang, 'custom.mode.aheadDesc'))}</div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;">
+              <span style="font-size:12px;color:var(--ink-muted);">${escapeHtml(pick(lang, '未来天数', 'Ahead days'))}:</span>
+              <input id="cs-ahead-days" class="input input-sm tabular" type="number" min="1" max="365" value="3" style="width:78px;">
+              <span style="font-size:12px;color:var(--ink-muted);">${escapeHtml(pick(lang, '最多抽取', 'Max cards'))}:</span>
+              <input id="cs-ahead-count" class="input input-sm tabular" type="number" min="1" max="200" value="20" style="width:78px;">
+            </div>
+          </div>
+        </label>
+
+        <label class="custom-study-option" data-cs-card="preview_lapsed">
+          <input type="radio" name="cs_mode" value="preview_lapsed" style="margin-top:3px;accent-color:var(--accent);">
+          <div style="flex:1;display:flex;flex-direction:column;gap:4px;">
+            <div style="font-weight:620;font-size:13.5px;color:var(--ink);">${escapeHtml(t(lang, 'custom.mode.lapsed'))}</div>
+            <div style="font-size:12px;color:var(--ink-muted);">${escapeHtml(t(lang, 'custom.mode.lapsedDesc'))}</div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;">
+              <span style="font-size:12px;color:var(--ink-muted);">${escapeHtml(pick(lang, '回溯天数', 'Lookback days'))}:</span>
+              <input id="cs-lapsed-days" class="input input-sm tabular" type="number" min="1" max="90" value="7" style="width:78px;">
+              <span style="font-size:12px;color:var(--ink-muted);">${escapeHtml(pick(lang, '最多抽取', 'Max cards'))}:</span>
+              <input id="cs-lapsed-count" class="input input-sm tabular" type="number" min="1" max="200" value="25" style="width:78px;">
+            </div>
+          </div>
+        </label>
+
+        <label class="custom-study-option" data-cs-card="increase_limits">
+          <input type="radio" name="cs_mode" value="increase_limits" style="margin-top:3px;accent-color:var(--accent);">
+          <div style="flex:1;display:flex;flex-direction:column;gap:4px;">
+            <div style="font-weight:620;font-size:13.5px;color:var(--ink);">${escapeHtml(t(lang, 'custom.mode.limits'))}</div>
+            <div style="font-size:12px;color:var(--ink-muted);">${escapeHtml(t(lang, 'custom.mode.limitsDesc'))}</div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;">
+              <span style="font-size:12px;color:var(--ink-muted);">+${escapeHtml(t(lang, 'decks.new'))}:</span>
+              <input id="cs-extra-new" class="input input-sm tabular" type="number" min="0" max="500" value="10" style="width:78px;">
+              <span style="font-size:12px;color:var(--ink-muted);">+${escapeHtml(t(lang, 'decks.due'))}:</span>
+              <input id="cs-extra-rev" class="input input-sm tabular" type="number" min="0" max="2000" value="50" style="width:78px;">
+            </div>
+          </div>
+        </label>
+      </form>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-secondary" data-action="cancel">${escapeHtml(t(lang, 'common.cancel'))}</button>
+      <button type="button" id="btn-custom-study-confirm" class="btn btn-accent" data-action="confirm">${escapeHtml(t(lang, 'custom.start'))}</button>
+    `,
+    onMount(dialogEl, close) {
+      const form = dialogEl.querySelector('[data-custom-study-form]');
+      const syncHighlight = () => {
+        const selected = form?.querySelector('input[name="cs_mode"]:checked')?.value || 'study_ahead';
+        dialogEl.querySelectorAll('[data-cs-card]').forEach((el) => {
+          el.classList.toggle('is-selected', el.getAttribute('data-cs-card') === selected);
+        });
+      };
+      form?.addEventListener('change', syncHighlight);
+
+      const submit = async () => {
+        const mode = form?.querySelector('input[name="cs_mode"]:checked')?.value || 'study_ahead';
+        const payload = { mode, deck_prefix: deckPrefix };
+        if (mode === 'study_ahead') {
+          payload.ahead_days = Math.max(1, parseInt(dialogEl.querySelector('#cs-ahead-days')?.value || '3', 10) || 3);
+          payload.count = Math.max(1, parseInt(dialogEl.querySelector('#cs-ahead-count')?.value || '20', 10) || 20);
+        } else if (mode === 'preview_lapsed') {
+          payload.days = Math.max(1, parseInt(dialogEl.querySelector('#cs-lapsed-days')?.value || '7', 10) || 7);
+          payload.count = Math.max(1, parseInt(dialogEl.querySelector('#cs-lapsed-count')?.value || '25', 10) || 25);
+        } else {
+          payload.extra_new = Math.max(0, parseInt(dialogEl.querySelector('#cs-extra-new')?.value || '10', 10) || 10);
+          payload.extra_review = Math.max(0, parseInt(dialogEl.querySelector('#cs-extra-rev')?.value || '50', 10) || 50);
+        }
+        close();
+        if (typeof onStart === 'function') await onStart(payload);
+      };
+
+      dialogEl.querySelector('[data-action="cancel"]')?.addEventListener('click', close);
+      dialogEl.querySelector('[data-action="confirm"]')?.addEventListener('click', submit);
+      form?.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        submit();
+      });
+    },
+  });
+}
+
+export function openShortcutsModal(lang = store.get().lang) {
+  const row = (label, keys) => `
+    <div class="shortcuts-row">
+      <span>${escapeHtml(label)}</span>
+      <span style="display:inline-flex;gap:4px;">${keys.map((k) => `<kbd class="kbd">${escapeHtml(k)}</kbd>`).join('')}</span>
+    </div>
+  `;
+  openModal({
+    title: t(lang, 'shell.shortcuts'),
+    size: 'md',
+    bodyHtml: `
+      <div class="shortcuts-grid">
+        <div class="shortcuts-section">
+          <div class="inspector-section-title">${escapeHtml(pick(lang, '全局与导航', 'Global & Navigation'))}</div>
+          ${row(t(lang, 'shell.searchTrigger'), [modKeyLabel('K')])}
+          ${row(t(lang, 'shell.newNote'), ['N'])}
+          ${row(t(lang, 'nav.settings'), [modKeyLabel(',')])}
+          ${row(pick(lang, '快速切页 (G 和弦)', 'Vim Go-to (G chord)'), ['G', 'D/R/B/E/S/P'])}
+          ${row(t(lang, 'shell.shortcuts'), ['?'])}
+        </div>
+        <div class="shortcuts-section">
+          <div class="inspector-section-title">${escapeHtml(pick(lang, '专注复习', 'Active Review'))}</div>
+          ${row(t(lang, 'review.showAnswer'), [pick(lang, '空格', 'Space'), 'Enter'])}
+          ${row(pick(lang, '评分（重来 ~ 简单）', 'Rate (Again .. Easy)'), ['1', '2', '3', '4'])}
+          ${row(t(lang, 'review.undo'), [modKeyLabel('Z')])}
+          ${row(t(lang, 'review.focus'), ['F'])}
+          ${row(`${t(lang, 'review.edit')} / ${t(lang, 'review.replayAudio')}`, ['E', 'R'])}
+          ${row(`${t(lang, 'review.bury')} / ${t(lang, 'review.suspend')}`, ['-', '@'])}
+        </div>
+        <div class="shortcuts-section">
+          <div class="inspector-section-title">${escapeHtml(pick(lang, '编辑器与浏览器', 'Editor & Browser'))}</div>
+          ${row(pick(lang, '保存卡片 / 模板', 'Save Note / Template'), [modKeyLabel('S'), modKeyLabel('Enter')])}
+          ${row(pick(lang, '插入下一号填空', 'Next Cloze {{cN::}}'), [modKeyLabel('Shift+C')])}
+          ${row(pick(lang, '插入同号填空', 'Same Cloze'), [modKeyLabel('Alt+Shift+C')])}
+          ${row(pick(lang, '粗体 / 斜体', 'Bold / Italic'), [modKeyLabel('B'), modKeyLabel('I')])}
+          ${row(pick(lang, '浏览器上下检视', 'Browser Step Row'), ['↑/↓', 'J/K'])}
+        </div>
+      </div>
+    `,
+    footerHtml: `<button type="button" class="btn btn-primary" data-action="close-shortcuts" data-autofocus>${escapeHtml(t(lang, 'common.close'))}</button>`,
+    onMount(dialogEl, close) {
+      dialogEl.querySelector('[data-action="close-shortcuts"]')?.addEventListener('click', close);
+    },
+  });
+}
+
 /* --------------------------------------------------------------------------
    Deck Tree Visibility Helper
    -------------------------------------------------------------------------- */
@@ -363,7 +561,7 @@ function renderToasts(toasts) {
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'toast-close';
-    closeBtn.setAttribute('aria-label', 'Dismiss');
+    closeBtn.setAttribute('aria-label', t(store.get().lang, 'common.close'));
     closeBtn.innerHTML = icon('x', 13);
     closeBtn.addEventListener('click', () => dismissToast(item.id));
     el.appendChild(closeBtn);
@@ -403,6 +601,7 @@ export function mountShell(appEl, actions) {
       <header class="topbar" id="topbar"></header>
       <main class="main-viewport" id="main-viewport"></main>
     </div>
+    <div class="inspector-backdrop" id="inspector-backdrop"></div>
     <div class="resize-handle resize-handle-inspector" id="resize-inspector" role="separator" aria-orientation="vertical" aria-label="Resize inspector"></div>
     <aside class="inspector-pane" id="inspector-pane" aria-label="Inspector"></aside>
     <nav class="mobile-tabbar" id="mobile-tabbar" aria-label="Mobile navigation"></nav>
@@ -412,6 +611,7 @@ export function mountShell(appEl, actions) {
   const topbarEl = appEl.querySelector('#topbar');
   const viewportEl = appEl.querySelector('#main-viewport');
   const inspectorEl = appEl.querySelector('#inspector-pane');
+  const inspectorBackdrop = appEl.querySelector('#inspector-backdrop');
   const mobileTabbarEl = appEl.querySelector('#mobile-tabbar');
   const drawerBackdrop = appEl.querySelector('#mobile-drawer-backdrop');
   const resizeSidebarHandle = appEl.querySelector('#resize-sidebar');
@@ -421,6 +621,10 @@ export function mountShell(appEl, actions) {
 
   drawerBackdrop?.addEventListener('click', () => {
     store.set({ mobileDrawerOpen: false });
+  });
+
+  inspectorBackdrop?.addEventListener('click', () => {
+    store.set({ inspectorOpen: false });
   });
 
   /* ---- Drag-to-resize handles (sidebar 196-340px, inspector 280-480px) ---- */
@@ -502,11 +706,7 @@ export function mountShell(appEl, actions) {
     if (navBtn) {
       const route = navBtn.getAttribute('data-nav-route');
       store.set({ mobileDrawerOpen: false });
-      if (route === 'editor') {
-        actions.navigate('editor');
-      } else if (route) {
-        actions.navigate(route);
-      }
+      if (route) actions.navigate(route);
       return;
     }
 
@@ -564,6 +764,10 @@ export function mountShell(appEl, actions) {
       actions.startNewNote();
       return;
     }
+    if (target.closest('#btn-shortcuts')) {
+      openShortcutsModal(store.get().lang);
+      return;
+    }
     if (target.closest('#btn-lang')) {
       const cur = store.get().lang;
       actions.setLanguage(cur === 'zh' ? 'en' : 'zh');
@@ -600,6 +804,7 @@ export function mountShell(appEl, actions) {
   let lastMobileSig = '';
   let lastRoute = '';
   let lastDropLang = '';
+  let wasInspectorOpen = false;
 
   function renderSidebar(state) {
     const decks = state.vault?.decks || [];
@@ -642,25 +847,29 @@ export function mountShell(appEl, actions) {
 
     const deckTreeHtml = treeRows.length > 0
       ? `
-        <button type="button" class="deck-tree-item${!state.selectedDeckPath ? ' is-active' : ''}" data-select-deck="" style="--depth:0">
+        <div class="deck-tree-item${!state.selectedDeckPath ? ' is-active' : ''}" style="--depth:0">
           <span class="deck-tree-toggle is-spacer"></span>
-          ${icon('layers', 13)}
-          <span class="deck-tree-name">${escapeHtml(t(lang, 'nav.allDecks'))}</span>
-          <span class="deck-tree-count${readyCount === 0 ? ' is-zero' : ''}">${readyCount}</span>
-        </button>
+          <button type="button" class="deck-tree-select" data-select-deck="">
+            ${icon('layers', 13)}
+            <span class="deck-tree-name">${escapeHtml(t(lang, 'nav.allDecks'))}</span>
+            <span class="deck-tree-count${readyCount === 0 ? ' is-zero' : ''}">${readyCount}</span>
+          </button>
+        </div>
         ${treeRows.map(({ deck, depth, leaf, hasChildren, collapsed }) => {
           const count = Number(deck.due_count || 0) + Number(deck.new_count || 0);
           const active = state.selectedDeckPath === deck.full_path;
           const toggleHtml = hasChildren
-            ? `<span class="deck-tree-toggle" data-toggle-deck="${escapeAttr(deck.full_path)}" role="button" aria-label="Toggle subdecks">${icon(collapsed ? 'chevronRight' : 'chevronDown', 13)}</span>`
+            ? `<button type="button" class="deck-tree-toggle" data-toggle-deck="${escapeAttr(deck.full_path)}" aria-expanded="${collapsed ? 'false' : 'true'}" aria-label="${escapeAttr(pick(lang, '展开/折叠子卡组', 'Toggle subdecks'))}">${icon(collapsed ? 'chevronRight' : 'chevronDown', 13)}</button>`
             : `<span class="deck-tree-toggle is-spacer"></span>`;
           return `
-            <button type="button" class="deck-tree-item${active ? ' is-active' : ''}" data-select-deck="${escapeAttr(deck.full_path)}" style="--depth:${depth}" title="${escapeAttr(formatDeckPath(deck.full_path))}">
+            <div class="deck-tree-item${active ? ' is-active' : ''}" style="--depth:${depth}">
               ${toggleHtml}
-              <span class="deck-tree-dot" style="--deck-color:${deckColorVar(deck.full_path)}"></span>
-              <span class="deck-tree-name">${escapeHtml(leaf)}</span>
-              <span class="deck-tree-count${count === 0 ? ' is-zero' : ''}">${count}</span>
-            </button>
+              <button type="button" class="deck-tree-select" data-select-deck="${escapeAttr(deck.full_path)}" title="${escapeAttr(formatDeckPath(deck.full_path))}">
+                <span class="deck-tree-dot" style="--deck-color:${deckColorVar(deck.full_path)}"></span>
+                <span class="deck-tree-name">${escapeHtml(leaf)}</span>
+                <span class="deck-tree-count${count === 0 ? ' is-zero' : ''}">${count}</span>
+              </button>
+            </div>
           `;
         }).join('')}
       `
@@ -761,6 +970,9 @@ export function mountShell(appEl, actions) {
           ${icon('plus', 14)}
           <span>${escapeHtml(t(lang, 'shell.newNote'))}</span>
         </button>
+        <button type="button" id="btn-shortcuts" class="btn btn-ghost btn-icon" title="${escapeAttr(`${t(lang, 'shell.shortcuts')} (?)`)}" aria-label="${escapeAttr(t(lang, 'shell.shortcuts'))}">
+          ${icon('help', 17)}
+        </button>
         <button type="button" id="btn-lang" class="lang-toggle-btn" title="${escapeAttr(t(lang, 'shell.switchLang'))}" aria-label="${escapeAttr(t(lang, 'shell.switchLang'))}">
           ${lang === 'zh' ? '中 / EN' : 'EN / 中'}
         </button>
@@ -827,18 +1039,25 @@ export function mountShell(appEl, actions) {
 
     // Shell state classes (non-destructive)
     const inFocus = Boolean(state.focusMode && state.route === 'review');
+    const showInsp = Boolean(state.inspectorOpen) && !inFocus;
     appEl.classList.toggle('is-focus', inFocus);
     appEl.classList.toggle('sidebar-collapsed', !state.sidebarOpen);
-    appEl.classList.toggle('inspector-open', Boolean(state.inspectorOpen) && !inFocus);
+    appEl.classList.toggle('inspector-open', showInsp);
     appEl.classList.toggle('mobile-drawer-open', Boolean(state.mobileDrawerOpen));
+
+    if (wasInspectorOpen && !showInsp) {
+      stopCardAudio(inspectorEl.querySelector('#inspector-card-surface'));
+    }
+    wasInspectorOpen = showInsp;
 
     renderSidebar(state);
     renderTopbar(state);
     renderMobileTabbar(state);
     syncFocusProgress(state);
 
-    // Reset viewport scroll on route switch
+    // Reset viewport scroll & close any deck portal popover on route switch
     if (state.route !== lastRoute) {
+      closeDeckPopover();
       viewportEl.scrollTop = 0;
       lastRoute = state.route;
     }
@@ -869,7 +1088,7 @@ export function mountShell(appEl, actions) {
     }
 
     // Inspector pane
-    if (state.inspectorOpen && !inFocus) {
+    if (showInsp) {
       renderInspectorView(inspectorEl, state, actions);
     }
 

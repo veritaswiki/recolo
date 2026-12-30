@@ -236,6 +236,18 @@
   box-shadow: var(--shadow-xs);
 }
 
+.deck-tree-select {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+}
+
 .deck-tree-toggle {
   width: 18px;
   height: 18px;
@@ -800,6 +812,15 @@
   color: var(--ink-muted);
 }
 
+.inspector-backdrop {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: var(--scrim);
+  z-index: calc(var(--z-drawer) - 1);
+  animation: fadeIn var(--dur-fast) ease both;
+}
+
 /* --------------------------------------------------------------------------
    Responsive Breakpoints (Tablet <= 1080px, Mobile <= 820px, Narrow <= 520px)
    -------------------------------------------------------------------------- */
@@ -817,6 +838,10 @@
     max-width: 92vw;
     box-shadow: var(--shadow-lg);
     z-index: var(--z-drawer);
+  }
+
+  .app-shell.inspector-open .inspector-backdrop {
+    display: block;
   }
 
   .resize-handle-inspector {
@@ -947,7 +972,8 @@
     gap: 4px;
   }
 
-  .topbar-crumb {
+  .topbar-crumb,
+  #btn-shortcuts {
     display: none;
   }
 

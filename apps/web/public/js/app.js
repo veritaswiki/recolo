@@ -1,12 +1,13 @@
 /**
  * Recolo Web Application Assembly, Centralized Actions, Keyboard Engine & Live SSE Sync
- * Consumes `recolo.rpc.v1` via `/api/rpc`, `/api/events`, and `/api/upload/*` / `/api/download/*`.
+ * Consumes `recolo.rpc.v2` via `/api/rpc`, `/api/events`, and `/api/upload/*` / `/api/download/*`.
  */
 
 import { rpc, uploadFile, subscribeEvents } from './rpc.js';
 import { store, toast, applyThemeAndLang, loadPersistedPrefs, savePersistedPrefs } from './store.js';
 import { t, pick, formatDeckPath } from './i18n.js';
-import { mountShell, isModalOpen, closeModal } from './views/shell.js';
+import { stopAllCardAudio } from './card_renderer.js';
+import { mountShell, isModalOpen, closeModal, openShortcutsModal } from './views/shell.js';
 import {
   openDeckInlineForm,
   closeDeckInlineForm,
@@ -16,7 +17,12 @@ import {
 } from './views/decks.js';
 import { replayActiveReviewAudio, stopActiveReviewAudio } from './views/review.js';
 import { stepBrowserSelection } from './views/browser.js';
-import { getEditorTemplateDraft, resetEditorTemplateDraft, forceResetEditorInputs } from './views/editor.js';
+import {
+  getEditorTemplateDraft,
+  resetEditorTemplateDraft,
+  forceResetEditorInputs,
+  hasUnsavedEditorChanges,
+} from './views/editor.js';
 import { isCompactFocusEnabled, setSettingsRebuildState, isRebuildCancelled } from './views/settings.js';
 
 const VALID_ROUTES = new Set(['decks', 'review', 'browser', 'editor', 'statistics', 'settings']);
@@ -27,6 +33,7 @@ let reviewMutating = false;
 let browserReqSeq = 0;
 let detailReqSeq = 0;
 let previewReqSeq = 0;
+let dupReqSeq = 0;
 let statsReqSeq = 0;
 
 function markLocalMutation() {
@@ -49,11 +56,48 @@ function getRouteFromLocation() {
   return 'decks';
 }
 
-function pushRouteUrl(route) {
+function hydrateUrlFiltersIntoStore() {
   try {
-    const target = route === 'decks' ? '/' : `/${route}`;
-    if (window.location.pathname !== target) {
-      window.history.pushState({ route }, '', target);
+    const sp = new URLSearchParams(window.location.search || '');
+    const deck = sp.get('deck') || '';
+    const q = sp.get('q') || '';
+    const st = sp.get('state') || '';
+    if (deck || q || st) {
+      store.set((prev) => ({
+        ...(deck ? { selectedDeckPath: deck } : {}),
+        browser: {
+          ...prev.browser,
+          ...(deck ? { deckPrefix: deck } : {}),
+          ...(q ? { query: q } : {}),
+          ...(st ? { state: st } : {}),
+        },
+        ...(deck ? { stats: { ...prev.stats, deckPrefix: deck } } : {}),
+      }));
+    }
+  } catch (_err) { /* ignore */ }
+}
+
+function buildRouteUrl(route, state = store.get()) {
+  const pathPart = route === 'decks' ? '/' : `/${route}`;
+  const sp = new URLSearchParams();
+  if (route === 'browser') {
+    if (state.browser.deckPrefix) sp.set('deck', state.browser.deckPrefix);
+    if (state.browser.query) sp.set('q', state.browser.query);
+    if (state.browser.state && state.browser.state !== 'all') sp.set('state', state.browser.state);
+  } else if (state.selectedDeckPath && (route === 'decks' || route === 'review' || route === 'statistics')) {
+    sp.set('deck', state.selectedDeckPath);
+  }
+  const qs = sp.toString();
+  return qs ? `${pathPart}?${qs}` : pathPart;
+}
+
+function pushRouteUrl(route, { replace = false } = {}) {
+  try {
+    const target = buildRouteUrl(route, store.get());
+    const current = `${window.location.pathname}${window.location.search}`;
+    if (current !== target) {
+      if (replace) window.history.replaceState({ route }, '', target);
+      else window.history.pushState({ route }, '', target);
     }
   } catch (_err) { /* ignore */ }
 }
@@ -122,7 +166,7 @@ function ensureApkgPicker() {
   if (apkgPickerEl && apkgPickerEl.isConnected) return apkgPickerEl;
   const inp = document.createElement('input');
   inp.type = 'file';
-  inp.accept = '.apkg';
+  inp.accept = '.apkg,.colpkg';
   inp.hidden = true;
   inp.id = 'global-apkg-input';
   inp.addEventListener('change', () => {
@@ -166,7 +210,6 @@ export const actions = {
         if (typeof vault.meta.reduced_motion === 'boolean') patch.reducedMotion = vault.meta.reduced_motion;
       }
 
-      // Reset review started timestamp when active card changed
       const prevCardUid = st.vault?.active_card?.card_uid || '';
       const nextCardUid = vault?.active_card?.card_uid || '';
       if (nextCardUid && nextCardUid !== prevCardUid) {
@@ -195,8 +238,9 @@ export const actions = {
   navigate(route, { pushUrl = true } = {}) {
     if (!VALID_ROUTES.has(route)) route = 'decks';
     const prevRoute = store.get().route;
-    if (prevRoute === 'review' && route !== 'review') {
+    if (prevRoute !== route) {
       stopActiveReviewAudio();
+      if (prevRoute === 'editor') stopAllCardAudio();
     }
 
     const patch = { route, mobileDrawerOpen: false };
@@ -210,6 +254,7 @@ export const actions = {
       actions.refreshState({ includeReview: true, silent: true });
     } else if (route === 'browser') {
       actions.queryBrowser();
+      actions.loadBrowserTags();
     } else if (route === 'statistics') {
       actions.loadStats();
     } else if (route === 'editor') {
@@ -243,6 +288,7 @@ export const actions = {
 
   openPalette() {
     closeModal();
+    closeDeckPopover();
     store.set({ paletteOpen: true });
   },
 
@@ -266,18 +312,23 @@ export const actions = {
     store.set({ selectedDeckPath: fullPath });
     if (st.route === 'browser') {
       store.set((prev) => ({
-        browser: { ...prev.browser, deckPrefix: fullPath, offset: 0 },
+        browser: { ...prev.browser, deckPrefix: fullPath, offset: 0, selectedIds: new Set() },
       }));
       actions.queryBrowser({ deckPrefix: fullPath, offset: 0 });
+      actions.loadBrowserTags(fullPath);
+      pushRouteUrl('browser', { replace: true });
     } else if (st.route === 'statistics') {
       store.set((prev) => ({
         stats: { ...prev.stats, deckPrefix: fullPath },
       }));
       actions.loadStats({ deckPrefix: fullPath });
+      pushRouteUrl('statistics', { replace: true });
     } else if (st.route === 'review') {
       actions.startStudy(fullPath);
     } else if (st.route !== 'decks') {
       actions.navigate('decks');
+    } else {
+      pushRouteUrl('decks', { replace: true });
     }
   },
 
@@ -342,9 +393,10 @@ export const actions = {
     }
   },
 
-  /* ---- Active Review ---- */
+  /* ---- Active Review & Custom Study ---- */
   async startStudy(deckPrefix = '', { enterFocus = false } = {}) {
     const autoFocus = enterFocus || isCompactFocusEnabled();
+    stopAllCardAudio();
     store.set((prev) => ({
       selectedDeckPath: deckPrefix,
       route: 'review',
@@ -363,6 +415,33 @@ export const actions = {
     }));
     pushRouteUrl('review');
     await actions.refreshState({ deckPrefix, includeReview: true, silent: true });
+  },
+
+  async runCustomStudy(params) {
+    markLocalMutation();
+    const lang = store.get().lang;
+    try {
+      const res = await rpc('review.custom_study', params);
+      const prefix = params?.deck_prefix || store.get().selectedDeckPath || '';
+      store.set({
+        selectedDeckPath: prefix,
+        route: 'review',
+        mobileDrawerOpen: false,
+      });
+      mergeReviewSlice(res);
+      pushRouteUrl('review');
+      const count = Number(res?.affected ?? 0);
+      toast(
+        pick(
+          lang,
+          `自定义学习已就绪（纳入 ${count} 项）`,
+          `Custom study session ready (${count} item${count === 1 ? '' : 's'} queued)`
+        ),
+        { tone: 'ok' }
+      );
+    } catch (err) {
+      showError(err);
+    }
   },
 
   async revealAnswer() {
@@ -426,6 +505,7 @@ export const actions = {
           sessionDone: prev.review.sessionDone + 1,
           sessionAgain: prev.review.sessionAgain + (rating === 1 ? 1 : 0),
           sessionGood: prev.review.sessionGood + (rating >= 3 ? 1 : 0),
+          sessionHistory: [...(prev.review.sessionHistory || []), rating],
         },
       }));
       mergeReviewSlice(slice);
@@ -449,12 +529,19 @@ export const actions = {
       const slice = await rpc('review.undo', {
         deck_prefix: st.selectedDeckPath || '',
       });
-      store.set((prev) => ({
-        review: {
-          ...prev.review,
-          sessionDone: Math.max(0, prev.review.sessionDone - 1),
-        },
-      }));
+      store.set((prev) => {
+        const hist = [...(prev.review.sessionHistory || [])];
+        const lastRating = hist.pop();
+        return {
+          review: {
+            ...prev.review,
+            sessionDone: Math.max(0, prev.review.sessionDone - 1),
+            sessionAgain: Math.max(0, prev.review.sessionAgain - (lastRating === 1 ? 1 : 0)),
+            sessionGood: Math.max(0, prev.review.sessionGood - (lastRating && lastRating >= 3 ? 1 : 0)),
+            sessionHistory: hist,
+          },
+        };
+      });
       mergeReviewSlice(slice);
       toast(pick(store.get().lang, '已撤销上一次复习', 'Undid last review'), { tone: 'info' });
     } catch (err) {
@@ -553,7 +640,19 @@ export const actions = {
     }
   },
 
-  /* ---- Card Browser & Inspector ---- */
+  /* ---- Card Browser, Tags & Inspector ---- */
+  async loadBrowserTags(deckPrefix) {
+    const pref = deckPrefix !== undefined ? deckPrefix : (store.get().browser.deckPrefix || '');
+    try {
+      const res = await rpc('tag.list', pref ? { deck_prefix: pref } : {});
+      if (Array.isArray(res?.tags)) {
+        store.set((prev) => ({
+          browser: { ...prev.browser, availableTags: res.tags },
+        }));
+      }
+    } catch (_err) { /* ignore non-critical tag list error */ }
+  },
+
   async queryBrowser(overrides = {}) {
     const seq = ++browserReqSeq;
     const prevB = store.get().browser;
@@ -562,16 +661,23 @@ export const actions = {
     store.set((prev) => ({
       browser: { ...prev.browser, ...overrides, loading: true },
     }));
+    if (store.get().route === 'browser') {
+      pushRouteUrl('browser', { replace: true });
+    }
 
     try {
-      const res = await rpc('browser.query', {
+      const reqPayload = {
         deck_prefix: nextB.deckPrefix || '',
         query: nextB.query || '',
         state: nextB.state || 'all',
         tag: nextB.tag || '',
+        sort_by: nextB.sortBy || 'due',
         offset: nextB.offset || 0,
         limit: nextB.limit || 50,
-      });
+      };
+      if (nextB.sortDir) reqPayload.sort_dir = nextB.sortDir;
+
+      const res = await rpc('browser.query', reqPayload);
       if (seq !== browserReqSeq) return;
       store.set((prev) => ({
         browser: {
@@ -603,7 +709,7 @@ export const actions = {
     }));
 
     try {
-      const detail = await rpc('browser.card_detail', { card_uid: cardUid });
+      const detail = await rpc('browser.card_detail', { card_uid: cardUid, history_offset: 0, history_limit: 50 });
       if (seq !== detailReqSeq) return;
       store.set((prev) => ({
         browser: {
@@ -621,6 +727,33 @@ export const actions = {
     }
   },
 
+  async loadMoreCardHistory(cardUid, historyOffset) {
+    if (!cardUid) return;
+    try {
+      const more = await rpc('browser.card_detail', {
+        card_uid: cardUid,
+        history_offset: historyOffset,
+        history_limit: 50,
+      });
+      store.set((prev) => {
+        const cur = prev.browser.cardDetail;
+        if (!cur || cur.card_uid !== cardUid) return prev;
+        return {
+          browser: {
+            ...prev.browser,
+            cardDetail: {
+              ...cur,
+              total_history: more?.total_history ?? cur.total_history,
+              history: [...(cur.history || []), ...(Array.isArray(more?.history) ? more.history : [])],
+            },
+          },
+        };
+      });
+    } catch (err) {
+      showError(err);
+    }
+  },
+
   async runBrowserBulk(params) {
     markLocalMutation();
     try {
@@ -631,6 +764,7 @@ export const actions = {
       }));
       await Promise.all([
         actions.queryBrowser(),
+        actions.loadBrowserTags(),
         actions.refreshState({ silent: true }),
       ]);
       const activeUid = store.get().browser.activeCardUid;
@@ -653,9 +787,12 @@ export const actions = {
     const decks = st.vault?.decks || [];
     const noteTypes = st.vault?.note_types || [];
     const deck = decks.find((d) => d.full_path === st.selectedDeckPath) || decks[0] || null;
-    const nt = noteTypes[0] || null;
+    const nt = noteTypes.find((n) => n.uid === st.editor.noteTypeUid) || noteTypes[0] || null;
     const fieldCount = Array.isArray(nt?.fields) ? nt.fields.length : 2;
+    const pins = st.editor.pinnedFields || {};
+    const prevVals = st.editor.fieldValues || [];
     resetEditorTemplateDraft();
+    forceResetEditorInputs();
 
     store.set({
       route: 'editor',
@@ -663,13 +800,16 @@ export const actions = {
       mobileDrawerOpen: false,
       editor: {
         noteUid: '',
-        deckUid: deck?.uid || '',
+        deckUid: deck?.uid || st.editor.deckUid || '',
         noteTypeUid: nt?.uid || '',
-        fieldValues: Array.from({ length: fieldCount }, () => ''),
+        fieldValues: Array.from({ length: fieldCount }, (_, i) => (pins[i] ? (prevVals[i] || '') : '')),
+        pinnedFields: pins,
+        mediaRefs: [],
+        duplicateInfo: null,
         tags: [],
         templateOrdinal: 0,
         clozeOrdinal: 1,
-        previewSide: 'front',
+        previewSide: st.editor.previewSide || 'front',
         preview: null,
         tab: 'fields',
         dirty: false,
@@ -677,6 +817,7 @@ export const actions = {
       },
     });
     pushRouteUrl('editor');
+    actions.requestEditorPreview();
     requestAnimationFrame(() => {
       const firstField = document.getElementById('editor-field-0');
       if (firstField instanceof HTMLElement) firstField.focus();
@@ -691,8 +832,9 @@ export const actions = {
     try {
       const note = await rpc('editor.load_note', { note_uid: noteUid });
       resetEditorTemplateDraft();
+      forceResetEditorInputs();
       const clozeOrds = Array.isArray(note?.cloze_ordinals) && note.cloze_ordinals.length > 0 ? note.cloze_ordinals : [1];
-      store.set({
+      store.set((prev) => ({
         route: 'editor',
         focusMode: false,
         mobileDrawerOpen: false,
@@ -701,16 +843,19 @@ export const actions = {
           deckUid: note.deck_uid || '',
           noteTypeUid: note.note_type_uid || '',
           fieldValues: Array.isArray(note.field_values) ? note.field_values : [],
+          pinnedFields: prev.editor.pinnedFields || {},
+          mediaRefs: [],
+          duplicateInfo: null,
           tags: Array.isArray(note.tags) ? note.tags : [],
           templateOrdinal: 0,
           clozeOrdinal: clozeOrds[0] || 1,
-          previewSide: 'front',
+          previewSide: prev.editor.previewSide || 'front',
           preview: null,
           tab: 'fields',
           dirty: false,
           saving: false,
         },
-      });
+      }));
       pushRouteUrl('editor');
       await actions.requestEditorPreview();
     } catch (err) {
@@ -729,6 +874,7 @@ export const actions = {
         field_values: ed.fieldValues || [],
         template_ordinal: ed.templateOrdinal || 0,
         cloze_ordinal: ed.clozeOrdinal || 1,
+        tags: ed.tags || [],
       });
       if (seq !== previewReqSeq) return;
       store.set((prev) => ({
@@ -736,6 +882,53 @@ export const actions = {
       }));
     } catch (_err) {
       // Quietly ignore transient preview errors while typing
+    }
+  },
+
+  async checkEditorDuplicate() {
+    const ed = store.get().editor;
+    const front = String(ed.fieldValues?.[0] || '').trim();
+    if (front.length < 2) {
+      if (ed.duplicateInfo) {
+        store.set((prev) => ({ editor: { ...prev.editor, duplicateInfo: null } }));
+      }
+      return;
+    }
+    const seq = ++dupReqSeq;
+    try {
+      const res = await rpc('editor.check_duplicate', {
+        front,
+        ...(ed.noteUid ? { exclude_note_uid: ed.noteUid } : {}),
+      });
+      if (seq !== dupReqSeq) return;
+      store.set((prev) => ({
+        editor: {
+          ...prev.editor,
+          duplicateInfo: Number(res?.duplicate_count || 0) > 0 ? res : null,
+        },
+      }));
+    } catch (_err) { /* ignore transient check error */ }
+  },
+
+  async uploadEditorMedia(file) {
+    if (!file) return null;
+    const lang = store.get().lang;
+    markLocalMutation();
+    try {
+      const res = await uploadFile('/api/upload/media', file);
+      if (res?.rel_path) {
+        store.set((prev) => ({
+          editor: {
+            ...prev.editor,
+            mediaRefs: [...new Set([...(prev.editor.mediaRefs || []), res.rel_path])],
+          },
+        }));
+      }
+      toast(pick(lang, `已导入媒体：${res?.filename || file.name}`, `Uploaded media: ${res?.filename || file.name}`), { tone: 'ok' });
+      return res;
+    } catch (err) {
+      showError(err);
+      return null;
     }
   },
 
@@ -757,6 +950,7 @@ export const actions = {
         note_type_uid: ed.noteTypeUid,
         field_values: ed.fieldValues,
         tags: ed.tags || [],
+        media_refs: ed.mediaRefs || [],
       };
       if (ed.noteUid) payload.note_uid = ed.noteUid;
 
@@ -765,29 +959,37 @@ export const actions = {
       const lang = store.get().lang;
 
       if (isNew) {
-        // Ready for next card cleanly while keeping deck & note type selected
         const nts = store.get().vault?.note_types || [];
         const nt = nts.find((n) => n.uid === ed.noteTypeUid);
         const fieldLen = Array.isArray(nt?.fields) ? nt.fields.length : ed.fieldValues.length;
+        const pins = ed.pinnedFields || {};
+        const nextVals = Array.from({ length: fieldLen }, (_, i) => (pins[i] ? (ed.fieldValues[i] || '') : ''));
+        const hasPinnedText = nextVals.some((v) => v.trim().length > 0);
+
         forceResetEditorInputs();
         store.set((prev) => ({
           editor: {
             ...prev.editor,
             noteUid: '',
-            fieldValues: Array.from({ length: fieldLen }, () => ''),
+            fieldValues: nextVals,
+            mediaRefs: [],
+            duplicateInfo: null,
             preview: null,
             dirty: false,
             saving: false,
           },
         }));
+        if (hasPinnedText) actions.requestEditorPreview();
         requestAnimationFrame(() => {
-          const firstField = document.getElementById('editor-field-0');
-          if (firstField instanceof HTMLElement) firstField.focus();
+          const firstUnpinnedIdx = nextVals.findIndex((_, i) => !pins[i]);
+          const targetIdx = firstUnpinnedIdx >= 0 ? firstUnpinnedIdx : 0;
+          const fieldEl = document.getElementById(`editor-field-${targetIdx}`);
+          if (fieldEl instanceof HTMLElement) fieldEl.focus();
         });
         toast(pick(lang, `已创建笔记（生成 ${res?.card_count ?? 1} 张卡片）`, `Note created (${res?.card_count ?? 1} card${(res?.card_count ?? 1) === 1 ? '' : 's'})`), { tone: 'ok' });
       } else {
         store.set((prev) => ({
-          editor: { ...prev.editor, dirty: false, saving: false },
+          editor: { ...prev.editor, dirty: false, saving: false, duplicateInfo: null },
         }));
         toast(t(lang, 'editor.saved'), { tone: 'ok' });
       }
@@ -874,7 +1076,7 @@ export const actions = {
     }
   },
 
-  /* ---- Settings, Scheduler & Transfers ---- */
+  /* ---- Settings, FSRS-7 Optimizer, Media Health & Transfers ---- */
   async setTheme(theme) {
     if (theme !== 'light' && theme !== 'dark') return;
     store.set({ theme });
@@ -916,6 +1118,18 @@ export const actions = {
     } catch (_err) { /* ignore */ }
   },
 
+  setAutoPlayAudio(enabled) {
+    store.set({ autoPlayAudio: Boolean(enabled) });
+    savePersistedPrefs(store.get());
+    const lang = store.get().lang;
+    toast(
+      enabled
+        ? pick(lang, '已开启卡片自动发音', 'Auto-play card audio enabled')
+        : pick(lang, '已关闭卡片自动发音', 'Auto-play card audio disabled'),
+      { tone: 'info' }
+    );
+  },
+
   async updateStudySettings(params) {
     markLocalMutation();
     try {
@@ -926,6 +1140,71 @@ export const actions = {
       await actions.refreshState({ silent: true });
       toast(pick(store.get().lang, '学习日设置已更新', 'Study day settings saved'), { tone: 'ok' });
     } catch (err) {
+      showError(err);
+    }
+  },
+
+  async updatePreset(params) {
+    markLocalMutation();
+    try {
+      const res = await rpc('preset.update', params);
+      if (res?.presets) {
+        store.set((prev) => ({
+          vault: prev.vault ? { ...prev.vault, presets: res.presets } : prev.vault,
+        }));
+      }
+      await actions.refreshState({ silent: true });
+      toast(pick(store.get().lang, 'FSRS-7 调度预设已更新', 'FSRS-7 preset updated'), { tone: 'ok' });
+    } catch (err) {
+      showError(err);
+    }
+  },
+
+  async evaluateFsrs({ presetUid = '', optimize = false, apply = false } = {}) {
+    const lang = store.get().lang;
+    if (optimize) markLocalMutation();
+    store.set((prev) => ({ settingsUi: { ...prev.settingsUi, fsrsBusy: true } }));
+    try {
+      const res = await rpc('preset.evaluate_fsrs', {
+        ...(presetUid ? { preset_uid: presetUid } : {}),
+        optimize,
+        apply,
+      });
+      store.set((prev) => ({
+        settingsUi: { ...prev.settingsUi, fsrsBusy: false, fsrsEval: res },
+      }));
+      if (optimize) {
+        await actions.refreshState({ silent: true });
+        if (res?.applied) {
+          toast(pick(lang, `已根据 ${res.evaluated_reviews} 条复习记录优化并应用 FSRS-7 参数`, `Optimized & applied FSRS-7 weights from ${res.evaluated_reviews} reviews`), { tone: 'ok' });
+        } else {
+          toast(pick(lang, `已评估 ${res?.evaluated_reviews || 0} 条记录（至少需 16 条跨天复习样本才自动覆盖权重）`, `Evaluated ${res?.evaluated_reviews || 0} reviews (at least 16 subsequent reviews required to overwrite weights)`), { tone: 'info' });
+        }
+      } else {
+        toast(pick(lang, `已完成 FSRS-7 校准度评估（${res?.evaluated_reviews || 0} 条记录）`, `Evaluated FSRS-7 calibration (${res?.evaluated_reviews || 0} reviews)`), { tone: 'ok' });
+      }
+    } catch (err) {
+      store.set((prev) => ({ settingsUi: { ...prev.settingsUi, fsrsBusy: false } }));
+      showError(err);
+    }
+  },
+
+  async checkMediaHealth({ deleteUnused = false } = {}) {
+    const lang = store.get().lang;
+    if (deleteUnused) markLocalMutation();
+    store.set((prev) => ({ settingsUi: { ...prev.settingsUi, mediaBusy: true } }));
+    try {
+      const res = await rpc('media.check', { delete_unused: deleteUnused });
+      store.set((prev) => ({
+        settingsUi: { ...prev.settingsUi, mediaBusy: false, mediaHealth: res },
+      }));
+      if (deleteUnused) {
+        toast(pick(lang, `已清理 ${res?.deleted_unused || 0} 个未引用媒体文件`, `Cleaned ${res?.deleted_unused || 0} unused media file(s)`), { tone: 'ok' });
+      } else {
+        toast(pick(lang, `媒体库扫描完成（磁盘共 ${res?.total_files_on_disk || 0} 个文件）`, `Media scan complete (${res?.total_files_on_disk || 0} files on disk)`), { tone: 'ok' });
+      }
+    } catch (err) {
+      store.set((prev) => ({ settingsUi: { ...prev.settingsUi, mediaBusy: false } }));
       showError(err);
     }
   },
@@ -965,7 +1244,6 @@ export const actions = {
   async runRwkvRebuild() {
     const lang = store.get().lang;
     setSettingsRebuildState(true);
-    // Force settings view redraw to show progress
     store.set((prev) => ({ vault: prev.vault ? { ...prev.vault } : prev.vault }));
 
     try {
@@ -1021,10 +1299,15 @@ export const actions = {
     try {
       const res = await uploadFile('/api/upload/apkg', file);
       await actions.refreshState({ silent: true });
-      if (store.get().route === 'browser') actions.queryBrowser();
+      if (store.get().route === 'browser') {
+        actions.queryBrowser();
+        actions.loadBrowserTags();
+      }
       if (store.get().route === 'statistics') actions.loadStats();
       const added = res?.notes_imported ?? res?.cards_imported ?? res?.imported ?? '';
-      const suffix = added !== '' ? pick(lang, `（导入 ${added} 项）`, ` (${added} items)`) : '';
+      const skipped = Number(res?.notes_skipped_duplicate || 0);
+      const skipPart = skipped > 0 ? pick(lang, `，跳过重复 ${skipped} 项`, `, ${skipped} duplicates skipped`) : '';
+      const suffix = added !== '' ? pick(lang, `（导入 ${added} 项${skipPart}）`, ` (${added} imported${skipPart})`) : '';
       toast(pick(lang, `已导入 Anki 卡包：${file.name}${suffix}`, `Imported ${file.name}${suffix}`), { tone: 'ok' });
     } catch (err) {
       showError(err);
@@ -1071,7 +1354,10 @@ export const actions = {
     try {
       await rpc('demo.seed', { force });
       await actions.refreshState({ includeReview: true, silent: true });
-      if (store.get().route === 'browser') actions.queryBrowser();
+      if (store.get().route === 'browser') {
+        actions.queryBrowser();
+        actions.loadBrowserTags();
+      }
       if (store.get().route === 'statistics') actions.loadStats();
       toast(pick(lang, '示例学习库已载入（含公式、填空、语音与 45 天记录）', 'Showcase demo vault loaded (math, cloze, audio & 45-day stats)'), { tone: 'ok' });
     } catch (err) {
@@ -1081,7 +1367,7 @@ export const actions = {
 };
 
 /* --------------------------------------------------------------------------
-   Global Keyboard Shortcut Engine (with Vim `G` Chord & Focus Guards)
+   Global Keyboard Shortcut Engine (with Vim `G` Chord & `?` Help Modal)
    -------------------------------------------------------------------------- */
 let gChordPending = false;
 let gChordTimer = null;
@@ -1111,7 +1397,7 @@ function wireGlobalKeyboard() {
     const keyLower = (ev.key || '').toLowerCase();
     const typing = isEditableElement(document.activeElement);
 
-    // 1. Global Cmd/Ctrl+K -> Toggle Command Palette (always active)
+    // 1. Global Cmd/Ctrl+K -> Toggle Command Palette
     if (mod && !ev.altKey && !ev.shiftKey && keyLower === 'k') {
       ev.preventDefault();
       clearGChord();
@@ -1120,7 +1406,7 @@ function wireGlobalKeyboard() {
       return;
     }
 
-    // 2. Global Cmd/Ctrl+S -> Save in Editor (always active)
+    // 2. Global Cmd/Ctrl+S -> Save in Editor
     if (mod && !ev.altKey && !ev.shiftKey && keyLower === 's') {
       if (state.route === 'editor') {
         ev.preventDefault();
@@ -1133,7 +1419,7 @@ function wireGlobalKeyboard() {
       return;
     }
 
-    // 3. Global Esc -> Layered priority dismissal (always active)
+    // 3. Global Esc -> Layered priority dismissal
     if (ev.key === 'Escape') {
       clearGChord();
       if (isModalOpen()) {
@@ -1172,10 +1458,9 @@ function wireGlobalKeyboard() {
       return;
     }
 
-    // Let modal / palette handle all other keys exclusively
     if (isModalOpen() || state.paletteOpen) return;
 
-    // 4. Cmd/Ctrl+Z -> Undo last review (except when typing in a non-empty text field outside Review)
+    // 4. Cmd/Ctrl+Z -> Undo last review
     if (mod && !ev.altKey && !ev.shiftKey && keyLower === 'z') {
       const inReview = state.route === 'review';
       const activeEl = document.activeElement;
@@ -1195,10 +1480,9 @@ function wireGlobalKeyboard() {
       return;
     }
 
-    // Skip single-key and chord shortcuts while typing in inputs/textareas
     if (typing) return;
 
-    // 6. Alt+1..6 or Cmd/Ctrl+1..6 -> Switch routes (decks, review, browser, editor, settings, statistics)
+    // 6. Alt+1..6 or Cmd/Ctrl+1..6 -> Switch routes
     if ((ev.altKey || mod) && !ev.shiftKey && /^[1-6]$/.test(ev.key)) {
       const routeMap = {
         '1': 'decks',
@@ -1217,10 +1501,17 @@ function wireGlobalKeyboard() {
       return;
     }
 
-    // Skip remaining shortcuts if Ctrl/Cmd/Alt held
     if (mod || ev.altKey) return;
 
-    // 7. Vim-style `G` then `D`/`R`/`B`/`E`/`S`/`P` chord
+    // 7. `?` -> Keyboard Shortcuts Cheat Sheet Modal
+    if (ev.key === '?') {
+      ev.preventDefault();
+      clearGChord();
+      openShortcutsModal(state.lang);
+      return;
+    }
+
+    // 8. Vim-style `G` then `D`/`R`/`B`/`E`/`S`/`P` chord
     if (gChordPending) {
       clearGChord();
       const chordRoutes = {
@@ -1245,14 +1536,14 @@ function wireGlobalKeyboard() {
       return;
     }
 
-    // 8. Global `N` outside inputs -> New Note
+    // 9. Global `N` outside inputs -> New Note
     if (keyLower === 'n' && !ev.shiftKey) {
       ev.preventDefault();
       actions.startNewNote();
       return;
     }
 
-    // 9. Active Review Studio shortcuts
+    // 10. Active Review Studio shortcuts
     if (state.route === 'review') {
       const card = state.vault?.active_card;
       if (keyLower === 'f' && !ev.shiftKey) {
@@ -1298,7 +1589,7 @@ function wireGlobalKeyboard() {
       }
     }
 
-    // 10. Card Browser live Inspector stepping (`↑`/`↓` or `J`/`K`)
+    // 11. Card Browser live Inspector stepping (`↑`/`↓` or `J`/`K`)
     if (state.route === 'browser') {
       if (ev.key === 'ArrowDown' || keyLower === 'j') {
         ev.preventDefault();
@@ -1325,8 +1616,9 @@ function wireGlobalDropOverlay() {
     return types ? [...types].includes('Files') : false;
   };
 
-  const isInGgufZone = (ev) =>
-    ev.target instanceof Element && Boolean(ev.target.closest('#gguf-dropzone'));
+  const isLocalDropTarget = (ev) =>
+    ev.target instanceof Element &&
+    Boolean(ev.target.closest('#gguf-dropzone') || ev.target.closest('textarea[data-field-idx]'));
 
   const hide = () => {
     dragDepth = 0;
@@ -1335,7 +1627,7 @@ function wireGlobalDropOverlay() {
   };
 
   window.addEventListener('dragenter', (ev) => {
-    if (!hasFiles(ev) || isInGgufZone(ev)) return;
+    if (!hasFiles(ev) || isLocalDropTarget(ev)) return;
     ev.preventDefault();
     dragDepth++;
     overlay.hidden = false;
@@ -1343,7 +1635,7 @@ function wireGlobalDropOverlay() {
   });
 
   window.addEventListener('dragover', (ev) => {
-    if (!hasFiles(ev) || isInGgufZone(ev)) return;
+    if (!hasFiles(ev) || isLocalDropTarget(ev)) return;
     ev.preventDefault();
     if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
   });
@@ -1355,7 +1647,7 @@ function wireGlobalDropOverlay() {
   });
 
   window.addEventListener('drop', (ev) => {
-    if (isInGgufZone(ev)) {
+    if (isLocalDropTarget(ev)) {
       hide();
       return;
     }
@@ -1364,7 +1656,7 @@ function wireGlobalDropOverlay() {
     hide();
 
     const files = [...(ev.dataTransfer?.files || [])];
-    const apkg = files.find((f) => /\.apkg$/i.test(f.name));
+    const apkg = files.find((f) => /\.(apkg|colpkg)$/i.test(f.name));
     if (apkg) {
       actions.importApkgFile(apkg);
       return;
@@ -1390,6 +1682,7 @@ function boot() {
   }
 
   loadPersistedPrefs();
+  hydrateUrlFiltersIntoStore();
   const initialRoute = getRouteFromLocation();
   if (initialRoute !== 'decks') {
     store.set({ route: initialRoute });
@@ -1400,7 +1693,6 @@ function boot() {
 
   const shell = mountShell(appEl, actions);
 
-  // Coalesce rapid synchronous store updates into a single animation frame
   let rafId = 0;
   const scheduleRender = () => {
     if (rafId) return;
@@ -1413,19 +1705,25 @@ function boot() {
   store.subscribe(scheduleRender);
   shell.update(store.get());
 
-  // Browser history back/forward support
   window.addEventListener('popstate', () => {
+    hydrateUrlFiltersIntoStore();
     const route = getRouteFromLocation();
     if (route !== store.get().route) {
       actions.navigate(route, { pushUrl: false });
     }
   });
 
-  // Keyboard engine & global `.apkg` drag-and-drop
+  // Unsaved editor guard against accidental browser tab closure
+  window.addEventListener('beforeunload', (ev) => {
+    if (store.get().route === 'editor' && hasUnsavedEditorChanges(store.get())) {
+      ev.preventDefault();
+      ev.returnValue = '';
+    }
+  });
+
   wireGlobalKeyboard();
   wireGlobalDropOverlay();
 
-  // Real-time SSE sync across tabs
   subscribeEvents((ev) => {
     if (ev.type !== 'vault-changed') return;
     if (Date.now() - lastLocalMutationAt < 450) return;
@@ -1433,20 +1731,27 @@ function boot() {
     sseRefreshTimer = setTimeout(async () => {
       await actions.refreshState({ silent: true });
       const r = store.get().route;
-      if (r === 'browser') actions.queryBrowser();
-      else if (r === 'statistics') actions.loadStats();
+      if (r === 'browser') {
+        actions.queryBrowser();
+        actions.loadBrowserTags();
+      } else if (r === 'statistics') {
+        actions.loadStats();
+      }
     }, 180);
   });
 
-  // Initial vault hydration
   actions.refreshState({ includeReview: true, syncMeta: true }).then(() => {
     const r = store.get().route;
-    if (r === 'browser') actions.queryBrowser();
-    else if (r === 'statistics') actions.loadStats();
-    else if (r === 'editor') actions.requestEditorPreview();
+    if (r === 'browser') {
+      actions.queryBrowser();
+      actions.loadBrowserTags();
+    } else if (r === 'statistics') {
+      actions.loadStats();
+    } else if (r === 'editor') {
+      actions.requestEditorPreview();
+    }
   });
 
-  // Expose lightweight debug handle
   if (typeof window !== 'undefined') {
     window.__RECOLO__ = { store, actions };
   }

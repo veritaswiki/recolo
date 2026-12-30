@@ -15,6 +15,9 @@ const SPEED_STEPS = [1, 1.25, 1.5, 0.75];
 /** @type {WeakMap<HTMLElement, { stopAll: () => void, replayFirst: () => boolean }>} */
 const surfaceAudioRegistry = new WeakMap();
 
+/** Track all mounted audio controller arrays so detached containers never leak playing audio. */
+const mountedControllerSets = new Set();
+
 /** Track currently playing HTMLAudioElement across the whole document so clips never overlap. */
 let activeAudioEl = null;
 
@@ -52,7 +55,8 @@ function normalizeMediaUrl(raw, vaultMediaBase = '/media/') {
     return `${base}${encodeMediaPath(s.slice('media/'.length))}`;
   }
   if (s.startsWith('/')) {
-    return s;
+    if (s.startsWith('/media/') || s.startsWith('/katex/')) return s;
+    return '';
   }
   // Reject dangerous schemes (`javascript:`, `vbscript:`, etc.)
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return '';
@@ -333,7 +337,13 @@ function typesetScope(scopeEl) {
         latex = token.slice(2, -2).trim();
         displayMode = false;
       } else if (token.startsWith('$') && token.endsWith('$')) {
-        latex = token.slice(1, -1).trim();
+        const afterChar = raw[match.index + token.length] || '';
+        const inner = token.slice(1, -1).trim();
+        // Reject currency pairs like "$5 ($10)" (digit immediately after closing $)
+        // or "$50 and $20" (leading digits + prose words without TeX operators).
+        if (/^\d/.test(afterChar)) continue;
+        if (/^\d[\d,.]*\s+[A-Za-z\u4e00-\u9fff]/.test(inner) && !/[\\^_=+*/<>]/.test(inner)) continue;
+        latex = inner;
         displayMode = false;
       }
       if (!latex) continue;
@@ -584,8 +594,11 @@ function sanitizeAndRewriteDom(fragment, vaultMediaBase) {
         el.removeAttribute(attr.name);
         continue;
       }
-      if ((name === 'href' || name === 'xlink:href') && /^\s*javascript:/i.test(attr.value)) {
-        el.removeAttribute(attr.name);
+      if (name === 'href' || name === 'xlink:href') {
+        const compact = attr.value.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+        if (compact.startsWith('javascript:') || compact.startsWith('vbscript:') || compact.startsWith('data:')) {
+          el.removeAttribute(attr.name);
+        }
       }
     }
 
@@ -621,7 +634,7 @@ function sanitizeAndRewriteDom(fragment, vaultMediaBase) {
    -------------------------------------------------------------------------- */
 
 /**
- * Stop any currently playing audio bound inside `containerEl`.
+ * Stop any currently playing audio bound inside `containerEl` and release its controllers.
  * @param {HTMLElement | null} containerEl
  */
 export function stopCardAudio(containerEl) {
@@ -630,6 +643,23 @@ export function stopCardAudio(containerEl) {
   if (reg) {
     reg.stopAll();
     surfaceAudioRegistry.delete(containerEl);
+  }
+}
+
+/**
+ * Stop and release all mounted card audio players across the entire document.
+ */
+export function stopAllCardAudio() {
+  for (const controllers of [...mountedControllerSets]) {
+    for (const c of controllers) c.stop();
+    mountedControllerSets.delete(controllers);
+  }
+  if (activeAudioEl) {
+    try {
+      activeAudioEl.pause();
+      activeAudioEl.currentTime = 0;
+    } catch (_err) { /* ignore */ }
+    activeAudioEl = null;
   }
 }
 
@@ -654,6 +684,7 @@ export function replayCardAudio(containerEl) {
  *   lang?: string,
  *   side?: 'front' | 'back',
  *   vaultMediaBase?: string,
+ *   autoPlay?: boolean,
  * }} [options]
  */
 export function renderCardInto(containerEl, options = {}) {
@@ -666,6 +697,7 @@ export function renderCardInto(containerEl, options = {}) {
     lang = 'zh',
     side = 'front',
     vaultMediaBase = '/media/',
+    autoPlay = false,
   } = options;
 
   // Clean up any existing audio players before remounting
@@ -710,13 +742,17 @@ export function renderCardInto(containerEl, options = {}) {
     mergedAudio.push(entry);
   }
 
+  let firstController = null;
   if (mergedAudio.length > 0) {
     const { list, controllers } = buildAudioPlayers(mergedAudio, lang, vaultMediaBase);
     if (controllers.length > 0) {
+      firstController = controllers[0];
+      mountedControllerSets.add(controllers);
       surface.appendChild(list);
       surfaceAudioRegistry.set(containerEl, {
         stopAll: () => {
           for (const c of controllers) c.stop();
+          mountedControllerSets.delete(controllers);
         },
         replayFirst: () => {
           if (!controllers[0]) return false;
@@ -728,6 +764,14 @@ export function renderCardInto(containerEl, options = {}) {
   }
 
   containerEl.replaceChildren(surface);
+
+  if (autoPlay && firstController) {
+    requestAnimationFrame(() => {
+      if (containerEl.isConnected) {
+        firstController.replay();
+      }
+    });
+  }
 }
 
 /**

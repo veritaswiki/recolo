@@ -1,7 +1,9 @@
 /**
  * Recolo Card Browser View
- * Debounced search & tag filters, status chips, deck filter, selectable data table,
- * floating bulk-action dock, pagination, and live Inspector keyboard stepping (↑/↓, J/K).
+ * Anki-compatible Search DSL quick filters, tag autocomplete (`tag.list`),
+ * clickable sortable column headers (`sort_by` / `sort_dir`), status chips,
+ * Shift+Click selectable data table, floating bulk-action dock (including Reset & Set Due),
+ * pagination, and live Inspector keyboard stepping (↑/↓, J/K).
  */
 
 import { store } from '../store.js';
@@ -14,6 +16,7 @@ import {
   openConfirmModal,
   openPromptModal,
   openMoveDeckModal,
+  openSetDueModal,
 } from './shell.js';
 
 let wiredContainer = null;
@@ -23,9 +26,19 @@ let tagTimer = null;
 let lastCheckedIndex = -1;
 let lastChipsSig = '';
 let lastDeckOptsSig = '';
+let lastTagDatalistSig = '';
+let lastHeadersSig = '';
 let lastTableSig = '';
 let lastBulkSig = '';
 let lastPaginationSig = '';
+
+const DSL_PRESETS = [
+  { token: 'is:leech', zh: 'is:leech 顽固卡', en: 'is:leech' },
+  { token: 'is:young', zh: 'is:young 近期', en: 'is:young' },
+  { token: 'is:mature', zh: 'is:mature 熟记', en: 'is:mature' },
+  { token: 'prop:lapses>=2', zh: 'prop:lapses>=2', en: 'prop:lapses>=2' },
+  { token: 'tag:none', zh: 'tag:none 无标签', en: 'tag:none' },
+];
 
 function stateBadgeClass(row) {
   if (row.suspended) return 'pill-danger';
@@ -45,9 +58,6 @@ function effectiveStateLabel(row, lang) {
 
 /**
  * Step active Browser row up/down (`↑`/`↓` or `J`/`K`), scrolling into view and updating Inspector live.
- * @param {number} delta (-1 or +1)
- * @param {ReturnType<typeof store.get>} state
- * @param {Record<string, any>} actions
  */
 export function stepBrowserSelection(delta, state, actions) {
   const rows = state.browser?.rows || [];
@@ -74,6 +84,17 @@ export function stepBrowserSelection(delta, state, actions) {
   });
 }
 
+function toggleDslToken(curQuery, token) {
+  const parts = String(curQuery || '').trim().split(/\s+/).filter(Boolean);
+  const idx = parts.findIndex((p) => p.toLowerCase() === token.toLowerCase());
+  if (idx >= 0) {
+    parts.splice(idx, 1);
+  } else {
+    parts.push(token);
+  }
+  return parts.join(' ');
+}
+
 function wireBrowserEvents(containerEl) {
   if (wiredContainer === containerEl) return;
   wiredContainer = containerEl;
@@ -85,21 +106,21 @@ function wireBrowserEvents(containerEl) {
     if (target.id === 'browser-search') {
       const val = target.value;
       store.set((prev) => ({
-        browser: { ...prev.browser, query: val, offset: 0 },
+        browser: { ...prev.browser, query: val, offset: 0, selectedIds: new Set() },
       }));
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => {
         currentActions?.queryBrowser({ offset: 0 });
-      }, 160);
+      }, 150);
     } else if (target.id === 'browser-tag-filter') {
       const val = target.value;
       store.set((prev) => ({
-        browser: { ...prev.browser, tag: val, offset: 0 },
+        browser: { ...prev.browser, tag: val, offset: 0, selectedIds: new Set() },
       }));
       clearTimeout(tagTimer);
       tagTimer = setTimeout(() => {
         currentActions?.queryBrowser({ offset: 0 });
-      }, 160);
+      }, 150);
     }
   });
 
@@ -111,9 +132,10 @@ function wireBrowserEvents(containerEl) {
       const prefix = target.value;
       store.set((prev) => ({
         selectedDeckPath: prefix,
-        browser: { ...prev.browser, deckPrefix: prefix, offset: 0 },
+        browser: { ...prev.browser, deckPrefix: prefix, offset: 0, selectedIds: new Set() },
       }));
       currentActions.queryBrowser({ deckPrefix: prefix, offset: 0 });
+      currentActions.loadBrowserTags?.(prefix);
       return;
     }
 
@@ -146,7 +168,7 @@ function wireBrowserEvents(containerEl) {
         inp.focus();
       }
       store.set((prev) => ({
-        browser: { ...prev.browser, query: '', offset: 0 },
+        browser: { ...prev.browser, query: '', offset: 0, selectedIds: new Set() },
       }));
       currentActions.queryBrowser({ query: '', offset: 0 });
       return;
@@ -157,9 +179,38 @@ function wireBrowserEvents(containerEl) {
     if (chipBtn) {
       const nextState = chipBtn.getAttribute('data-browser-state') || 'all';
       store.set((prev) => ({
-        browser: { ...prev.browser, state: nextState, offset: 0 },
+        browser: { ...prev.browser, state: nextState, offset: 0, selectedIds: new Set() },
       }));
       currentActions.queryBrowser({ state: nextState, offset: 0 });
+      return;
+    }
+
+    // Search DSL quick filter pills
+    const dslBtn = target.closest('[data-dsl-token]');
+    if (dslBtn) {
+      const tok = dslBtn.getAttribute('data-dsl-token') || '';
+      if (!tok) return;
+      const nextQ = toggleDslToken(state.browser.query, tok);
+      const inp = containerEl.querySelector('#browser-search');
+      if (inp instanceof HTMLInputElement) inp.value = nextQ;
+      store.set((prev) => ({
+        browser: { ...prev.browser, query: nextQ, offset: 0, selectedIds: new Set() },
+      }));
+      currentActions.queryBrowser({ query: nextQ, offset: 0 });
+      return;
+    }
+
+    // Sortable column header click
+    const sortBtn = target.closest('[data-sort-col]');
+    if (sortBtn) {
+      const col = sortBtn.getAttribute('data-sort-col') || 'due';
+      const curBy = state.browser.sortBy || 'due';
+      const curDir = state.browser.sortDir || 'asc';
+      const nextDir = curBy === col ? (curDir === 'desc' ? 'asc' : 'desc') : 'asc';
+      store.set((prev) => ({
+        browser: { ...prev.browser, sortBy: col, sortDir: nextDir, offset: 0, selectedIds: new Set() },
+      }));
+      currentActions.queryBrowser({ sortBy: col, sortDir: nextDir, offset: 0 });
       return;
     }
 
@@ -242,6 +293,24 @@ function wireBrowserEvents(containerEl) {
             currentActions.runBrowserBulk({ action: 'move_deck', card_uids: cardUids, target_deck_uid: targetDeckUid })
           );
         }
+      } else if (act === 'set_due') {
+        openSetDueModal({
+          count: cardUids.length,
+          lang,
+          onConfirm: (days) => currentActions.runBrowserBulk({ action: 'set_due', card_uids: cardUids, days }),
+        });
+      } else if (act === 'reset') {
+        openConfirmModal({
+          title: pick(lang, `重置选中的 ${cardUids.length} 张卡片为新卡？`, `Reset ${cardUids.length} selected cards to New?`),
+          description: pick(
+            lang,
+            '将通过事件溯源撤回这些卡片的历史复习记录，并将其恢复为全新未学状态。',
+            'This retracts effective review events for the selected cards and resets their scheduling state to New.'
+          ),
+          confirmLabel: t(lang, 'browser.bulkReset'),
+          danger: true,
+          onConfirm: () => currentActions.runBrowserBulk({ action: 'reset', card_uids: cardUids }),
+        });
       } else if (act === 'suspend' || act === 'unsuspend' || act === 'bury') {
         currentActions.runBrowserBulk({ action: act, card_uids: cardUids });
       } else if (act === 'delete') {
@@ -279,11 +348,14 @@ function wireBrowserEvents(containerEl) {
   });
 }
 
+function renderSortHeaderBtn(col, label, activeBy, activeDir) {
+  const isSorted = activeBy === col;
+  const dirArrow = isSorted ? (activeDir === 'desc' ? ' ↓' : ' ↑') : '';
+  return `<button type="button" class="th-sort-btn${isSorted ? ' is-sorted' : ''}" data-sort-col="${col}">${escapeHtml(label)}${escapeHtml(dirArrow)}</button>`;
+}
+
 /**
  * Render Card Browser into `containerEl`, keeping search/tag inputs focused.
- * @param {HTMLElement} containerEl
- * @param {ReturnType<typeof store.get>} state
- * @param {Record<string, any>} actions
  */
 export function renderBrowserView(containerEl, state, actions) {
   currentActions = actions;
@@ -292,11 +364,12 @@ export function renderBrowserView(containerEl, state, actions) {
   const lang = state.lang;
   const b = state.browser;
 
-  // Mount persistent Browser skeleton once per route entry
   let shellEl = containerEl.querySelector('[data-browser-page="1"]');
   if (!shellEl) {
     lastChipsSig = '';
     lastDeckOptsSig = '';
+    lastTagDatalistSig = '';
+    lastHeadersSig = '';
     lastTableSig = '';
     lastBulkSig = '';
     lastPaginationSig = '';
@@ -308,12 +381,13 @@ export function renderBrowserView(containerEl, state, actions) {
             <div class="search-capsule search-capsule-sm">
               ${icon('search', 15)}
               <input id="browser-search" type="search" autocomplete="off" spellcheck="false" placeholder="${escapeAttr(t(lang, 'browser.searchPlaceholder'))}" value="${escapeAttr(b.query || '')}">
-              <button type="button" class="btn btn-ghost btn-icon btn-sm" data-action="clear-browser-search" aria-label="Clear" ${b.query ? '' : 'hidden'}>
+              <button type="button" class="btn btn-ghost btn-icon btn-sm" data-action="clear-browser-search" aria-label="${escapeAttr(pick(lang, '清空搜索', 'Clear'))}" ${b.query ? '' : 'hidden'}>
                 ${icon('x', 13)}
               </button>
             </div>
             <select id="browser-deck-filter" class="select select-sm" aria-label="${escapeAttr(t(lang, 'browser.col.deck'))}"></select>
-            <input id="browser-tag-filter" class="input input-sm input-tag" type="text" autocomplete="off" spellcheck="false" placeholder="${escapeAttr(t(lang, 'browser.tagPlaceholder'))}" value="${escapeAttr(b.tag || '')}">
+            <input id="browser-tag-filter" list="browser-tag-datalist" class="input input-sm input-tag" type="text" autocomplete="off" spellcheck="false" placeholder="${escapeAttr(t(lang, 'browser.tagPlaceholder'))}" value="${escapeAttr(b.tag || '')}">
+            <datalist id="browser-tag-datalist"></datalist>
             <span class="pill pill-neutral" data-browser-total></span>
           </div>
           <div class="filter-chips" data-browser-chips></div>
@@ -340,7 +414,6 @@ export function renderBrowserView(containerEl, state, actions) {
     shellEl = containerEl.querySelector('[data-browser-page="1"]');
   }
 
-  // Sync input placeholders & values without disrupting typing
   const searchInp = shellEl.querySelector('#browser-search');
   if (searchInp instanceof HTMLInputElement) {
     searchInp.placeholder = t(lang, 'browser.searchPlaceholder');
@@ -361,15 +434,36 @@ export function renderBrowserView(containerEl, state, actions) {
     }
   }
 
-  // Sync localized table headers & total count
+  // Sync tag autocomplete datalist
+  const availTags = Array.isArray(b.availableTags) ? b.availableTags : [];
+  const tagListSig = availTags.map((x) => `${x.tag}:${x.count}`).join(',');
+  if (tagListSig !== lastTagDatalistSig) {
+    lastTagDatalistSig = tagListSig;
+    const dl = shellEl.querySelector('#browser-tag-datalist');
+    if (dl) {
+      dl.innerHTML = availTags
+        .map((x) => `<option value="${escapeAttr(x.tag)}">${escapeHtml(`${x.tag} (${x.count})`)}</option>`)
+        .join('');
+    }
+  }
+
+  // Sync total count & sortable column headers
   const totalEl = shellEl.querySelector('[data-browser-total]');
   if (totalEl) totalEl.textContent = t(lang, 'browser.totalCount', { count: b.total || 0 });
-  const setTxt = (sel, val) => { const el = shellEl.querySelector(sel); if (el) el.textContent = val; };
-  setTxt('[data-col-card]', t(lang, 'browser.col.card'));
-  setTxt('[data-col-deck]', t(lang, 'browser.col.deck'));
-  setTxt('[data-col-state]', t(lang, 'browser.col.state'));
-  setTxt('[data-col-due]', t(lang, 'browser.col.due'));
-  setTxt('[data-col-tags]', t(lang, 'browser.col.tags'));
+
+  const activeBy = b.sortBy || 'due';
+  const activeDir = b.sortDir || 'asc';
+  const headersSig = `${lang}|${activeBy}|${activeDir}`;
+  if (headersSig !== lastHeadersSig) {
+    lastHeadersSig = headersSig;
+    const setHtml = (sel, val) => { const el = shellEl.querySelector(sel); if (el) el.innerHTML = val; };
+    setHtml('[data-col-card]', renderSortHeaderBtn('title', t(lang, 'browser.col.card'), activeBy, activeDir));
+    setHtml('[data-col-deck]', renderSortHeaderBtn('deck', t(lang, 'browser.col.deck'), activeBy, activeDir));
+    setHtml('[data-col-state]', renderSortHeaderBtn('state', t(lang, 'browser.col.state'), activeBy, activeDir));
+    setHtml('[data-col-due]', renderSortHeaderBtn('due', t(lang, 'browser.col.due'), activeBy, activeDir));
+    const tagsTh = shellEl.querySelector('[data-col-tags]');
+    if (tagsTh) tagsTh.textContent = t(lang, 'browser.col.tags');
+  }
 
   // Sync deck dropdown options
   const decks = state.vault?.decks || [];
@@ -386,20 +480,28 @@ export function renderBrowserView(containerEl, state, actions) {
     }
   }
 
-  // Sync status chips
-  const chipsSig = `${lang}|${b.state}`;
+  // Sync status chips + DSL quick filter pills
+  const qLowerTokens = new Set(String(b.query || '').trim().toLowerCase().split(/\s+/).filter(Boolean));
+  const chipsSig = `${lang}|${b.state}|${[...qLowerTokens].sort().join(',')}`;
   if (chipsSig !== lastChipsSig) {
     lastChipsSig = chipsSig;
     const chipsEl = shellEl.querySelector('[data-browser-chips]');
-    const chipStates = ['all', 'due', 'new', 'suspended', 'buried'];
+    const chipStates = ['all', 'due', 'new', 'learning', 'review', 'suspended', 'buried'];
     if (chipsEl) {
-      chipsEl.innerHTML = chipStates
+      const stateBtns = chipStates
         .map((st) => `<button type="button" class="chip${b.state === st ? ' is-active' : ''}" data-browser-state="${st}">${escapeHtml(t(lang, `browser.state.${st}`))}</button>`)
         .join('');
+      const dslBtns = DSL_PRESETS
+        .map((p) => {
+          const active = qLowerTokens.has(p.token.toLowerCase());
+          return `<button type="button" class="dsl-chip${active ? ' is-active' : ''}" data-dsl-token="${escapeAttr(p.token)}">${escapeHtml(lang === 'en' ? p.en : p.zh)}</button>`;
+        })
+        .join('');
+      chipsEl.innerHTML = `${stateBtns}<span style="width:1px;height:16px;background:var(--border);margin:0 2px;"></span>${dslBtns}`;
     }
   }
 
-  // Sync select-all checkbox state
+  // Sync select-all checkbox
   const rows = Array.isArray(b.rows) ? b.rows : [];
   const selectedIds = b.selectedIds instanceof Set ? b.selectedIds : new Set();
   const visibleSelectedCount = rows.filter((r) => selectedIds.has(r.card_uid)).length;
@@ -411,7 +513,7 @@ export function renderBrowserView(containerEl, state, actions) {
 
   // Sync table rows
   const selKey = [...selectedIds].sort().join(',');
-  const rowsKey = rows.map((r) => `${r.card_uid}:${r.state}:${r.suspended}:${r.buried}:${r.due_label_en}:${(r.tags || []).join('|')}`).join(';');
+  const rowsKey = rows.map((r) => `${r.card_uid}:${r.title || ''}:${r.deck_path || ''}:${r.state}:${r.suspended}:${r.buried}:${r.due_label_en}:${r.lapses}:${r.fsrs_s ?? ''}:${(r.tags || []).join('|')}`).join(';');
   const tableSig = `${lang}|${b.loading}|${b.activeCardUid}|${selKey}|${rowsKey}`;
   if (tableSig !== lastTableSig) {
     lastTableSig = tableSig;
@@ -440,7 +542,13 @@ export function renderBrowserView(containerEl, state, actions) {
           const tags = Array.isArray(row.tags) ? row.tags : [];
           const tagsHtml = tags.slice(0, 2).map((tg) => `<span class="tag-chip">#${escapeHtml(tg)}</span>`).join(' ')
             + (tags.length > 2 ? ` <span class="tag-chip">+${tags.length - 2}</span>` : '');
-          const subLine = row.preview || `${localizeNoteType(lang, row.note_type_name)} · ${row.template_name || ''}`;
+          const metaSuffix = typeof row.fsrs_s === 'number' && row.fsrs_s > 0
+            ? ` · S ${row.fsrs_s >= 10 ? Math.round(row.fsrs_s) : row.fsrs_s.toFixed(1)}d`
+            : '';
+          const subLine = (row.preview || `${localizeNoteType(lang, row.note_type_name)} · ${row.template_name || ''}`) + metaSuffix;
+          const leechHtml = row.is_leech
+            ? ` <span class="pill pill-sm pill-warn" style="height:18px;padding:0 5px;font-size:10px;">${escapeHtml(t(lang, 'review.leech'))}</span>`
+            : '';
 
           return `
             <tr class="${isChecked ? 'is-selected' : ''} ${isActive ? 'is-active' : ''}" data-card-uid="${escapeAttr(row.card_uid)}" data-note-uid="${escapeAttr(row.note_uid)}">
@@ -448,7 +556,7 @@ export function renderBrowserView(containerEl, state, actions) {
                 <input type="checkbox" class="checkbox" data-row-check="${escapeAttr(row.card_uid)}" data-row-idx="${idx}" ${isChecked ? 'checked' : ''} aria-label="Select card">
               </td>
               <td class="col-card">
-                <div class="row-card-title">${escapeHtml(row.title || pick(lang, '(无标题)', '(Untitled)'))}</div>
+                <div class="row-card-title">${escapeHtml(row.title || pick(lang, '(无标题)', '(Untitled)'))}${leechHtml}</div>
                 <div class="row-card-sub">${escapeHtml(subLine)}</div>
               </td>
               <td class="col-deck" title="${escapeAttr(formatDeckPath(row.deck_path))}">
@@ -484,6 +592,8 @@ export function renderBrowserView(containerEl, state, actions) {
             <button type="button" class="btn btn-ghost btn-sm" data-bulk-action="add_tag">${icon('tag', 13)} ${escapeHtml(t(lang, 'browser.bulkAddTag'))}</button>
             <button type="button" class="btn btn-ghost btn-sm" data-bulk-action="remove_tag">${escapeHtml(t(lang, 'browser.bulkRemoveTag'))}</button>
             <button type="button" class="btn btn-ghost btn-sm" data-bulk-action="move_deck">${icon('folder', 13)} ${escapeHtml(t(lang, 'browser.bulkMove'))}</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-bulk-action="set_due">${icon('calendar', 13)} ${escapeHtml(t(lang, 'browser.bulkSetDue'))}</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-bulk-action="reset">${icon('rotateCcw', 13)} ${escapeHtml(t(lang, 'browser.bulkReset'))}</button>
             <button type="button" class="btn btn-ghost btn-sm" data-bulk-action="suspend">${icon('suspend', 13)} ${escapeHtml(t(lang, 'browser.bulkSuspend'))}</button>
             <button type="button" class="btn btn-ghost btn-sm" data-bulk-action="unsuspend">${escapeHtml(t(lang, 'browser.bulkUnsuspend'))}</button>
             <button type="button" class="btn btn-ghost btn-sm" data-bulk-action="bury">${icon('bury', 13)} ${escapeHtml(t(lang, 'browser.bulkBury'))}</button>

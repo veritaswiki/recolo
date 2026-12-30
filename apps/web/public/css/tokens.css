@@ -20,8 +20,8 @@
 
   /* Ink & Typography */
   --ink: #1d1c1a;
-  --ink-muted: #635f57;
-  --ink-subtle: #8a857b;
+  --ink-muted: #5c5850;
+  --ink-subtle: #676259;
   --ink-inverse: #f4f2ed;
 
   /* Borders & Hairlines */
@@ -48,7 +48,7 @@
   --ok-soft: #e6f4ec;
   --ok-border: #b8dfca;
 
-  --warn: #b5651d;
+  --warn: #9b5213;
   --warn-soft: #fbf0e2;
   --warn-border: #e8cda8;
 
@@ -71,7 +71,7 @@
   --deck-0: #a63d1c;
   --deck-1: #2c6693;
   --deck-2: #1f7a4c;
-  --deck-3: #b5651d;
+  --deck-3: #9b5213;
   --deck-4: #7a5c44;
   --deck-5: #3a7577;
 
@@ -143,8 +143,8 @@
 
   /* Ink & Typography */
   --ink: #f4f2ed;
-  --ink-muted: #a6a197;
-  --ink-subtle: #78736a;
+  --ink-muted: #aea99f;
+  --ink-subtle: #9e988e;
   --ink-inverse: #151514;
 
   /* Borders & Hairlines */

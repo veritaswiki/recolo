@@ -5,6 +5,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+if [[ -x "$HOME/.blood/bin/blood" ]]; then
+    export PATH="$HOME/.blood/bin:$PATH"
+fi
+
 if ! command -v node >/dev/null 2>&1; then
     echo "Error: Node.js (>= 22) is required to run Recolo Web." >&2
     exit 1
@@ -66,7 +70,7 @@ while [[ $i -lt ${#args[@]} ]]; do
         --bin=*)
             CUSTOM_BIN="${arg#--bin=}"
             ;;
-        --demo)
+        --demo|--token|--token=*)
             ;;
     esac
     i=$((i + 1))
@@ -74,10 +78,18 @@ done
 
 if [[ "$SHOW_HELP" -eq 0 && -z "$CUSTOM_BIN" ]]; then
     RELEASE_BIN="$REPO_ROOT/build/recolo-linux-desktop"
+    HEADLESS_BIN="$REPO_ROOT/build/recolo-linux"
     DEV_BIN="$REPO_ROOT/build/recolo-linux-desktop-dev"
-    if [[ ! -x "$RELEASE_BIN" && ! -x "$DEV_BIN" ]]; then
-        echo "Native core binary not found; building release binary via scripts/build-linux.sh --release..."
-        "$REPO_ROOT/scripts/build-linux.sh" --release
+    if [[ ! -x "$RELEASE_BIN" && ! -x "$HEADLESS_BIN" && ! -x "$DEV_BIN" ]]; then
+        if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk+-3.0 glib-2.0 x11 2>/dev/null; then
+            echo "Native core binary not found; building desktop release binary via scripts/build-linux.sh --release..."
+            "$REPO_ROOT/scripts/build-linux.sh" --release
+        else
+            echo "Native core binary not found (headless environment); building build/recolo-linux..."
+            mkdir -p "$REPO_ROOT/build"
+            "$REPO_ROOT/scripts/fetch-locked.sh"
+            blood --frozen build recolo.app.main --release -o "$HEADLESS_BIN"
+        fi
     fi
 fi
 

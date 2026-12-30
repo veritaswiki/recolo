@@ -242,15 +242,74 @@ export const DICT = {
   'settings.backupExport': { zh: '下载完整备份', en: 'Download Full Backup' },
   'settings.backupRestore': { zh: '从备份恢复', en: 'Restore Backup' },
 
-  // Command Palette
-  'palette.placeholder': { zh: '输入命令、切换页面或搜索卡组…', en: 'Type a command, jump to a view, or open a deck…' },
+  // Command Palette & Shortcuts
+  'palette.placeholder': { zh: '输入命令、切换页面、搜索卡组或任意卡片…', en: 'Type a command, jump to a view, or search any card…' },
   'palette.group.nav': { zh: '导航', en: 'Navigation' },
   'palette.group.actions': { zh: '快捷操作', en: 'Actions' },
   'palette.group.decks': { zh: '卡组', en: 'Decks' },
-  'palette.empty': { zh: '没有找到匹配的命令或卡组', en: 'No matching commands or decks' },
+  'palette.group.cards': { zh: '匹配卡片', en: 'Matching Cards' },
+  'palette.empty': { zh: '没有找到匹配的命令、卡组或卡片', en: 'No matching commands, decks, or cards' },
   'palette.select': { zh: '选择', en: 'Select' },
   'palette.run': { zh: '执行', en: 'Run' },
   'palette.close': { zh: '关闭', en: 'Close' },
+  'shell.shortcuts': { zh: '键盘快捷键', en: 'Keyboard Shortcuts' },
+
+  // Custom Study
+  'decks.customStudy': { zh: '自定义学习', en: 'Custom Study' },
+  'custom.title': { zh: '自定义学习与提前复习', en: 'Custom Study & Study Ahead' },
+  'custom.mode.ahead': { zh: '提前复习未来到期卡片', en: 'Study ahead upcoming cards' },
+  'custom.mode.aheadDesc': { zh: '将未来 N 天内即将到期的复习卡片提前纳入今日队列', en: 'Pull review cards due within the next N days into today’s session' },
+  'custom.mode.lapsed': { zh: '强化近期遗忘卡片', en: 'Reinforce recently lapsed cards' },
+  'custom.mode.lapsedDesc': { zh: '集中复习近期答错或历史遗忘次数较高的难点卡片', en: 'Focus on cards rated Again recently or with prior lapses' },
+  'custom.mode.limits': { zh: '扩充每日学习限额', en: 'Increase daily study limits' },
+  'custom.mode.limitsDesc': { zh: '提升当前卡组的新卡与复习每日配额上限', en: 'Boost daily new and review quotas for the selected scope' },
+  'custom.start': { zh: '立即开始', en: 'Start Session' },
+
+  // Review & Inspector FSRS Telemetry
+  'review.autoAudio': { zh: '自动发音', en: 'Auto Audio' },
+  'review.leech': { zh: '顽固卡', en: 'Leech' },
+  'inspector.stability': { zh: '记忆稳定性 S', en: 'Stability (S)' },
+  'inspector.difficulty': { zh: '记忆难度 D', en: 'Difficulty (D)' },
+  'inspector.retrievability': { zh: '当前提取率 R', en: 'Retrievability (R)' },
+  'inspector.interval': { zh: '当前间隔', en: 'Interval' },
+  'inspector.loadMoreHistory': { zh: '加载更多记录（已显示 {shown} / {total}）', en: 'Load more ({shown} of {total})' },
+  'browser.bulkReset': { zh: '重置进度', en: 'Reset' },
+  'browser.bulkSetDue': { zh: '设定期限', en: 'Set Due' },
+  'browser.state.learning': { zh: '学习中', en: 'Learning' },
+  'browser.state.review': { zh: '复习中', en: 'Review' },
+
+  // Editor Power Tools
+  'editor.italic': { zh: '斜体', en: 'Italic' },
+  'editor.codeBlock': { zh: '代码块', en: 'Code Block' },
+  'editor.table': { zh: '表格', en: 'Table' },
+  'editor.furigana': { zh: '注音', en: 'Furigana' },
+  'editor.sameCloze': { zh: '同号填空', en: 'Same Cloze' },
+  'editor.uploadMedia': { zh: '图片/音频', en: 'Media' },
+  'editor.recordAudio': { zh: '录音', en: 'Record' },
+  'editor.stopRecord': { zh: '停止录音', en: 'Stop' },
+  'editor.pinField': { zh: '固定字段（新建下一张时保留内容）', en: 'Pin field (keep content across new notes)' },
+  'editor.bothSides': { zh: '双面', en: 'Both' },
+  'editor.dupDetected': { zh: '发现 {count} 条正面内容高度相似的已有笔记', en: '{count} existing note(s) match this front prompt' },
+  'editor.openExisting': { zh: '查看已有笔记', en: 'Open existing' },
+
+  // Statistics FSRS & True Retention
+  'stats.trueRetention': { zh: '真实记忆保持率（True Retention）', en: 'True Retention (First Daily Review)' },
+  'stats.fsrsDistributions': { zh: 'FSRS-7 记忆状态分布直方图', en: 'FSRS-7 Memory State Histograms' },
+  'stats.hist.intervals': { zh: '复习间隔分布', en: 'Interval Distribution' },
+  'stats.hist.stability': { zh: '稳定性 S 分布', en: 'Stability (S) Distribution' },
+  'stats.hist.difficulty': { zh: '难度 D 分布', en: 'Difficulty (D) Distribution' },
+  'stats.hist.retrievability': { zh: '提取率 R 分布', en: 'Retrievability (R) Distribution' },
+
+  // Settings FSRS Optimizer & Media Check
+  'settings.fsrsTuning': { zh: 'FSRS-7 目标保持率与本地参数优化器', en: 'FSRS-7 Retention & On-Device Optimizer' },
+  'settings.desiredRetention': { zh: '目标记忆保持率', en: 'Desired Retention' },
+  'settings.maxInterval': { zh: '最大复习间隔（天）', en: 'Maximum Interval (days)' },
+  'settings.evaluateFsrs': { zh: '评估校准度', en: 'Evaluate Fit' },
+  'settings.optimizeFsrs': { zh: '优化并应用权重', en: 'Optimize & Apply' },
+  'settings.resetFsrs': { zh: '恢复默认权重', en: 'Reset Weights' },
+  'settings.mediaHealth': { zh: '媒体库健康检查', en: 'Vault Media Health' },
+  'settings.checkMedia': { zh: '扫描媒体库', en: 'Scan Media' },
+  'settings.cleanMedia': { zh: '清理未引用媒体', en: 'Clean Unused' },
 
   // Common Buttons & Errors
   'common.cancel': { zh: '取消', en: 'Cancel' },

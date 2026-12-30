@@ -1,26 +1,34 @@
 /**
  * Recolo Split-Pane Card & Template Editor Studio
  * - Preserves field & template textarea focus / IME composition seamlessly
- * - Quick formatting bar (`Bold`, `Code`, `Inline Math`, `Block Math`, and `+ Cloze` ONLY for Cloze note types)
- * - Interactive tag chips editor + debounced (90ms) Blood `editor.preview` Live Card Preview
- * - Full `Templates & CSS` (`qfmt`, `afmt`, `css`) monospace studio with live preview
+ * - Rich formatting bar (Bold, Italic, Code, Code Block, Table, Furigana, Inline/Block Math,
+ *   Next/Same Cloze gated strictly to Cloze note types, Media Image/Audio Upload, and Voice WAV Recorder)
+ * - Clipboard image paste & drag-drop media directly into fields via `/api/upload/media`
+ * - Per-field Sticky Pin (`pinnedFields`) for rapid batch card creation
+ * - Live debounced Duplicate Front Detection (`editor.check_duplicate`) with jump-to-note link
+ * - Front / Back / Stacked Both (`双面同屏`) Live Card Preview + `Templates & CSS` studio
  */
 
-import { store } from '../store.js';
+import { store, toast } from '../store.js';
 import { t, pick, formatDeckPath, localizeNoteType, localizeFieldName } from '../i18n.js';
 import { icon } from '../icons.js';
-import { renderCardInto } from '../card_renderer.js';
+import { renderCardInto, stopCardAudio } from '../card_renderer.js';
 import { escapeHtml, escapeAttr, modKeyLabel, openConfirmModal } from './shell.js';
 
 let wiredContainer = null;
 let currentActions = null;
 let lastFocusedFieldIdx = 0;
 let previewTimer = null;
+let dupTimer = null;
 let lastLeftSig = '';
 let lastTopbarSig = '';
+let lastDupSig = '';
 let lastPreviewHeadSig = '';
 let lastPreviewRenderSig = '';
 let lastTagsSig = '';
+
+/** Active in-browser PCM WAV microphone recorder session (if recording). */
+let activeRecorder = null;
 
 /** Local unsaved template draft keyed by `${noteTypeUid}:${templateOrdinal}`. */
 let tplDraft = {
@@ -37,12 +45,17 @@ export function resetEditorTemplateDraft() {
 
 export function forceResetEditorInputs() {
   lastLeftSig = '';
+  lastDupSig = '';
   lastPreviewRenderSig = '';
   lastTagsSig = '';
 }
 
 export function getEditorTemplateDraft() {
   return { ...tplDraft };
+}
+
+export function hasUnsavedEditorChanges(state = store.get()) {
+  return Boolean(state.editor?.dirty || tplDraft.dirty);
 }
 
 function isClozeNoteType(nt) {
@@ -85,9 +98,13 @@ function schedulePreview(actions) {
   }, 90);
 }
 
-/**
- * Lightweight live Mustache preview fallback when editing unsaved qfmt/afmt in Templates tab.
- */
+function scheduleDuplicateCheck(actions) {
+  clearTimeout(dupTimer);
+  dupTimer = setTimeout(() => {
+    actions?.checkEditorDuplicate?.();
+  }, 240);
+}
+
 function interpolateTemplatePreview(rawTpl, nt, fieldValues, frontRendered = '') {
   const fields = Array.isArray(nt?.fields) ? nt.fields : [];
   let out = String(rawTpl || '');
@@ -95,12 +112,38 @@ function interpolateTemplatePreview(rawTpl, nt, fieldValues, frontRendered = '')
   fields.forEach((fname, idx) => {
     const val = String(fieldValues[idx] || '');
     const escName = fname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    out = out.replace(new RegExp(`\\{\\{(?:#|\\^)?(?:cloze:|type:|hint:)?${escName}\\}\\}`, 'g'), val);
+    out = out.replace(new RegExp(`\\{\\{(?:#|\\^)?(?:cloze:|type:|hint:|furigana:|kanji:|kana:)?${escName}\\}\\}`, 'g'), val);
   });
   return out;
 }
 
-function applyFormatToActiveField(containerEl, kind, actions) {
+function insertSnippetIntoActiveField(containerEl, snippet, selOffsetStart = snippet.length, selOffsetEnd = snippet.length, actions = currentActions) {
+  const state = store.get();
+  const fieldAreas = [...containerEl.querySelectorAll('textarea[data-field-idx]')];
+  const ta = fieldAreas[lastFocusedFieldIdx] || fieldAreas[0];
+  if (!(ta instanceof HTMLTextAreaElement)) return;
+
+  const start = ta.selectionStart ?? ta.value.length;
+  const end = ta.selectionEnd ?? ta.value.length;
+  const val = ta.value;
+  const nextVal = val.slice(0, start) + snippet + val.slice(end);
+  ta.value = nextVal;
+  autosizeTextarea(ta);
+
+  const idx = Number(ta.getAttribute('data-field-idx')) || 0;
+  const nextFields = [...(state.editor.fieldValues || [])];
+  nextFields[idx] = nextVal;
+  store.set((prev) => ({
+    editor: { ...prev.editor, fieldValues: nextFields, dirty: true },
+  }));
+
+  ta.focus();
+  ta.setSelectionRange(start + selOffsetStart, start + selOffsetEnd);
+  schedulePreview(actions);
+  if (idx === 0) scheduleDuplicateCheck(actions);
+}
+
+export function applyFormatToActiveField(containerEl, kind, actions = currentActions) {
   const state = store.get();
   const fieldAreas = [...containerEl.querySelectorAll('textarea[data-field-idx]')];
   const ta = fieldAreas[lastFocusedFieldIdx] || fieldAreas[0];
@@ -120,11 +163,33 @@ function applyFormatToActiveField(containerEl, kind, actions) {
     insert = `**${inner}**`;
     selOffsetStart = 2;
     selOffsetEnd = 2 + inner.length;
+  } else if (kind === 'italic') {
+    const inner = selected || 'text';
+    insert = `*${inner}*`;
+    selOffsetStart = 1;
+    selOffsetEnd = 1 + inner.length;
   } else if (kind === 'code') {
     const inner = selected || 'code';
     insert = `\`${inner}\``;
     selOffsetStart = 1;
     selOffsetEnd = 1 + inner.length;
+  } else if (kind === 'code-block') {
+    const inner = selected || 'fn main() {}';
+    insert = `\n\`\`\`\n${inner}\n\`\`\`\n`;
+    selOffsetStart = 5;
+    selOffsetEnd = 5 + inner.length;
+  } else if (kind === 'table') {
+    const h1 = pick(state.lang, '概念', 'Term');
+    const h2 = pick(state.lang, '说明', 'Notes');
+    insert = `\n| ${h1} | ${h2} |\n| --- | --- |\n| A | B |\n`;
+    selOffsetStart = insert.length;
+    selOffsetEnd = insert.length;
+  } else if (kind === 'furigana') {
+    const inner = selected || '漢字';
+    const reading = 'かんじ';
+    insert = ` ${inner}[${reading}]`;
+    selOffsetStart = 2 + inner.length;
+    selOffsetEnd = 2 + inner.length + reading.length;
   } else if (kind === 'math-inline') {
     const inner = selected || 'x^2';
     insert = `$${inner}$`;
@@ -135,35 +200,148 @@ function applyFormatToActiveField(containerEl, kind, actions) {
     insert = `\n$$\n${inner}\n$$\n`;
     selOffsetStart = 4;
     selOffsetEnd = 4 + inner.length;
-  } else if (kind === 'cloze') {
-    // Pick next cloze ordinal (max existing + 1, or 1 if none)
+  } else if (kind === 'cloze' || kind === 'cloze-same') {
     let maxOrd = 0;
+    for (const fval of state.editor.fieldValues || [val]) {
+      for (const m of String(fval || '').matchAll(/\{\{c(\d+)::/g)) {
+        const n = parseInt(m[1], 10);
+        if (n > maxOrd) maxOrd = n;
+      }
+    }
     for (const m of val.matchAll(/\{\{c(\d+)::/g)) {
       const n = parseInt(m[1], 10);
       if (n > maxOrd) maxOrd = n;
     }
-    const nextOrd = maxOrd + 1;
+    const targetOrd = kind === 'cloze-same' ? Math.max(1, maxOrd) : maxOrd + 1;
     const inner = selected || pick(state.lang, '答案', 'answer');
-    const prefix = `{{c${nextOrd}::`;
+    const prefix = `{{c${targetOrd}::`;
     insert = `${prefix}${inner}}}`;
     selOffsetStart = prefix.length;
     selOffsetEnd = prefix.length + inner.length;
+  } else {
+    return;
   }
 
-  const nextVal = val.slice(0, start) + insert + val.slice(end);
-  ta.value = nextVal;
-  autosizeTextarea(ta);
+  insertSnippetIntoActiveField(containerEl, insert, selOffsetStart, selOffsetEnd, actions);
+}
 
-  const idx = Number(ta.getAttribute('data-field-idx')) || 0;
-  const nextFields = [...(state.editor.fieldValues || [])];
-  nextFields[idx] = nextVal;
-  store.set((prev) => ({
-    editor: { ...prev.editor, fieldValues: nextFields, dirty: true },
-  }));
+/* --------------------------------------------------------------------------
+   In-Browser 16-bit PCM `.wav` Voice Recorder (Universal Playback & Anki Export)
+   -------------------------------------------------------------------------- */
+function encodePcm16Wav(chunks, sampleRate) {
+  let totalSamples = 0;
+  for (const c of chunks) totalSamples += c.length;
+  const targetRate = 22050;
+  const ratio = sampleRate > targetRate ? sampleRate / targetRate : 1;
+  const outSamples = Math.max(1, Math.floor(totalSamples / ratio));
+  const outRate = ratio > 1 ? targetRate : sampleRate;
 
-  ta.focus();
-  ta.setSelectionRange(start + selOffsetStart, start + selOffsetEnd);
-  schedulePreview(actions);
+  const buffer = new ArrayBuffer(44 + outSamples * 2);
+  const view = new DataView(buffer);
+  const writeStr = (off, s) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + outSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, outRate, true);
+  view.setUint32(28, outRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, outSamples * 2, true);
+
+  // Flatten input samples
+  const merged = new Float32Array(totalSamples);
+  let pos = 0;
+  for (const c of chunks) {
+    merged.set(c, pos);
+    pos += c.length;
+  }
+
+  let byteOffset = 44;
+  for (let i = 0; i < outSamples; i++) {
+    const srcIdx = Math.min(totalSamples - 1, Math.floor(i * ratio));
+    const s = Math.max(-1, Math.min(1, merged[srcIdx] || 0));
+    view.setInt16(byteOffset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    byteOffset += 2;
+  }
+
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+async function toggleVoiceRecording(containerEl, actions) {
+  const lang = store.get().lang;
+
+  if (activeRecorder) {
+    const rec = activeRecorder;
+    activeRecorder = null;
+    try {
+      rec.processor.disconnect();
+      rec.source.disconnect();
+      rec.stream.getTracks().forEach((tr) => tr.stop());
+      await rec.ctx.close();
+    } catch (_err) { /* ignore */ }
+
+    syncRecButtonUi(containerEl, false);
+    if (rec.chunks.length === 0) return;
+
+    const wavBlob = encodePcm16Wav(rec.chunks, rec.sampleRate);
+    const fname = `voice-${Date.now()}.wav`;
+    const wavFile = new File([wavBlob], fname, { type: 'audio/wav' });
+    await uploadAndInsertMedia(containerEl, wavFile, actions);
+    return;
+  }
+
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+    toast(pick(lang, '当前浏览器环境不支持麦克风录音，可直接上传音频文件', 'Microphone recording unavailable in this browser; upload an audio file instead'), { tone: 'warn' });
+    return;
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx();
+    const source = ctx.createMediaStreamSource(stream);
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    processor.onaudioprocess = (e) => {
+      if (!activeRecorder) return;
+      chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    };
+    source.connect(processor);
+    processor.connect(ctx.destination);
+    activeRecorder = { stream, ctx, source, processor, chunks, sampleRate: ctx.sampleRate };
+    syncRecButtonUi(containerEl, true);
+    toast(pick(lang, '正在录音…再次点击「停止录音」自动保存并插入', 'Recording… click Stop again to save & insert WAV'), { tone: 'info' });
+  } catch (_err) {
+    toast(pick(lang, '无法访问麦克风，请检查权限或直接上传音频文件', 'Could not access microphone; check permission or upload an audio file'), { tone: 'warn' });
+  }
+}
+
+function syncRecButtonUi(containerEl, recording) {
+  const btn = containerEl.querySelector('#btn-editor-record-audio');
+  if (!(btn instanceof HTMLElement)) return;
+  const lang = store.get().lang;
+  btn.classList.toggle('btn-recording', recording);
+  const span = btn.querySelector('span');
+  if (span) span.textContent = recording ? t(lang, 'editor.stopRecord') : t(lang, 'editor.recordAudio');
+}
+
+async function uploadAndInsertMedia(containerEl, file, actions) {
+  if (!file || !actions?.uploadEditorMedia) return;
+  const res = await actions.uploadEditorMedia(file);
+  if (!res || !res.filename) return;
+  const isAudio = /^audio\//i.test(res.mime || file.type || '') || /\.(mp3|wav|m4a|ogg|oga|opus|flac|aac)$/i.test(res.filename);
+  const snippet = isAudio
+    ? `[sound:${res.filename}]`
+    : `![${res.filename}](${res.url || `/media/${encodeURIComponent(res.filename)}`})`;
+  insertSnippetIntoActiveField(containerEl, snippet, snippet.length, snippet.length, actions);
 }
 
 function addTagValue(rawTag, actions) {
@@ -217,6 +395,13 @@ function wireEditorEvents(containerEl) {
         },
       }));
       currentActions.requestEditorPreview();
+      return;
+    }
+
+    if (target instanceof HTMLInputElement && target.id === 'input-editor-media') {
+      const file = target.files?.[0];
+      target.value = '';
+      if (file) uploadAndInsertMedia(containerEl, file, currentActions);
     }
   });
 
@@ -234,6 +419,7 @@ function wireEditorEvents(containerEl) {
         editor: { ...prev.editor, fieldValues: nextVals, dirty: true },
       }));
       schedulePreview(currentActions);
+      if (idx === 0) scheduleDuplicateCheck(currentActions);
       return;
     }
 
@@ -245,18 +431,73 @@ function wireEditorEvents(containerEl) {
         store.set((prev) => ({
           editor: { ...prev.editor, dirty: true },
         }));
-        // Trigger immediate live preview re-render
         lastPreviewRenderSig = '';
         renderEditorView(containerEl, store.get(), currentActions);
       }
     }
   });
 
+  // Clipboard image/audio paste inside field textareas
+  containerEl.addEventListener('paste', (ev) => {
+    const target = ev.target;
+    if (!(target instanceof HTMLTextAreaElement) || !target.hasAttribute('data-field-idx')) return;
+    const files = [...(ev.clipboardData?.files || [])];
+    const mediaFile = files.find((f) => /^(image|audio)\//i.test(f.type));
+    if (mediaFile && currentActions) {
+      ev.preventDefault();
+      lastFocusedFieldIdx = Number(target.getAttribute('data-field-idx')) || 0;
+      uploadAndInsertMedia(containerEl, mediaFile, currentActions);
+    }
+  });
+
+  // Drag & drop image/audio directly into field textareas
+  containerEl.addEventListener('drop', (ev) => {
+    const ta = ev.target instanceof Element ? ev.target.closest('textarea[data-field-idx]') : null;
+    if (!(ta instanceof HTMLTextAreaElement) || !currentActions) return;
+    const files = [...(ev.dataTransfer?.files || [])];
+    const mediaFile = files.find((f) => /\.(png|jpe?g|webp|gif|svg|mp3|wav|m4a|ogg|oga|opus|flac|aac|webm)$/i.test(f.name));
+    if (mediaFile) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      lastFocusedFieldIdx = Number(ta.getAttribute('data-field-idx')) || 0;
+      uploadAndInsertMedia(containerEl, mediaFile, currentActions);
+    }
+  });
+
   containerEl.addEventListener('keydown', (ev) => {
     const target = ev.target;
-    if (!(target instanceof HTMLInputElement) || target.id !== 'editor-tag-input') return;
-    if (ev.isComposing) return;
+    if (ev.isComposing || !currentActions) return;
 
+    // Field textarea rich formatting & save shortcuts
+    if (target instanceof HTMLTextAreaElement && target.hasAttribute('data-field-idx')) {
+      const mod = ev.metaKey || ev.ctrlKey;
+      const k = (ev.key || '').toLowerCase();
+      if (mod && !ev.altKey && !ev.shiftKey && k === 'b') {
+        ev.preventDefault();
+        applyFormatToActiveField(containerEl, 'bold', currentActions);
+        return;
+      }
+      if (mod && !ev.altKey && !ev.shiftKey && k === 'i') {
+        ev.preventDefault();
+        applyFormatToActiveField(containerEl, 'italic', currentActions);
+        return;
+      }
+      if (mod && ev.shiftKey && k === 'c') {
+        const nt = getActiveNoteType(store.get());
+        if (isClozeNoteType(nt)) {
+          ev.preventDefault();
+          applyFormatToActiveField(containerEl, ev.altKey ? 'cloze-same' : 'cloze', currentActions);
+        }
+        return;
+      }
+      if (mod && ev.key === 'Enter') {
+        ev.preventDefault();
+        currentActions.saveEditorNote();
+        return;
+      }
+    }
+
+    if (!(target instanceof HTMLInputElement) || target.id !== 'editor-tag-input') return;
     if (ev.key === 'Enter' || ev.key === ',') {
       ev.preventDefault();
       addTagValue(target.value, currentActions);
@@ -294,6 +535,39 @@ function wireEditorEvents(containerEl) {
       return;
     }
 
+    if (target.closest('#btn-editor-upload-media')) {
+      const inp = containerEl.querySelector('#input-editor-media');
+      if (inp instanceof HTMLInputElement) inp.click();
+      return;
+    }
+
+    if (target.closest('#btn-editor-record-audio')) {
+      toggleVoiceRecording(containerEl, currentActions);
+      return;
+    }
+
+    const pinBtn = target.closest('[data-pin-field]');
+    if (pinBtn) {
+      const idx = Number(pinBtn.getAttribute('data-pin-field'));
+      if (Number.isInteger(idx)) {
+        store.set((prev) => {
+          const curPins = { ...(prev.editor.pinnedFields || {}) };
+          if (curPins[idx]) delete curPins[idx];
+          else curPins[idx] = true;
+          return { editor: { ...prev.editor, pinnedFields: curPins } };
+        });
+        pinBtn.classList.toggle('is-pinned', Boolean(store.get().editor.pinnedFields?.[idx]));
+      }
+      return;
+    }
+
+    const dupOpenBtn = target.closest('[data-open-dup-note]');
+    if (dupOpenBtn) {
+      const nuid = dupOpenBtn.getAttribute('data-open-dup-note') || '';
+      if (nuid) currentActions.openCardEditor(nuid);
+      return;
+    }
+
     const rmTagBtn = target.closest('[data-remove-tag]');
     if (rmTagBtn) {
       const tg = rmTagBtn.getAttribute('data-remove-tag');
@@ -310,7 +584,7 @@ function wireEditorEvents(containerEl) {
     const sideBtn = target.closest('[data-preview-side]');
     if (sideBtn) {
       const side = sideBtn.getAttribute('data-preview-side');
-      if (side === 'front' || side === 'back') {
+      if (side === 'front' || side === 'back' || side === 'both') {
         store.set((prev) => ({
           editor: { ...prev.editor, previewSide: side },
         }));
@@ -396,9 +670,6 @@ function renderTagChips(containerEl, tags) {
 
 /**
  * Render Split-Pane Card & Template Studio into `containerEl`.
- * @param {HTMLElement} containerEl
- * @param {ReturnType<typeof store.get>} state
- * @param {Record<string, any>} actions
  */
 export function renderEditorView(containerEl, state, actions) {
   currentActions = actions;
@@ -444,11 +715,11 @@ export function renderEditorView(containerEl, state, actions) {
   const nt = getActiveNoteType(state);
   ensureTemplateDraft(nt, ed.templateOrdinal);
 
-  // Mount persistent shell once per visit
   let pageEl = containerEl.querySelector('[data-editor-page="1"]');
   if (!pageEl) {
     lastTopbarSig = '';
     lastLeftSig = '';
+    lastDupSig = '';
     lastPreviewHeadSig = '';
     lastPreviewRenderSig = '';
     lastTagsSig = '';
@@ -457,13 +728,14 @@ export function renderEditorView(containerEl, state, actions) {
       <div class="page-container page-container-wide page-container-fill" data-editor-page="1">
         <div class="editor-shell">
           <div class="editor-topbar" data-editor-topbar></div>
+          <div data-editor-dup-slot></div>
           <div class="editor-split">
             <div class="editor-pane-left" data-editor-left></div>
             <div class="editor-pane-right">
               <div class="editor-preview-panel">
                 <div class="editor-preview-header" data-preview-header></div>
                 <div class="editor-preview-canvas">
-                  <div class="card-surface-shell is-compact" style="width:100%;max-width:560px;">
+                  <div class="card-surface-shell is-compact" style="width:100%;max-width:560px;" data-preview-shell>
                     <div id="editor-preview-surface" style="width:100%;"></div>
                   </div>
                 </div>
@@ -476,7 +748,7 @@ export function renderEditorView(containerEl, state, actions) {
     pageEl = containerEl.querySelector('[data-editor-page="1"]');
   }
 
-  // 1. Topbar (re-render only when selectors, tab, dirty, saving, or lang change)
+  // 1. Topbar
   const deckListKey = decks.map((d) => `${d.uid}:${d.full_path}`).join(',');
   const ntListKey = noteTypes.map((n) => `${n.uid}:${n.name}`).join(',');
   const topbarSig = `${lang}|${ed.noteUid}|${ed.deckUid}|${nt?.uid || ''}|${ed.tab}|${ed.dirty}|${ed.saving}|${tplDraft.dirty}|${deckListKey}|${ntListKey}`;
@@ -534,6 +806,36 @@ export function renderEditorView(containerEl, state, actions) {
     }
   }
 
+  // 1b. Duplicate Front Warning Banner
+  const dup = ed.duplicateInfo;
+  const dupCount = Number(dup?.duplicate_count || 0);
+  const dupSig = `${lang}|${ed.tab}|${dupCount}|${dup?.first_note_uid || ''}|${dup?.first_deck_path || ''}`;
+  if (dupSig !== lastDupSig) {
+    lastDupSig = dupSig;
+    const dupSlot = pageEl.querySelector('[data-editor-dup-slot]');
+    if (dupSlot) {
+      if (ed.tab === 'fields' && dupCount > 0) {
+        const deckSuffix = dup?.first_deck_path ? ` (${formatDeckPath(dup.first_deck_path)})` : '';
+        dupSlot.innerHTML = `
+          <div class="editor-dup-banner" role="status">
+            <span style="display:inline-flex;align-items:center;gap:7px;">
+              ${icon('alert', 15)}
+              <span>${escapeHtml(t(lang, 'editor.dupDetected', { count: dupCount }) + deckSuffix)}</span>
+            </span>
+            ${dup?.first_note_uid ? `
+              <button type="button" class="btn btn-secondary btn-sm" data-open-dup-note="${escapeAttr(dup.first_note_uid)}">
+                <span>${escapeHtml(t(lang, 'editor.openExisting'))}</span>
+                ${icon('arrowRight', 13)}
+              </button>
+            ` : ''}
+          </div>
+        `;
+      } else {
+        dupSlot.innerHTML = '';
+      }
+    }
+  }
+
   // 2. Left Pane (Fields OR Templates & CSS) — keyed so typing NEVER destroys inputs!
   const fieldsList = Array.isArray(nt?.fields) ? nt.fields : ['Front', 'Back'];
   const templates = Array.isArray(nt?.templates) ? nt.templates : [];
@@ -544,17 +846,30 @@ export function renderEditorView(containerEl, state, actions) {
     lastLeftSig = leftSig;
     lastTagsSig = '';
     const showCloze = isClozeNoteType(nt);
+    const pins = ed.pinnedFields || {};
 
     if (ed.tab === 'fields') {
       leftEl.innerHTML = `
         <div class="editor-format-bar" role="toolbar" aria-label="Formatting">
-          <button type="button" class="btn btn-ghost btn-sm" data-fmt="bold" title="${escapeAttr(t(lang, 'editor.bold'))}">
+          <button type="button" class="btn btn-ghost btn-sm" data-fmt="bold" title="${escapeAttr(`${t(lang, 'editor.bold')} (${modKeyLabel('B')})`)}">
             ${icon('bold', 14)}
             <span>${escapeHtml(t(lang, 'editor.bold'))}</span>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" data-fmt="italic" title="${escapeAttr(`${t(lang, 'editor.italic')} (${modKeyLabel('I')})`)}">
+            ${icon('italic', 14)}
+            <span>${escapeHtml(t(lang, 'editor.italic'))}</span>
           </button>
           <button type="button" class="btn btn-ghost btn-sm" data-fmt="code" title="${escapeAttr(t(lang, 'editor.code'))}">
             ${icon('code', 14)}
             <span>${escapeHtml(t(lang, 'editor.code'))}</span>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" data-fmt="table" title="${escapeAttr(t(lang, 'editor.table'))}">
+            ${icon('table', 14)}
+            <span>${escapeHtml(t(lang, 'editor.table'))}</span>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" data-fmt="furigana" title="${escapeAttr(t(lang, 'editor.furigana'))}">
+            <span class="mono" style="font-size:11.5px;font-weight:600;">あ</span>
+            <span>${escapeHtml(t(lang, 'editor.furigana'))}</span>
           </button>
           <button type="button" class="btn btn-ghost btn-sm" data-fmt="math-inline" title="${escapeAttr(t(lang, 'editor.inlineMath'))}">
             <span class="mono" style="font-weight:600;">$x$</span>
@@ -565,17 +880,34 @@ export function renderEditorView(containerEl, state, actions) {
             <span>${escapeHtml(t(lang, 'editor.blockMath'))}</span>
           </button>
           ${showCloze ? `
-            <button type="button" id="btn-insert-cloze" class="btn btn-soft btn-sm" data-fmt="cloze">
+            <button type="button" id="btn-insert-cloze" class="btn btn-soft btn-sm" data-fmt="cloze" title="${escapeAttr(`${t(lang, 'editor.addCloze')} (${modKeyLabel('Shift+C')})`)}">
               <span>${escapeHtml(t(lang, 'editor.addCloze'))}</span>
             </button>
+            <button type="button" class="btn btn-ghost btn-sm" data-fmt="cloze-same" title="${escapeAttr(`${t(lang, 'editor.sameCloze')} (${modKeyLabel('Alt+Shift+C')})`)}">
+              <span>${escapeHtml(t(lang, 'editor.sameCloze'))}</span>
+            </button>
           ` : ''}
+          <button type="button" id="btn-editor-upload-media" class="btn btn-ghost btn-sm" title="${escapeAttr(t(lang, 'editor.uploadMedia'))}">
+            ${icon('image', 14)}
+            <span>${escapeHtml(t(lang, 'editor.uploadMedia'))}</span>
+          </button>
+          <button type="button" id="btn-editor-record-audio" class="btn btn-ghost btn-sm${activeRecorder ? ' btn-recording' : ''}" title="${escapeAttr(t(lang, 'editor.recordAudio'))}">
+            ${icon('mic', 14)}
+            <span>${escapeHtml(activeRecorder ? t(lang, 'editor.stopRecord') : t(lang, 'editor.recordAudio'))}</span>
+          </button>
+          <input id="input-editor-media" type="file" accept="image/*,audio/*,.png,.jpg,.jpeg,.webp,.gif,.svg,.mp3,.wav,.m4a,.ogg,.opus,.flac" hidden>
         </div>
         ${fieldsList.map((fname, idx) => `
           <div class="editor-field-card">
-            <label class="field-label" for="editor-field-${idx}">
-              <span>${escapeHtml(localizeFieldName(lang, fname))}</span>
-              <span class="field-hint">${escapeHtml(fname)}</span>
-            </label>
+            <div class="field-label">
+              <label for="editor-field-${idx}">${escapeHtml(localizeFieldName(lang, fname))}</label>
+              <span style="display:inline-flex;align-items:center;gap:6px;">
+                <span class="field-hint">${escapeHtml(fname)}</span>
+                <button type="button" class="field-pin-btn${pins[idx] ? ' is-pinned' : ''}" data-pin-field="${idx}" title="${escapeAttr(t(lang, 'editor.pinField'))}" aria-label="${escapeAttr(t(lang, 'editor.pinField'))}">
+                  ${icon('pin', 12)}
+                </button>
+              </span>
+            </div>
             <textarea id="editor-field-${idx}" class="textarea" data-field-idx="${idx}" rows="3" placeholder="${escapeAttr(localizeFieldName(lang, fname))}…">${escapeHtml(ed.fieldValues[idx] || '')}</textarea>
           </div>
         `).join('')}
@@ -623,11 +955,10 @@ export function renderEditorView(containerEl, state, actions) {
     }
   }
 
-  // Sync tag chips incrementally when in Fields mode
+  // Sync tag chips & programmatic field values incrementally when in Fields mode
   if (ed.tab === 'fields' && leftEl) {
     renderTagChips(leftEl, ed.tags);
 
-    // Sync programmatic note load into existing textareas when not actively focused
     const areas = leftEl.querySelectorAll('textarea[data-field-idx]');
     areas.forEach((ta) => {
       if (!(ta instanceof HTMLTextAreaElement)) return;
@@ -641,7 +972,7 @@ export function renderEditorView(containerEl, state, actions) {
     });
   }
 
-  // 3. Preview Header (Front/Back toggle + Cloze ordinal switcher)
+  // 3. Preview Header (Front / Back / Both toggle + Cloze ordinal switcher)
   const clozeOrds = Array.isArray(ed.preview?.cloze_ordinals) && ed.preview.cloze_ordinals.length > 0
     ? ed.preview.cloze_ordinals
     : (isClozeNoteType(nt) ? [1] : []);
@@ -676,42 +1007,67 @@ export function renderEditorView(containerEl, state, actions) {
             <button type="button" class="segmented-item${ed.previewSide === 'back' ? ' is-active' : ''}" data-preview-side="back" style="height:24px;padding:0 10px;font-size:12px;">
               ${escapeHtml(t(lang, 'inspector.back'))}
             </button>
+            <button type="button" class="segmented-item${ed.previewSide === 'both' ? ' is-active' : ''}" data-preview-side="both" style="height:24px;padding:0 10px;font-size:12px;">
+              ${escapeHtml(t(lang, 'editor.bothSides'))}
+            </button>
           </div>
         </div>
       `;
     }
   }
 
-  // 4. Right Pane Live Card Surface
+  // 4. Right Pane Live Card Surface (Front, Back, or Stacked Both)
   const hasAnyContent = (ed.fieldValues || []).some((v) => String(v || '').trim().length > 0);
-  let html = '';
+  let frontHtml = '';
+  let backHtml = '';
   let css = '';
 
   if (ed.tab === 'template' && tplDraft.dirty) {
-    const frontSample = interpolateTemplatePreview(tplDraft.qfmt, nt, ed.fieldValues);
-    html = ed.previewSide === 'back'
-      ? interpolateTemplatePreview(tplDraft.afmt, nt, ed.fieldValues, frontSample)
-      : frontSample;
+    frontHtml = interpolateTemplatePreview(tplDraft.qfmt, nt, ed.fieldValues);
+    backHtml = interpolateTemplatePreview(tplDraft.afmt, nt, ed.fieldValues, frontHtml);
     css = tplDraft.css;
   } else if (ed.preview) {
-    html = ed.previewSide === 'back' ? (ed.preview.back_html || '') : (ed.preview.front_html || '');
+    frontHtml = ed.preview.front_html || '';
+    backHtml = ed.preview.back_html || '';
     css = ed.tab === 'template' ? tplDraft.css : (ed.preview.css || nt?.css || '');
   }
 
-  const previewRenderSig = `${hasAnyContent}|${ed.previewSide}|${lang}|${html.length}|${html.slice(0, 80)}|${css.length}`;
+  const previewRenderSig = `${hasAnyContent}|${ed.previewSide}|${lang}|${frontHtml}|${backHtml}|${css}`;
   if (previewRenderSig !== lastPreviewRenderSig) {
     lastPreviewRenderSig = previewRenderSig;
     const surfaceEl = pageEl.querySelector('#editor-preview-surface');
     if (surfaceEl) {
-      if (!hasAnyContent && !html) {
-        surfaceEl.innerHTML = `<div style="padding:36px 16px;text-align:center;color:var(--ink-subtle);font-size:13.5px;">${escapeHtml(pick(lang, '在左侧输入内容后，此处将实时渲染卡片效果（支持 Markdown、KaTeX 公式与填空）', 'Type in the fields on the left to preview live card rendering (Markdown, KaTeX math & cloze).'))}</div>`;
+      stopCardAudio(surfaceEl);
+      const prevBothFront = surfaceEl.querySelector('[data-preview-both-front]');
+      const prevBothBack = surfaceEl.querySelector('[data-preview-both-back]');
+      if (prevBothFront) stopCardAudio(prevBothFront);
+      if (prevBothBack) stopCardAudio(prevBothBack);
+
+      if (!hasAnyContent && !frontHtml && !backHtml) {
+        surfaceEl.innerHTML = `<div style="padding:36px 16px;text-align:center;color:var(--ink-subtle);font-size:13.5px;">${escapeHtml(pick(lang, '在左侧输入内容后，此处将实时渲染卡片效果（支持 Markdown、KaTeX 公式、注音、图片与语音）', 'Type in the fields on the left to preview live card rendering (Markdown, KaTeX math, furigana, images & audio).'))}</div>`;
+      } else if (ed.previewSide === 'both') {
+        surfaceEl.innerHTML = `
+          <div class="editor-preview-stack">
+            <div>
+              <div class="editor-preview-side-tag">${escapeHtml(t(lang, 'inspector.front'))}</div>
+              <div data-preview-both-front></div>
+            </div>
+            <div style="border-top:1px dashed var(--border);padding-top:12px;">
+              <div class="editor-preview-side-tag">${escapeHtml(t(lang, 'inspector.back'))}</div>
+              <div data-preview-both-back></div>
+            </div>
+          </div>
+        `;
+        renderCardInto(surfaceEl.querySelector('[data-preview-both-front]'), { html: frontHtml, css, audio: [], lang, side: 'front' });
+        renderCardInto(surfaceEl.querySelector('[data-preview-both-back]'), { html: backHtml, css, audio: [], lang, side: 'back' });
       } else {
+        const html = ed.previewSide === 'back' ? backHtml : frontHtml;
         renderCardInto(surfaceEl, {
           html,
           css,
           audio: [],
           lang,
-          side: ed.previewSide,
+          side: ed.previewSide === 'back' ? 'back' : 'front',
         });
       }
     }

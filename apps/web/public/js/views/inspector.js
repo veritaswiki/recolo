@@ -1,21 +1,30 @@
 /**
  * Recolo Context-Aware Right Inspector Pane
- * - Decks Mode: Deck summary hero, Due/New daily quota bars, Quick Edit Limits, Export .apkg, Start Review.
- * - Browser / Review Card Mode: Balanced [Edit][Bury][Suspend] actions, live Front/Back card preview,
- *   scheduling metadata, and chronological Review History with rating badges.
+ * - Decks Mode: Deck summary hero, Due/New daily quota bars, Custom Study, Edit Limits, Export .apkg.
+ * - Browser / Review Card Mode: [Edit][Bury][Suspend] + [Set Due][Reset], live Front/Back card preview,
+ *   4-tile FSRS-7 Memory Telemetry Grid (S, D, R%, Interval), and paginated Review History.
  */
 
 import { store } from '../store.js';
 import { t, pick, formatDeckPath, formatDurationMs, formatIntervalSecs, localizeCardState, localizeNoteType } from '../i18n.js';
 import { icon } from '../icons.js';
-import { renderCardInto } from '../card_renderer.js';
-import { escapeHtml, escapeAttr, deckColorVar, openLimitsModal, openPromptModal } from './shell.js';
+import { renderCardInto, stopCardAudio } from '../card_renderer.js';
+import {
+  escapeHtml,
+  escapeAttr,
+  deckColorVar,
+  openLimitsModal,
+  openPromptModal,
+  openConfirmModal,
+  openSetDueModal,
+  openCustomStudyModal,
+} from './shell.js';
 
 let wiredPane = null;
 let currentActions = null;
 let previewSide = 'front'; // 'front' | 'back'
 let lastRenderSig = '';
-let lastCardPreviewSig = '';
+let lastInspectedCardUid = '';
 
 function ratingTone(rating) {
   switch (Number(rating)) {
@@ -44,6 +53,14 @@ function formatHistoryDate(entry) {
   return '—';
 }
 
+function formatTelemetryDays(days, lang) {
+  if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) return '—';
+  if (days < 1) return formatIntervalSecs(lang, Math.round(days * 86400));
+  if (days >= 365) return `${(days / 365).toFixed(1)}${lang === 'en' ? 'y' : '年'}`;
+  const rounded = days >= 10 ? Math.round(days) : Math.round(days * 10) / 10;
+  return `${rounded}${lang === 'en' ? 'd' : '天'}`;
+}
+
 function wireInspectorEvents(paneEl) {
   if (wiredPane === paneEl) return;
   wiredPane = paneEl;
@@ -65,7 +82,6 @@ function wireInspectorEvents(paneEl) {
       if (next === 'front' || next === 'back') {
         previewSide = next;
         lastRenderSig = '';
-        lastCardPreviewSig = '';
         renderInspectorView(paneEl, store.get(), currentActions);
       }
       return;
@@ -95,10 +111,59 @@ function wireInspectorEvents(paneEl) {
       return;
     }
 
+    const setDueBtn = target.closest('[data-insp-set-due]');
+    if (setDueBtn) {
+      const cardUid = setDueBtn.getAttribute('data-insp-set-due') || '';
+      if (!cardUid) return;
+      openSetDueModal({
+        count: 1,
+        lang,
+        onConfirm: (days) => currentActions.runBrowserBulk({ action: 'set_due', card_uids: [cardUid], days }),
+      });
+      return;
+    }
+
+    const resetBtn = target.closest('[data-insp-reset]');
+    if (resetBtn) {
+      const cardUid = resetBtn.getAttribute('data-insp-reset') || '';
+      if (!cardUid) return;
+      openConfirmModal({
+        title: pick(lang, '重置该卡片进度？', 'Reset this card to New?'),
+        description: pick(
+          lang,
+          '将撤回该卡片的历史复习事件，并将其恢复为全新未学状态。',
+          'This retracts effective review events for this card and resets its scheduling state to New.'
+        ),
+        confirmLabel: t(lang, 'browser.bulkReset'),
+        danger: true,
+        onConfirm: () => currentActions.runBrowserBulk({ action: 'reset', card_uids: [cardUid] }),
+      });
+      return;
+    }
+
+    const moreHistBtn = target.closest('[data-insp-more-history]');
+    if (moreHistBtn) {
+      const cardUid = moreHistBtn.getAttribute('data-insp-more-history') || '';
+      const offset = Number(moreHistBtn.getAttribute('data-history-offset')) || 0;
+      if (cardUid) currentActions.loadMoreCardHistory?.(cardUid, offset);
+      return;
+    }
+
     // Deck actions
     const studyDeckBtn = target.closest('[data-insp-study-deck]');
     if (studyDeckBtn) {
       currentActions.startStudy(studyDeckBtn.getAttribute('data-insp-study-deck') || '');
+      return;
+    }
+
+    const customDeckBtn = target.closest('[data-insp-custom-deck]');
+    if (customDeckBtn) {
+      const prefix = customDeckBtn.getAttribute('data-insp-custom-deck') || '';
+      openCustomStudyModal({
+        deckPrefix: prefix,
+        lang,
+        onStart: (params) => currentActions.runCustomStudy(params),
+      });
       return;
     }
 
@@ -107,7 +172,7 @@ function wireInspectorEvents(paneEl) {
       const prefix = browseDeckBtn.getAttribute('data-insp-browse-deck') || '';
       store.set((prev) => ({
         selectedDeckPath: prefix,
-        browser: { ...prev.browser, deckPrefix: prefix, offset: 0 },
+        browser: { ...prev.browser, deckPrefix: prefix, offset: 0, selectedIds: new Set() },
       }));
       currentActions.navigate('browser');
       return;
@@ -147,11 +212,14 @@ function wireInspectorEvents(paneEl) {
 }
 
 function renderCardInspector(paneEl, card, loading, lang) {
+  const prevSurface = paneEl.querySelector('#inspector-card-surface');
+  if (prevSurface) stopCardAudio(prevSurface);
+
   if (loading && !card) {
     paneEl.innerHTML = `
       <div class="inspector-header">
         <span class="inspector-title">${escapeHtml(t(lang, 'inspector.cardDetail'))}</span>
-        <button type="button" class="btn btn-ghost btn-icon btn-sm" data-inspector-close aria-label="Close">${icon('x', 15)}</button>
+        <button type="button" class="btn btn-ghost btn-icon btn-sm" data-inspector-close aria-label="${escapeAttr(t(lang, 'common.close'))}">${icon('x', 15)}</button>
       </div>
       <div class="inspector-body">
         <div class="skeleton" style="height:108px;border-radius:var(--r-md);"></div>
@@ -161,6 +229,26 @@ function renderCardInspector(paneEl, card, loading, lang) {
     `;
     return;
   }
+
+  if (!card) {
+    lastInspectedCardUid = '';
+    paneEl.innerHTML = `
+      <div class="inspector-header">
+        <span class="inspector-title">${escapeHtml(t(lang, 'inspector.cardDetail'))}</span>
+        <button type="button" class="btn btn-ghost btn-icon btn-sm" data-inspector-close aria-label="${escapeAttr(t(lang, 'common.close'))}">${icon('x', 15)}</button>
+      </div>
+      <div class="inspector-body">
+        <div style="padding:28px 12px;text-align:center;color:var(--ink-subtle);font-size:13px;">
+          ${escapeHtml(pick(lang, '无法加载卡片详情，请重试或选择其他卡片。', 'Unable to load card details. Try again or select another card.'))}
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  const sameCard = lastInspectedCardUid === card.card_uid;
+  const prevScroll = sameCard ? (paneEl.querySelector('.inspector-body')?.scrollTop || 0) : 0;
+  lastInspectedCardUid = card.card_uid;
 
   const isSuspended = Boolean(card.suspended);
   const stateLabel = isSuspended
@@ -172,11 +260,17 @@ function renderCardInspector(paneEl, card, loading, lang) {
 
   const tags = Array.isArray(card.tags) ? card.tags : [];
   const history = Array.isArray(card.history) ? card.history : [];
+  const totalHistory = Math.max(history.length, Number(card.total_history || 0));
+
+  const sDisp = formatTelemetryDays(card.stability, lang);
+  const dDisp = typeof card.difficulty === 'number' && Number.isFinite(card.difficulty) ? card.difficulty.toFixed(2) : '—';
+  const rDisp = typeof card.retrievability === 'number' && Number.isFinite(card.retrievability) ? `${(card.retrievability * 100).toFixed(1)}%` : '—';
+  const ivlDisp = formatTelemetryDays(card.interval_days, lang);
 
   paneEl.innerHTML = `
     <div class="inspector-header">
       <span class="inspector-title">${escapeHtml(t(lang, 'inspector.cardDetail'))}</span>
-      <button type="button" class="btn btn-ghost btn-icon btn-sm" data-inspector-close aria-label="Close">${icon('x', 15)}</button>
+      <button type="button" class="btn btn-ghost btn-icon btn-sm" data-inspector-close aria-label="${escapeAttr(t(lang, 'common.close'))}">${icon('x', 15)}</button>
     </div>
     <div class="inspector-body">
       <section class="inspector-section">
@@ -190,7 +284,10 @@ function renderCardInspector(paneEl, card, loading, lang) {
               ${escapeHtml(localizeNoteType(lang, card.note_type_name || ''))}${card.template_name ? ` · ${escapeHtml(card.template_name)}` : ''}
             </div>
           </div>
-          <span class="pill pill-sm ${statePill}">${escapeHtml(stateLabel)}</span>
+          <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+            ${card.is_leech ? `<span class="pill pill-sm pill-warn">${escapeHtml(t(lang, 'review.leech'))}</span>` : ''}
+            <span class="pill pill-sm ${statePill}">${escapeHtml(stateLabel)}</span>
+          </div>
         </div>
 
         <div class="inspector-actions">
@@ -205,6 +302,16 @@ function renderCardInspector(paneEl, card, loading, lang) {
           <button type="button" class="btn ${isSuspended ? 'btn-danger' : 'btn-secondary'} btn-sm" data-insp-suspend="${escapeAttr(card.card_uid)}" data-insp-is-suspended="${isSuspended ? '1' : '0'}">
             ${icon('suspend', 13)}
             <span>${escapeHtml(isSuspended ? t(lang, 'review.unsuspend') : t(lang, 'review.suspend'))}</span>
+          </button>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;">
+          <button type="button" class="btn btn-ghost btn-sm" style="border:1px solid var(--border);" data-insp-set-due="${escapeAttr(card.card_uid)}">
+            ${icon('calendar', 13)}
+            <span>${escapeHtml(t(lang, 'browser.bulkSetDue'))}</span>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" style="border:1px solid var(--border);" data-insp-reset="${escapeAttr(card.card_uid)}">
+            ${icon('rotateCcw', 13)}
+            <span>${escapeHtml(t(lang, 'browser.bulkReset'))}</span>
           </button>
         </div>
       </section>
@@ -230,6 +337,24 @@ function renderCardInspector(paneEl, card, loading, lang) {
 
       <section class="inspector-section">
         <span class="inspector-section-title">${escapeHtml(t(lang, 'inspector.metadata'))}</span>
+        <div class="inspector-telemetry-grid">
+          <div class="inspector-telemetry-tile">
+            <span class="inspector-telemetry-lbl">${escapeHtml(t(lang, 'inspector.stability'))}</span>
+            <span class="inspector-telemetry-val">${escapeHtml(sDisp)}</span>
+          </div>
+          <div class="inspector-telemetry-tile">
+            <span class="inspector-telemetry-lbl">${escapeHtml(t(lang, 'inspector.difficulty'))}</span>
+            <span class="inspector-telemetry-val">${escapeHtml(dDisp)}</span>
+          </div>
+          <div class="inspector-telemetry-tile">
+            <span class="inspector-telemetry-lbl">${escapeHtml(t(lang, 'inspector.retrievability'))}</span>
+            <span class="inspector-telemetry-val">${escapeHtml(rDisp)}</span>
+          </div>
+          <div class="inspector-telemetry-tile">
+            <span class="inspector-telemetry-lbl">${escapeHtml(t(lang, 'inspector.interval'))}</span>
+            <span class="inspector-telemetry-val">${escapeHtml(ivlDisp)}</span>
+          </div>
+        </div>
         <dl class="inspector-kv">
           <dt>${escapeHtml(t(lang, 'inspector.state'))}</dt>
           <dd>${escapeHtml(stateLabel)}</dd>
@@ -248,12 +373,15 @@ function renderCardInspector(paneEl, card, loading, lang) {
       </section>
 
       <section class="inspector-section">
-        <span class="inspector-section-title">${escapeHtml(t(lang, 'inspector.history'))}</span>
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <span class="inspector-section-title">${escapeHtml(t(lang, 'inspector.history'))}</span>
+          ${totalHistory > 0 ? `<span class="pill pill-sm pill-neutral">${totalHistory}</span>` : ''}
+        </div>
         ${history.length === 0
           ? `<div style="font-size:12.5px;color:var(--ink-subtle);">${escapeHtml(t(lang, 'inspector.noHistory'))}</div>`
           : `
             <div class="inspector-history-list">
-              ${history.slice(0, 25).map((h) => {
+              ${history.map((h) => {
                 const dur = formatDurationMs(lang, h.duration_ms || 0);
                 const sched = Number(h.scheduled_days || 0);
                 let schedStr;
@@ -280,6 +408,11 @@ function renderCardInspector(paneEl, card, loading, lang) {
                 `;
               }).join('')}
             </div>
+            ${totalHistory > history.length ? `
+              <button type="button" class="btn btn-ghost btn-sm btn-block" data-insp-more-history="${escapeAttr(card.card_uid)}" data-history-offset="${history.length}">
+                ${escapeHtml(t(lang, 'inspector.loadMoreHistory', { shown: history.length, total: totalHistory }))}
+              </button>
+            ` : ''}
           `
         }
       </section>
@@ -288,8 +421,6 @@ function renderCardInspector(paneEl, card, loading, lang) {
 
   const html = previewSide === 'back' ? (card.back_html || '') : (card.front_html || '');
   const audio = previewSide === 'back' ? (card.back_audio || []) : (card.front_audio || []);
-  const previewKey = `${card.card_uid}|${previewSide}|${html.length}|${lang}`;
-  lastCardPreviewSig = previewKey;
   const surfaceEl = paneEl.querySelector('#inspector-card-surface');
   renderCardInto(surfaceEl, {
     html,
@@ -298,9 +429,15 @@ function renderCardInspector(paneEl, card, loading, lang) {
     lang,
     side: previewSide,
   });
+
+  const bodyEl = paneEl.querySelector('.inspector-body');
+  if (bodyEl && prevScroll > 0) {
+    bodyEl.scrollTop = prevScroll;
+  }
 }
 
 function renderDeckInspector(paneEl, deck, lang) {
+  lastInspectedCardUid = '';
   const color = deckColorVar(deck.full_path);
   const revDone = Number(deck.reviewed_today || 0);
   const revLim = Math.max(1, Number(deck.review_limit || 200));
@@ -313,7 +450,7 @@ function renderDeckInspector(paneEl, deck, lang) {
   paneEl.innerHTML = `
     <div class="inspector-header">
       <span class="inspector-title">${escapeHtml(t(lang, 'inspector.deckSummary'))}</span>
-      <button type="button" class="btn btn-ghost btn-icon btn-sm" data-inspector-close aria-label="Close">${icon('x', 15)}</button>
+      <button type="button" class="btn btn-ghost btn-icon btn-sm" data-inspector-close aria-label="${escapeAttr(t(lang, 'common.close'))}">${icon('x', 15)}</button>
     </div>
     <div class="inspector-body">
       <section class="inspector-section">
@@ -362,6 +499,10 @@ function renderDeckInspector(paneEl, deck, lang) {
       <section class="inspector-section">
         <span class="inspector-section-title">${escapeHtml(pick(lang, '快捷操作', 'Quick Actions'))}</span>
         <div style="display:flex;flex-direction:column;gap:6px;">
+          <button type="button" class="btn btn-soft btn-sm btn-block" style="justify-content:flex-start;" data-insp-custom-deck="${escapeAttr(deck.full_path)}">
+            ${icon('zap', 14)}
+            <span>${escapeHtml(t(lang, 'decks.customStudy'))}</span>
+          </button>
           <button type="button" class="btn btn-secondary btn-sm btn-block" style="justify-content:flex-start;" data-insp-limits-deck="${escapeAttr(deck.uid)}">
             ${icon('sliders', 14)}
             <span>${escapeHtml(t(lang, 'decks.limits'))}</span>
@@ -386,9 +527,6 @@ function renderDeckInspector(paneEl, deck, lang) {
 
 /**
  * Render context-aware Inspector into `#inspector-pane`.
- * @param {HTMLElement} paneEl
- * @param {ReturnType<typeof store.get>} state
- * @param {Record<string, any>} actions
  */
 export function renderInspectorView(paneEl, state, actions) {
   currentActions = actions;
@@ -397,11 +535,10 @@ export function renderInspectorView(paneEl, state, actions) {
   const lang = state.lang;
   const decks = state.vault?.decks || [];
 
-  // Card mode in Browser (or Review when active_card exists)
   if (state.route === 'browser' && state.browser.activeCardUid) {
     const detail = state.browser.cardDetail;
     const loading = Boolean(state.browser.detailLoading);
-    const sig = `browser-card|${lang}|${previewSide}|${state.browser.activeCardUid}|${loading}|${detail?.card_uid || ''}|${detail?.suspended}|${detail?.buried}|${detail?.reps}|${detail?.lapses}|${(detail?.front_html || '').length}|${(detail?.back_html || '').length}|${(detail?.history || []).length}`;
+    const sig = `browser-card|${lang}|${previewSide}|${state.browser.activeCardUid}|${loading}|${detail?.card_uid || ''}|${detail?.suspended}|${detail?.buried}|${detail?.reps}|${detail?.lapses}|${detail?.stability}|${detail?.due_at_ms}|${(detail?.front_html || '').length}|${(detail?.back_html || '').length}|${(detail?.history || []).length}|${detail?.total_history || 0}`;
     if (sig === lastRenderSig && paneEl.children.length > 0) return;
     lastRenderSig = sig;
     renderCardInspector(paneEl, detail, loading, lang);
@@ -410,14 +547,13 @@ export function renderInspectorView(paneEl, state, actions) {
 
   if (state.route === 'review' && state.vault?.active_card) {
     const ac = state.vault.active_card;
-    const sig = `review-card|${lang}|${previewSide}|${ac.card_uid}|${ac.suspended}|${ac.buried}|${ac.reps}|${ac.lapses}`;
+    const sig = `review-card|${lang}|${previewSide}|${ac.card_uid}|${ac.suspended}|${ac.buried}|${ac.reps}|${ac.lapses}|${ac.stability}`;
     if (sig === lastRenderSig) return;
     lastRenderSig = sig;
     renderCardInspector(paneEl, ac, false, lang);
     return;
   }
 
-  // Deck mode (Decks or fallback when a deck is selected)
   const deck = decks.find((d) => d.full_path === state.selectedDeckPath) || decks[0] || null;
   if (deck) {
     const sig = `deck|${lang}|${deck.uid}|${deck.full_path}|${deck.due_count}|${deck.new_count}|${deck.reviewed_today}|${deck.new_today}|${deck.new_limit}|${deck.review_limit}|${deck.total_count}`;
@@ -433,7 +569,7 @@ export function renderInspectorView(paneEl, state, actions) {
   paneEl.innerHTML = `
     <div class="inspector-header">
       <span class="inspector-title">${escapeHtml(t(lang, 'inspector.title'))}</span>
-      <button type="button" class="btn btn-ghost btn-icon btn-sm" data-inspector-close aria-label="Close">${icon('x', 15)}</button>
+      <button type="button" class="btn btn-ghost btn-icon btn-sm" data-inspector-close aria-label="${escapeAttr(t(lang, 'common.close'))}">${icon('x', 15)}</button>
     </div>
     <div class="inspector-body" style="justify-content:center;align-items:center;text-align:center;color:var(--ink-subtle);font-size:13px;">
       ${escapeHtml(t(lang, 'inspector.emptyHint'))}

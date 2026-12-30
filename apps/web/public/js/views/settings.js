@@ -1,10 +1,10 @@
 /**
- * Recolo Settings & Vault Studio
- * 4 clean sections:
- *  1. Appearance & Language (Language, Theme, Reduced Motion, Compact Focus)
+ * Recolo Settings, FSRS-7 Optimizer & Vault Health Studio
+ * Sections:
+ *  1. Appearance & Study Experience (Language, Theme, Reduced Motion, Compact Focus, Auto-Play Audio)
  *  2. Study Day & Limits (Rollover Hour, System Timezone, Default Deck Limits)
- *  3. Scheduler Engine (FSRS-7 vs Hybrid RWKV, .gguf Drag/Upload, Interactive Rebuild Progress)
- *  4. Import, Export & Backup (.apkg, Full Vault Backup/Restore, Load Demo Vault)
+ *  3. Scheduler Engine & FSRS-7 Calibration / On-Device Optimizer (Retention slider, Fit Evaluator, Optimizer, RWKV .gguf)
+ *  4. Import, Export, Backup & Vault Media Health Check (.apkg, Full Backup/Restore, Media Scan/Clean, Demo Vault)
  */
 
 import { store } from '../store.js';
@@ -46,9 +46,42 @@ export function isRebuildCancelled() {
   return cancelRebuildRequested;
 }
 
+function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/**
+ * Approximate relative FSRS interval multiplier vs 90% retention for live slider feedback.
+ */
+function estimateRetentionIntervalRatio(r) {
+  const clamped = Math.max(0.70, Math.min(0.98, Number(r) || 0.90));
+  const decay = -0.5;
+  const factor = Math.pow(0.9, 1 / decay) - 1;
+  const num = Math.pow(clamped, 1 / decay) - 1;
+  return factor > 0 ? Math.round((num / factor) * 100) / 100 : 1.0;
+}
+
 function wireSettingsEvents(containerEl) {
   if (wiredContainer === containerEl) return;
   wiredContainer = containerEl;
+
+  containerEl.addEventListener('input', (ev) => {
+    const target = ev.target;
+    if (target instanceof HTMLInputElement && target.id === 'range-desired-retention') {
+      const pct = Number(target.value || 90);
+      const valEl = containerEl.querySelector('[data-retention-live-val]');
+      const ratioEl = containerEl.querySelector('[data-retention-live-ratio]');
+      if (valEl) valEl.textContent = `${pct}%`;
+      if (ratioEl) {
+        const ratio = estimateRetentionIntervalRatio(pct / 100);
+        ratioEl.textContent = `×${ratio.toFixed(2)}`;
+      }
+    }
+  });
 
   containerEl.addEventListener('click', (ev) => {
     const target = ev.target instanceof Element ? ev.target : null;
@@ -56,6 +89,7 @@ function wireSettingsEvents(containerEl) {
     const state = store.get();
     const lang = state.lang;
     const meta = state.vault?.meta || {};
+    const preset = state.vault?.presets?.[0] || null;
 
     const langBtn = target.closest('[data-set-lang]');
     if (langBtn) {
@@ -80,6 +114,11 @@ function wireSettingsEvents(containerEl) {
       setCompactFocusEnabled(!isCompactFocusEnabled());
       lastRenderSig = '';
       renderSettingsView(containerEl, store.get(), currentActions);
+      return;
+    }
+
+    if (target.closest('#toggle-auto-audio')) {
+      currentActions.setAutoPlayAudio(!state.autoPlayAudio);
       return;
     }
 
@@ -108,6 +147,47 @@ function wireSettingsEvents(containerEl) {
       return;
     }
 
+    // FSRS-7 Retention & On-Device Optimizer controls
+    if (target.closest('#btn-save-preset')) {
+      const retSlider = containerEl.querySelector('#range-desired-retention');
+      const maxInp = containerEl.querySelector('#input-max-interval');
+      const desired = Math.max(70, Math.min(97, Number(retSlider?.value || 90))) / 100;
+      const maxDays = Math.max(1, Math.min(36500, parseInt(maxInp?.value || '36500', 10) || 36500));
+      currentActions.updatePreset({
+        ...(preset?.uid ? { preset_uid: preset.uid } : {}),
+        desired_retention: desired,
+        max_interval_days: maxDays,
+      });
+      return;
+    }
+
+    if (target.closest('#btn-fsrs-evaluate')) {
+      currentActions.evaluateFsrs({ presetUid: preset?.uid || '', optimize: false, apply: false });
+      return;
+    }
+
+    if (target.closest('#btn-fsrs-optimize')) {
+      currentActions.evaluateFsrs({ presetUid: preset?.uid || '', optimize: true, apply: true });
+      return;
+    }
+
+    if (target.closest('#btn-fsrs-reset')) {
+      openConfirmModal({
+        title: t(lang, 'settings.resetFsrs'),
+        description: pick(
+          lang,
+          '将当前预设的 34 维 FSRS-7 权重恢复为内置标准默认参数。',
+          'Restore all 34 FSRS-7 weights on the active preset back to the built-in default parameters.'
+        ),
+        confirmLabel: t(lang, 'common.confirm'),
+        onConfirm: () => currentActions.updatePreset({
+          ...(preset?.uid ? { preset_uid: preset.uid } : {}),
+          reset_defaults: true,
+        }),
+      });
+      return;
+    }
+
     if (target.closest('#btn-upload-gguf')) {
       const inp = containerEl.querySelector('#input-gguf-file');
       if (inp instanceof HTMLInputElement) inp.click();
@@ -120,6 +200,28 @@ function wireSettingsEvents(containerEl) {
       } else {
         currentActions.runRwkvRebuild();
       }
+      return;
+    }
+
+    // Media Health Check
+    if (target.closest('#btn-media-check')) {
+      currentActions.checkMediaHealth({ deleteUnused: false });
+      return;
+    }
+
+    if (target.closest('#btn-media-clean')) {
+      const unusedCount = Number(state.settingsUi?.mediaHealth?.unused_files?.length || 0);
+      openConfirmModal({
+        title: t(lang, 'settings.cleanMedia'),
+        description: pick(
+          lang,
+          `将从媒体目录中移除 ${unusedCount} 个未被任何卡片引用的孤立文件。`,
+          `Remove ${unusedCount} unreferenced media file(s) from the vault media directory.`
+        ),
+        confirmLabel: t(lang, 'common.delete'),
+        danger: true,
+        onConfirm: () => currentActions.checkMediaHealth({ deleteUnused: true }),
+      });
       return;
     }
 
@@ -199,7 +301,6 @@ function wireSettingsEvents(containerEl) {
     }
   });
 
-  // Drag & drop .gguf directly onto the scheduler upload dropzone
   containerEl.addEventListener('dragover', (ev) => {
     const dz = ev.target instanceof Element ? ev.target.closest('#gguf-dropzone') : null;
     if (!dz) return;
@@ -229,9 +330,6 @@ function wireSettingsEvents(containerEl) {
 
 /**
  * Render Settings & Vault Studio into `containerEl`.
- * @param {HTMLElement} containerEl
- * @param {ReturnType<typeof store.get>} state
- * @param {Record<string, any>} actions
  */
 export function renderSettingsView(containerEl, state, actions) {
   currentActions = actions;
@@ -240,6 +338,8 @@ export function renderSettingsView(containerEl, state, actions) {
   const lang = state.lang;
   const meta = state.vault?.meta || {};
   const decks = state.vault?.decks || [];
+  const preset = state.vault?.presets?.[0] || null;
+  const sui = state.settingsUi || {};
   const compactFocus = isCompactFocusEnabled();
   const rolloverHour = Number.isFinite(Number(meta.rollover_hour)) ? Number(meta.rollover_hour) : 4;
   const followTz = meta.follow_system_zone !== false;
@@ -250,9 +350,18 @@ export function renderSettingsView(containerEl, state, actions) {
   const rebuildTotal = Number(meta.rwkv_rebuild_total || 0);
   const rebuildPct = rebuildTotal > 0 ? Math.min(100, Math.round((rebuildDone / rebuildTotal) * 100)) : 0;
 
-  const sig = `${lang}|${state.theme}|${state.reducedMotion}|${compactFocus}|${rolloverHour}|${followTz}|${activeScheduler}|${rwkvStatus}|${rwkvModel}|${rebuildDone}|${rebuildTotal}|${rebuilding}|${decks.length}|${state.vault?.vault_path || ''}`;
-  if (sig === lastRenderSig && containerEl.querySelector('[data-settings-page="1"]')) return;
-  lastRenderSig = sig;
+  // Fast path: update RWKV rebuild progress bar in-place without rebuilding Settings DOM!
+  const existingPage = containerEl.querySelector('[data-settings-page="1"]');
+  const baseSig = `${lang}|${state.theme}|${state.reducedMotion}|${state.autoPlayAudio}|${compactFocus}|${rolloverHour}|${followTz}|${activeScheduler}|${rwkvStatus}|${rwkvModel}|${rebuilding}|${decks.length}|${preset?.desired_retention}|${preset?.max_interval_days}|${sui.fsrsBusy}|${sui.fsrsEval ? `${sui.fsrsEval.evaluated_reviews}:${sui.fsrsEval.log_loss_after}:${sui.fsrsEval.applied}` : ''}|${sui.mediaBusy}|${sui.mediaHealth ? `${sui.mediaHealth.total_files_on_disk}:${sui.mediaHealth.unused_files?.length}:${sui.mediaHealth.deleted_unused}` : ''}|${state.vault?.vault_path || ''}`;
+
+  if (existingPage && baseSig === lastRenderSig) {
+    const countEl = existingPage.querySelector('[data-rebuild-count]');
+    const fillEl = existingPage.querySelector('[data-rebuild-fill]');
+    if (countEl) countEl.textContent = `${rebuildDone} / ${rebuildTotal} (${rebuildPct}%)`;
+    if (fillEl instanceof HTMLElement) fillEl.style.width = `${rebuildPct}%`;
+    return;
+  }
+  lastRenderSig = baseSig;
 
   const defaultDeck = decks.find((d) => d.full_path === state.selectedDeckPath) || decks[0] || null;
   const hourOptions = Array.from({ length: 24 }, (_, h) => {
@@ -286,6 +395,60 @@ export function renderSettingsView(containerEl, state, actions) {
   const rwkvStatusBadge = rwkvModel
     ? `<span class="pill pill-sm ${statusInfo.tone === 'pill-neutral' ? 'pill-ok' : statusInfo.tone}">${escapeHtml(rwkvModel)}</span>`
     : `<span class="pill pill-sm ${statusInfo.tone}">${escapeHtml(statusInfo.label)}</span>`;
+
+  const desiredRetPct = Math.round(Number(preset?.desired_retention ?? 0.90) * 100);
+  const maxIvlDays = Number(preset?.max_interval_days ?? 36500);
+  const ivlRatio = Number(preset?.interval_ratio_vs_90 ?? estimateRetentionIntervalRatio(desiredRetPct / 100));
+
+  const fe = sui.fsrsEval;
+  const fsrsMetricsHtml = fe
+    ? `
+      <div class="fsrs-metrics-grid" data-fsrs-eval-result>
+        <div class="fsrs-metric-box">
+          <span class="fsrs-metric-lbl">${escapeHtml(pick(lang, '有效评估样本', 'Evaluated Reviews'))}</span>
+          <span class="fsrs-metric-val">${Number(fe.evaluated_reviews || 0)}</span>
+        </div>
+        <div class="fsrs-metric-box">
+          <span class="fsrs-metric-lbl">BCE Log-Loss</span>
+          <span class="fsrs-metric-val">${Number(fe.log_loss_before || 0).toFixed(4)}${fe.optimized ? ` → ${Number(fe.log_loss_after || 0).toFixed(4)}` : ''}</span>
+        </div>
+        <div class="fsrs-metric-box">
+          <span class="fsrs-metric-lbl">${escapeHtml(pick(lang, '校准误差 RMSE', 'Calibration RMSE'))}</span>
+          <span class="fsrs-metric-val">${Number(fe.rmse_before || 0).toFixed(4)}${fe.optimized ? ` → ${Number(fe.rmse_after || 0).toFixed(4)}` : ''}</span>
+        </div>
+        <div class="fsrs-metric-box">
+          <span class="fsrs-metric-lbl">${escapeHtml(pick(lang, '实测 / 预测保持率', 'Actual / Pred Retention'))}</span>
+          <span class="fsrs-metric-val">${(Number(fe.empirical_retention || 0) * 100).toFixed(1)}% / ${(Number((fe.optimized ? fe.predicted_retention_after : fe.predicted_retention_before) || 0) * 100).toFixed(1)}%</span>
+        </div>
+      </div>
+    `
+    : '';
+
+  const mh = sui.mediaHealth;
+  const unusedCount = Number(mh?.unused_files?.length || 0);
+  const missingCount = Number(mh?.missing_files?.length || 0);
+  const mediaHealthHtml = mh
+    ? `
+      <div class="fsrs-metrics-grid" data-media-health-result>
+        <div class="fsrs-metric-box">
+          <span class="fsrs-metric-lbl">${escapeHtml(pick(lang, '磁盘媒体文件', 'Files on Disk'))}</span>
+          <span class="fsrs-metric-val">${Number(mh.total_files_on_disk || 0)} (${escapeHtml(formatBytes(mh.total_bytes_on_disk))})</span>
+        </div>
+        <div class="fsrs-metric-box">
+          <span class="fsrs-metric-lbl">${escapeHtml(pick(lang, '笔记已引用', 'Referenced'))}</span>
+          <span class="fsrs-metric-val">${Number(mh.referenced_count || 0)}</span>
+        </div>
+        <div class="fsrs-metric-box">
+          <span class="fsrs-metric-lbl">${escapeHtml(pick(lang, '缺失引用', 'Missing Refs'))}</span>
+          <span class="fsrs-metric-val" style="color:${missingCount > 0 ? 'var(--danger)' : 'var(--ok)'}">${missingCount}</span>
+        </div>
+        <div class="fsrs-metric-box">
+          <span class="fsrs-metric-lbl">${escapeHtml(pick(lang, '未引用孤立文件', 'Unused Files'))}</span>
+          <span class="fsrs-metric-val" style="color:${unusedCount > 0 ? 'var(--warn)' : 'var(--ok)'}">${unusedCount}</span>
+        </div>
+      </div>
+    `
+    : '';
 
   containerEl.innerHTML = `
     <div class="page-container page-container-narrow" data-settings-page="1">
@@ -346,6 +509,16 @@ export function renderSettingsView(containerEl, state, actions) {
                 <button type="button" id="toggle-compact-focus" class="toggle-switch${compactFocus ? ' is-on' : ''}" role="switch" aria-checked="${compactFocus ? 'true' : 'false'}" aria-label="Auto focus mode"></button>
               </div>
             </div>
+
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <div class="settings-row-title">${escapeHtml(pick(lang, '卡片包含语音时自动播放', 'Auto-play Card Audio in Review'))}</div>
+                <div class="settings-row-desc">${escapeHtml(pick(lang, '展示正面或揭晓答案时自动播放首段音频（也可随时按 R 重播）', 'Automatically play the first audio clip on card front/back (or press R anytime)'))}</div>
+              </div>
+              <div class="settings-row-control">
+                <button type="button" id="toggle-auto-audio" class="toggle-switch${state.autoPlayAudio ? ' is-on' : ''}" role="switch" aria-checked="${state.autoPlayAudio ? 'true' : 'false'}" aria-label="${escapeAttr(t(lang, 'review.autoAudio'))}"></button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -394,10 +567,49 @@ export function renderSettingsView(containerEl, state, actions) {
           </div>
         </section>
 
-        <!-- 3. Scheduler Engine -->
+        <!-- 3. FSRS-7 Retention & On-Device Optimizer + Scheduler Engine -->
         <section class="settings-section">
-          <h2 class="settings-section-title">${escapeHtml(t(lang, 'settings.scheduler'))}</h2>
+          <h2 class="settings-section-title">${escapeHtml(t(lang, 'settings.fsrsTuning'))}</h2>
           <div class="settings-card">
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <div class="settings-row-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span>${escapeHtml(t(lang, 'settings.desiredRetention'))}</span>
+                  <span class="pill pill-sm pill-accent tabular" data-retention-live-val>${desiredRetPct}%</span>
+                  <span class="pill pill-sm pill-neutral tabular" title="${escapeAttr(pick(lang, '相对 90% 基准的间隔倍率', 'Interval multiplier vs 90% baseline'))}" data-retention-live-ratio>×${ivlRatio.toFixed(2)}</span>
+                </div>
+                <div class="settings-row-desc">${escapeHtml(pick(lang, '调高保持率会缩短间隔以强化记忆；调低保持率可显著减少每日复习量', 'Higher retention shortens intervals for stronger recall; lower retention reduces daily workload'))}</div>
+              </div>
+              <div class="settings-row-control" style="flex-wrap:wrap;">
+                <input id="range-desired-retention" class="range-slider" type="range" min="70" max="97" step="1" value="${desiredRetPct}" aria-label="${escapeAttr(t(lang, 'settings.desiredRetention'))}">
+                <input id="input-max-interval" class="input input-sm tabular" type="number" min="1" max="36500" value="${maxIvlDays}" style="width:92px;" title="${escapeAttr(t(lang, 'settings.maxInterval'))}" aria-label="${escapeAttr(t(lang, 'settings.maxInterval'))}">
+                <button type="button" id="btn-save-preset" class="btn btn-accent btn-sm">${escapeHtml(t(lang, 'common.save'))}</button>
+              </div>
+            </div>
+
+            <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:12px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                <div class="settings-row-info">
+                  <div class="settings-row-title">${escapeHtml(pick(lang, '本地 FSRS-7 历史回放校准与坐标下降优化器', 'On-Device FSRS-7 Calibration & Parameter Optimizer'))}</div>
+                  <div class="settings-row-desc">${escapeHtml(pick(lang, '完全在本地设备回放复习事件，计算二元交叉熵 Log-Loss 与校准 RMSE，并拟合个性化记忆参数', 'Replays your local review log to compute BCE Log-Loss & calibration RMSE and fit personalized weights'))}</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <button type="button" id="btn-fsrs-evaluate" class="btn btn-secondary btn-sm" ${sui.fsrsBusy ? 'disabled' : ''}>
+                    ${icon('activity', 14)}
+                    <span>${escapeHtml(t(lang, 'settings.evaluateFsrs'))}</span>
+                  </button>
+                  <button type="button" id="btn-fsrs-optimize" class="btn btn-soft btn-sm" ${sui.fsrsBusy ? 'disabled' : ''}>
+                    ${icon('sparkles', 14)}
+                    <span>${escapeHtml(t(lang, 'settings.optimizeFsrs'))}</span>
+                  </button>
+                  <button type="button" id="btn-fsrs-reset" class="btn btn-ghost btn-sm" ${sui.fsrsBusy ? 'disabled' : ''}>
+                    <span>${escapeHtml(t(lang, 'settings.resetFsrs'))}</span>
+                  </button>
+                </div>
+              </div>
+              ${fsrsMetricsHtml}
+            </div>
+
             <div class="settings-row">
               <div class="settings-row-info">
                 <div class="settings-row-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -446,10 +658,10 @@ export function renderSettingsView(containerEl, state, actions) {
                 <div class="rebuild-progress">
                   <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--ink-muted);">
                     <span>${escapeHtml(rebuilding ? pick(lang, '正在重建隐状态…', 'Rebuilding states…') : pick(lang, '最近一次重建进度', 'Rebuild progress'))}</span>
-                    <span class="tabular">${rebuildDone} / ${rebuildTotal} (${rebuildPct}%)</span>
+                    <span class="tabular" data-rebuild-count>${rebuildDone} / ${rebuildTotal} (${rebuildPct}%)</span>
                   </div>
                   <div class="deck-progress-track">
-                    <div class="deck-progress-fill" style="width:${rebuildPct}%"></div>
+                    <div class="deck-progress-fill" data-rebuild-fill style="width:${rebuildPct}%"></div>
                   </div>
                 </div>
               ` : ''}
@@ -457,7 +669,7 @@ export function renderSettingsView(containerEl, state, actions) {
           </div>
         </section>
 
-        <!-- 4. Import, Export & Backup -->
+        <!-- 4. Import, Export, Backup & Vault Media Health -->
         <section class="settings-section">
           <h2 class="settings-section-title">${escapeHtml(t(lang, 'settings.dataTransfer'))}</h2>
           <div class="settings-card">
@@ -503,6 +715,28 @@ export function renderSettingsView(containerEl, state, actions) {
                 </button>
                 <input id="input-backup-file" type="file" accept=".tar.gz,.tgz,.zip,.recolo,.db,*" hidden>
               </div>
+            </div>
+
+            <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:12px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                <div class="settings-row-info">
+                  <div class="settings-row-title">${escapeHtml(t(lang, 'settings.mediaHealth'))}</div>
+                  <div class="settings-row-desc">${escapeHtml(pick(lang, '核对所有笔记中的图片/语音引用与本地媒体目录，识别缺失或未引用的孤立文件', 'Audit all note image/audio references against disk files to spot missing or unused media'))}</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <button type="button" id="btn-media-check" class="btn btn-secondary btn-sm" ${sui.mediaBusy ? 'disabled' : ''}>
+                    ${icon('shield', 14)}
+                    <span>${escapeHtml(t(lang, 'settings.checkMedia'))}</span>
+                  </button>
+                  ${unusedCount > 0 ? `
+                    <button type="button" id="btn-media-clean" class="btn btn-danger btn-sm" ${sui.mediaBusy ? 'disabled' : ''}>
+                      ${icon('trash', 14)}
+                      <span>${escapeHtml(t(lang, 'settings.cleanMedia'))} (${unusedCount})</span>
+                    </button>
+                  ` : ''}
+                </div>
+              </div>
+              ${mediaHealthHtml}
             </div>
 
             <div class="settings-row">
