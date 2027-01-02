@@ -64,7 +64,6 @@ Recolo stands on work that other people chose to share. Thank you to everyone wh
 
 - [Anki](https://apps.ankiweb.net/): notes, cards and decks as many learners know them, and the `.apkg` format that Recolo reads and writes.
 - [RWKV](https://github.com/BlinkDL/RWKV-LM) by Bo Peng and contributors, and [SRS Benchmark](https://github.com/open-spaced-repetition/srs-benchmark) by Open Spaced Repetition: the model design that the optional Hybrid scheduler follows.
-- [Claude Duet](https://claude.com/product/claude-duet) by Anthropic: the visual direction and parts of the desktop interaction.
 
 Being listed here does not mean that a project endorses Recolo or is affiliated with it. Names and trademarks belong to their owners. Licences and copyright notices are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 

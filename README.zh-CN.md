@@ -64,7 +64,6 @@ Recolo 离不开许多人愿意分享的成果。感谢每一位创作和维护�
 
 - [Anki](https://apps.ankiweb.net/)：许多学习者熟悉的笔记、卡片和卡组，以及 Recolo 可以读写的 `.apkg` 格式。
 - [RWKV](https://github.com/BlinkDL/RWKV-LM)（Bo Peng 及贡献者）与 [SRS Benchmark](https://github.com/open-spaced-repetition/srs-benchmark)（Open Spaced Repetition）：可选 Hybrid 调度所依照的模型设计。
-- [Claude Duet](https://claude.com/product/claude-duet)（Anthropic）：视觉方向和部分桌面交互的参考。
 
 列在这里不表示这些项目认可 Recolo 或与 Recolo 有关联。各名称和商标归其权利人所有。许可与版权声明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 

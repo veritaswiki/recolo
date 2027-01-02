@@ -35,7 +35,7 @@ esbuild, Miniflare, Playwright and the Python `cryptography` package are used to
 
 The optional Hybrid scheduler follows the RWKV model in [SRS Benchmark](https://github.com/open-spaced-repetition/srs-benchmark/tree/main/rwkv) by Open Spaced Repetition: its layers, input features and normalization constants. The engine in `pkg/sched/rwkv_engine.blood` is written in Blood. The benchmark repository had no licence file for this code when checked on 2 January 2027. The underlying architecture is [RWKV-7](https://github.com/BlinkDL/RWKV-LM) by Bo Peng and contributors, whose repository uses Apache-2.0. Recolo does not distribute model weights.
 
-Anki and Claude Duet are credited as inspiration in the [README](README.md#thanks).
+Anki is credited as inspiration in the [README](README.md#thanks).
 
 ## FSRS for Rust licence
 
