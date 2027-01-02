@@ -24,18 +24,33 @@ FIXED_ZIP_TIME = (2027, 1, 2, 0, 0, 0)
 
 CLOZE_RE = re.compile(r"\{\{c([1-9]\d{0,3})::")
 MATH_PAIR_RE = re.compile(r"\$[^\n$]+\$")
-INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+INLINE_CODE_SPLIT_RE = re.compile(r"(`[^`\n]+`)")
+BOLD_STAR_RE = re.compile(r"\*\*([^*\n]+)\*\*")
+ITALIC_UNDER_RE = re.compile(r"(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])")
+MD_LINK_RE = re.compile(r"\[[^\]]+\]\(https?://[^)]+\)")
 ANGLE_TAG_RE = re.compile(r"<[^\s<>][^<>]*>")
 
 
 def format_field_html(text: str) -> str:
-    """Convert inline backticks to <code> and newlines to <br> for cross-client rendering.
+    """Convert inline Markdown (`code`, **bold**, _italic_, newlines) to safe HTML.
 
-    Both Recolo native, Recolo cloud, and desktop Anki render <code> and <br>
-    consistently while cards.json stays readable plain text.
+    Recolo native, Recolo cloud, and desktop Anki all preserve <code>, <strong>,
+    <em>, and <br> cleanly without leaking raw Markdown delimiters.
     """
-    out = INLINE_CODE_RE.sub(r"<code>\1</code>", text.strip())
-    return out.replace("\n", "<br>")
+    parts = INLINE_CODE_SPLIT_RE.split(text.strip())
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(f"<code>{part[1:-1]}</code>")
+        else:
+            seg = BOLD_STAR_RE.sub(r"<strong>\1</strong>", part)
+            seg = ITALIC_UNDER_RE.sub(r"<em>\1</em>", seg)
+            out.append(seg.replace("\n", "<br>"))
+    rendered = "".join(out)
+    # Guard against leftover raw Markdown syntax leaking into rendered cards.
+    if "`" in rendered or "**" in rendered or MD_LINK_RE.search(rendered):
+        raise ValueError(f"Unconverted Markdown syntax remained after formatting: {rendered!r}")
+    return rendered
 
 SCHEMA_SQL = """
 CREATE TABLE col(
@@ -364,7 +379,7 @@ def build_apkg(source_path: Path, output_path: Path) -> dict:
                 ch = card["chapter"].strip()
                 did = deck_id_by_path[f"{deck_root}::{ch}"]
                 tags_field = " " + " ".join(card["tags"]) + " "
-                source_line = f"来源：[Omarchy Manual]({card['source_url'].strip()})"
+                source_line = f"来源：{card['source_url'].strip()}"
 
                 if ctype == "basic":
                     mid = BASIC_MODEL_ID
