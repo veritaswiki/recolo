@@ -19,6 +19,7 @@ import os
 import shutil
 import signal
 import socket
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -46,6 +47,16 @@ CORE_CANDIDATES = [
 DEFAULT_CORE_BIN = (Path(os.environ["RECOLO_BIN"]).expanduser() if os.environ.get("RECOLO_BIN")
                     else next((p for p in CORE_CANDIDATES if p.is_file() and os.access(p, os.X_OK)), CORE_CANDIDATES[0]))
 DEFAULT_SCREENSHOTS = Path("/tmp/recolo-web-qa")
+PNG_1X1 = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+    b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+CSS_BG_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`h\xf8"
+    b"\xff\x1f\x00\x04\x82\x02\x7f\xe7\xd8Zl\x00\x00\x00\x00IEND\xaeB`\x82"
+)
 
 
 def find_free_port() -> int:
@@ -96,10 +107,11 @@ def rpc_http(base_url: str, method: str, params: dict[str, Any] | None = None) -
 
 
 class GatewayServer:
-    def __init__(self, port: int, vault_dir: Path, core_bin: Path) -> None:
+    def __init__(self, port: int, vault_dir: Path, core_bin: Path, cloud: bool = False) -> None:
         self.port = port
         self.vault_dir = vault_dir
         self.core_bin = core_bin
+        self.cloud = cloud
         self.base_url = f"http://127.0.0.1:{port}"
         self.proc: subprocess.Popen[str] | None = None
         self._log_file = None
@@ -120,8 +132,11 @@ class GatewayServer:
             "--bin",
             str(self.core_bin),
         ]
+        if self.cloud:
+            cmd = ["node", "apps/cloud/local.mjs"]
         self.proc = subprocess.Popen(
             cmd,
+            env={**os.environ, "PORT": str(self.port)} if self.cloud else None,
             cwd=str(REPO_ROOT),
             stdout=self._log_file,
             stderr=subprocess.STDOUT,
@@ -354,23 +369,18 @@ def verify_http_endpoints(base_url: str, report: dict[str, Any]) -> None:
     ep_metrics["POST /api/rpc (forbidden host-path method)"] = {"status": status_forb}
 
     # 7. POST /api/upload/media (SHA-256 deduplicating media upload + sandboxed delivery)
-    png_1x1 = (
-        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
-        b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
-    )
     status_up, _, raw_up, ms_up = http_request(
         f"{base_url}/api/upload/media",
         method="POST",
         headers={"Content-Type": "image/png", "X-Filename": "e2e-pixel.png"},
-        body=png_1x1,
+        body=PNG_1X1,
     )
     assert status_up == 200, f"POST /api/upload/media returned {status_up}: {raw_up!r}"
     up_obj = json.loads(raw_up.decode("utf-8"))
     assert up_obj.get("ok") is True and up_obj["result"]["filename"].endswith(".png"), f"Bad upload payload: {up_obj}"
     up_name = up_obj["result"]["filename"]
     status_up_get, hdrs_up_get, raw_up_get, _ = http_request(f"{base_url}/media/{up_name}")
-    assert status_up_get == 200 and raw_up_get == png_1x1, "Uploaded PNG roundtrip mismatch"
+    assert status_up_get == 200 and raw_up_get == PNG_1X1, "Uploaded PNG roundtrip mismatch"
     assert "default-src 'none'" in hdrs_up_get.get("content-security-policy", ""), "Missing MEDIA_CSP on uploaded PNG"
     ep_metrics["POST /api/upload/media"] = {"status": status_up, "filename": up_name, "ms": round(ms_up, 2)}
 
@@ -434,6 +444,36 @@ def verify_concurrent_edits(browser: Browser, base_url: str) -> dict[str, str]:
             const text = document.querySelector('#editor-preview-surface')?.textContent || '';
             return text.includes('有内容 同步验证') && !text.includes('无内容') && !text.includes('{{');
         }""")
+        surface = first.locator("#editor-preview-surface")
+        first.locator("#editor-qfmt").fill(qfmt + " {{hint:Back}}")
+        hint = surface.locator("details.recolo-hint")
+        hint.locator("summary").wait_for(state="visible")
+        assert not hint.locator(".recolo-hint-body").is_visible()
+        hint.locator("summary").click()
+        assert hint.locator(".recolo-hint-body").inner_text().strip() == "答案"
+        first.locator("#editor-qfmt").fill(qfmt)
+        hint.wait_for(state="detached")
+        # Change only the audio. A preview keyed solely by the resulting HTML
+        # would retain the previous controls or fail to show a player at all.
+        afmt = first.locator("#editor-afmt").input_value()
+        first.locator("#editor-qfmt").fill("[sound:chime.wav]" + qfmt)
+        surface.locator(".rc-audio-play").wait_for(state="visible")
+        assert surface.locator(".rc-audio-name").all_text_contents() == ["chime.wav"]
+        assert "[sound:" not in surface.inner_text()
+        first.locator('[data-preview-side="both"]').click()
+        surface.locator("[data-preview-both-front] .rc-audio-play").wait_for(state="visible")
+        assert surface.locator("[data-preview-both-back] .rc-audio-play").count() == 0
+        first.locator("#editor-afmt").fill(afmt + "[sound:chime.wav]")
+        surface.locator("[data-preview-both-back] .rc-audio-play").wait_for(state="visible")
+        assert surface.locator(".rc-audio-name").all_text_contents() == ["chime.wav", "chime.wav"]
+        first.locator('[data-preview-side="back"]').click()
+        surface.locator(':scope > [data-side="back"] .rc-audio-play').wait_for(state="visible")
+        first.locator("#editor-afmt").fill(afmt)
+        first.locator("#editor-qfmt").fill(qfmt)
+        surface.locator(".rc-audio-play").wait_for(state="detached")
+        first.locator('[data-preview-side="front"]').click()
+        surface.locator(':scope > [data-side="front"]').wait_for(state="visible")
+        surface.locator(".rc-audio-play").wait_for(state="detached")
         first.locator("#editor-notetype").select_option("01900000-0000-7000-8000-000000000003")
         first.locator('#modal-root [data-action="cancel"]').click()
         assert first.locator("#editor-qfmt").input_value() == qfmt
@@ -506,7 +546,8 @@ def verify_concurrent_edits(browser: Browser, base_url: str) -> dict[str, str]:
         assert after["totals"]["events"] == events_before + 1
         assert conflicts == ["STALE_NOTE", "STALE_REVIEW"], conflicts
         assert not failures, failures
-        return {"editor_save_race": "PASS", "template_preview": "PASS", "multi_tab_conflicts": "PASS"}
+        return {"editor_save_race": "PASS", "template_preview": "PASS", "template_audio": "PASS",
+                "multi_tab_conflicts": "PASS"}
     finally:
         context.close()
 
@@ -571,6 +612,484 @@ def verify_card_management(browser: Browser, base_url: str) -> dict[str, str]:
         }""")
         tracker.assert_clean("deck and card management")
         return {"nested_decks_and_limits": "PASS", "unbury_and_edit_cloze": "PASS"}
+    finally:
+        context.close()
+
+
+def verify_cloud_start(browser: Browser, base_url: str) -> None:
+    """Exercise a new owner's first visit before running the common suite."""
+    context = browser.new_context(viewport={"width": 390, "height": 844}, timezone_id="UTC")
+    page = context.new_page()
+    page.set_default_timeout(12_000)
+    tracker = SessionTracker(base_url)
+    tracker.attach(page)
+    try:
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.locator('[data-decks-empty="1"]').wait_for(state="visible")
+        assert page.evaluate("window.__RECOLO__.store.get().vault.totals.cards") == 0
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+        page.locator("#btn-seed-demo").click()
+        page.wait_for_function("() => window.__RECOLO__.store.get().vault.totals.cards === 19")
+        page.goto(base_url + "/settings", wait_until="domcontentloaded")
+        page.locator("#btn-settings-backup-restore").wait_for(state="attached")
+        assert page.locator("#input-gguf-file, #btn-settings-seed-demo").count() == 0
+        assert page.evaluate("window.__RECOLO__.store.get().vault.totals.events") == 55
+        with page.expect_download() as download:
+            page.locator("#btn-settings-backup-export").click()
+        with tarfile.open(download.value.path(), mode="r:gz") as archive:
+            assert {"backup.json", "records/snapshot.json", "media/chime.wav"}.issubset(archive.getnames())
+        tracker.assert_clean("first cloud visit")
+    finally:
+        context.close()
+
+
+def verify_sound_filenames(browser: Browser, base_url: str) -> dict[str, str]:
+    """Import two distinct Anki filenames that would collide if decoded as URLs."""
+    names = ["clip%20one.wav", "clip one.wav"]
+    deck = "Percent sounds"
+    model = {"name": "Percent audio", "type": 0, "flds": [{"name": "Front"}, {"name": "Back"}],
+             "tmpls": [{"name": "Listen", "qfmt": "{{Front}}", "afmt": "{{Back}}"}]}
+    status, _, wav, _ = http_request(f"{base_url}/media/chime.wav")
+    assert status == 200
+    package = io.BytesIO()
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "collection.anki2"
+        db = sqlite3.connect(path)
+        try:
+            db.executescript("""
+                CREATE TABLE col (models, decks, dconf);
+                CREATE TABLE notes (id, guid, mid, mod, tags, flds);
+                CREATE TABLE cards (id, nid, did, ord, mod, type, queue, due, ivl, reps, lapses);
+                INSERT INTO cards VALUES (2,1,3,0,0,0,0,1,0,0,0);
+            """)
+            db.execute("INSERT INTO col VALUES (?,?,'{}')", (json.dumps({4: model}), json.dumps({3: {"name": deck}})))
+            sounds = "".join(f"[sound:{name}]" for name in names)
+            db.execute("INSERT INTO notes VALUES (1,'percent-sounds',4,0,'',?)", (sounds + "\x1fAnswer",))
+            db.commit()
+        finally:
+            db.close()
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.write(path, path.name)
+            archive.writestr("media", json.dumps(dict(enumerate(names))))
+            for i in range(len(names)):
+                archive.writestr(str(i), wav)
+    status, _, raw, _ = http_request(f"{base_url}/api/upload/apkg", method="POST", body=package.getvalue(),
+                                     headers={"Content-Type": "application/octet-stream", "X-Filename": "sounds.apkg"})
+    assert status == 200 and json.loads(raw)["result"]["media_files_imported"] == 2, raw[:240]
+    context = browser.new_context()
+    page = context.new_page()
+    page.set_default_timeout(12_000)
+    tracker = SessionTracker(base_url)
+    tracker.attach(page)
+    try:
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.wait_for_function("() => window.__RECOLO__?.store.get().vault?.totals")
+        page.evaluate("path => window.__RECOLO__.actions.startStudy(path)", deck)
+        surface = page.locator("#review-card-surface")
+        surface.locator(".rc-audio-play").first.wait_for(state="visible")
+        assert surface.locator(".rc-audio-name").all_text_contents() == names
+        for i in range(len(names)):
+            surface.locator(".rc-audio-play").nth(i).click()
+        page.wait_for_function("""() => ['/media/clip%2520one.wav', '/media/clip%20one.wav'].every(
+            path => performance.getEntriesByName(location.origin + path).length > 0)""")
+        paths = {url.removeprefix(base_url) for url, code in tracker.media_hits if code in (200, 206)}
+        assert {"/media/clip%2520one.wav", "/media/clip%20one.wav"} <= paths, paths
+        tracker.assert_clean("Anki sound filenames")
+        return {"sound_filenames": "PASS"}
+    finally:
+        context.close()
+
+
+def verify_cloud_review_updates(browser: Browser, base_url: str) -> dict[str, str]:
+    """Grade outside the browser's BroadcastChannel, then write a local preference."""
+    status, _, raw, _ = http_request(
+        f"{base_url}/api/upload/media", method="POST", body=PNG_1X1,
+        headers={"Content-Type": "image/png", "X-Filename": "diagram.png"},
+    )
+    assert status == 200 and json.loads(raw)["result"]["filename"] == "diagram.png"
+    bg_name = "css-bg.png"
+    bg_status, _, bg_raw, _ = http_request(
+        f"{base_url}/api/upload/media", method="POST", body=CSS_BG_PNG,
+        headers={"Content-Type": "image/png", "X-Filename": bg_name},
+    )
+    assert bg_status == 200 and json.loads(bg_raw)["result"]["filename"] == bg_name
+    deck, _, _ = rpc_http(base_url, "deck.create", {"name": "跨设备复习"})
+    note_type = "01900000-0000-7000-8000-000000000001"
+    rpc_http(base_url, "editor.save_template", {
+        "note_type_uid": note_type, "qfmt": '<img src="diagram.png" alt="Diagram"> {{Front}} {{hint:Back}}',
+        "afmt": "{{FrontSide}}<hr>{{Back}}",
+        "css": f".card {{ background-image: url('/media/{bg_name}'); }}",
+    })
+    for question in ["First", "Second"]:
+        rpc_http(base_url, "editor.save_note", {
+            "deck_uid": deck["deck_uid"], "note_type_uid": note_type,
+            # Stray closing tags in pasted HTML must not escape the disclosure.
+            "field_values": [question + ' <img data-src="skip.png" SRC = "diag&#114;am.png">',
+                             "</div></div>Answer [sound:chime.wav]"],
+        })
+    # Background image is referenced only via note type CSS url('/media/...').
+    bg_media_path = f"media/{bg_name}"
+    media_before, _, _ = rpc_http(base_url, "media.check", {"delete_unused": False})
+    assert bg_media_path not in media_before["missing_files"], media_before
+    assert bg_media_path not in media_before["unused_files"], media_before
+    rpc_http(base_url, "media.check", {"delete_unused": True})
+    bg_get_status, _, bg_get_body, _ = http_request(f"{base_url}/media/{bg_name}")
+    assert bg_get_status == 200 and bg_get_body == CSS_BG_PNG, (bg_get_status, len(bg_get_body))
+    context = browser.new_context(viewport={"width": 1280, "height": 850}, timezone_id="UTC")
+    page = context.new_page()
+    page.set_default_timeout(12_000)
+    tracker = SessionTracker(base_url)
+    tracker.attach(page)
+    try:
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.wait_for_function("() => window.__RECOLO__?.store.get().vault?.totals")
+        page.evaluate("""() => {
+            window.playedClips = [];
+            const play = HTMLMediaElement.prototype.play;
+            HTMLMediaElement.prototype.play = function() {
+                window.playedClips.push(this);
+                return play.call(this);
+            };
+        }""")
+        page.evaluate("path => window.__RECOLO__.actions.startStudy(path)", deck["full_path"])
+        image = page.locator('#review-card-surface img[alt="Diagram"]')
+        image.wait_for(state="visible")
+        assert image.evaluate("async img => { await img.decode(); return img.naturalWidth; }") == 1
+        assert image.get_attribute("src") == "/media/diagram.png"
+        surface = page.locator("#review-card-surface")
+        field_image = surface.locator('img:not([alt="Diagram"])')
+        field_image.wait_for(state="visible")
+        assert field_image.get_attribute("src") == "/media/diagram.png"
+        assert field_image.evaluate("async img => { await img.decode(); return img.naturalWidth; }") == 1
+        bg_path = f"/media/{bg_name}"
+        page.wait_for_function(
+            """path => {
+                const scope = document.querySelector('#review-card-surface .recolo-note-scope');
+                if (!scope || !getComputedStyle(scope).backgroundImage.includes(path)) return false;
+                return performance.getEntriesByName(location.origin + path).length > 0;
+            }""",
+            arg=bg_path,
+        )
+        bg_hits = [code for url, code in tracker.media_hits if url == f"{base_url}{bg_path}"]
+        assert bg_hits and all(code in (200, 206) for code in bg_hits), (bg_hits, tracker.media_hits)
+        hint = surface.locator("details.recolo-hint")
+        summary = hint.locator("summary")
+        body = hint.locator(".recolo-hint-body")
+        summary.wait_for(state="visible")
+        assert not body.is_visible() and not surface.locator(".rc-audio-play").is_visible()
+        page.keyboard.press("r")
+        assert page.evaluate("() => window.playedClips.length") == 0
+        summary.press("Enter")
+        body.wait_for(state="visible")
+        assert "Answer" in body.inner_text()
+        body.locator(".rc-audio-play").press("Enter")
+        page.wait_for_function("() => window.playedClips.length === 1")
+        summary.press("Space")
+        body.wait_for(state="hidden")
+        page.wait_for_function("() => window.playedClips[0].paused")
+        assert not page.evaluate("() => window.__RECOLO__.store.get().review.revealed")
+        summary.click()
+        body.wait_for(state="visible")
+        card = page.evaluate("() => window.__RECOLO__.store.get().vault.active_card")
+        graded, _, _ = rpc_http(base_url, "review.commit", {
+            "card_uid": card["card_uid"], "expected_revision": card["revision"],
+            "rating": 3, "deck_prefix": deck["full_path"],
+        })
+        assert graded["active_card"]["card_uid"] != card["card_uid"]
+        page.evaluate("""() => {
+            const {actions, store} = window.__RECOLO__;
+            return actions.setTheme(store.get().theme === 'dark' ? 'light' : 'dark');
+        }""")
+        page.wait_for_function("uid => window.__RECOLO__.store.get().vault.active_card?.card_uid === uid",
+                               arg=graded["active_card"]["card_uid"])
+        summary.wait_for(state="visible")
+        body.wait_for(state="hidden")
+        tracker.assert_clean("template image, hint and cross-device review")
+        return {"template_image": "PASS", "template_css_media": "PASS", "field_image_entity": "PASS",
+                "collapsed_hint": "PASS", "cross_device_review": "PASS"}
+    finally:
+        context.close()
+
+
+def verify_layout_reachability(browser: Browser, base_url: str) -> dict[str, str]:
+    """Verify long review actions stay reachable without scrolling and mobile settings work."""
+    context = browser.new_context(viewport={"width": 1366, "height": 768})
+    page = context.new_page()
+    page.set_default_timeout(12_000)
+    tracker = SessionTracker(base_url)
+    tracker.attach(page)
+    reachability_js = """(selectors) => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const tabbar = document.querySelector('.mobile-tabbar');
+        const tabStyle = tabbar ? getComputedStyle(tabbar) : null;
+        const tabVisible = Boolean(
+            tabbar && tabStyle && tabStyle.display !== 'none' && tabStyle.visibility !== 'hidden'
+        );
+        const bottomLimit = tabVisible ? Math.min(vh, tabbar.getBoundingClientRect().top) : vh;
+        const failures = [];
+        for (const sel of selectors) {
+            const el = document.querySelector(sel);
+            if (!el) { failures.push(`${sel}: missing`); continue; }
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) {
+                failures.push(`${sel}: empty rect ${Math.round(r.width)}x${Math.round(r.height)}`);
+                continue;
+            }
+            if (r.left < -1 || r.right > vw + 1 || r.top < -1 || r.bottom > bottomLimit + 1) {
+                failures.push(
+                    `${sel}: rect y=${Math.round(r.top)}..${Math.round(r.bottom)} ` +
+                    `x=${Math.round(r.left)}..${Math.round(r.right)} outside ` +
+                    `(0..${vw}, 0..${Math.round(bottomLimit)})`
+                );
+                continue;
+            }
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const hit = document.elementFromPoint(cx, cy);
+            if (!hit || (!el.contains(hit) && hit !== el)) {
+                const desc = hit ? `${hit.tagName}#${hit.id}.${hit.className}` : 'null';
+                failures.push(`${sel}: occluded at (${Math.round(cx)},${Math.round(cy)}) by ${desc}`);
+            }
+        }
+        return { failures, bottomLimit, vh, vw, tabVisible };
+    }"""
+    inject_long_js = """() => {
+        const surface = document.querySelector('#review-card-surface');
+        if (!surface) return;
+        surface.querySelectorAll('[data-e2e-long-filler="1"]').forEach(el => el.remove());
+        const filler = document.createElement('div');
+        filler.dataset.e2eLongFiller = '1';
+        for (let i = 0; i < 28; i++) {
+            const p = document.createElement('p');
+            p.textContent = `Long review layout stress line ${i + 1}: ` + 'cache-line '.repeat(12);
+            filler.appendChild(p);
+        }
+        surface.appendChild(filler);
+    }"""
+    remove_long_js = """() => {
+        document.querySelectorAll('[data-e2e-long-filler="1"]').forEach(el => el.remove());
+    }"""
+    wait_paint_js = "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    scroll_end_check_js = """() => {
+        const last = document.querySelector('#review-card-surface [data-e2e-long-filler="1"] p:last-child');
+        if (!last) return 'missing last filler paragraph';
+        let scroller = last.parentElement;
+        while (scroller && scroller !== document.body && scroller !== document.documentElement) {
+            const oy = getComputedStyle(scroller).overflowY;
+            if (/(auto|scroll)/.test(oy) && scroller.scrollHeight > scroller.clientHeight + 1) break;
+            scroller = scroller.parentElement;
+        }
+        const useWin = !scroller || scroller === document.body || scroller === document.documentElement;
+        if (useWin) window.scrollTo(0, document.documentElement.scrollHeight);
+        else scroller.scrollTop = scroller.scrollHeight;
+        const range = document.createRange();
+        range.selectNodeContents(last);
+        const rects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
+        const lr = rects.length ? rects[rects.length - 1] : last.getBoundingClientRect();
+        const tab = document.querySelector('.mobile-tabbar');
+        const tabVis = Boolean(tab && getComputedStyle(tab).display !== 'none' && getComputedStyle(tab).visibility !== 'hidden');
+        const vh = window.innerHeight;
+        const topLim = useWin ? 0 : Math.max(0, scroller.getBoundingClientRect().top);
+        const botLim = Math.min(vh, tabVis ? tab.getBoundingClientRect().top : vh,
+                                useWin ? vh : scroller.getBoundingClientRect().bottom);
+        if (lr.height <= 0 || lr.top < topLim - 1 || lr.bottom > botLim + 1) {
+            return `last line y=${Math.round(lr.top)}..${Math.round(lr.bottom)} outside (${Math.round(topLim)}..${Math.round(botLim)})`;
+        }
+        const cx = Math.min(window.innerWidth - 2, Math.max(2, lr.left + Math.min(lr.width / 2, 40)));
+        const cy = lr.top + lr.height / 2;
+        const hit = document.elementFromPoint(cx, cy);
+        if (!hit || (!last.contains(hit) && hit !== last)) {
+            return `last line occluded at (${Math.round(cx)},${Math.round(cy)}) by ${hit ? hit.tagName + '#' + hit.id : 'null'}`;
+        }
+        return '';
+    }"""
+    section_overflow_js = """() => {
+        const vw = window.innerWidth;
+        const bad = [];
+        for (const sec of document.querySelectorAll('[data-settings-section]')) {
+            const sr = sec.getBoundingClientRect();
+            const id = sec.dataset.settingsSection || 'unknown';
+            if (sec.scrollWidth > sec.clientWidth + 1 || sr.right > vw + 1 || sr.left < -1) {
+                bad.push(`section[${id}] scroll=${sec.scrollWidth}/${sec.clientWidth} x=${Math.round(sr.left)}..${Math.round(sr.right)}`);
+            }
+            for (const ctrl of sec.querySelectorAll('button,input,select,textarea,a')) {
+                const cr = ctrl.getBoundingClientRect();
+                if (cr.width <= 0 || cr.height <= 0) continue;
+                if (cr.right > sr.right + 2 || cr.left < sr.left - 2) {
+                    bad.push(`section[${id}] control ${ctrl.tagName}#${ctrl.id} x=${Math.round(cr.left)}..${Math.round(cr.right)} > ${Math.round(sr.left)}..${Math.round(sr.right)}`);
+                }
+            }
+        }
+        return bad;
+    }"""
+    def assert_settings_jump(sec_id: str) -> None:
+        nav_btn = page.locator(f'[data-settings-jump="{sec_id}"]')
+        nav_btn.click()
+        page.wait_for_function(
+            "id => document.querySelector(`[data-settings-jump=\"${id}\"]`)?.getAttribute('aria-current') === 'location'",
+            arg=sec_id,
+        )
+        page.wait_for_function(
+            """id => {
+                const h = document.querySelector(`[data-settings-section="${id}"] .settings-section-title`);
+                if (!h) return false;
+                const r = h.getBoundingClientRect();
+                const tab = document.querySelector('.mobile-tabbar');
+                const bot = tab && getComputedStyle(tab).display !== 'none'
+                    ? Math.min(window.innerHeight, tab.getBoundingClientRect().top) : window.innerHeight;
+                const cx = r.left + Math.min(r.width / 2, 40);
+                const cy = r.top + r.height / 2;
+                const hit = document.elementFromPoint(cx, cy);
+                return r.top >= -1 && r.bottom <= bot + 1 && hit && (h.contains(hit) || hit === h);
+            }""",
+            arg=sec_id,
+        )
+    try:
+        # 1. Long card action reachability WITHOUT scrolling buttons into view
+        for w, h in [(1366, 768), (375, 667), (844, 390)]:
+            vp = f"{w}x{h}"
+            page.set_viewport_size({"width": w, "height": h})
+            page.goto(base_url + "/review", wait_until="domcontentloaded")
+            page.locator("#review-card-surface").wait_for(state="visible")
+            page.locator("#btn-show-answer").wait_for(state="visible")
+            page.evaluate(inject_long_js)
+            page.evaluate(wait_paint_js)
+            front_check = page.evaluate(reachability_js, ["#btn-show-answer"])
+            assert not front_check["failures"], f"Review front @ {vp}: {front_check}"
+
+            page.locator("#btn-show-answer").click()
+            page.locator(".rating-btn").first.wait_for(state="visible")
+            page.evaluate(inject_long_js)
+            page.evaluate(wait_paint_js)
+            rating_selectors = ["#btn-rate-1", "#btn-rate-2", "#btn-rate-3", "#btn-rate-4"]
+            assert page.locator(".rating-btn").count() == 4, f"Expected 4 .rating-btn @ {vp}"
+            back_check = page.evaluate(reachability_js, rating_selectors)
+            assert not back_check["failures"], f"Review ratings @ {vp}: {back_check}"
+            # Scroll real scrollable ancestor to the end: last line must be visible & ratings still clickable
+            scroll_err = page.evaluate(scroll_end_check_js)
+            assert not scroll_err, f"Review scroll-to-end @ {vp}: {scroll_err}"
+            after_scroll = page.evaluate(reachability_js, rating_selectors)
+            assert not after_scroll["failures"], f"Review ratings after scroll @ {vp}: {after_scroll}"
+            page.evaluate(remove_long_js)
+
+        # 2. Mobile settings overflow, section jumps, live toggles + restore, and backup reachability
+        page.set_viewport_size({"width": 375, "height": 667})
+        page.goto(base_url + "/settings", wait_until="domcontentloaded")
+        page.locator('[data-settings-page="1"] .settings-section').first.wait_for(state="visible")
+        orig = page.evaluate(
+            """() => ({
+                lang: document.documentElement.lang,
+                theme: document.documentElement.dataset.theme,
+                motion: document.documentElement.dataset.motion,
+            })"""
+        )
+        assert_zero_overflow(page, "settings-mobile-initial", "375x667")
+        init_sec_bad = page.evaluate(section_overflow_js)
+        assert not init_sec_bad, f"Settings section overflow (initial): {init_sec_bad}"
+        nav_jumps_js = """() => {
+            const btns = Array.from(document.querySelectorAll('[data-settings-jump]'));
+            if (btns.length !== 4) return [`expected 4 [data-settings-jump], got ${btns.length}`];
+            const vw = window.innerWidth;
+            const nav = btns[0].parentElement;
+            const nr = nav ? nav.getBoundingClientRect() : { left: 0, right: vw };
+            const leftLim = Math.max(0, nr.left);
+            const rightLim = Math.min(vw, nr.right);
+            const bad = [];
+            for (const b of btns) {
+                const r = b.getBoundingClientRect();
+                if (r.width <= 0 || r.left < leftLim - 1 || r.right > rightLim + 1) {
+                    bad.push(`${b.dataset.settingsJump} x=${Math.round(r.left)}..${Math.round(r.right)} outside (${Math.round(leftLim)}..${Math.round(rightLim)})`);
+                }
+            }
+            return bad;
+        }"""
+        row_info_width_js = """() => {
+            const bad = [];
+            for (const el of document.querySelectorAll('.settings-row-info')) {
+                if (getComputedStyle(el).display === 'none' || !el.offsetParent) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 90) {
+                    const label = (el.querySelector('.settings-row-label')?.textContent || el.textContent || '').trim().slice(0, 48);
+                    bad.push(`"${label}" ${Math.round(r.width)}x${Math.round(r.height)} (client=${el.clientWidth})`);
+                }
+            }
+            return bad;
+        }"""
+        init_nav_bad = page.evaluate(nav_jumps_js)
+        assert not init_nav_bad, f"Settings jump nav clipped @ 375x667: {init_nav_bad}"
+
+        def is_settings_update(resp: Response) -> bool:
+            if not (resp.url.endswith("/api/rpc") and resp.request.method == "POST"):
+                return False
+            data = json.loads(resp.request.post_data or "{}")
+            return data.get("method") == "settings.update"
+
+        def apply_setting(selector: str, wait_js: str, wait_arg: Any) -> None:
+            with page.expect_response(is_settings_update) as resp_info:
+                page.locator(selector).click()
+            resp = resp_info.value
+            assert resp.status == 200 and resp.json().get("ok") is True, (
+                f"settings.update failed for {selector}: HTTP {resp.status}"
+            )
+            page.wait_for_function(wait_js, arg=wait_arg)
+
+        # Enable reduced motion before jumping so scrolling settles deterministically
+        if orig["motion"] != "reduced":
+            apply_setting("#toggle-reduced-motion", "m => document.documentElement.dataset.motion === m", "reduced")
+        assert_settings_jump("data")
+        # Check backup export reachability immediately on the data section using a fresh DOM lookup
+        page.evaluate(
+            """() => {
+                const el = document.querySelector('#btn-settings-backup-export');
+                if (!el) throw new Error('missing #btn-settings-backup-export');
+                const r = el.getBoundingClientRect();
+                const tab = document.querySelector('.mobile-tabbar');
+                const bot = tab && getComputedStyle(tab).display !== 'none'
+                    ? Math.min(window.innerHeight, tab.getBoundingClientRect().top) : window.innerHeight;
+                if (r.top < 0 || r.bottom > bot) el.scrollIntoView({ block: 'center', behavior: 'instant' });
+            }"""
+        )
+        page.evaluate(wait_paint_js)
+        backup_check = page.evaluate(reachability_js, ["#btn-settings-backup-export"])
+        assert not backup_check["failures"], f"Settings backup @ 375x667: {backup_check}"
+        assert_settings_jump("appearance")
+
+        apply_setting('[data-set-lang="en"]', "l => document.documentElement.lang === l", "en")
+        apply_setting('[data-set-theme="dark"]', "t => document.documentElement.dataset.theme === t", "dark")
+        assert_zero_overflow(page, "settings-mobile-en-dark", "375x667")
+        sec_bad = page.evaluate(section_overflow_js)
+        assert not sec_bad, f"Settings section overflow (en-dark): {sec_bad}"
+
+        # At 960x540 (default sidebar width), ensure no .settings-row-info collapses to narrow vertical text
+        page.set_viewport_size({"width": 960, "height": 540})
+        page.evaluate(wait_paint_js)
+        narrow_rows = page.evaluate(row_info_width_js)
+        assert not narrow_rows, f"Settings .settings-row-info collapsed @ 960x540 (en-dark): {narrow_rows}"
+
+        page.set_viewport_size({"width": 375, "height": 667})
+        page.evaluate(wait_paint_js)
+        end_nav_bad = page.evaluate(nav_jumps_js)
+        assert not end_nav_bad, f"Settings jump nav clipped @ 375x667 (en-dark): {end_nav_bad}"
+
+        # Restore original preferences and wait for each settings.update response
+        if orig["motion"] != "reduced":
+            apply_setting("#toggle-reduced-motion", "m => document.documentElement.dataset.motion === m", orig["motion"])
+        orig_theme = "dark" if orig["theme"] == "dark" else "light"
+        apply_setting(f'[data-set-theme="{orig_theme}"]', "t => document.documentElement.dataset.theme === t", orig["theme"])
+        orig_lang_btn = "en" if orig["lang"] == "en" else "zh"
+        apply_setting(f'[data-set-lang="{orig_lang_btn}"]', "l => document.documentElement.lang === l", orig["lang"])
+        restored = page.evaluate(
+            """() => ({
+                lang: document.documentElement.lang,
+                theme: document.documentElement.dataset.theme,
+                motion: document.documentElement.dataset.motion,
+            })"""
+        )
+        assert restored == orig, f"Preferences not restored: {restored} != {orig}"
+
+        tracker.assert_clean("review and settings layout reachability")
+        return {"review_action_reachability": "PASS", "settings_mobile_reachability": "PASS"}
     finally:
         context.close()
 
@@ -657,9 +1176,22 @@ def run_engine_suite(
 
         # Delete temporary E2E deck via #popover-root portal + confirm modal (hard assertion)
         page.locator(f'[data-deck-card="{test_deck_name}"] [data-popover-toggle]').click()
-        page.locator('#popover-root .popover-menu [data-deck-act="delete"]').click(timeout=3500)
-        page.locator('.modal-dialog [data-action="confirm"]').click(timeout=3500)
+        delete_item = page.locator('#popover-root .popover-menu [data-deck-act="delete"]')
+        delete_item.wait_for(state="visible", timeout=3500)
+        delete_item.click()
+        confirm_btn = page.locator('.modal-dialog [data-action="confirm"]')
+        confirm_btn.wait_for(state="visible", timeout=3500)
+        confirm_btn.click()
         page.locator(f'[data-deck-card="{test_deck_name}"]').wait_for(state="detached", timeout=5000)
+        # Reload to verify deletion persisted rather than only optimistic UI removal
+        page.reload(wait_until="domcontentloaded")
+        page.locator(".deck-card").first.wait_for(state="visible")
+        assert page.locator(f'[data-deck-card="{test_deck_name}"]').count() == 0, (
+            f"Deleted deck '{test_deck_name}' reappeared after reload"
+        )
+        assert page.locator(".deck-card").count() == initial_deck_count, (
+            f"Expected {initial_deck_count} decks after reload, got {page.locator('.deck-card').count()}"
+        )
         results["decks_popover_delete"] = "PASS"
 
         # Custom Study modal open + Escape close
@@ -883,22 +1415,25 @@ def run_engine_suite(
             arg=all_rows_count,
         )
 
+        # Loading ends before the animation-frame render. Check row identity,
+        # not just the row count, before acting on a newly sorted table.
+        def wait_for_browser_rows(state: str, sort_by: str | None = None) -> None:
+            page.wait_for_function(
+                """([filter, sort]) => {
+                    const b = window.__RECOLO__.store.get().browser;
+                    const rows = document.querySelectorAll('tbody[data-browser-tbody] tr[data-card-uid]');
+                    return b.state === filter && (!sort || b.sortBy === sort) && !b.loading &&
+                        rows.length > 0 && rows.length === b.rows.length &&
+                        b.rows.every((card, i) => card.card_uid === rows[i].dataset.cardUid);
+                }""",
+                arg=[state, sort_by],
+            )
+
         # Status chips (new, buried, suspended, all)
         for chip_state in ["new", "buried", "suspended", "all"]:
             page.locator(f'[data-browser-state="{chip_state}"]').click()
             page.locator(f'[data-browser-state="{chip_state}"].is-active').wait_for(state="visible")
-            # The filter highlight updates before the RPC returns. Wait for
-            # the matching rows to paint, including the final switch to All.
-            page.wait_for_function(
-                """filter => {
-                    const b = window.__RECOLO__.store.get().browser;
-                    const rows = document.querySelectorAll('tbody[data-browser-tbody] tr[data-card-uid]');
-                    return b.state === filter && !b.loading && rows.length > 0 &&
-                        rows.length === b.rows.length &&
-                        b.rows.every((card, i) => card.card_uid === rows[i].dataset.cardUid);
-                }""",
-                arg=chip_state,
-            )
+            wait_for_browser_rows(chip_state)
 
         # Anki Search DSL quick pill toggle + column header sorting
         page.locator('[data-dsl-token="is:young"]').click()
@@ -910,10 +1445,10 @@ def run_engine_suite(
         )
         page.locator('[data-sort-col="title"]').click()
         page.locator('[data-sort-col="title"].is-sorted').wait_for(state="visible")
-        page.wait_for_function("() => !window.__RECOLO__.store.get().browser.loading")
+        wait_for_browser_rows("all", "title")
         page.locator('[data-sort-col="due"]').click()
         page.locator('[data-sort-col="due"].is-sorted').wait_for(state="visible")
-        page.wait_for_function("() => !window.__RECOLO__.store.get().browser.loading")
+        wait_for_browser_rows("all", "due")
 
         # Click a row that has review history so Inspector shows live preview + FSRS telemetry + history
         # Look for a row with a non-new state (e.g. pill-ok)
@@ -921,7 +1456,7 @@ def run_engine_suite(
         if reviewed_row.count() == 0:
             reviewed_row = page.locator("tbody[data-browser-tbody] tr[data-card-uid]").first
         first_uid = reviewed_row.get_attribute("data-card-uid")
-        reviewed_row.click()
+        page.locator(f'tbody[data-browser-tbody] tr[data-card-uid="{first_uid}"] .col-card').click()
         page.locator("#app.inspector-open").wait_for(state="visible")
         page.locator("#inspector-card-surface").wait_for(state="visible")
         page.wait_for_function(
@@ -1316,6 +1851,7 @@ def run_engine_suite(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Recolo Web E2E Playwright Test & Visual QA Runner")
+    parser.add_argument("--cloud", action="store_true", help="Run the same suite against the built Sites Worker with ephemeral D1 and R2")
     parser.add_argument(
         "--engines",
         default="chromium,webkit",
@@ -1347,7 +1883,7 @@ def main() -> int:
     args = parser.parse_args()
 
     args.core_bin = args.core_bin.resolve()
-    if not args.core_bin.is_file() or not os.access(args.core_bin, os.X_OK):
+    if not args.cloud and (not args.core_bin.is_file() or not os.access(args.core_bin, os.X_OK)):
         print(f"ERROR: Core binary not found at {args.core_bin}", file=sys.stderr)
         return 2
 
@@ -1357,7 +1893,8 @@ def main() -> int:
     args.screenshots_dir.mkdir(parents=True, exist_ok=True)
 
     full_report: dict[str, Any] = {
-        "core_bin": str(args.core_bin),
+        "core_bin": None if args.cloud else str(args.core_bin),
+        "runtime": "sites" if args.cloud else "native",
         "screenshots_dir": str(args.screenshots_dir),
         "engines": {},
     }
@@ -1369,19 +1906,20 @@ def main() -> int:
             vault_dir = tmp_root / "vault"
             vault_dir.mkdir(parents=True, exist_ok=True)
             port = find_free_port()
-            server = GatewayServer(port=port, vault_dir=vault_dir, core_bin=args.core_bin)
+            server = GatewayServer(port=port, vault_dir=vault_dir, core_bin=args.core_bin, cloud=args.cloud)
             browser = None
             try:
                 print(f"\n=== [{engine_name.upper()}] Starting gateway on 127.0.0.1:{port} (vault: {vault_dir}) ===", flush=True)
                 health = server.start()
                 print(f"  Gateway healthy: version={health.get('version')} core_pid={health.get('core', {}).get('pid')}", flush=True)
 
+                browser_type = getattr(p, engine_name)
+                browser = browser_type.launch(headless=True)
+                if args.cloud:
+                    verify_cloud_start(browser, server.base_url)
                 if idx == 0:
                     verify_http_endpoints(server.base_url, full_report)
                     print("  HTTP endpoints & security checks: PASS", flush=True)
-
-                browser_type = getattr(p, engine_name)
-                browser = browser_type.launch(headless=True)
                 capture = idx == 0  # Capture high-res screenshots on primary Chromium run
                 eng_report = run_engine_suite(
                     engine_name,
@@ -1392,6 +1930,11 @@ def main() -> int:
                 )
                 eng_report["checks"].update(verify_concurrent_edits(browser, server.base_url))
                 eng_report["checks"].update(verify_card_management(browser, server.base_url))
+                eng_report["checks"].update(verify_sound_filenames(browser, server.base_url))
+                eng_report["checks"].update(verify_layout_reachability(browser, server.base_url))
+                if args.cloud:
+                    eng_report["checks"]["private_vault_first_visit"] = "PASS"
+                    eng_report["checks"].update(verify_cloud_review_updates(browser, server.base_url))
                 full_report["engines"][engine_name] = eng_report
                 failed_checks = {k: v for k, v in eng_report["checks"].items() if not str(v).startswith("PASS")}
                 if failed_checks:

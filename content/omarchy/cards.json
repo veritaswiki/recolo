@@ -1,0 +1,2665 @@
+{
+  "deck_root": "Omarchy 教程",
+  "version": "v4.6.3 (quattro branch commit ff3dfb2)",
+  "source_date": "2027-01-02",
+  "sources": [
+    {
+      "name": "Omarchy Official Website",
+      "url": "https://omarchy.org/",
+      "license": "Website footer states 'Omarchy™. All rights reserved.'; brand page (https://omarchy.org/brand/) states 'Omarchy is a pending trademark. All rights reserved.'"
+    },
+    {
+      "name": "The Omarchy Manual (Web)",
+      "url": "https://omarchy.org/manual/",
+      "license": "Generated from the authoritative manual/ Markdown files in the MIT-licensed omacom/omarchy repository; website footer states 'Omarchy™. All rights reserved.'"
+    },
+    {
+      "name": "Omarchy GitHub Repository (basecamp/omarchy redirects to omacom/omarchy)",
+      "url": "https://github.com/omacom/omarchy",
+      "redirected_from": "https://github.com/basecamp/omarchy",
+      "license": "MIT License (https://github.com/omacom/omarchy/blob/quattro/LICENSE, Copyright (c) David Heinemeier Hansson)"
+    }
+  ],
+  "cards": [
+    {
+      "id": "omarchy-01-001",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "Omarchy 基于哪三个核心组件构建？",
+      "back": "Arch Linux、平铺窗口管理器 Hyprland，以及桌面构建工具 Quickshell。",
+      "source_url": "https://omarchy.org/manual/"
+    },
+    {
+      "id": "omarchy-01-002",
+      "type": "cloze",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "通过 U 盘安装 Omarchy 前，需要在 UEFI 设置中关闭 {{c1::Secure Boot::固件安全功能}}，但保持 TPM 2.0 开启。",
+      "back": "因为安装 U 盘暂不支持在 Secure Boot 开启时启动；装完系统后可按需重新配置 Secure Boot。",
+      "source_url": "https://omarchy.org/manual/getting-started/"
+    },
+    {
+      "id": "omarchy-01-003",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "在 Omarchy 安装器的欢迎界面，如何不改动硬盘直接试用完整桌面？",
+      "back": "按 `Space` 进入 Live 桌面会话，可直接测试 Wi-Fi、声音、主题和应用。",
+      "source_url": "https://omarchy.org/manual/getting-started/"
+    },
+    {
+      "id": "omarchy-01-004",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "Omarchy 提供哪三种架构的 ISO，分别适用什么硬件？",
+      "back": "x86（Intel/AMD PC）、ARM（NVIDIA DGX Spark、RTX Spark 笔记本、Raspberry Pi 4）与 Snapdragon（高通骁龙笔记本）。中国大陆可从 `omarchy.cn` 下载中国版。",
+      "source_url": "https://omarchy.org/manual/getting-started/"
+    },
+    {
+      "id": "omarchy-01-005",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "为什么开机解锁 Omarchy 全盘加密时不能用蓝牙键盘？",
+      "back": "全盘加密解锁界面像 PC BIOS 一样尚未加载蓝牙协议栈，必须使用有线键盘或 2.4GHz 接收器键盘。",
+      "source_url": "https://omarchy.org/manual/getting-started/"
+    },
+    {
+      "id": "omarchy-01-006",
+      "type": "cloze",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "为他人预装 Omarchy 时，在安装器第一屏（键盘选择界面）按 {{c1::Ctrl + C::快捷键}} 可启用延迟个人配置模式。",
+      "back": "系统仍会全盘加密，但键盘布局、用户名和密码将推迟到新用户首次开机时再设置。",
+      "source_url": "https://omarchy.org/manual/getting-started/"
+    },
+    {
+      "id": "omarchy-01-007",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "安装器的 full-disk install 与 free-space install 有何区别？",
+      "back": "full-disk install 会占用并清空整块硬盘；free-space install 仅写入未分配空间，用于双启动。⚠️ 警告（破坏性操作）：full-disk install 会抹除所选硬盘上的全部数据，操作前务必备份。",
+      "source_url": "https://omarchy.org/manual/getting-started/"
+    },
+    {
+      "id": "omarchy-01-008",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "在已有的 Omarchy 系统中，如何安装并打开 Omamox 虚拟机工具？",
+      "back": "先运行 `omarchy pkg add omamox` 安装，再运行 `omarchy vm open` 打开界面。",
+      "source_url": "https://omarchy.org/manual/omarchy-on/"
+    },
+    {
+      "id": "omarchy-01-009",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "在 NVIDIA DGX Spark 上运行 Omarchy 时，电源管理有什么已知限制？",
+      "back": "该设备的挂起（suspend）和休眠（hibernation）功能默认处于关闭状态。",
+      "source_url": "https://omarchy.org/manual/omarchy-on/"
+    },
+    {
+      "id": "omarchy-01-010",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "与 Windows 双启动前，为什么不能只暂停（suspend）BitLocker？",
+      "back": "Omarchy 安装器检测到磁盘仍启用 BitLocker 会直接停止；必须彻底关闭 BitLocker 并等待解密完成后再缩小分区。",
+      "source_url": "https://omarchy.org/manual/dual-boot-install/"
+    },
+    {
+      "id": "omarchy-01-011",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "双启动环境下，`systemd-boot` 与 `limine` 两种引导器各自如何显示或添加 Windows 启动项？",
+      "back": "`systemd-boot` 通常会自动列出 Windows（开机按住 `Space` 呼出菜单）；`limine` 需先运行 `limine-scan` 将 Windows 添加到菜单（开机按任意键呼出）。可用 `omarchy boot backend` 查看当前引导器。",
+      "source_url": "https://omarchy.org/manual/dual-boot-install/"
+    },
+    {
+      "id": "omarchy-01-012",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "如何在 Omarchy 中查看电脑固件里预存的 Windows 产品密钥？",
+      "back": "在终端运行 `omarchy windows key` 即可打印该密钥，方便日后重装激活 Windows。",
+      "source_url": "https://omarchy.org/manual/dual-boot-install/"
+    },
+    {
+      "id": "omarchy-01-013",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "双启动安装完成后若重新开启 BitLocker，启动 Windows 应注意什么？",
+      "back": "应从电脑固件自带的引导菜单启动 Windows；若从 Omarchy 引导菜单进入，Windows 会要求输入 BitLocker 恢复密钥。",
+      "source_url": "https://omarchy.org/manual/dual-boot-install/"
+    },
+    {
+      "id": "omarchy-01-014",
+      "type": "cloze",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "在 Apple Silicon Mac 上，可通过 Homebrew 执行 {{c1::brew install omacom/mac/omarchy::Homebrew 命令}} 安装 Omarchy 安装器。",
+      "back": "支持 M1/M2/M3 及 MacBook Neo（需 macOS 15+），从 macOS 内安装并与之并存；休眠与 Secure Boot 在 Apple Silicon 上不可用。",
+      "source_url": "https://omarchy.org/manual/mac-support/"
+    },
+    {
+      "id": "omarchy-01-015",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "Intel Mac 与 Apple Silicon Mac 安装 Omarchy 的最核心区别是什么？",
+      "back": "Intel Mac 需用 x86 U 盘安装且只能作为唯一系统；Apple Silicon Mac 从 macOS 内安装并与 macOS 并存。⚠️ 警告（破坏性操作）：在 Intel Mac 上安装会抹除整块硬盘，导致 macOS 无法启动。",
+      "source_url": "https://omarchy.org/manual/mac-support/"
+    },
+    {
+      "id": "omarchy-01-016",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "Intel Mac 从 U 盘安装前，需在恢复模式（`Cmd + R`）中修改哪两项安全设置？",
+      "back": "打开 _Utilities > Startup Security Utility_，选择 **No Security** 并启用 **Allow booting from external or removable media**。",
+      "source_url": "https://omarchy.org/manual/mac-support/"
+    },
+    {
+      "id": "omarchy-01-017",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "Intel Mac 上 FaceTime HD 摄像头固件下载失败时，用什么命令排查和重试？",
+      "back": "运行 `journalctl -u facetimehd-firmware-fetcher` 查看原因，运行 `sudo systemctl restart facetimehd-firmware-fetcher` 重新尝试下载。",
+      "source_url": "https://omarchy.org/manual/mac-support/"
+    },
+    {
+      "id": "omarchy-01-018",
+      "type": "cloze",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "无人值守安装时，Omarchy ISO 会自动识别卷标为 {{c1::cidata::配置盘卷标}} 的第二块盘并跳过安装向导。",
+      "back": "该卷标沿用 cloud-init `NoCloud` 规范，可用 `genisoimage -output cidata.iso -volid cidata -joliet -rock cidata/` 生成配置 ISO。",
+      "source_url": "https://omarchy.org/manual/unattended-installs/"
+    },
+    {
+      "id": "omarchy-01-019",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "无人值守安装的 `user_credentials.json` 中，磁盘加密密码写在哪里？密码哈希如何生成？",
+      "back": "磁盘加密密码放在顶层字段 `encryption_password`（而非 `disk_encryption` 块内）；密码哈希用 `openssl passwd -6 \"yourpassword\"` 生成。",
+      "source_url": "https://omarchy.org/manual/unattended-installs/"
+    },
+    {
+      "id": "omarchy-01-020",
+      "type": "basic",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "在无人值守配置盘中放入空文件 `defer-provisioning` 取代 `user_credentials.json` 会有什么效果？",
+      "back": "系统会在不写入个人凭据的情况下完成安装，并推迟到首次开机时由使用者自行设置键盘和账户；可选的 `authorized_keys` 则会自动开启 `sshd` 与防火墙端口。",
+      "source_url": "https://omarchy.org/manual/unattended-installs/"
+    },
+    {
+      "id": "omarchy-01-021",
+      "type": "cloze",
+      "chapter": "01 入门与安装",
+      "tags": [
+        "omarchy",
+        "getting-started"
+      ],
+      "front": "从 macOS 或 Windows 迁移到 Omarchy 后，打开 Omarchy menu 的默认快捷键是 {{c1::Super + Space::核心启动键}}。",
+      "back": "`Super` 在 PC 上对应 Windows 键，在 Mac 键盘上直接对应 `Command` 键；忘记任何快捷键时按 `Super + K` 即可查看总表。",
+      "source_url": "https://omarchy.org/manual/coming-from-mac-or-windows/"
+    },
+    {
+      "id": "omarchy-02-001",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "分别用什么快捷键查看 Omarchy 主快捷键、Tmux 快捷键和 Herdr 快捷键？",
+      "back": "主快捷键 `Super + K`，Tmux 快捷键 `Super + Alt + K`，Herdr 快捷键 `Super + Ctrl + K`。",
+      "source_url": "https://omarchy.org/manual/hotkeys/"
+    },
+    {
+      "id": "omarchy-02-002",
+      "type": "cloze",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "在平铺布局中，按 {{c1::Super + J::布局快捷键}} 可将相邻窗口在左右并排与上下堆叠之间切换。",
+      "back": "对应 Hyprland 的 `togglesplit` 操作；用 `Super + Shift + Arrow` 可交换相邻窗口位置。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-003",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "如何切换当前窗口的浮动/平铺状态，以及如何最小化窗口到 Dock？",
+      "back": "`Super + T` 切换浮动与平铺；`Super + M` 将当前窗口最小化到 Dock。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-004",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "`Super + F`、`Super + Alt + F`、`Super + Ctrl + F` 三种全屏模式有何区别？",
+      "back": "`Super + F` 真正全屏；`Super + Alt + F` 占满宽度但保留顶部栏（最大化）；`Super + Ctrl + F` 在窗口内部全屏（适合观看网页视频）。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-005",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "关闭当前窗口与关闭所有窗口的快捷键分别是什么？",
+      "back": "`Super + W` 或 `Super + Q` 关闭当前窗口；`Ctrl + Alt + Delete` 关闭所有窗口。⚠️ 警告（破坏性操作）：`Ctrl + Alt + Delete` 会立即关闭全部窗口，未保存的工作可能丢失。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-006",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "如何用鼠标直接移动或自由调整窗口大小？",
+      "back": "按住 `Super` + 鼠标左键拖动移动窗口；按住 `Super` + 鼠标右键拖动调整窗口大小。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-007",
+      "type": "cloze",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "按 {{c1::Super + Shift + Alt + 1..9/0::静默移动快捷键}} 可将当前窗口移动到对应工作区，但不跟随切换过去。",
+      "back": "不加 `Alt`（`Super + Shift + 1..9/0`）会同时切换到目标工作区；`0` 代表第 10 个工作区。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-008",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "多显示器下，如何把当前窗口或整个工作区移到相邻显示器？",
+      "back": "`Super + Shift + Ctrl + Arrow` 将当前窗口移到对应方向的显示器；`Super + Shift + Alt + Arrow` 将整个工作区移过去。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-009",
+      "type": "cloze",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "按 {{c1::Super + L::工作区布局切换键}} 会按 dwindle → floating → scrolling 顺序循环切换当前工作区的布局。",
+      "back": "`Super + Alt + L` 反向切换；顶部栏分别用方形（dwindle）、三角形（floating）和圆形（scrolling）标示当前布局。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-010",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "如何在终端中修改未自定义工作区的默认布局（例如改为 scrolling）？",
+      "back": "运行 `omarchy hyprland workspace layout default scrolling`（也支持 `dwindle` 或 `floating`）。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-011",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "如何通过命令行调整 Dock 的位置、可见性和背景（或关闭 Dock）？",
+      "back": "分别使用 `omarchy dock position EDGE`、`omarchy dock visibility (always|first-app|hidden|off)` 和 `omarchy dock background (auto|glassy|none)`。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-012",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "如何在桌面左侧显示指定图标，以及如何重新关闭桌面图标？",
+      "back": "运行 `omarchy desktop icons left home documents trash` 自定义图标列表与顺序，运行 `omarchy desktop icons off` 关闭。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-013",
+      "type": "cloze",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "按 {{c1::Super + G::窗口分组键}} 可开启或解散窗口分组（标签式共享平铺块），按 `Super + Alt + G` 将当前窗口移出分组。",
+      "back": "组内可用 `Super + Ctrl + Left/Right` 或 `Super + Alt + 1..5` 切换窗口，用 `Super + Alt + Arrow` 把邻近窗口收入组内。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-014",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "如何让一个窗口以浮动置顶方式“弹出”并跟随所有工作区显示？",
+      "back": "按 `Super + O`（Pop window out），适合视频播放器等需要跨工作区常驻的小窗口。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-015",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "Scratchpad 与 Quake console 的切换和移入窗口快捷键分别是什么？",
+      "back": "Scratchpad：`Super + S` 切换、`Super + Alt + S` 移入；Quake console：`Super + grave`（`Tab` 上方键）切换、`Super + Shift + grave` 移入。",
+      "source_url": "https://omarchy.org/manual/navigation/"
+    },
+    {
+      "id": "omarchy-02-016",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "Omarchy 顶部栏由什么程序绘制，默认分为哪三个区域？",
+      "back": "由 Omarchy shell（基于 Quickshell）统一绘制；默认左侧为 Logo 和工作区，中间为 indicators、时钟、Elsewhen 世界时钟、天气与更新徽章，右侧为托盘及各项系统状态图标。",
+      "source_url": "https://omarchy.org/manual/the-top-bar/"
+    },
+    {
+      "id": "omarchy-02-017",
+      "type": "cloze",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "在顶部栏的音频图标上，左键打开面板，右键 {{c1::切换静音::鼠标操作}}，滚轮调节音量。",
+      "back": "其他常用右键操作：Logo 右键开新终端，蓝牙右键开关无线电，电源右键切换电池百分比，时钟右键切换时间格式。",
+      "source_url": "https://omarchy.org/manual/the-top-bar/"
+    },
+    {
+      "id": "omarchy-02-018",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "直接打开顶部栏 Audio、Network、Bluetooth、Display、Power 面板的快捷键分别是什么？",
+      "back": "依次为 `Super + Ctrl + A`、`N`、`B`、`D`、`P`；也可用 `Super + Ctrl + 1-9` 按顺序切换右侧栏面板（跳过无面板的托盘）。",
+      "source_url": "https://omarchy.org/manual/the-top-bar/"
+    },
+    {
+      "id": "omarchy-02-019",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "在顶部栏 Tailscale 面板选中一台机器后，`s`、`c`、`n`、`d` 四个键分别做什么？",
+      "back": "`s` 通过 Taildrop 发送文件，`c` 复制 IP，`n` 复制主机名，`d` 复制完整 DNS 名。",
+      "source_url": "https://omarchy.org/manual/the-top-bar/"
+    },
+    {
+      "id": "omarchy-02-020",
+      "type": "cloze",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "按 {{c1::Super + Shift + Space::显示/隐藏键}} 可切换隐藏或显示顶部栏。",
+      "back": "隐藏顶部栏后，各面板与快捷键仍可正常使用。",
+      "source_url": "https://omarchy.org/manual/the-top-bar/"
+    },
+    {
+      "id": "omarchy-02-021",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "顶部栏配置保存在哪个文件？自行修改后有什么重要规则？",
+      "back": "保存在 `~/.config/omarchy/shell.json` 的 `bar` 键下；一旦生成个人配置文件，Omarchy 不再自动合并后续版本新增的默认小组件，可用 `omarchy bar defaults` 恢复默认。\n⚠️ 警告（破坏性操作）：运行 `omarchy bar defaults` 会直接覆盖 `~/.config/omarchy/shell.json` 中的个人顶栏布局与小组件设置。",
+      "source_url": "https://omarchy.org/manual/the-top-bar/"
+    },
+    {
+      "id": "omarchy-02-022",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "如何用命令启用顶部栏内置的任务栏（窗口列表）或全局菜单栏小组件？",
+      "back": "运行 `omarchy plugin enable omarchy.window-list` 或 `omarchy plugin enable omarchy.menu-bar`；先用 `omarchy plugin list` 可查看所有小组件 id。",
+      "source_url": "https://omarchy.org/manual/the-top-bar/"
+    },
+    {
+      "id": "omarchy-02-023",
+      "type": "cloze",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "Omarchy 快捷键的四个修饰键平面中，`Super` 管系统与窗口，`Super + Shift` 管应用，`Super + Ctrl` 管 {{c1::面板与系统菜单::职责}}，`Super + Ctrl + Alt` 管快捷操作与通知。",
+      "back": "在既有快捷键上加 `Alt` 通常代表同一功能的变体（如隐私窗口、新邮件或直接截图）。",
+      "source_url": "https://omarchy.org/manual/hotkeys/"
+    },
+    {
+      "id": "omarchy-02-024",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "启动终端、Tmux 终端、Herdr 与浏览器（及隐私窗口）的快捷键分别是什么？",
+      "back": "终端 `Super + Return`、Tmux `Super + Alt + Return`、Herdr `Super + Ctrl + Return`、浏览器 `Super + Shift + Return` 或 `Super + Shift + B`（隐私窗口加 `Alt`）。",
+      "source_url": "https://omarchy.org/manual/hotkeys/"
+    },
+    {
+      "id": "omarchy-02-026",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "中国版 Omarchy 中，`Super + Shift + A`、`Super + Shift + Alt + A` 以及 `Super + Shift + Y / S / X` 分别绑定到哪些服务？",
+      "back": "分别打开 DeepSeek、Qwen、Bilibili、Amap（高德地图）与 Weibo（微博）。",
+      "source_url": "https://omarchy.org/manual/hotkeys/"
+    },
+    {
+      "id": "omarchy-02-027",
+      "type": "cloze",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "使用 {{c1::Super + Minus / Equal::调整宽度快捷键}} 可水平缩放当前窗口（加 `Shift` 改为调整高度）。",
+      "back": "默认步长 100px，加 `Alt` 微调 25px，加 `Ctrl` 大幅调整 300px；`Super + Alt + Home` 保存宽度，`Super + Home` 恢复。",
+      "source_url": "https://omarchy.org/manual/hotkeys/"
+    },
+    {
+      "id": "omarchy-02-029",
+      "type": "basic",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "如何以 1% 步进微调音量或亮度，以及快速切换下一个音频输出？",
+      "back": "`Alt + Volume Up/Down` 和 `Alt + Brightness Up/Down` 按 1% 精准调节；`Shift + Mute` 切换下一个音频输出设备。",
+      "source_url": "https://omarchy.org/manual/hotkeys/"
+    },
+    {
+      "id": "omarchy-02-030",
+      "type": "cloze",
+      "chapter": "02 导航、窗口与快捷键",
+      "tags": [
+        "omarchy",
+        "navigation-hotkeys"
+      ],
+      "front": "Omarchy 中 Tmux 的默认前缀键是 {{c1::Ctrl + Space::前缀键}}（也兼容 `Ctrl + B`），前缀后按 `v` 左右分屏、`h` 上下分屏。",
+      "back": "在终端使用输入法时，按下 `Ctrl + Space` 会自动切回直输模式，确保前缀正确传给 Tmux/Herdr。",
+      "source_url": "https://omarchy.org/manual/hotkeys/"
+    },
+    {
+      "id": "omarchy-03-001",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "Omarchy 的统一剪贴板快捷键有哪些？在终端中哪些适用、哪些不适用？",
+      "back": "统一快捷键为 `Super + A` 全选、`Super + C` 复制、`Super + X` 剪切、`Super + V` 粘贴。在终端中 `Super + C/V` 可直接复制粘贴（无需 `Ctrl + Shift + C/V`）；但终端不支持 `Super + X` 剪切，且 `Super + A` 发送的是 `Ctrl + A`（跳至命令行开头而非全选）。",
+      "source_url": "https://omarchy.org/manual/unified-clipboard-history/"
+    },
+    {
+      "id": "omarchy-03-002",
+      "type": "cloze",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "按 {{c1::Super + Ctrl + V::剪贴板历史快捷键}} 可打开同时保存文本与图片的剪贴板历史面板，直接打字即可搜索。",
+      "back": "选中条目后，`Return` 直接粘贴，`Shift + Return` 仅复制到剪贴板，`Alt + Return` 打开该条目。",
+      "source_url": "https://omarchy.org/manual/unified-clipboard-history/"
+    },
+    {
+      "id": "omarchy-03-003",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "在剪贴板历史面板中，如何删除单条记录或清空全部历史？",
+      "back": "按 `Delete` 删除选中记录，按 `Shift + Delete` 清空全部历史。⚠️ 警告（破坏性操作）：`Shift + Delete` 会清空整个剪贴板历史且无法撤销。",
+      "source_url": "https://omarchy.org/manual/unified-clipboard-history/"
+    },
+    {
+      "id": "omarchy-03-004",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "操作通知的三个核心快捷键（执行/关闭最新、仅关闭最新、关闭全部）是什么？",
+      "back": "`Super + ,` 执行/打开或关闭最新通知，`Super + Alt + ,` 仅关闭最新一条，`Super + Shift + ,` 关闭全部通知。",
+      "source_url": "https://omarchy.org/manual/notices/"
+    },
+    {
+      "id": "omarchy-03-005",
+      "type": "cloze",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "按 {{c1::Super + Ctrl + ,::通知键盘控制键}} 可用键盘控制通知（数字键触发对应按钮，`Delete` 关闭单条）。",
+      "back": "按 `Super + Shift + Alt + ,` 可打开保留一天的通知历史。",
+      "source_url": "https://omarchy.org/manual/notices/"
+    },
+    {
+      "id": "omarchy-03-006",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "按 `Super + Ctrl + Alt + ,` 开启勿扰模式后，哪三类通知仍会穿透显示？",
+      "back": "Omarchy 对用户刚执行操作的确认提示、命令行发出的 critical 级别警报，以及验证码通知（复制后不写入剪贴板历史且一分钟后自动清除）。",
+      "source_url": "https://omarchy.org/manual/notices/"
+    },
+    {
+      "id": "omarchy-03-007",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "以通知形式快速查看时间、天气和电池状态的快捷键分别是什么？",
+      "back": "时间 `Super + Ctrl + Alt + T`，天气 `Super + Ctrl + Alt + W`（切换），电量 `Super + Ctrl + Alt + B`。",
+      "source_url": "https://omarchy.org/manual/notices/"
+    },
+    {
+      "id": "omarchy-03-008",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "如何通过终端手动固定天气地点与温度单位（°C / °F）？",
+      "back": "运行 `omarchy weather location --set Melbourne -37.8136,144.9631 --country AU`；不带参数查看当前位置，`--clear` 恢复自动定位。",
+      "source_url": "https://omarchy.org/manual/notices/"
+    },
+    {
+      "id": "omarchy-03-009",
+      "type": "cloze",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "提醒功能中，`Super + Ctrl + R` 设置提醒，`Super + Ctrl + Alt + R` 查看提醒，{{c1::Super + Ctrl + Shift + R::清空快捷键}} 清空全部提醒。",
+      "back": "也可用命令 `omarchy reminder 7 'Tea ready'` 创建 7 分钟后的倒计时提醒。⚠️ 警告（破坏性操作）：清空提醒会取消所有待触发的倒计时。",
+      "source_url": "https://omarchy.org/manual/reminders/"
+    },
+    {
+      "id": "omarchy-03-010",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "如何启动 Omasnap 截图？截图默认保存在哪里，可用哪个环境变量修改？",
+      "back": "按 `Print Screen` 或 `Super + Ctrl + Alt + C`；默认保存至 `~/Pictures/Screenshots`，可通过环境变量 `OMASNAP_SCREENSHOT_DIR` 修改。",
+      "source_url": "https://omarchy.org/manual/screenshots-recording/"
+    },
+    {
+      "id": "omarchy-03-011",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "在 Omasnap 截图界面中，如何用键盘切换滚动截图模式或截取当前显示器全屏？",
+      "back": "按 `S` 切换滚动区域模式，`Ctrl + A` 截取整个当前显示器，`Return` 截取高亮窗口，`Esc` 取消退出。",
+      "source_url": "https://omarchy.org/manual/screenshots-recording/"
+    },
+    {
+      "id": "omarchy-03-012",
+      "type": "cloze",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "按 {{c1::Alt + Print Screen::录屏快捷键}} 会先询问音频源再录屏，而 `Super + Shift + Ctrl + Alt + C` 会跳过菜单直接无声录屏。",
+      "back": "再次按同一快捷键或点击顶部栏录屏图标即可停止；文件默认保存为 `~/Videos` 下的 MP4（`OMARCHY_SCREENRECORD_DIR` 目录需预先存在）。",
+      "source_url": "https://omarchy.org/manual/screenshots-recording/"
+    },
+    {
+      "id": "omarchy-03-013",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "Omarchy 录屏使用哪个后端？停止录屏后会自动完成哪些后期处理？",
+      "back": "优先使用 `gpu-screen-recorder`（60fps，超 4K 缩放至 4K），不支持的 GPU 回退为 `wf-recorder`；停止后自动裁剪首帧，有音频时将响度标准化至 -14 LUFS 并消除开头爆音。",
+      "source_url": "https://omarchy.org/manual/screenshots-recording/"
+    },
+    {
+      "id": "omarchy-03-014",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "录屏时如何缩放摄像头悬浮窗？如何开启屏幕可见快捷键显示？",
+      "back": "用 `Super + Alt + [` 缩小、`Super + Alt + ]` 放大悬浮窗（小/中/大三档）；运行 `omarchy toggle visible-hotkeys` 开关可见快捷键（仅显示含 `Super`/`Ctrl`/`Alt` 的组合键）。",
+      "source_url": "https://omarchy.org/manual/screenshots-recording/"
+    },
+    {
+      "id": "omarchy-03-015",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "取色器、二维码识别和音视频转码各自如何触发？",
+      "back": "取色器 `Super + Print Screen`；二维码识别在 _Trigger > Capture > QR Code_（结果不进剪贴板历史也不在通知中显示）；转码按 `Super + Ctrl + .` 或运行 `omarchy transcode`。",
+      "source_url": "https://omarchy.org/manual/screenshots-recording/"
+    },
+    {
+      "id": "omarchy-03-016",
+      "type": "cloze",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "按 {{c1::Super + Ctrl + Print Screen::OCR 快捷键}} 可框选屏幕区域，使用 Tesseract 识别文字并复制到剪贴板。",
+      "back": "识别完成后直接按 `Super + V` 即可粘贴。",
+      "source_url": "https://omarchy.org/manual/text-extraction-dictation/"
+    },
+    {
+      "id": "omarchy-03-017",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "Omarchy 语音听写（Dictation）的两种触发方式和两个官方后端是什么？",
+      "back": "按住 `Right Alt` 对讲，或按 `Alt + Space` 开关听写；支持 `Superwhisper` 与本地运行的 `Omarchy`（中文等 14 种语言新装默认）后端，可在 _Setup > Dictation > Engine_ 切换。",
+      "source_url": "https://omarchy.org/manual/text-extraction-dictation/"
+    },
+    {
+      "id": "omarchy-03-018",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "如何打开开关菜单（Toggle menu）并切换夜间模式（Night light）？",
+      "back": "`Super + Ctrl + O` 打开 Toggle menu；运行 `omarchy toggle nightlight` 可通过 `hyprsunset` 在 4000K（开启）与 6500K/还原色彩（关闭）之间切换。",
+      "source_url": "https://omarchy.org/manual/toggles-idle-screensaver/"
+    },
+    {
+      "id": "omarchy-03-019",
+      "type": "cloze",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "系统默认在闲置 {{c1::150::秒数}} 秒后启动屏保，300 秒后锁屏，两者都在 `~/.config/omarchy/shell.json` 的 `idle` 块中配置。",
+      "back": "两个时间均从开始闲置时独立计时；按 `Super + Ctrl + I`（或 `omarchy toggle idle`）开启勿睡模式（状态文件位于 `~/.local/state/omarchy/indicators/stay-awake`）。",
+      "source_url": "https://omarchy.org/manual/toggles-idle-screensaver/"
+    },
+    {
+      "id": "omarchy-03-020",
+      "type": "basic",
+      "chapter": "03 桌面工具与系统控制",
+      "tags": [
+        "omarchy",
+        "desktop-tools"
+      ],
+      "front": "手动锁屏快捷键是什么？如何更改锁屏布局并在不锁屏时预览效果？",
+      "back": "按 `Super + Ctrl + L` 锁屏（会重置键盘布局为首选并锁定 1Password）；用 `omarchy lock screen layout (field|clock|corner|splash|theme)` 修改外观，`omarchy-shell lock preview` 预览。",
+      "source_url": "https://omarchy.org/manual/toggles-idle-screensaver/"
+    },
+    {
+      "id": "omarchy-04-001",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "在 Omarchy 终端中如何安装和卸载 Arch 官方仓库的软件包？",
+      "back": "安装使用 `omarchy pkg add PACKAGE`，卸载使用 `omarchy pkg drop PACKAGE`。\n⚠️ 警告（破坏性操作）：卸载会同时删除该软件包的系统级配置文件及不再被其他包依赖的自动安装依赖，但会保留 `~/` 下的个人配置。",
+      "source_url": "https://omarchy.org/manual/other-packages/"
+    },
+    {
+      "id": "omarchy-04-002",
+      "type": "cloze",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "在应用网格（`Super + Alt + Space`）中选中任意应用后，按 {{c1::Delete::快捷键}} 可直接卸载该软件（支持官方包、Flatpak 与 Web App）。",
+      "back": "⚠️ 警告（破坏性操作）：按 `Delete` 卸载应用会请求密码并移除对应软件；此外从 _Install > AUR_ 安装的社区软件包未经 Arch 官方审核，安装前需自行判断可信度。",
+      "source_url": "https://omarchy.org/manual/other-packages/"
+    },
+    {
+      "id": "omarchy-04-003",
+      "type": "cloze",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "Omarchy 默认不预装 Flatpak，运行 {{c1::omarchy install flatpak}} 可一键启用；启用后 Flatpak 应用需自行定期运行 `flatpak update` 更新。",
+      "back": "Flatpak 应用不受 `omarchy update` 管理，但安装后会正常出现在 Omarchy 菜单和应用网格中。",
+      "source_url": "https://omarchy.org/manual/other-packages/"
+    },
+    {
+      "id": "omarchy-04-004",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "在 Omarchy 中直接运行 AppImage 时若报错缺少 FUSE，有哪些解决方法？",
+      "back": "先执行 `chmod +x FILE.AppImage` 赋予执行权限；运行报错时可在命令后追加 `--appimage-extract-and-run`，或安装 `omarchy pkg add fuse2`。",
+      "source_url": "https://omarchy.org/manual/other-packages/"
+    },
+    {
+      "id": "omarchy-04-006",
+      "type": "cloze",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "在终端将系统默认浏览器切换为 Firefox 的命令是 {{c1::omarchy default browser firefox}}；不带参数运行则显示当前默认浏览器。",
+      "back": "也可在菜单 _Setup > Defaults > Browser_ 中切换。此设置作用于整个系统，所有应用打开链接都会跟随。",
+      "source_url": "https://omarchy.org/manual/browsers/"
+    },
+    {
+      "id": "omarchy-04-007",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "Omarchy 为 Chromium 系浏览器内置的 `Copy URL` 和 `Download Video` 扩展快捷键分别是什么？",
+      "back": "`Alt + Shift + L` 将当前标签页 URL 复制到系统剪贴板并进入剪贴板历史；`Alt + Shift + D` 通过 `yt-dlp` 下载当前页面视频到 `~/Videos`（可用环境变量 `OMARCHY_YTDLP_DIR` 修改目录）。",
+      "source_url": "https://omarchy.org/manual/browsers/"
+    },
+    {
+      "id": "omarchy-04-008",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "Firefox、Zen 和 Ladybird 在 Omarchy 中与 Chromium 系浏览器相比有何差异？",
+      "back": "Firefox 和 Zen 启用了原生 Wayland 模式，但不包含 Omarchy 的 Chromium 扩展和主题同步；Ladybird 处于 alpha 阶段，无扩展、无主题、无策略，且无痕快捷键仅启动关闭即删的临时配置。",
+      "source_url": "https://omarchy.org/manual/browsers/"
+    },
+    {
+      "id": "omarchy-04-009",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "如何在 Omarchy 中新增自定义 Web App 并为其绑定快捷键？",
+      "back": "在 `Super + Space` 菜单选择 _Install > Web App_，按提示输入名称、URL 和可选图标 URL；之后到 _Setup > Keyboard > Keybindings_ 为它设置或修改快捷键。",
+      "source_url": "https://omarchy.org/manual/web-apps/"
+    },
+    {
+      "id": "omarchy-04-010",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "全球版 Omarchy 中打开 ChatGPT、Grok 和 Spotify 的 Web App 快捷键分别是什么？",
+      "back": "`Super + Shift + A` 打开 ChatGPT，`Super + Shift + Alt + A` 打开 Grok，`Super + Shift + M` 打开 Spotify。（中国版将 `Super + Shift + A` 和 `+ Alt` 分别映射为 DeepSeek 和 Qwen。）",
+      "source_url": "https://omarchy.org/manual/web-apps/"
+    },
+    {
+      "id": "omarchy-04-011",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "为什么建议先在常规浏览器中登录账号，再打开对应的 Omarchy Web App？",
+      "back": "因为 Web App 使用无边框窗口，与 1Password 浏览器扩展配合不佳，先在常规浏览器完成登录态共享更顺畅；在无边框 Web App 内仍可用 `Alt + Shift + L` 复制当前页面 URL。",
+      "source_url": "https://omarchy.org/manual/web-apps/"
+    },
+    {
+      "id": "omarchy-04-012",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "如何让 Microsoft 365 的六个 Web App 使用独立的办公浏览器登录态？",
+      "back": "编辑 `~/.local/share/applications/` 下对应 `.desktop` 启动器的 `Exec=` 行，在命令末尾追加 `--user-data-dir=/绝对路径/work-browser-profile`，并让六个启动器指向同一路径。",
+      "source_url": "https://omarchy.org/manual/web-apps/"
+    },
+    {
+      "id": "omarchy-04-013",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "打开文件管理器 Files (Folio) 以及在当前终端目录打开它的快捷键分别是什么？",
+      "back": "`Super + Shift + F` 打开 Files，`Super + Shift + Alt + F` 在当前终端所在目录打开 Files。窗口内按 `Ctrl + L` 可直接输入路径，按 `Space` 可全尺寸预览选中文件。",
+      "source_url": "https://omarchy.org/manual/guis/"
+    },
+    {
+      "id": "omarchy-04-014",
+      "type": "cloze",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "在终端手动挂载 Windows/NAS 共享的命令是 `{{c1::gio mount::挂载命令}} smb://HOST/SHARE`（如 `smb://nas.local/photos`），挂载后可在 `/run/user/$UID/gvfs/` 下访问。",
+      "back": "用 `gio mount -u URI` 卸载共享；NFS（`nfs://`）和 Android 手机（`mtp://`）也用同样方式挂载，iPhone 需改用 LocalSend。",
+      "source_url": "https://omarchy.org/manual/guis/"
+    },
+    {
+      "id": "omarchy-04-015",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "如何在终端更改某类文件（例如 PDF）的默认打开程序？",
+      "back": "先用 `xdg-mime query filetype FILE` 查询 MIME 类型，再用 `xdg-mime default APP.desktop MIME` 指定默认应用（如 `xdg-mime default google-chrome.desktop application/pdf`）。",
+      "source_url": "https://omarchy.org/manual/guis/"
+    },
+    {
+      "id": "omarchy-04-016",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "如何让 LUKS 加密外置硬盘在插入时自动解锁？",
+      "back": "运行 `sudo cryptsetup luksAddKey /dev/sdX1 KEYFILE` 绑定密钥，用 `lsblk -dno UUID /dev/sdX1` 获取 UUID，然后将密钥放到 `~/.config/omarchy/drive-keys/UUID` 并设为 `chmod 600`。",
+      "source_url": "https://omarchy.org/manual/guis/"
+    },
+    {
+      "id": "omarchy-04-017",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "Omarchy 中启动默认编辑器（Plain）、Omawrite、Obsidian 和 Omacalc 的快捷键分别是什么？",
+      "back": "`Super + Shift + N` 启动默认编辑器（新安装为 Plain），`Super + Shift + W` 启动 Omawrite，`Super + Shift + O` 启动 Obsidian，`Super + Shift + Q`（或计算器键）启动 Omacalc。",
+      "source_url": "https://omarchy.org/manual/guis/"
+    },
+    {
+      "id": "omarchy-04-018",
+      "type": "cloze",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "按 {{c1::Super + Ctrl + S}} 或在终端运行 `omarchy share clipboard`、`file`、`folder`，即可通过 LocalSend 向同局域网设备传文件或文本。",
+      "back": "Omarchy 防火墙默认开启并拦截入站连接，但已放行 LocalSend 端口（53317），开箱即可跨平台互传。",
+      "source_url": "https://omarchy.org/manual/guis/"
+    },
+    {
+      "id": "omarchy-04-019",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "在媒体查看器 Omaview 中，`Ctrl + M`、`F`、`E` 和 `Delete` 分别执行什么操作？",
+      "back": "`Ctrl + M` 以缩略图网格查看整个文件夹，`F` 切换全屏，`E` 调用 Omasnap 编辑图片或 Omacut 裁剪视频，`Delete` 将文件移入回收站（`Ctrl + Z` 撤销）。",
+      "source_url": "https://omarchy.org/manual/guis/"
+    },
+    {
+      "id": "omarchy-04-020",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "在 Signed 中如何给非表单 PDF 填写文本、日期并插入签名图片？",
+      "back": "按 `T` 在光标处添加文本，`D` 插入当天日期；按 `Shift + S` 打开菜单导入并抠出签名图片，之后按 `S` 放置签名；最后按 `Ctrl + S` 保存副本（不会修改原文件）。",
+      "source_url": "https://omarchy.org/manual/filling-out-pdfs/"
+    },
+    {
+      "id": "omarchy-04-021",
+      "type": "cloze",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "按 {{c1::Super + Shift + /}} 可启动 1Password，按 `Super + Shift + G` 可启动 Signal；若未安装，首次按下会先引导安装。",
+      "back": "Bitwarden、Slack、Notion、WeChat（仅 x86）、Dropbox、Tailscale、ONCE 和 NordVPN 都可在 _Install > Service_ 菜单安装。",
+      "source_url": "https://omarchy.org/manual/commercial-apps-services/"
+    },
+    {
+      "id": "omarchy-04-022",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "使用 RetroArch 游玩经典主机游戏时，BIOS 和 ROM 文件应分别放在哪里？",
+      "back": "BIOS 放入 `~/Games/bios`，ROM 放入 `~/Games/roms`，然后启动 RetroArch 扫描 ROM 目录即可。也可用 _Install > Gaming > RetroArch Game Launcher_ 为指定游戏创建独立菜单入口。",
+      "source_url": "https://omarchy.org/manual/gaming/"
+    },
+    {
+      "id": "omarchy-04-023",
+      "type": "cloze",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "若要将 Omarchy 电脑配置为 Moonlight 游戏串流主机，可运行 {{c1::omarchy install service sunshine}}，它会自动开放局域网与 Tailscale 所需的串流端口。",
+      "back": "在客户端设备上通过 _Install > Gaming > Moonlight_ 安装 Moonlight 客户端即可连接串流（两端有线连接时可体验近似本地的 120Hz 串流）。",
+      "source_url": "https://omarchy.org/manual/gaming/"
+    },
+    {
+      "id": "omarchy-04-024",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "Windows VM 的 `~/Windows` 和 `~/.windows` 目录分别存放什么？目录结构有何要求？",
+      "back": "`~/Windows` 是与 Windows 虚拟机自动共享的文件目录，`~/.windows` 存放虚拟机磁盘。两者均可使用符号链接指向其他磁盘，但必须保持独立目录、切勿相互嵌套（否则卸载保护会拒绝清理）。",
+      "source_url": "https://omarchy.org/manual/windows-vm/"
+    },
+    {
+      "id": "omarchy-04-025",
+      "type": "basic",
+      "chapter": "04 应用与软件管理",
+      "tags": [
+        "omarchy",
+        "apps"
+      ],
+      "front": "如何用命令行控制 Windows VM（并在关闭窗口后保持运行），以及卸载 VM 会删除哪些数据？",
+      "back": "使用 `omarchy windows vm status`、`stop`、`launch --keep-alive`（或 `install` 重配资源）。\n⚠️ 警告（破坏性操作）：通过 _Remove > Windows_ 卸载会清空 `~/.windows` 中的虚拟磁盘及 Windows 内全部数据，但会保留共享目录 `~/Windows`。",
+      "source_url": "https://omarchy.org/manual/windows-vm/"
+    },
+    {
+      "id": "omarchy-05-001",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "Omarchy 的默认终端是什么？如何安装并切换为 Alacritty、Ghostty 或 Kitty？",
+      "back": "默认终端是 `Foot`（按 `Super + Return` 打开），轻量快速但不支持原生标签页或分屏。可在 _Install > Terminal_ 安装其他终端，再于 _Setup > Defaults > Terminal_ 切换。",
+      "source_url": "https://omarchy.org/manual/terminal/"
+    },
+    {
+      "id": "omarchy-05-002",
+      "type": "cloze",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "按 {{c1::Super + Alt + Return}} 会在新终端启动或重连 `tmux`（首次创建 `Work` 会话），按 `Super + Alt + K` 可随时打开 Tmux 快捷键速查表。",
+      "back": "关闭终端窗口不会终止 `tmux` 会话，再次按该快捷键即可回到原工作现场。",
+      "source_url": "https://omarchy.org/manual/terminal/"
+    },
+    {
+      "id": "omarchy-05-003",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "在 Omarchy 的 Tmux 中，如何使用前缀键查看所有活动会话或从当前会话分离（detach）？",
+      "back": "先按前缀键 `Ctrl + Space`（或 `Ctrl + B`）松开，再按 `s` 列出并切换所有活动会话，按 `d` 分离当前会话（后台保持运行）。",
+      "source_url": "https://omarchy.org/manual/terminal/"
+    },
+    {
+      "id": "omarchy-05-004",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "在 Tmux 中，布局函数 `tdl`、`tdlm` 和 `tsl` 分别构建什么界面？",
+      "back": "`tdl AGENT [agent2]` 创建左编辑器、右 agent、底部终端三分屏；`tdlm AGENT` 为当前目录每个子文件夹创建一个 `tdl` 窗口（`Alt + 1..9` 切换）；`tsl COUNT CMD` 平铺多个运行同一命令的窗格。",
+      "source_url": "https://omarchy.org/manual/terminal/"
+    },
+    {
+      "id": "omarchy-05-005",
+      "type": "cloze",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "在 Tmux 中运行 {{c1::tds}} 可打开四宫格开发布局（Neovim、`hunk diff --watch`、终端、opencode），前提是已安装 Hunk 和 OpenCode。",
+      "back": "使用 `tdl` 时若默认编辑器仍是 Plain，会另开窗口；建议先在 _Setup > Defaults > Editor_ 切为 Neovim。Herdr 对应函数为 `hdl`、`hds`、`hdlm`、`hsl`。",
+      "source_url": "https://omarchy.org/manual/terminal/"
+    },
+    {
+      "id": "omarchy-05-006",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "Omarchy 默认使用哪款终端提示符？如果想自定义样式应该编辑哪个文件？",
+      "back": "默认使用极简风格的 `Starship`（只显示文件夹、Git 分支与未提交变更圆点），配置文件路径为 `~/.config/starship.toml`。",
+      "source_url": "https://omarchy.org/manual/prompt/"
+    },
+    {
+      "id": "omarchy-05-007",
+      "type": "cloze",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "Omarchy 将 {{c1::fzf}} 包装为 `ff` 别名用于带预览的模糊文件查找，并在终端中用 `Ctrl + R` 模糊搜索命令历史。",
+      "back": "文件预览使用 `bat`（在 Kitty 终端中还可直接预览图片）；Neovim 内的模糊找文件快捷键为 `Space Space`。",
+      "source_url": "https://omarchy.org/manual/shell-tools/"
+    },
+    {
+      "id": "omarchy-05-008",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "Omarchy 中 `Zoxide`（`cd`）和 `eza`（`ls`）有哪些常用增强用法或别名？",
+      "back": "`Zoxide` 记忆访问过的目录，可用 `cd oma` 等模糊关键词直接跳转；`eza` 提供 `ls`、`lsa`（含隐藏文件）、`lt`（两级树形）及 `lta`（含隐藏文件的两级树形）。",
+      "source_url": "https://omarchy.org/manual/shell-tools/"
+    },
+    {
+      "id": "omarchy-05-009",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "预装的 `rg`、`fd`、`bat` 和 `tldr` 各自用于什么场景？",
+      "back": "`rg PATTERN PATH`（ripgrep）搜索文件内容；`fd NAME` 替代 `find` 按名查找（`-H` 含隐藏目录）；`bat` 带语法高亮查看文件并为 `man` 着色；`tldr CMD` 显示简洁命令示例。",
+      "source_url": "https://omarchy.org/manual/shell-tools/"
+    },
+    {
+      "id": "omarchy-05-010",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "Omarchy 预装的 `try` 工具用来做什么？实验目录默认存放在哪里？",
+      "back": "`try` 用于管理按日期命名的编程实验目录，所有实验默认存放在 `~/Work/tries` 下，直接运行 `try` 即可浏览和切换。",
+      "source_url": "https://omarchy.org/manual/shell-tools/"
+    },
+    {
+      "id": "omarchy-05-011",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "在 Omarchy 中快速打包和解压 `.tar.gz` 归档的 shell 函数是什么？",
+      "back": "`compress FILE/DIR` 将指定文件或目录打包成 `.tar.gz`；`decompress FILE.tar.gz` 解压 `.tar.gz` 文件。",
+      "source_url": "https://omarchy.org/manual/shell-functions/"
+    },
+    {
+      "id": "omarchy-05-012",
+      "type": "cloze",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "Shell 函数 {{c1::iso2sd IMAGE.iso}} 可将 ISO 镜像写入 SD 卡制成启动盘，而 `format-drive DEVICE NAME` 可将整块磁盘格式化为单个 exFAT 分区。",
+      "back": "⚠️ 警告（破坏性操作）：两者都会彻底覆盖目标设备上的全部数据（`iso2sd` 调用 `sudo dd`，`format-drive` 执行 `wipefs`、清零及重分区），执行前请再三核对设备名。",
+      "source_url": "https://omarchy.org/manual/shell-functions/"
+    },
+    {
+      "id": "omarchy-05-013",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "Git worktree 辅助函数 `ga` 和 `gd` 分别完成什么操作？",
+      "back": "`ga BRANCH` 在仓库同级创建 `../REPO--BRANCH` worktree 并新建分支切入；`gd` 确认后删除当前 worktree 与对应分支。\n⚠️ 警告（破坏性操作）：`gd` 会执行 `git worktree remove --force` 和 `git branch -D`，会强制清除未提交改动及分支。",
+      "source_url": "https://omarchy.org/manual/shell-functions/"
+    },
+    {
+      "id": "omarchy-05-014",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "使用 `rsw`、`lsw` 和 `dsw` 三个函数如何进行后台实时目录同步？",
+      "back": "`rsw SOURCE DESTINATION` 在后台监听改动并持续 rsync 同步（支持远程目标如 `nyc-dev:Work/app`）；`lsw` 列出活跃监听任务；`dsw` 停止所有监听任务。",
+      "source_url": "https://omarchy.org/manual/shell-functions/"
+    },
+    {
+      "id": "omarchy-05-015",
+      "type": "cloze",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "SSH 端口转发函数 {{c1::fip HOST PORT}} 将远程端口映射至本地 `localhost:PORT`，`lip` 列出活跃转发，`dip PORT` 断开转发。",
+      "back": "在本地使用 `localhost` 访问远程开发服务时，可免去自签 HTTPS 证书而直接获得安全上下文。",
+      "source_url": "https://omarchy.org/manual/shell-functions/"
+    },
+    {
+      "id": "omarchy-05-016",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "Omarchy 对 `ssh` 命令的包装函数在断线后会做什么？如何退出自动重连？",
+      "back": "若连接在远程 Tmux、Herdr 或编辑器运行期间中断，它会自动清理本地残留的终端模式，并对交互式会话自动重试重连；按 `Ctrl + C` 可中止重试循环。",
+      "source_url": "https://omarchy.org/manual/shell-functions/"
+    },
+    {
+      "id": "omarchy-05-017",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "在终端和 Neovim 中分别如何打开 Lazygit？有哪些常用按键？",
+      "back": "在 Git 仓库运行 `lazygit`，或在 Neovim 内按 `Space G G`。窗格间用 `Tab` 切换，Files 窗格用 `Space` 暂存文件、`c` 创建提交，按 `?` 查看所有快捷键。",
+      "source_url": "https://omarchy.org/manual/tuis/"
+    },
+    {
+      "id": "omarchy-05-018",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "预装的 Btop（Activity Monitor）、Fastfetch 和 Cliamp 分别如何启动？",
+      "back": "Btop 按 `Super + Shift + T` 打开（默认浮动，`Super + T` 切换平铺）；Fastfetch 通过菜单 _System > About_；Cliamp 终端音乐播放器按 `Super + Shift + Alt + M`。",
+      "source_url": "https://omarchy.org/manual/tuis/"
+    },
+    {
+      "id": "omarchy-05-019",
+      "type": "cloze",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "按 {{c1::Super + Ctrl + Return}} 可启动或重连 Herdr 终端工作区管理器，按 `Super + Ctrl + K` 可浏览其全部快捷键。",
+      "back": "Herdr 的前缀键同样设为 `Ctrl + Space`，与 Omarchy 的 Tmux 配置保持一致。",
+      "source_url": "https://omarchy.org/manual/tuis/"
+    },
+    {
+      "id": "omarchy-05-020",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "在 Omarchy 中如何将任意终端程序（TUI）封装为桌面应用入口，以及如何移除？",
+      "back": "在 Omarchy menu（`Super + Space`）中选择 _Install > TUI_，依次填写名称、启动命令、窗口样式和图标即可加入应用启动器；移除时选择 _Remove > TUI_。",
+      "source_url": "https://omarchy.org/manual/tuis/"
+    },
+    {
+      "id": "omarchy-05-021",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "如何通过 `omarchy` CLI 浏览命令并在脚本中控制 Omarchy 菜单？",
+      "back": "直接运行 `omarchy` 列出命令组，或使用 `--help`、`omarchy commands --all/--json` 查看详情。菜单可用 `omarchy menu summon ROUTE`、`toggle ROUTE` 或 `close` 控制。",
+      "source_url": "https://omarchy.org/manual/omarchy-cli/"
+    },
+    {
+      "id": "omarchy-05-022",
+      "type": "cloze",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "运行 {{c1::omarchy debug --no-sudo --print}} 可以在不触发 sudo 密码提示的情况下输出诊断信息并写入 `/tmp/omarchy-debug.log`。",
+      "back": "排查故障或向社区提交 issue 时非常方便。",
+      "source_url": "https://omarchy.org/manual/omarchy-cli/"
+    },
+    {
+      "id": "omarchy-05-023",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "Omarchy 的内置 Shell 插件与第三方插件分别位于哪个目录？ID 命名有何规定？",
+      "back": "内置插件位于 `$OMARCHY_PATH/shell/plugins/`，ID 统一使用保留前缀 `omarchy.`；第三方插件位于 `~/.config/omarchy/plugins/`，不能使用 `omarchy.` 前缀。",
+      "source_url": "https://omarchy.org/manual/shell-plugins/"
+    },
+    {
+      "id": "omarchy-05-024",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "停用 `omarchy.lock` 插件且无替代实现时会有什么后果？如何修复？",
+      "back": "桌面授权弹窗（Polkit）需要锁屏插件确认桌面已解锁，停用后桌面授权请求会被直接拒绝而无弹窗（不影响终端 `sudo`）。执行 `omarchy plugin enable omarchy.lock` 即可恢复。",
+      "source_url": "https://omarchy.org/manual/shell-plugins/"
+    },
+    {
+      "id": "omarchy-05-025",
+      "type": "basic",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "想修改内置 Shell 插件的行为且避免被系统更新覆盖，推荐做法是什么？",
+      "back": "运行 `omarchy plugin clone ID --edit` 将插件克隆到 `~/.config/omarchy/plugins/USER.NAME` 并自动启用切换；此后保存文件会自动热重载，移除克隆即可恢复内置版。",
+      "source_url": "https://omarchy.org/manual/shell-plugins/"
+    },
+    {
+      "id": "omarchy-05-026",
+      "type": "cloze",
+      "chapter": "05 终端、Shell 与 CLI",
+      "tags": [
+        "omarchy",
+        "terminal-shell"
+      ],
+      "front": "管理第三方 Shell 插件的常用 CLI 命令包括 `add GIT_URL`、`update`、`validate DIR` 以及卸载命令 {{c1::omarchy plugin remove ID}}。",
+      "back": "⚠️ 警告（破坏性操作）：对 git 安装的插件执行 `remove` 会先禁用再直接删除该插件目录（自建无 git 目录会改为时间戳备份）。此外第三方插件为未沙盒化的用户权限代码，启用前应先审查源码。",
+      "source_url": "https://omarchy.org/manual/shell-plugins/"
+    },
+    {
+      "id": "omarchy-06-001",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "新安装 Omarchy 时的默认编辑器是什么？如何在终端启动预装的 Neovim（LazyVim）？",
+      "back": "默认编辑器是 `Plain`（`Super + Shift + N`）。Neovim 已通过 `omarchy-nvim` 预装，在终端运行 `n` 打开当前目录或 `n FILE` 打开文件；可在 _Setup > Defaults > Editor_ 中将其设为默认。",
+      "source_url": "https://omarchy.org/manual/neovim/"
+    },
+    {
+      "id": "omarchy-06-002",
+      "type": "cloze",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "在 Omarchy 预配置的 LazyVim 中，Leader 键是 {{c1::Space}}；按 `Space Space` 模糊查找文件，按 `Space S G` 使用 `ripgrep` 搜索文件内容。",
+      "back": "按下 `Space` 后稍等片刻，屏幕底部会自动弹出常用后续键位提示。",
+      "source_url": "https://omarchy.org/manual/neovim/"
+    },
+    {
+      "id": "omarchy-06-003",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "LazyVim 中开关文件树、切换焦点的快捷键是什么？文件树里如何新建文件或文件夹？",
+      "back": "`Space E` 开关文件树，`Ctrl + W W` 在文件树与编辑器之间切换焦点。在文件树中按 `a` 新建文件、`A` 新建目录，按 `?` 查看全部命令。",
+      "source_url": "https://omarchy.org/manual/neovim/"
+    },
+    {
+      "id": "omarchy-06-004",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "LazyVim 中左右切换、关闭 buffer（标签页）及开关软换行的快捷键分别是什么？",
+      "back": "`Shift + H` / `Shift + L` 左右切换 buffer，`Space B D` 关闭当前 buffer，`Space B O` 关闭其他所有 buffer，`Space U W` 切换软换行。",
+      "source_url": "https://omarchy.org/manual/neovim/"
+    },
+    {
+      "id": "omarchy-06-005",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "如何使用 Neovim 编辑需要 root 权限的系统文件？",
+      "back": "在 _Setup > Defaults > Editor_ 将默认编辑器设为 Neovim 后，使用 `sudoedit FILE_PATH`（如 `sudoedit /etc/sudoers.d/00-sudo-only-file`）即可安全编辑。",
+      "source_url": "https://omarchy.org/manual/neovim/"
+    },
+    {
+      "id": "omarchy-06-006",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "Omarchy 的 _Install > Editor_ 提供哪些替代编辑器？哪些支持系统主题匹配？",
+      "back": "提供 VSCode、Grok Build（原 Cursor）、Zed、Sublime Text、Helix、Vim 和 Emacs。其中 `VSCode`、`Grok Build`、`VSCodium` 和 `Helix` 提供主题同步。",
+      "source_url": "https://omarchy.org/manual/development-tools/"
+    },
+    {
+      "id": "omarchy-06-007",
+      "type": "cloze",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "Omarchy 使用 {{c1::Mise}} 管理 _Install > Development_ 安装的多版本语言运行时；可用 `mise use -g ruby` 全局安装，或用别名 `mup` 单独更新 Mise 工具。",
+      "back": "在带有 `.ruby-version` 等版本文件的项目根目录运行 `mise i` 即可安装对应版本；`omarchy update` 也会一并更新它们。",
+      "source_url": "https://omarchy.org/manual/development-tools/"
+    },
+    {
+      "id": "omarchy-06-008",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "为什么 Omarchy 默认要求用 `sudo` 运行 Docker（如 `sudo docker ps`）？",
+      "back": "默认不将用户加入 `docker` 组，因为该组等效于免密 `root` 权限（挂载 `/` 即可接管整机），可防止任意脚本或依赖借 Docker 提权。",
+      "source_url": "https://omarchy.org/manual/development-tools/"
+    },
+    {
+      "id": "omarchy-06-009",
+      "type": "cloze",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "如果确认接受风险并想免 `sudo` 使用 Docker（及 `d` 别名），可运行 {{c1::omarchy security sudoless docker}} 或在 _Setup > Security > Sudoless Docker_ 开启。",
+      "back": "⚠️ 警告（破坏性操作）：开启后会将当前用户加入 `docker` 组，等同于赋予免密 `root` 权限；任何用户态恶意代码都可能借此完全控制系统。",
+      "source_url": "https://omarchy.org/manual/development-tools/"
+    },
+    {
+      "id": "omarchy-06-010",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "Omarchy 预装了哪些开发/自动化 CLI？如何安装 GitHub CLI（`gh`）和本地开发数据库容器？",
+      "back": "预装 `uv`、Node.js 和 `playwright-cli`；`gh` 通过 _Setup > Git_ 或 _Install > CLI > GitHub_ 安装；常用数据库容器在 _Install > Development > Docker DB_ 设置。",
+      "source_url": "https://omarchy.org/manual/development-tools/"
+    },
+    {
+      "id": "omarchy-06-011",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "打开 agents 面板、启动默认 AI agent 以及唤醒 Omi 语音助手的快捷键分别是什么？",
+      "back": "`Super + Ctrl + X` 打开 agents 面板（右键顶栏图标启动默认 agent，中键刷新用量），`Super + Shift + Ctrl + A` 启动默认 agent，`Super + D` 开关 Omi。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-06-012",
+      "type": "cloze",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "在终端中，别名 `a` 启动默认 agent，{{c1::c、cx、cy、ca}} 分别直接启动 OpenCode、Claude Code、Codex 和 Antigravity。",
+      "back": "也可用 `omarchy agent prompt \"任务\"` 带初始提示启动默认 agent；在 `~/` 启动且 `~/Work` 存在时会自动切到 `~/Work`。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-06-013",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "如何更改默认 AI agent？哪些 CLI agent 不通过 `omarchy update` 更新？",
+      "back": "在 agents 面板点击星标，或运行 `omarchy default agent NAME`。除 `Hermes`（`hermes update`）和 `OpenClaw`（`openclaw update`）自行更新外，其余 CLI agent 均随 `omarchy update` 更新。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-06-014",
+      "type": "cloze",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "所有 coding agent 共享的个人全局指令文件存放在 {{c1::~/.agents/AGENTS.md}}，运行 `omarchy agent instructions --edit` 可编辑并自动链接至各 agent。",
+      "back": "共享 skills 放在 `~/.agents/skills`；安装新 agent 后运行 `omarchy agent instructions` 即可为其补建软链。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-06-015",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "使用 Omarchy 内置的 agent skills（如 `omarchy`、`omarchy-make-*`、`omarchy-diagnose-crash` 等）修改系统配置前应注意什么？",
+      "back": "这些内置 skills 属于实验性质，不同模型表现不一，建议先在 plan mode 下审阅变更计划并准备回滚。\n⚠️ 警告（破坏性操作）：若 agent 改坏配置，需运行 `omarchy reinstall configs` 还原，该命令会用默认配置覆盖现有用户文件。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-06-016",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "管理同一服务商的多个 AI 订阅账号时，为什么不能在 CLI 里退出登录？如何添加第二个账号？",
+      "back": "退出登录会吊销已保存的凭据，导致该账号必须重新添加。使用 `omarchy agent account add PROVIDER NAME` 添加；后续账号会走无痕窗口登录（操作前请先关闭已有无痕窗口）。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-06-017",
+      "type": "cloze",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "运行 {{c1::omarchy agent account use NAME}} 可切换活跃订阅账号；额度超过默认 95% 时系统会通知提醒，可用 `omarchy agent account threshold PERCENT` 调整。",
+      "back": "运行中的 Claude 会话从下一条消息起自动跟随切换；Codex、Grok 和 Gemini 会话则保持启动时的账号，且历史与 skills 在账号间共享。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-06-018",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "如何将订阅账号登录态复制到另一台 Omarchy 机器？该操作有哪些限制？",
+      "back": "执行 `omarchy agent account copy [--replace] SSH_HOST [claude|codex|grok...]`。这是一次性 SSH 复制，不包含聊天历史、设置或 skills。\n⚠️ 警告（破坏性操作）：加 `--replace` 会覆盖目标机器上已有同名账号的保存凭据（需先退出目标机该账号会话）；凭据经 SSH 复制，仅应在可信机器间使用。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-06-019",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "如何一键安装并运行最适合本机的本地大模型？它的隔离与生命周期有什么特点？",
+      "back": "运行 `omarchy models use best text`（亦支持 `image`、`video`、`music`），或在 agents 面板点击 +。模型通过 Podman 容器离线无网运行，下载约 20 GB+，注销登录时自动停止。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-06-020",
+      "type": "cloze",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "在 `omarchy models` 命令组中，彻底删除某个本地模型及其不再复用的下载文件的命令是 {{c1::omarchy models remove RECIPE}}。",
+      "back": "⚠️ 警告（破坏性操作）：此操作会永久删除本地模型权重与未被其他模型共用的下载数据，后续需重新下载约 20 GB 以上的文件。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-06-021",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "如何从本机 OpenAI 兼容客户端或其他 Tailscale（tailnet）机器接入 Omarchy 本地模型？",
+      "back": "`omarchy models status` 会列出本机模型地址（首个为 `http://127.0.0.1:11435/v1`），密钥位于 `~/.config/omarchy/agent-local/key`。在 agents 面板点击 Tailscale 图标共享后，其他机器可用 `omarchy models network` 查看并用 `omarchy models pair HOST` 配对。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-06-022",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "如何给语音助手 Omi 添加免 agent、免联网的自定义快捷语音指令？如何把对话转到终端继续？",
+      "back": "在 `~/.config/omarchy/voice/commands/` 中创建 `.toml` 文件定义 `say`、`run` 和 `reply`。双击 Omi 或运行 `omarchy voice open` 即可关闭浮窗并在终端继续当前对话。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-06-023",
+      "type": "cloze",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "查看 Omi 当前状态与上一轮由谁回答的命令是 {{c1::omarchy voice status --json}}；切换语言与音色分别用 `omarchy voice language CODE` 和 `omarchy voice voice NAME`。",
+      "back": "传入 `auto` 可恢复跟随 Omarchy 系统语言；使用 `omarchy voice voice --list` 查看可用音色。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-06-024",
+      "type": "basic",
+      "chapter": "06 编辑器、开发与 AI",
+      "tags": [
+        "omarchy",
+        "editor-dev-ai"
+      ],
+      "front": "如何手动将崩溃进程交给默认 AI agent 诊断，以及如何全局关闭或单独静音崩溃通知？",
+      "back": "通过 `coredumpctl list` 找到 PID 后运行 `omarchy agent crash PID`。全局开关为 `omarchy toggle crash-capture`，单程序静音/恢复使用 `omarchy crash mute PROGRAM` 与 `omarchy crash mute PROGRAM off`。",
+      "source_url": "https://omarchy.org/manual/ai/"
+    },
+    {
+      "id": "omarchy-07-001",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "在显示面板（`Super + Ctrl + D`）中修改的显示器设置保存在哪里？与 `~/.config/hypr/monitors.lua` 冲突时谁优先？",
+      "back": "按物理显示器保存在 `~/.local/state/omarchy/monitors/settings`（跨重启和换接口生效）。面板保存的设置优先于 `monitors.lua`，除非在 `monitors.lua` 中设置 `omarchy_monitor_panel_settings = false`。",
+      "source_url": "https://omarchy.org/manual/monitors/"
+    },
+    {
+      "id": "omarchy-07-002",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "如何在主要档位（1x、1.25x、1.5x、2x、3x、4x）间放大或缩小当前聚焦显示器的缩放比例？",
+      "back": "`Super + /` 调高缩放，`Super + Alt + /` 调低缩放。仅作用于当前聚焦的显示器。",
+      "source_url": "https://omarchy.org/manual/monitors/"
+    },
+    {
+      "id": "omarchy-07-003",
+      "type": "cloze",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "只调整全桌面文字大小（9–20 px）而不改变界面缩放，可运行 {{c1::omarchy display text size PX::命令}}。",
+      "back": "不带参数可查看当前值，`omarchy display text size reset` 恢复默认（12 px）。Foot 终端需新开窗口才生效。",
+      "source_url": "https://omarchy.org/manual/monitors/"
+    },
+    {
+      "id": "omarchy-07-004",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "如何在外接屏幕的扩展（Extend）与镜像（Mirror）模式之间切换？",
+      "back": "按 `Super + Ctrl + Alt + Delete`（或在显示面板、菜单 `Trigger > Hardware` 中切换）。仅开关笔记本内置屏幕可用 `Super + Ctrl + Delete`。",
+      "source_url": "https://omarchy.org/manual/monitors/"
+    },
+    {
+      "id": "omarchy-07-005",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "当两块显示器仅在边角接触或存在间隔时，如何跨显示器切换焦点？",
+      "back": "按 `Ctrl + Alt + Tab`（下一块）或 `Ctrl + Alt + Shift + Tab`（上一块）。`Super + Arrow` 仅在相邻共享边缘的显示器间跳转。",
+      "source_url": "https://omarchy.org/manual/monitors/"
+    },
+    {
+      "id": "omarchy-07-006",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "如何在多个键盘布局或输入法之间循环切换？",
+      "back": "`Super + I` 切换到下一个，`Super + Shift + I` 切换到上一个。配置多个后顶栏右侧会显示输入指示器。",
+      "source_url": "https://omarchy.org/manual/keyboard-mouse-trackpad/"
+    },
+    {
+      "id": "omarchy-07-007",
+      "type": "cloze",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "Omarchy 中 CapsLock 保持大写锁定，默认的 Compose 组合键（用于快捷 Emoji 与补全）是 {{c1::Shift + CapsLock::快捷键}}。",
+      "back": "如需改到 Right Alt 等按键，可在 `input.lua` 中替换 `kb_options` 里的 `omarchy:shift_caps_compose`。",
+      "source_url": "https://omarchy.org/manual/keyboard-mouse-trackpad/"
+    },
+    {
+      "id": "omarchy-07-008",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "使用拼音、日文或韩文等输入法时，如何临时切回拉丁字母模式？",
+      "back": "单独轻按一次 `Shift` 即可在输入法与拉丁字母间切换；`Shift` 配合字母键仍正常输入大写。",
+      "source_url": "https://omarchy.org/manual/keyboard-mouse-trackpad/"
+    },
+    {
+      "id": "omarchy-07-009",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "Omarchy 默认的三指上滑、三指下滑和四指下滑触控板手势分别是什么？",
+      "back": "三指上滑切换特殊工作区 `qconsole`（手册及注释称为 AI console），三指下滑打开 `Omarchy menu`，四指下滑切换全屏。",
+      "source_url": "https://omarchy.org/manual/keyboard-mouse-trackpad/"
+    },
+    {
+      "id": "omarchy-07-010",
+      "type": "cloze",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "想让 ASUS 笔记本或 Apple 风格键盘开机默认把顶排作为 F1–F12 功能键，可运行 {{c1::omarchy device keyboard toprow fnkeys::命令}}。",
+      "back": "改回媒体键默认行为时把参数换成 `mediakeys`；Apple Silicon Mac 使用独立设置。",
+      "source_url": "https://omarchy.org/manual/keyboard-mouse-trackpad/"
+    },
+    {
+      "id": "omarchy-07-012",
+      "type": "cloze",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "在终端中查看指定无线网卡当前连接的 Wi-Fi 密码，可运行 {{c1::omarchy network password INTERFACE::命令}}。",
+      "back": "若只需让手机扫码连接，可在 Omarchy menu 中选择 `Setup > Network > QR Code`。",
+      "source_url": "https://omarchy.org/manual/networking/"
+    },
+    {
+      "id": "omarchy-07-013",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "如何从终端连接不广播名称的隐藏 Wi-Fi 网络？",
+      "back": "运行 `nmcli --ask device wifi connect \"SSID\" hidden yes`，按提示输入密码后 NetworkManager 会保存该连接。",
+      "source_url": "https://omarchy.org/manual/networking/"
+    },
+    {
+      "id": "omarchy-07-014",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "如何从终端为有线以太网设置静态 IP，以及如何恢复 DHCP？",
+      "back": "静态 IP：`omarchy network ethernet static 192.168.1.50/24 --gateway 192.168.1.1 --dns 1.1.1.1`；恢复自动获取：`omarchy network ethernet dhcp`。",
+      "source_url": "https://omarchy.org/manual/networking/"
+    },
+    {
+      "id": "omarchy-07-015",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "如何通过终端用 Taildrop 向另一台 Tailscale 设备发送文件？",
+      "back": "运行 `omarchy tailscale send MACHINE [file...]`（也可在 Tailscale 面板选中设备后按 `s`）。收到的文件自动保存到 `~/Downloads`。",
+      "source_url": "https://omarchy.org/manual/networking/"
+    },
+    {
+      "id": "omarchy-07-016",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "如何在终端查看可用的电源配置（Power Profile），并为插电（`ac`）或电池（`battery`）状态分别设置并记忆配置？",
+      "back": "运行 `omarchy powerprofiles list` 查看可用配置，运行 `omarchy powerprofiles set (autodetect|ac|battery) PROFILE` 设置并按电源状态分别记忆（图形面板快捷键为 `Super + Ctrl + P`）。",
+      "source_url": "https://omarchy.org/manual/system-sleep/"
+    },
+    {
+      "id": "omarchy-07-017",
+      "type": "cloze",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "在 Omarchy 中启用休眠（Hibernation）需先在引导盘预留不小于内存大小的 `/swap` 空间，再运行 {{c1::omarchy hibernation setup::命令}}。",
+      "back": "开启 Secure Boot 时无法使用休眠，Apple Silicon Mac 也不支持；若不稳定可用 `omarchy hibernation remove` 移除。",
+      "source_url": "https://omarchy.org/manual/system-sleep/"
+    },
+    {
+      "id": "omarchy-07-018",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "指纹识别与 FIDO2 安全密钥在 Omarchy 中的认证范围有何区别？",
+      "back": "指纹支持锁屏解锁、`sudo` 和系统授权弹窗；FIDO2 安全密钥仅支持 `sudo` 和系统授权弹窗，不支持锁屏解锁。",
+      "source_url": "https://omarchy.org/manual/hardware-authentication/"
+    },
+    {
+      "id": "omarchy-07-019",
+      "type": "cloze",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "个人自定义配置文件应放在 {{c1::~/.config::目录}}，不要直接修改 `/usr/share/omarchy`。",
+      "back": "`/usr/share/omarchy` 属于系统包，更新时会被覆盖；如需改源码请切到 `dev` 通道（`~/omarchy`）。",
+      "source_url": "https://omarchy.org/manual/dotfiles/"
+    },
+    {
+      "id": "omarchy-07-020",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "在 `~/.config/hypr/bindings.lua` 中，应使用什么函数覆盖一条已有的默认快捷键？",
+      "back": "使用 `o.rebind(\"KEYS\", \"描述\", \"命令\")`，它会先移除旧绑定再添加新绑定。仅新增用 `o.bind`，仅取消用 `hl.unbind`。",
+      "source_url": "https://omarchy.org/manual/dotfiles/"
+    },
+    {
+      "id": "omarchy-07-021",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "`omarchy reinstall configs` 与 `omarchy reinstall` 有什么区别？",
+      "back": "⚠️ 警告（破坏性操作）：两者都会覆盖你的个人配置。`omarchy reinstall configs` 仅重置所有配置文件为默认；`omarchy reinstall` 还会重装默认包、切回 `stable`（Apple Silicon 为 `edge`）并降级过新包。",
+      "source_url": "https://omarchy.org/manual/dotfiles/"
+    },
+    {
+      "id": "omarchy-07-022",
+      "type": "cloze",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "为 `post-boot`、`theme-set`、`post-update` 等系统事件挂载用户脚本时，需将脚本放入 {{c1::~/.config/omarchy/hooks/EVENT.d/::目录}} 并去掉 `.sample` 后缀。",
+      "back": "也可用 `omarchy hook install EVENT SCRIPT` 自动复制并赋予执行权限。",
+      "source_url": "https://omarchy.org/manual/dotfiles/"
+    },
+    {
+      "id": "omarchy-07-023",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "如何快速开关所有窗口间距（Gaps）与边框？",
+      "back": "按 `Super + Shift + Backspace`（或在菜单中选择 `Appearance > Windows > Gaps Off`）。",
+      "source_url": "https://omarchy.org/manual/common-tweaks/"
+    },
+    {
+      "id": "omarchy-07-024",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "如何临时放大鼠标指针附近的整个屏幕并还原缩放？",
+      "back": "`Super + Ctrl + Z` 逐级放大，`Super + Ctrl + Alt + Z` 一键重置回正常比例。",
+      "source_url": "https://omarchy.org/manual/common-tweaks/"
+    },
+    {
+      "id": "omarchy-07-025",
+      "type": "cloze",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "在终端中切换 Omarchy 界面语言，可运行 {{c1::omarchy language CODE::命令}}。",
+      "back": "`omarchy language list` 查看全部 50 种支持语言的代码；菜单与通知即时切换，已开应用重启后生效。",
+      "source_url": "https://omarchy.org/manual/common-tweaks/"
+    },
+    {
+      "id": "omarchy-07-026",
+      "type": "basic",
+      "chapter": "07 硬件与系统配置",
+      "tags": [
+        "omarchy",
+        "hardware-config"
+      ],
+      "front": "如何在 Global 版与 China 版之间切换 Omarchy？",
+      "back": "菜单选择 `Setup > Region > Edition`，或运行 `omarchy region set cn` / `omarchy region set global`。切换后会立即更换镜像源并配置对应应用与快捷键。",
+      "source_url": "https://omarchy.org/manual/common-tweaks/"
+    },
+    {
+      "id": "omarchy-08-001",
+      "type": "basic",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "如何直接打开 Omarchy 主题选择器？",
+      "back": "`Super + Ctrl + T`（也可使用 `Super + Shift + Ctrl + Space` 或菜单 `Appearance > Theme > Choose`）。",
+      "source_url": "https://omarchy.org/manual/themes/"
+    },
+    {
+      "id": "omarchy-08-002",
+      "type": "basic",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "切换 Omarchy 系统主题后，为什么 Obsidian 不会自动换色？",
+      "back": "Obsidian 需要手动在应用内进入 `Appearance > Themes` 选择对应的 Omarchy 主题。",
+      "source_url": "https://omarchy.org/manual/themes/"
+    },
+    {
+      "id": "omarchy-08-003",
+      "type": "basic",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "主题选择器中的 `Vintage Machines` 是什么？",
+      "back": "内置的复古电脑风格集合（如 Omarchy 95、Omac OS 9、Omac OS X、Omarchy XP 等），会同时替换图标、光标、标题栏、状态栏、屏保与锁屏。",
+      "source_url": "https://omarchy.org/manual/themes/"
+    },
+    {
+      "id": "omarchy-08-004",
+      "type": "cloze",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "在终端将鼠标光标集切换为默认随主题配色的 Kite，可运行 {{c1::omarchy cursors set Kite::命令}}。",
+      "back": "内置配色光标有 Kite（默认）、Arcade、Monolith，恢复标准光标可选 Adwaita；也支持 `list`/`current`/`install`/`remove`。",
+      "source_url": "https://omarchy.org/manual/themes/"
+    },
+    {
+      "id": "omarchy-08-005",
+      "type": "basic",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "自制应用图标集应放在哪里，如何让 SVG 图标跟随主题变色？",
+      "back": "放在 `~/.config/omarchy/icons/NAME/` 下并按 `.desktop` 的 `Icon=` 命名。静态图用 `.svg`，动态着色模板用 `.svg.tpl` 并写入 `{{ icon_main }}` 等占位符。",
+      "source_url": "https://omarchy.org/manual/themes/"
+    },
+    {
+      "id": "omarchy-08-006",
+      "type": "basic",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "如何打开当前主题的壁纸选择器？",
+      "back": "`Super + Ctrl + W`（也可使用 `Super + Ctrl + Space`）。每套主题拥有独立的壁纸集合。",
+      "source_url": "https://omarchy.org/manual/backgrounds/"
+    },
+    {
+      "id": "omarchy-08-007",
+      "type": "basic",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "如何为当前主题添加自定义静态或视频壁纸？",
+      "back": "在菜单选择 `Appearance > Background > Install` 打开当前主题壁纸目录，复制图片或视频文件（`mp4`/`webm`/`mkv` 等）进去后，按 `Super + Ctrl + W` 即可选用。",
+      "source_url": "https://omarchy.org/manual/backgrounds/"
+    },
+    {
+      "id": "omarchy-08-008",
+      "type": "basic",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "主题目录中 `backgrounds/intros/` 与 `backgrounds/loops/` 视频分别在什么时候播放？",
+      "back": "`intros/` 在开机、切换主题或选定壁纸时播一次；`loops/` 在其后循环播放，使用电池时自动暂停并退回静态图。",
+      "source_url": "https://omarchy.org/manual/backgrounds/"
+    },
+    {
+      "id": "omarchy-08-009",
+      "type": "cloze",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "只想关闭壁纸片头视频（intro）而不影响其他动画，可运行 {{c1::omarchy theme bg intro toggle::命令}}。",
+      "back": "选择 `Appearance > Animations Off` 则会同时关闭 intro 与 loop 视频（虚拟机中默认关闭）。",
+      "source_url": "https://omarchy.org/manual/backgrounds/"
+    },
+    {
+      "id": "omarchy-08-010",
+      "type": "basic",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "Omarchy 开箱默认的等宽字体是什么？简体中文安装时有何不同？",
+      "back": "默认使用 `JetBrainsMono Nerd Font`；以简体中文安装的系统默认使用 `Maple Mono CN`（均为包含顶栏图标的 Nerd Font）。",
+      "source_url": "https://omarchy.org/manual/fonts/"
+    },
+    {
+      "id": "omarchy-08-011",
+      "type": "cloze",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "在终端手动指定中日韩（CJK）统一汉字字形偏好为简体中文，可运行 {{c1::omarchy font cjk sc::命令}}。",
+      "back": "可选参数包括 `jp`、`kr`、`sc`、`tc`、`hk` 及 `default`（日文字形）。",
+      "source_url": "https://omarchy.org/manual/fonts/"
+    },
+    {
+      "id": "omarchy-08-012",
+      "type": "basic",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "在终端显示中文时为什么推荐 `Maple Mono CN`？",
+      "back": "它自带等宽汉字，每个汉字严格占两格并与拉丁字母、图标风格一致；但注意它固定使用中国大陆字形，不受 `omarchy font cjk` 影响。",
+      "source_url": "https://omarchy.org/manual/fonts/"
+    },
+    {
+      "id": "omarchy-08-013",
+      "type": "cloze",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "自定义屏保与 About 窗口 ASCII Logo 对应的文本文件分别是 `~/.config/omarchy/branding/screensaver.txt` 和 {{c1::~/.config/omarchy/branding/about.txt::文件路径}}。",
+      "back": "也可通过菜单 `Appearance > Branding` 直接编辑、从图片转换或恢复默认。",
+      "source_url": "https://omarchy.org/manual/branding/"
+    },
+    {
+      "id": "omarchy-08-014",
+      "type": "basic",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "如何用终端命令把 PNG/SVG Logo 转成 ASCII 艺术字，或将英文词转为 Omarchy 同款 FIGlet 标题？",
+      "back": "图片转字符：`omarchy transcode ascii ~/logo.svg ~/.config/omarchy/branding/screensaver.txt --width 100`；文字转艺术字：`omarchy ascii \"Back in five\"`（仅支持英文字母和空格）。",
+      "source_url": "https://omarchy.org/manual/branding/"
+    },
+    {
+      "id": "omarchy-08-015",
+      "type": "basic",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "手工创建自定义主题时，目录和核心配色文件放在哪里？如何声明为亮色模式？",
+      "back": "放在 `~/.config/omarchy/themes/NAME/colors.toml`。亮色主题在文件顶部写 `mode = \"light\"`（或在主题根目录放空文件 `light.mode`）。",
+      "source_url": "https://omarchy.org/manual/making-your-own-theme/"
+    },
+    {
+      "id": "omarchy-08-016",
+      "type": "basic",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "如何让 Omarchy 在切换主题时自动为未内置支持的应用生成配色配置？",
+      "back": "在 `~/.config/omarchy/themed/` 下创建 `CONFIG_NAME.tpl` 模板，使用 `{{ background }}`、`{{ accent }}` 等占位符（可参考同目录 `.tpl.sample`）。",
+      "source_url": "https://omarchy.org/manual/making-your-own-theme/"
+    },
+    {
+      "id": "omarchy-08-017",
+      "type": "cloze",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "出于安全，从外部 Git 仓库安装的主题会丢弃任意 `.lua` 文件、终端配置（`alacritty.toml`/`foot.ini`/`ghostty.conf`/`kitty.conf`）以及 {{c1::vscode.json::文件名}}。",
+      "back": "因为 `.lua` 会被合成器执行、终端配置可指定启动程序、`vscode.json` 会触发扩展安装。本地手写主题不受此限制。",
+      "source_url": "https://omarchy.org/manual/making-your-own-theme/"
+    },
+    {
+      "id": "omarchy-08-018",
+      "type": "cloze",
+      "chapter": "08 主题、字体与外观",
+      "tags": [
+        "omarchy",
+        "themes"
+      ],
+      "front": "若主题使用单文件 `theme.toml` 同时定义了明暗双版配色，可用 {{c1::omarchy theme mode light|dark::命令}} 在两者间切换。",
+      "back": "`theme.toml` 还可统一描述圆角、间距、终端透明度、图标、光标与字体，发布为外部主题更安全完整。",
+      "source_url": "https://omarchy.org/manual/making-your-own-theme/"
+    },
+    {
+      "id": "omarchy-09-001",
+      "type": "basic",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "在终端运行 `omarchy update` 时会依次完成哪四步操作？",
+      "back": "1) 创建系统快照；2) 更新 Omarchy 与系统包；3) 运行待执行的迁移脚本；4) 更新已安装的 AUR 软件包。",
+      "source_url": "https://omarchy.org/manual/updates/"
+    },
+    {
+      "id": "omarchy-09-002",
+      "type": "basic",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "为什么不应直接运行 `pacman -Syu` 或 `yay -Syu` 升级系统？",
+      "back": "因为会跳过更新前快照、迁移脚本与配置同步。Omarchy 默认会拦截直接的全系统升级并提示改用 `omarchy update`。",
+      "source_url": "https://omarchy.org/manual/updates/"
+    },
+    {
+      "id": "omarchy-09-003",
+      "type": "cloze",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "不抢按键直接重启进入 BIOS/UEFI 设置：在系统菜单（`Super + Esc`）中按住 `Alt` 选 _Reboot to BIOS_，或终端运行 {{c1::omarchy system firmware::命令}}。",
+      "back": "该命令内部调用 `systemctl reboot --firmware-setup --no-wall`。",
+      "source_url": "https://omarchy.org/manual/updates/"
+    },
+    {
+      "id": "omarchy-09-004",
+      "type": "basic",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "Omarchy 的四个更新通道分别是什么，如何用命令切换？",
+      "back": "`stable`（默认，Arch 包滞后约一个月以策稳定）、`rc`（候选版）、`edge`（最新构建与最新 Arch 包）、`dev`（链接 `~/omarchy` 源码）。切换：`omarchy channel set CHANNEL`。",
+      "source_url": "https://omarchy.org/manual/updates/"
+    },
+    {
+      "id": "omarchy-09-005",
+      "type": "basic",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "如何查看已安装的内核并切换默认启动内核？",
+      "back": "终端运行 `omarchy kernel list` 查看、`omarchy kernel set KERNEL` 切换（也可在菜单 `Update > Kernel` 选择）。其他内核仍会保留在启动菜单中。",
+      "source_url": "https://omarchy.org/manual/updates/"
+    },
+    {
+      "id": "omarchy-09-006",
+      "type": "basic",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "为什么系统快照（System Snapshots）不能替代个人文件备份？",
+      "back": "快照只涵盖根文件系统（系统与软件包），不包含 `/home`，且仍存放在同一块硬盘上，无法找回误删文档或应对硬盘损坏。",
+      "source_url": "https://omarchy.org/manual/system-snapshots/"
+    },
+    {
+      "id": "omarchy-09-007",
+      "type": "cloze",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "查看当前机器使用的是 `systemd-boot` 还是 `limine` 引导程序，可运行 {{c1::omarchy boot backend::命令}}。",
+      "back": "新 UEFI 安装默认 `systemd-boot`；旧安装、传统 BIOS 与 Intel Mac 多为 `limine`。",
+      "source_url": "https://omarchy.org/manual/system-snapshots/"
+    },
+    {
+      "id": "omarchy-09-008",
+      "type": "basic",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "系统无法正常启动时，如何在 `systemd-boot` 和 `Limine` 上调出启动菜单以进入快照？",
+      "back": "`systemd-boot` 在开机启动时按住 `Space`；`Limine` 在启动出现时按任意键。进入快照试用并登录后按提示执行恢复。",
+      "source_url": "https://omarchy.org/manual/system-snapshots/"
+    },
+    {
+      "id": "omarchy-09-009",
+      "type": "cloze",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "除了每次更新自动创建外，随时手动创建一个系统快照可运行 {{c1::omarchy snapshot create::命令}}。",
+      "back": "常用子命令还有 `list`、`boot ID`、`restore ID`、`restore --cancel`；恢复前的状态会保留为 _Before restore_。",
+      "source_url": "https://omarchy.org/manual/system-snapshots/"
+    },
+    {
+      "id": "omarchy-09-010",
+      "type": "basic",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "回滚系统快照后，`/home` 不会被回退会带来哪两个常见影响？",
+      "back": "1) `~/.config` 仍保持较新版本格式，旧版应用可能需手动调整；2) 迁移完成记录在 `/home` 内，下次 `omarchy update` 不会重跑已回滚的迁移。",
+      "source_url": "https://omarchy.org/manual/system-snapshots/"
+    },
+    {
+      "id": "omarchy-09-011",
+      "type": "basic",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "在已启用磁盘加密的 Omarchy 上，如何同时修改 LUKS 磁盘密码和用户登录密码？",
+      "back": "使用菜单 `Update > Password`（若需修改另一块加密硬盘密码，运行 `omarchy drive password`）。",
+      "source_url": "https://omarchy.org/manual/security/"
+    },
+    {
+      "id": "omarchy-09-012",
+      "type": "cloze",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "需要为长时间自动化操作临时开启免密 `sudo` 时，可运行 {{c1::omarchy security passwordless sudo::命令}}。",
+      "back": "⚠️ 警告（破坏性操作）：开启后（跨重启持续生效）任何本用户进程都可无提示获取 root 权限，顶栏会常驻红色警告图标，用完请及时关闭。",
+      "source_url": "https://omarchy.org/manual/security/"
+    },
+    {
+      "id": "omarchy-09-013",
+      "type": "basic",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "Disk Lock（`omarchy security tpm`）有什么作用？更换主板或移动硬盘前要注意什么？",
+      "back": "它将加密磁盘绑定到本机 TPM 2.0 芯片，即使知道密码也无法在其他机器解密。必须妥善保存恢复密钥，且移动硬盘或换主板前应先关闭 Disk Lock。",
+      "source_url": "https://omarchy.org/manual/security/"
+    },
+    {
+      "id": "omarchy-09-014",
+      "type": "basic",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "开启 `Setup > Security > Passwordless Login` 有什么安全代价？",
+      "back": "⚠️ 警告（破坏性操作）：它会将磁盘解锁密钥放入引导镜像实现无人值守启动，磁盘加密将不再能防御设备被盗。仅在确有需要时临时开启。",
+      "source_url": "https://omarchy.org/manual/security/"
+    },
+    {
+      "id": "omarchy-09-015",
+      "type": "cloze",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "查看（首次运行自动生成）本机 TPM 2.0 绑定的 SSH 公钥，可运行 {{c1::omarchy security ssh key::命令}}。",
+      "back": "生成的是绑定硬件芯片的 ECDSA 密钥，无需口令且密钥文件拷到其他电脑也无法使用。",
+      "source_url": "https://omarchy.org/manual/security/"
+    },
+    {
+      "id": "omarchy-09-016",
+      "type": "basic",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "Omarchy 默认防火墙（UFW）放行了哪些常见入站端口？SSH 与 Docker 默认策略是什么？",
+      "back": "放行 `53317`（LocalSend）、`5353`（mDNS）及基础网络协议。SSH 默认关闭（开启后禁用密码登录并对端口 22 限速）；`ufw-docker` 防止容器意外暴露端口。",
+      "source_url": "https://omarchy.org/manual/security/"
+    },
+    {
+      "id": "omarchy-09-017",
+      "type": "basic",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "使用 `Remove > Factory Reset` 转交电脑前需注意什么？",
+      "back": "⚠️ 警告（破坏性操作）：它会清空所有用户、`/home`、自装包及机器身份并恢复安装基线快照。但它并非安全擦除，处理敏感数据应使用硬盘厂商的安全擦除功能；开启了 Secure Boot 需先关闭。",
+      "source_url": "https://omarchy.org/manual/security/"
+    },
+    {
+      "id": "omarchy-09-019",
+      "type": "cloze",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "在 Omarchy 上启用 Secure Boot 后，系统将无法使用 {{c1::休眠（Hibernation）::电源功能}}，且部分旧快照将无法恢复。",
+      "back": "⚠️ 警告（破坏性操作）：若机器仍在 Limine 上，启用 Secure Boot 时切换到 systemd-boot 不可逆，且会删除之前的所有旧快照，操作前请确认不再需要它们。",
+      "source_url": "https://omarchy.org/manual/security/"
+    },
+    {
+      "id": "omarchy-09-020",
+      "type": "basic",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "双系统 Windows 开启了 BitLocker 时，配置或关闭 Secure Boot 前应先做什么？",
+      "back": "先将 48 位恢复密钥保存到其他设备，然后在 Windows 管理员终端运行 `manage-bde -protectors -disable C: -RebootCount 0` 暂停 BitLocker，完成后再用 `enable` 恢复。",
+      "source_url": "https://omarchy.org/manual/security/"
+    },
+    {
+      "id": "omarchy-09-021",
+      "type": "cloze",
+      "chapter": "09 更新、快照与安全",
+      "tags": [
+        "omarchy",
+        "updates-security"
+      ],
+      "front": "手动检查、注册、验证或关闭 Secure Boot，依次使用 `sudo omarchy boot secure` 的 `--check`、`enable`、{{c1::status::子命令}} 和 `disable`。",
+      "back": "验证时应确认所有检查项均显示 `PASS`；日常推荐直接使用菜单 `Setup > Security > Secure Boot` 引导流程。",
+      "source_url": "https://omarchy.org/manual/security/"
+    },
+    {
+      "id": "omarchy-10-001",
+      "type": "basic",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "机器离线无法上传日志时，如何用 `omarchy debug` 导出诊断信息供后续求助？",
+      "back": "运行 `omarchy debug` 后在交互菜单选择 _Save in current directory_，会将日志保存为当前目录下的 `omarchy-debug.log`；联网时则可选 _Upload log_ 直接上传获取分享链接。",
+      "source_url": "https://omarchy.org/manual/troubleshooting/"
+    },
+    {
+      "id": "omarchy-10-004",
+      "type": "basic",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "登录或 `sudo` 时密码突然总是被拒绝（连续输错后）怎么办？",
+      "back": "连续输错 10 次会触发 2 分钟自动锁定。若有其他管理员账号，可按 `Ctrl + Alt + F2` 进终端执行 `sudo faillock --reset --user USERNAME` 立即解除。",
+      "source_url": "https://omarchy.org/manual/troubleshooting/"
+    },
+    {
+      "id": "omarchy-10-005",
+      "type": "cloze",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "密码正确却退回登录界面（常见于改坏 `~/.config/uwsm/env.d/`）时，按 `Ctrl + Alt + F2` 登录并运行 {{c1::journalctl -b -t omarchy-session --no-pager::命令}} 查看报错。",
+      "back": "将出错文件移出 `env.d/` 后即可登录，修复前建议用 `bash -n` 检查语法错误。",
+      "source_url": "https://omarchy.org/manual/troubleshooting/"
+    },
+    {
+      "id": "omarchy-10-006",
+      "type": "basic",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "什么是 `Tiny` 模式？如何临时进入或设为持久默认？",
+      "back": "仅启动 Hyprland、极简状态栏与启动器，适合救援或低内存设备。启动菜单选 _Tiny Omarchy_（或 Limine 内核行加 `omarchy.tiny`）临时进入；持久切换用 `omarchy system tiny on|off|status`。",
+      "source_url": "https://omarchy.org/manual/troubleshooting/"
+    },
+    {
+      "id": "omarchy-10-007",
+      "type": "basic",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "在部分 ASUS ROG / TUF 笔记本上，所有 `Super` 快捷键突然全部失效应先检查什么？",
+      "back": "很可能误触了固件级 Windows 键锁 `Fn + Super`，再按一次即可恢复（与切换 F1–F12 的 `Fn + Esc` 不同）。",
+      "source_url": "https://omarchy.org/manual/troubleshooting/"
+    },
+    {
+      "id": "omarchy-10-008",
+      "type": "cloze",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "想一键只读检测 Wi-Fi、蓝牙、音频、背光、触控板、显卡、电池与系统服务是否正常，可运行 {{c1::omarchy rollcall::命令}}。",
+      "back": "无需密码且自动脱敏个人隐私（如 SSID、序列号、用户名），可直接贴进 GitHub Issue。",
+      "source_url": "https://omarchy.org/manual/troubleshooting/"
+    },
+    {
+      "id": "omarchy-10-009",
+      "type": "basic",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "Wi-Fi、蓝牙、音频或触控板突然罢工时，重启整机前可先尝试什么？",
+      "back": "打开菜单 `Update > Hardware`，单独重启对应子系统（Wi-Fi、Bluetooth、Audio 或 Trackpad）。",
+      "source_url": "https://omarchy.org/manual/troubleshooting/"
+    },
+    {
+      "id": "omarchy-10-010",
+      "type": "basic",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "觉得笔记本内置扬声器声音发闷或失真，如何检查或关闭自动扬声器调音？",
+      "back": "运行 `omarchy audio tuning status` 查看状态，运行 `omarchy audio tuning off` 关闭调音恢复原生输出。",
+      "source_url": "https://omarchy.org/manual/troubleshooting/"
+    },
+    {
+      "id": "omarchy-10-011",
+      "type": "basic",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "1Password 的 SSH agent 或 CLI 授权弹窗不出现通常是什么原因？",
+      "back": "1) 未开启 `Settings > Advanced > Use Hardware Acceleration`（开启后需重启）；2) 开机后尚未启动过 1Password 应用。",
+      "source_url": "https://omarchy.org/manual/troubleshooting/"
+    },
+    {
+      "id": "omarchy-10-012",
+      "type": "cloze",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "想一次性卸载所有预装的额外软件（Web 应用、TUI 与可选桌面应用），可在菜单中执行 {{c1::Remove > Preinstalls::菜单路径}}。",
+      "back": "⚠️ 警告（破坏性操作）：该操作会批量移除全部预装额外应用及其对应快捷键，请确认后再执行。",
+      "source_url": "https://omarchy.org/manual/faq/"
+    },
+    {
+      "id": "omarchy-10-013",
+      "type": "basic",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "如何将顶栏时钟切换为 12 小时制显示？",
+      "back": "右键点击顶栏时钟循环切换格式，或运行 `omarchy bar set omarchy.clock format \"dddd h:mm AP\"`。",
+      "source_url": "https://omarchy.org/manual/faq/"
+    },
+    {
+      "id": "omarchy-10-014",
+      "type": "basic",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "如何测试硬盘的实时读写速度？",
+      "back": "使用菜单 `Trigger > Speed Test > Disk`，或在终端运行 `omarchy disk speedtest`。",
+      "source_url": "https://omarchy.org/manual/faq/"
+    },
+    {
+      "id": "omarchy-10-015",
+      "type": "basic",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "在 Omarchy 中如何添加局域网 IPP 网络打印机？",
+      "back": "从应用网格（`Super + Alt + Space`）打开 _Print Settings_ -> _Add_ -> _Network Printer > IPP_，填写地址与队列（通常为 `ipp/print`），现代打印机优先选 _IPP Everywhere_。",
+      "source_url": "https://omarchy.org/manual/faq/"
+    },
+    {
+      "id": "omarchy-10-016",
+      "type": "cloze",
+      "chapter": "10 故障排查与常见问题",
+      "tags": [
+        "omarchy",
+        "troubleshooting"
+      ],
+      "front": "自定义截图与录屏默认保存目录时，需在 `~/.config/uwsm/env.d/` 下导出 `OMASNAP_SCREENSHOT_DIR` 和 {{c1::OMARCHY_SCREENRECORD_DIR::环境变量名}}。",
+      "back": "截图目录（默认 `~/Pictures/Screenshots`）会自动创建；录屏目录需手动提前创建，修改后重启 Omarchy 生效。",
+      "source_url": "https://omarchy.org/manual/faq/"
+    }
+  ]
+}

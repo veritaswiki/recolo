@@ -6,6 +6,182 @@ pub const BUILTIN_NOTETYPE_BASIC_UID: str = "01900000-0000-7000-8000-00000000000
 pub const BUILTIN_NOTETYPE_BASIC_REVERSED_UID: str = "01900000-0000-7000-8000-000000000002"
 /// Deterministic UUIDv7 for the built-in "Cloze" note type (`Text`, `Back Extra`).
 pub const BUILTIN_NOTETYPE_CLOZE_UID: str = "01900000-0000-7000-8000-000000000003"
+priv const BUILTIN_NOTETYPE_TYPE_ANSWER_UID: str = "01900000-0000-7000-8000-000000000004"
+priv const ANKI_MODEL_ID_BASE: i64 = 1_700_000_000_000
+
+priv fn is_builtin_note_type_uid(uid: str) -> bool {
+    uid == BUILTIN_NOTETYPE_BASIC_UID
+        || uid == BUILTIN_NOTETYPE_BASIC_REVERSED_UID
+        || uid == BUILTIN_NOTETYPE_CLOZE_UID
+        || uid == BUILTIN_NOTETYPE_TYPE_ANSWER_UID
+}
+
+/// Assigns deterministic, collision-free Anki model IDs across all live note types
+/// before `deck_prefix` filtering. Pass 1 reserves valid positive imported `anki_mid`
+/// values in `uid ASC` order; Pass 2 fills the rest from `ANKI_MODEL_ID_BASE` upward,
+/// skipping any IDs already used or present in `extra_reserved`.
+priv fn assign_export_model_ids_with_reserved(
+    all_note_types: [NoteTypeBundle],
+    extra_reserved: Map<i64, bool>,
+) -> Map<str, i64> {
+    let uids: Vec<str> = Vec.with_capacity(all_note_types.len())
+    let raw_mids: Map<str, i64> = Map.new()
+    for b in all_note_types {
+        if b.note_type.deleted_at_ms is .Some(_) {
+            continue
+        }
+        let uid = b.note_type.uid.clone()
+        if !raw_mids.contains(uid) {
+            uids.push(uid.clone())
+        }
+        let m = match b.note_type.anki_mid {
+            .Some(v) => if v > 0 { v } else { 0 },
+            .None => 0,
+        }
+        raw_mids.insert(uid, m)
+    }
+    uids.sort()
+
+    let ids: Map<str, i64> = Map.new()
+    let used_mids: Map<i64, bool> = Map.new()
+
+    for i in 0u64..uids.len() {
+        let uid = uids[i]
+        let m = raw_mids.lookup(uid) ?? 0
+        if m > 0 && !used_mids.contains(m) {
+            ids.insert(uid.clone(), m)
+            used_mids.insert(m, true)
+        }
+    }
+
+    let next_mid: i64 = ANKI_MODEL_ID_BASE
+    for i in 0u64..uids.len() {
+        let uid = uids[i]
+        if ids.contains(uid) {
+            continue
+        }
+        while used_mids.contains(next_mid) || extra_reserved.contains(next_mid) {
+            next_mid = next_mid + 1
+        }
+        ids.insert(uid.clone(), next_mid)
+        used_mids.insert(next_mid, true)
+        next_mid = next_mid + 1
+    }
+
+    ids
+}
+
+priv fn allocate_next_unused_mid(mut claimed: Map<i64, bool>, mut reserved: Map<i64, bool>) -> i64 {
+    let next_mid: i64 = ANKI_MODEL_ID_BASE
+    while claimed.contains(next_mid) || reserved.contains(next_mid) {
+        next_mid = next_mid + 1
+    }
+    claimed.insert(next_mid, true)
+    reserved.insert(next_mid, true)
+    next_mid
+}
+
+priv fn has_existing_vault_state_in_tx(mut tx: bsqlite.Database) -> bool
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let note_rows = tx.query("SELECT 1 FROM notes LIMIT 1")?
+    if !note_rows.is_empty() {
+        return true
+    }
+    let nt_rows = tx.query("SELECT uid, anki_mid FROM note_types")?
+    let i: u64 = 0u64
+    while i < nt_rows.len() {
+        let uid = cell_str(nt_rows, i, 0u64)
+        if !is_builtin_note_type_uid(uid) {
+            return true
+        }
+        match cell_opt_i64(nt_rows, i, 1u64) {
+            .Some(v) => if v > 0 { return true },
+            .None => (),
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn materialize_note_type_mids_in_tx(mut tx: bsqlite.Database) -> Map<str, i64>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let rows = tx.query("SELECT uid, anki_mid, deleted_at_ms FROM note_types ORDER BY uid ASC")?
+    let live_uids: Vec<str> = Vec.with_capacity(rows.len())
+    let live_raw_mids: Map<str, Option<i64>> = Map.new()
+    let deleted_reserved: Map<i64, bool> = Map.new()
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let uid = cell_str(rows, i, 0u64)
+        let mid_opt = cell_opt_i64(rows, i, 1u64)
+        let del_opt = cell_opt_i64(rows, i, 2u64)
+        if del_opt is .Some(_) {
+            match mid_opt {
+                .Some(v) => if v > 0 { deleted_reserved.insert(v, true) },
+                .None => (),
+            }
+        } else {
+            live_uids.push(uid.clone())
+            live_raw_mids.insert(uid, mid_opt)
+        }
+        i = i + 1u64
+    }
+
+    let assigned: Map<str, i64> = Map.new()
+    let used_mids: Map<i64, bool> = Map.new()
+    for uid in live_uids {
+        match live_raw_mids.lookup(uid) {
+            .Some(opt_mid) => match opt_mid {
+                .Some(v) => if v > 0 && !used_mids.contains(v) {
+                    assigned.insert(uid.clone(), v)
+                    used_mids.insert(v, true)
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+
+    let next_mid: i64 = ANKI_MODEL_ID_BASE
+    for uid in live_uids {
+        if assigned.contains(uid) {
+            continue
+        }
+        while used_mids.contains(next_mid) || deleted_reserved.contains(next_mid) {
+            next_mid = next_mid + 1
+        }
+        assigned.insert(uid.clone(), next_mid)
+        used_mids.insert(next_mid, true)
+        next_mid = next_mid + 1
+    }
+
+    for uid in live_uids {
+        match assigned.lookup(uid) {
+            .Some(new_mid) => {
+                let unchanged = match live_raw_mids.lookup(uid) {
+                    .Some(opt_mid) => match opt_mid {
+                        .Some(cur) => cur == new_mid,
+                        .None => false,
+                    },
+                    .None => false,
+                }
+                if !unchanged {
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.Int(new_mid),
+                        bsqlite.OwnedVal.text(uid),
+                    ]
+                    let _ = tx.exec_params("UPDATE note_types SET anki_mid = ? WHERE uid = ?", p.view_of())?
+                }
+            }
+            .None => (),
+        }
+    }
+
+    assigned
+}
 
 /// Note type metadata row (`note_types` table, schema v2).
 @derive(Eq, Show, std.Json)
@@ -533,13 +709,41 @@ pub fn create_note_type(mut db: bsqlite.Database, input: NewNoteType) -> NoteTyp
     let sort_ord = if input.sort_field_ord < 0 { 0 } else { input.sort_field_ord }
 
     db.transaction_immediate(|mut tx: bsqlite.Database| -> NoteTypeBundle {
+        if has_existing_vault_state_in_tx(mut tx)? || (input.anki_mid is .None) {
+            let _ = materialize_note_type_mids_in_tx(mut tx)?
+        }
+        let existing_rows = tx.query("SELECT anki_mid, deleted_at_ms FROM note_types")?
+        let claimed: Map<i64, bool> = Map.new()
+        let reserved: Map<i64, bool> = Map.new()
+        let ei: u64 = 0u64
+        while ei < existing_rows.len() {
+            match cell_opt_i64(existing_rows, ei, 0u64) {
+                .Some(v) => if v > 0 {
+                    reserved.insert(v, true)
+                    if cell_opt_i64(existing_rows, ei, 1u64) is .None {
+                        claimed.insert(v, true)
+                    }
+                },
+                .None => (),
+            }
+            ei = ei + 1u64
+        }
+        let final_mid = match input.anki_mid {
+            .Some(v) => if v > 0 && !claimed.contains(v) {
+                v
+            } else {
+                allocate_next_unused_mid(mut claimed, mut reserved)
+            },
+            .None => allocate_next_unused_mid(mut claimed, mut reserved),
+        }
+
         let p_nt: Vec<bsqlite.OwnedVal> = [
             bsqlite.OwnedVal.text(uid.clone()),
             bsqlite.OwnedVal.text(clean_name.clone()),
             bsqlite.OwnedVal.text(input.kind.clone()),
             bsqlite.OwnedVal.text(input.css.clone()),
             bsqlite.OwnedVal.Int(sort_ord),
-            opt_i64_param(input.anki_mid),
+            bsqlite.OwnedVal.Int(final_mid),
             bsqlite.OwnedVal.Int(input.updated_at_ms),
         ]
         let _ = exec_returning_i64(
@@ -591,6 +795,7 @@ pub fn create_note_type(mut db: bsqlite.Database, input: NewNoteType) -> NoteTyp
             )?
         }
 
+        let _ = materialize_note_type_mids_in_tx(mut tx)?
         match get_note_type_bundle(mut tx, uid.clone())? {
             .Some(b) => b,
             .None => fail Error.NotFound { entity: "note_type", uid: uid.clone() },
@@ -639,6 +844,7 @@ pub fn update_note_type_template(
             fail Error.NotFound { entity: "note_type_template", uid: "${note_type_uid}#${template_ord}" }
         }
 
+        let _ = materialize_note_type_mids_in_tx(mut tx)?
         match get_note_type_bundle(mut tx, note_type_uid.clone())? {
             .Some(b) => b,
             .None => fail Error.NotFound { entity: "note_type", uid: note_type_uid.clone() },
@@ -760,6 +966,7 @@ priv fn sync_note_cards_in_tx(
     note_uid: str,
     now_ms: i64,
     previous: Option<NoteRecord>,
+    previous_bundle: Option<NoteTypeBundle> = .None,
 ) -> Vec<CardRecord>
     needs { std.sys.Fs, std.sys.Random }
     fails { bsqlite.Error, std.os.Errno, Error }
@@ -798,8 +1005,12 @@ priv fn sync_note_cards_in_tx(
     // Removing and then reintroducing an ordinal still restores its original UID.
     let previous_ordinals: Map<i64, bool> = Map.new()
     if has_deleted && previous is .Some(old) {
-        if sync_note_type_uid(old) == bundle.note_type.uid {
-            for ord in desired_card_ordinals(old, bundle) {
+        let prev_b = match previous_bundle {
+            .Some(b) => b,
+            .None => bundle.clone(),
+        }
+        if sync_note_type_uid(old) == prev_b.note_type.uid {
+            for ord in desired_card_ordinals(old, prev_b) {
                 previous_ordinals.insert(ord.to_i64(), true)
             }
         }
@@ -876,6 +1087,7 @@ pub fn sync_cards_for_note_type(
     mut db: bsqlite.Database,
     note_type_uid: str,
     now_ms: i64,
+    previous_bundle: Option<NoteTypeBundle> = .None,
 ) -> u64
     needs { std.sys.Fs, std.sys.Random }
     fails { bsqlite.Error, std.os.Errno, Error }
@@ -890,8 +1102,11 @@ pub fn sync_cards_for_note_type(
         let i: u64 = 0u64
         while i < rows.len() {
             let n_uid = cell_str(rows, i, 0u64)
-            let prev = get_note(mut tx, n_uid)?
-            let _ = sync_note_cards_in_tx(mut tx, n_uid, now_ms, prev)?
+            let prev: Option<NoteRecord> = match previous_bundle {
+                .Some(_) => get_note(mut tx, n_uid)?,
+                .None => .None,
+            }
+            let _ = sync_note_cards_in_tx(mut tx, n_uid, now_ms, prev, previous_bundle.clone())?
             count = count + 1u64
             i = i + 1u64
         }
@@ -899,7 +1114,7 @@ pub fn sync_cards_for_note_type(
     })?
 }
 
-priv fn collect_markdown_media_names(field_md: str, mut seen: Map<str, bool>, mut out: Vec<str>) {
+fn collect_markdown_media_names(field_md: str, mut seen: Map<str, bool>, mut out: Vec<str>) {
     let n = field_md.len()
     let i: u64 = 0u64
     while i + 4u64 < n {
@@ -937,6 +1152,38 @@ priv fn collect_markdown_media_names(field_md: str, mut seen: Map<str, bool>, mu
             }
         }
         i = i + 1u64
+    }
+}
+
+/// Keep literal media from both sides, including sections that are
+/// currently hidden. A filename containing a field expression is not literal.
+priv fn collect_template_media(bundles: [NoteTypeBundle], mut seen: Map<str, bool>, mut out: Vec<str>) {
+    let image_seen: Map<str, bool> = Map.new()
+    for bundle in bundles {
+        for t in bundle.templates {
+            for format in [t.qfmt.clone(), t.afmt.clone()] {
+                let sounds = recolo.domain.extract_sound_tags(format)
+                let names = sounds.sound_files
+                if sounds.text_without_sounds.contains("<") {
+                    let html = recolo.domain.sanitize_anki_html(sounds.text_without_sounds)
+                    collect_field_media_names(html, mut image_seen, mut names)
+                }
+                for name in names {
+                    if !name.contains("{{") && !seen.contains(name) {
+                        seen.insert(name.clone(), true)
+                        out.push(name.clone())
+                    }
+                }
+            }
+        }
+        if !bundle.note_type.css.is_empty() {
+            for name in recolo.domain.extract_css_media_filenames(bundle.note_type.css) {
+                if !seen.contains(name) {
+                    seen.insert(name.clone(), true)
+                    out.push(name.clone())
+                }
+            }
+        }
     }
 }
 
@@ -1051,6 +1298,7 @@ pub fn create_typed_note_with_cards(
         if input.require_cards && cards.is_empty() {
             fail Error.InvalidArgument { msg: "No cards generated. Check the question fields and cloze markers." }
         }
+        let _ = materialize_note_type_mids_in_tx(mut tx)?
         let note = match get_note(mut tx, note_uid.clone())? {
             .Some(n) => n,
             .None => fail Error.NotFound { entity: "note", uid: note_uid.clone() },

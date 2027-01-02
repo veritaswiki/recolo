@@ -426,6 +426,7 @@ pub fn refresh_ui_domains(mut s: DesktopSession, mask: RefreshMask, after_rating
     let cum_rev_global: i64 = 0
     let reviewed_today: u64 = 0u64
     let new_today: u64 = 0u64
+    let last_global_day: Option<i64> = .None
     let snapshot_opt: Option<recolo.sched.QueueSnapshot> = .None
     let decks_opt: Option<Vec<recolo.storage.DeckRecord>> = .None
     let plan_opt: Option<recolo.storage.StudyPlan> = .None
@@ -590,6 +591,9 @@ pub fn refresh_ui_domains(mut s: DesktopSession, mask: RefreshMask, after_rating
             if row.cum_reviews_global > cum_rev_global {
                 cum_rev_global = row.cum_reviews_global
             }
+            if match last_global_day { .None => true, .Some(prev_d) => row.day_offset > prev_d } {
+                last_global_day = .Some(row.day_offset)
+            }
             if row.day_offset == current_day {
                 if row.reviews_today > 0 {
                     reviewed_today = row.reviews_today.to_u64()
@@ -656,6 +660,7 @@ pub fn refresh_ui_domains(mut s: DesktopSession, mask: RefreshMask, after_rating
                     policy,
                     now_ms,
                     current_day,
+                    last_global_day,
                     epoch_day,
                     rollover_hour,
                     cum_new_global,

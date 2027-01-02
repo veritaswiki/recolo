@@ -808,7 +808,8 @@ priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<s
         return .Some(":root[data-theme='dark'] ${scope_selector}")
     }
 
-    // Pass 1: Detect and remove `.nightMode` / `.night_mode` tokens (case-insensitive).
+    // Pass 1: Detect and remove `.nightMode` / `.night_mode` tokens (case-insensitive)
+    // outside quoted strings and attribute selectors `[...]`.
     let is_night = false
     let n = sel.len()
     let first_dot = std.text.find_byte_in(sel, 0, n, 46)
@@ -817,25 +818,58 @@ priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<s
     } else {
         let stripped = std.text.with_capacity(n)
         let seg_start: u64 = 0
-        let i = first_dot
+        let i: u64 = 0
+        let p1_quote: u8 = 0u8
+        let p1_bracket: u64 = 0
         while i < n {
-            if slice_matches_ci_at(sel, i, ".nightmode") && san_is_word_boundary_after(sel, i + 10) {
-                if i > seg_start { stripped.push(sel[seg_start..i]) }
-                is_night = true
-                seg_start = i + 10
-                if seg_start >= n { break }
-                i = std.text.find_byte_in(sel, seg_start, n, 46)
+            let b = std.text.byte(sel, i)
+            if p1_quote != 0u8 {
+                if b == 92 && i + 1 < n {
+                    i = i + 2
+                    continue
+                }
+                if b == p1_quote {
+                    p1_quote = 0u8
+                }
+                i = i + 1
                 continue
             }
-            if slice_matches_ci_at(sel, i, ".night_mode") && san_is_word_boundary_after(sel, i + 11) {
-                if i > seg_start { stripped.push(sel[seg_start..i]) }
-                is_night = true
-                seg_start = i + 11
-                if seg_start >= n { break }
-                i = std.text.find_byte_in(sel, seg_start, n, 46)
+            if b == 92 && i + 1 < n {
+                i = i + 2
                 continue
             }
-            i = std.text.find_byte_in(sel, i + 1, n, 46)
+            if b == 34 || b == 39 {
+                p1_quote = b
+                i = i + 1
+                continue
+            }
+            if b == 91 {
+                p1_bracket = p1_bracket + 1
+                i = i + 1
+                continue
+            }
+            if b == 93 {
+                if p1_bracket > 0 { p1_bracket = p1_bracket - 1 }
+                i = i + 1
+                continue
+            }
+            if p1_bracket == 0 && b == 46 {
+                if slice_matches_ci_at(sel, i, ".nightmode") && san_is_word_boundary_after(sel, i + 10) {
+                    if i > seg_start { stripped.push(sel[seg_start..i]) }
+                    is_night = true
+                    seg_start = i + 10
+                    i = seg_start
+                    continue
+                }
+                if slice_matches_ci_at(sel, i, ".night_mode") && san_is_word_boundary_after(sel, i + 11) {
+                    if i > seg_start { stripped.push(sel[seg_start..i]) }
+                    is_night = true
+                    seg_start = i + 11
+                    i = seg_start
+                    continue
+                }
+            }
+            i = i + 1
         }
         if !is_night {
             sel
@@ -848,13 +882,16 @@ priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<s
     }
 
     // Pass 2: Replace `.card`, standalone `body`, `html`, `:root` with `scope_selector`.
-    // Track `paren_depth` and top-level sibling combinators (`+`/`~`) so functional
-    // pseudo-classes like `:not(.card)` or `:is(.card, *)` and sibling selectors like
-    // `.card + div` cannot bypass `.recolo-note-scope` prefixing and style the host UI.
+    // Track quotes, backslash escapes, `bracket_depth`, `paren_depth`, and top-level sibling
+    // combinators (`+`/`~`) so quoted characters like `[x=")"]` or functional pseudo-classes
+    // like `:not([x=")"].card)` / `:has([x=")"] .card)` cannot bypass `.recolo-note-scope`
+    // prefixing and style the host UI.
     let m = after_night.len()
     let replaced = std.text.with_capacity(m + scope_selector.len() + 16)
     let seg_start: u64 = 0
     let j: u64 = 0
+    let quote: u8 = 0u8
+    let bracket_depth: u64 = 0
     let paren_depth: u64 = 0
     let has_root_scope = false
     let did_replace = false
@@ -862,6 +899,42 @@ priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<s
     let has_top_sibling_combinator = false
     while j < m {
         let b = std.text.byte(after_night, j)
+        if quote != 0u8 {
+            if b == 92 && j + 1 < m {
+                j = j + 2
+                continue
+            }
+            if b == quote {
+                quote = 0u8
+            }
+            j = j + 1
+            continue
+        }
+        if b == 92 && j + 1 < m {
+            j = j + 2
+            continue
+        }
+        if b == 34 || b == 39 {
+            quote = b
+            j = j + 1
+            continue
+        }
+        if b == 91 {
+            bracket_depth = bracket_depth + 1
+            j = j + 1
+            continue
+        }
+        if b == 93 {
+            if bracket_depth > 0 {
+                bracket_depth = bracket_depth - 1
+            }
+            j = j + 1
+            continue
+        }
+        if bracket_depth > 0 {
+            j = j + 1
+            continue
+        }
         if b == 40 {
             paren_depth = paren_depth + 1
             j = j + 1
@@ -948,6 +1021,7 @@ priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<s
 priv fn san_scope_selector_list_into(raw_list: str, scope_selector: str, mut out: str) {
     let n = raw_list.len()
     let i: u64 = 0
+    let quote: u8 = 0u8
     let paren_depth: u64 = 0
     let bracket_depth: u64 = 0
     let seg_start: u64 = 0
@@ -957,16 +1031,35 @@ priv fn san_scope_selector_list_into(raw_list: str, scope_selector: str, mut out
             is_sep = true
         } else {
             let b = std.text.byte(raw_list, i)
-            if b == 40 {
-                paren_depth = paren_depth + 1
-            } else if b == 41 && paren_depth > 0 {
-                paren_depth = paren_depth - 1
+            if quote != 0u8 {
+                if b == 92 && i + 1 < n {
+                    i = i + 2
+                    continue
+                }
+                if b == quote {
+                    quote = 0u8
+                }
+                i = i + 1
+                continue
+            }
+            if b == 92 && i + 1 < n {
+                i = i + 2
+                continue
+            }
+            if b == 34 || b == 39 {
+                quote = b
             } else if b == 91 {
                 bracket_depth = bracket_depth + 1
             } else if b == 93 && bracket_depth > 0 {
                 bracket_depth = bracket_depth - 1
-            } else if b == 44 && paren_depth == 0 && bracket_depth == 0 {
-                is_sep = true
+            } else if bracket_depth == 0 {
+                if b == 40 {
+                    paren_depth = paren_depth + 1
+                } else if b == 41 && paren_depth > 0 {
+                    paren_depth = paren_depth - 1
+                } else if b == 44 && paren_depth == 0 {
+                    is_sep = true
+                }
             }
         }
         if is_sep {
@@ -1488,6 +1581,19 @@ priv fn san_sanitize_img_src(decoded_val: str) -> Option<str> {
     match (ok_raw, ok_multi) {
         (.Some(safe), .Some(_)) => .Some("recolo-asset://media/${safe}"),
         _ => .None,
+    }
+}
+
+/// Resolve a raw HTML src attribute to the same local filename used by the renderer.
+/// The characters in a literal attachment name or a sound tag are already decoded.
+pub fn anki_media_filename_from_src(raw: str) -> Option<str> {
+    match san_sanitize_img_src(san_decode_html_entities(raw)) {
+        .Some(url) => {
+            let prefix = "recolo-asset://media/"
+            let name: view str = url[prefix.len()..url.len()]
+            .Some(name.to_owned())
+        }
+        .None => .None,
     }
 }
 
@@ -2467,4 +2573,377 @@ pub fn clean_plain_snippet(raw: str, is_markdown: bool, max_chars: u64) -> str {
     }
     let cut: view str = collapsed[0u64..pos]
     "${cut.to_owned()}…"
+}
+
+// ---------------------------------------------------------------------------
+// Lexical CSS `url(...)` local media extractor (`extract_css_media_filenames`)
+// ---------------------------------------------------------------------------
+
+priv fn san_is_css_url_ident_prev(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 92u8 || b >= 128u8
+}
+
+priv fn san_skip_css_comment_at(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let j = start + 2u64
+    while j + 1u64 < n {
+        if std.text.byte(s, j) == 42u8 && std.text.byte(s, j + 1u64) == 47u8 {
+            return j + 2u64
+        }
+        j = j + 1u64
+    }
+    n
+}
+
+priv fn san_skip_css_ws(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let j = start
+    while j < n && is_html_space(std.text.byte(s, j)) {
+        j = j + 1u64
+    }
+    j
+}
+
+priv fn san_skip_css_ws_and_comments(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let j = start
+    while j < n {
+        j = san_skip_css_ws(s, j)
+        if j + 1u64 < n && std.text.byte(s, j) == 47u8 && std.text.byte(s, j + 1u64) == 42u8 {
+            j = san_skip_css_comment_at(s, j)
+        } else {
+            break
+        }
+    }
+    j
+}
+
+priv fn san_skip_css_string_at(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let quote = std.text.byte(s, start)
+    let j = start + 1u64
+    while j < n {
+        let b = std.text.byte(s, j)
+        if b == quote {
+            return j + 1u64
+        }
+        if b == 10u8 || b == 13u8 || b == 12u8 {
+            return j
+        }
+        if b == 92u8 {
+            if j + 1u64 >= n {
+                return n
+            }
+            if std.text.byte(s, j + 1u64) == 13u8 && j + 2u64 < n && std.text.byte(s, j + 2u64) == 10u8 {
+                j = j + 3u64
+            } else {
+                j = j + 2u64
+            }
+            continue
+        }
+        j = j + 1u64
+    }
+    n
+}
+
+priv fn san_percent_decode_utf8(s: str) -> Option<str> {
+    let n = s.len()
+    let first_pct = std.text.find_byte_in(s, 0u64, n, 37u8)
+    if first_pct == n {
+        return .Some(s.clone())
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == 37u8 {
+            if i + 2u64 >= n {
+                return .None
+            }
+            let h1 = san_hex_digit(std.text.byte(s, i + 1u64))
+            let h2 = san_hex_digit(std.text.byte(s, i + 2u64))
+            match (h1, h2) {
+                (.Some(a), .Some(c)) => {
+                    bytes.push((a << 4u8) | c)
+                    i = i + 3u64
+                }
+                _ => return .None,
+            }
+        } else {
+            bytes.push(b)
+            i = i + 1u64
+        }
+    }
+    let decoded = try { std.text.from_utf8_slice(bytes.view_of())? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(decoded)
+}
+
+priv fn san_css_url_to_media_filename(raw: str) -> Option<str> {
+    let n = raw.len()
+    if n == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let cut = n
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if b < 32u8 || b == 127u8 || b == 92u8 {
+            return .None
+        }
+        if cut == n && (b == 63u8 || b == 35u8) {
+            cut = i
+        }
+        i = i + 1u64
+    }
+    let (a, b) = san_trim_spaces_bounds(raw, 0u64, cut)
+    if b <= a {
+        return .None
+    }
+    let path: view str = raw[a..b]
+    let rest_start: u64 = 0u64
+    let had_prefix = false
+    if slice_matches_ci_at(path, 0u64, "recolo-asset://media/") {
+        rest_start = 21u64
+        had_prefix = true
+    } else if slice_matches_ci_at(path, 0u64, "/media/") {
+        rest_start = 7u64
+        had_prefix = true
+    } else if slice_matches_ci_at(path, 0u64, "./media/") {
+        rest_start = 8u64
+        had_prefix = true
+    } else if slice_matches_ci_at(path, 0u64, "media/") {
+        rest_start = 6u64
+        had_prefix = true
+    }
+    let candidate: view str = if had_prefix {
+        path[rest_start..path.len()]
+    } else {
+        if std.text.byte(path, 0u64) == 47u8
+            || slice_matches_at(path, 0u64, "./")
+            || slice_matches_at(path, 0u64, "../")
+            || std.text.find_byte_in(path, 0u64, path.len(), 58u8) != path.len()
+        {
+            return .None
+        }
+        path
+    }
+    if candidate.is_empty() {
+        return .None
+    }
+    let decoded = match san_percent_decode_utf8(candidate.to_owned()) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let di: u64 = 0u64
+    while di < decoded.len() {
+        let db = std.text.byte(decoded, di)
+        if db < 32u8 || db == 127u8 {
+            return .None
+        }
+        di = di + 1u64
+    }
+    sanitize_anki_media_filename(decoded)
+}
+
+/// CSS Syntax Level 3 §4.3.7: consumes an escaped code point starting at `bs_pos` (`s[bs_pos] == '\\'`,
+/// caller already verified `bs_pos + 1 < s.len()` and `s[bs_pos + 1]` is not a newline), appending the
+/// decoded UTF-8 code point into `mut out` and returning the index immediately after the escape.
+priv fn san_consume_css_escape(s: str, bs_pos: u64, mut out: str) -> u64 {
+    let n = s.len()
+    let j = bs_pos + 1u64
+    let cp: u64 = 0u64
+    let count: u64 = 0u64
+    while j < n && count < 6u64 {
+        match san_hex_digit(std.text.byte(s, j)) {
+            .Some(d) => {
+                cp = cp * 16u64 + d.to_u64()
+                j = j + 1u64
+                count = count + 1u64
+            }
+            .None => break,
+        }
+    }
+    if count > 0u64 {
+        if j < n {
+            let ws = std.text.byte(s, j)
+            if ws == 13u8 && j + 1u64 < n && std.text.byte(s, j + 1u64) == 10u8 {
+                j = j + 2u64
+            } else if is_html_space(ws) {
+                j = j + 1u64
+            }
+        }
+        let scalar: u32 = if cp == 0u64 || (cp >= 0xD800u64 && cp <= 0xDFFFu64) || cp > 0x10_FFFFu64 {
+            0xFFFDu32
+        } else {
+            cp.to_u32()
+        }
+        std.text.push_scalar(mut out, scalar)
+        return j
+    }
+    let dec = std.text.decode_char(s, j)
+    let ch: view str = s[j..j + dec.len]
+    out.push(ch)
+    j + dec.len
+}
+
+/// Extracts deduplicated local media filenames referenced by CSS `url(...)` tokens
+/// in first-seen order. Ignores CSS comments, ordinary CSS strings, non-boundary
+/// identifiers (e.g. `my-url(...)`), external/dangerous schemes, and invalid filenames.
+pub fn extract_css_media_filenames(raw_css: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = raw_css.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(raw_css, i)
+        if b == 47u8 && i + 1u64 < n && std.text.byte(raw_css, i + 1u64) == 42u8 {
+            i = san_skip_css_comment_at(raw_css, i)
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            i = san_skip_css_string_at(raw_css, i)
+            continue
+        }
+        if (b == 117u8 || b == 85u8)
+            && slice_matches_ci_at(raw_css, i, "url(")
+            && (i == 0u64 || !san_is_css_url_ident_prev(std.text.byte(raw_css, i - 1u64)))
+        {
+            let j0 = san_skip_css_ws(raw_css, i + 4u64)
+            let j1 = san_skip_css_ws_and_comments(raw_css, j0)
+            if j1 < n && (std.text.byte(raw_css, j1) == 34u8 || std.text.byte(raw_css, j1) == 39u8) {
+                let quote = std.text.byte(raw_css, j1)
+                let k = j1 + 1u64
+                let closed = false
+                let raw_buf = std.text.with_capacity(64u64)
+                let seg_start = k
+                while k < n {
+                    let c = std.text.byte(raw_css, k)
+                    if c == quote {
+                        if k > seg_start {
+                            raw_buf.push(raw_css[seg_start..k])
+                        }
+                        closed = true
+                        k = k + 1u64
+                        break
+                    }
+                    if c == 10u8 || c == 13u8 || c == 12u8 {
+                        break
+                    }
+                    if c == 92u8 {
+                        if k > seg_start {
+                            raw_buf.push(raw_css[seg_start..k])
+                        }
+                        if k + 1u64 >= n {
+                            k = n
+                            break
+                        }
+                        let nb = std.text.byte(raw_css, k + 1u64)
+                        if nb == 13u8 && k + 2u64 < n && std.text.byte(raw_css, k + 2u64) == 10u8 {
+                            k = k + 3u64
+                        } else if nb == 10u8 || nb == 13u8 || nb == 12u8 {
+                            k = k + 2u64
+                        } else {
+                            k = san_consume_css_escape(raw_css, k, mut raw_buf)
+                        }
+                        seg_start = k
+                        continue
+                    }
+                    k = k + 1u64
+                }
+                if closed {
+                    let after = san_skip_css_ws_and_comments(raw_css, k)
+                    if after < n && std.text.byte(raw_css, after) == 41u8 {
+                        match san_css_url_to_media_filename(raw_buf) {
+                            .Some(name) => {
+                                if !san_vec_contains(out.view_of(), name) {
+                                    out.push(name)
+                                }
+                            }
+                            .None => ()
+                        }
+                        i = after + 1u64
+                    } else {
+                        i = after
+                    }
+                } else {
+                    i = k
+                }
+                continue
+            }
+            if j1 > j0 {
+                i = j1
+                continue
+            }
+            let k = j0
+            let bad = false
+            let hit_comment = false
+            let raw_buf = std.text.with_capacity(64u64)
+            let seg_start = j0
+            while k < n {
+                let c = std.text.byte(raw_css, k)
+                if c == 41u8 || is_html_space(c) {
+                    if k > seg_start {
+                        raw_buf.push(raw_css[seg_start..k])
+                    }
+                    break
+                }
+                if c == 47u8 && k + 1u64 < n && std.text.byte(raw_css, k + 1u64) == 42u8 {
+                    bad = true
+                    hit_comment = true
+                    break
+                }
+                if c == 92u8 {
+                    if k > seg_start {
+                        raw_buf.push(raw_css[seg_start..k])
+                    }
+                    if k + 1u64 >= n {
+                        bad = true
+                        k = n
+                        break
+                    }
+                    let nb = std.text.byte(raw_css, k + 1u64)
+                    if nb == 10u8 || nb == 13u8 || nb == 12u8 {
+                        bad = true
+                        break
+                    }
+                    k = san_consume_css_escape(raw_css, k, mut raw_buf)
+                    seg_start = k
+                    continue
+                }
+                if c == 34u8 || c == 39u8 || c == 40u8 || c < 32u8 || c == 127u8 {
+                    bad = true
+                    break
+                }
+                k = k + 1u64
+            }
+            if !bad {
+                let after = san_skip_css_ws(raw_css, k)
+                if after < n && std.text.byte(raw_css, after) == 41u8 {
+                    if !raw_buf.is_empty() {
+                        match san_css_url_to_media_filename(raw_buf) {
+                            .Some(name) => {
+                                if !san_vec_contains(out.view_of(), name) {
+                                    out.push(name)
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                    i = after + 1u64
+                } else {
+                    i = after
+                }
+            } else if hit_comment {
+                i = san_skip_css_comment_at(raw_css, k)
+            } else if k < n && (std.text.byte(raw_css, k) == 34u8 || std.text.byte(raw_css, k) == 39u8) {
+                i = k
+            } else {
+                i = k + 1u64
+            }
+            continue
+        }
+        i = i + 1u64
+    }
+    out
 }

@@ -700,6 +700,11 @@ function renderTagChips(containerEl, tags) {
     .join('');
 }
 
+/** True when rendered card HTML shows nothing: empty wrappers and answer rules only. */
+function isBlankHtml(html) {
+  return !String(html || '').replace(/<(?!img|audio|video|svg)[^>]*>/gi, '').replace(/&nbsp;/g, '').trim();
+}
+
 /**
  * Render Split-Pane Card & Template Studio into `containerEl`.
  */
@@ -767,7 +772,7 @@ export function renderEditorView(containerEl, state, actions) {
               <div class="editor-preview-panel">
                 <div class="editor-preview-header" data-preview-header></div>
                 <div class="editor-preview-canvas">
-                  <div class="card-surface-shell is-compact" style="width:100%;max-width:560px;" data-preview-shell>
+                  <div class="card-surface-shell is-compact" data-preview-shell>
                     <div id="editor-preview-surface" style="width:100%;"></div>
                   </div>
                 </div>
@@ -825,13 +830,13 @@ export function renderEditorView(containerEl, state, actions) {
             <button type="button" id="editor-save" class="btn btn-accent btn-sm" ${ed.saving ? 'disabled' : ''}>
               ${icon('check', 14)}
               <span>${escapeHtml(ed.saving ? t(lang, 'editor.saving') : t(lang, 'editor.save'))}</span>
-              <kbd class="kbd" style="background:rgba(255,255,255,0.18);border-color:rgba(255,255,255,0.22);color:inherit;box-shadow:none;">${escapeHtml(modKeyLabel('S'))}</kbd>
+              <kbd class="kbd">${escapeHtml(modKeyLabel('S'))}</kbd>
             </button>
           ` : `
             <button type="button" id="editor-save-template" class="btn btn-accent btn-sm" ${ed.saving ? 'disabled' : ''}>
               ${icon('check', 14)}
               <span>${escapeHtml(ed.saving ? t(lang, 'editor.saving') : t(lang, 'editor.saveTemplate'))}</span>
-              <kbd class="kbd" style="background:rgba(255,255,255,0.18);border-color:rgba(255,255,255,0.22);color:inherit;box-shadow:none;">${escapeHtml(modKeyLabel('S'))}</kbd>
+              <kbd class="kbd">${escapeHtml(modKeyLabel('S'))}</kbd>
             </button>
           `}
         </div>
@@ -884,33 +889,33 @@ export function renderEditorView(containerEl, state, actions) {
     if (ed.tab === 'fields') {
       leftEl.innerHTML = `
         <div class="editor-format-bar" role="toolbar" aria-label="Formatting">
-          <button type="button" class="btn btn-ghost btn-sm" data-fmt="bold" title="${escapeAttr(`${t(lang, 'editor.bold')} (${modKeyLabel('B')})`)}">
+          <button type="button" class="btn btn-ghost btn-sm is-glyph" data-fmt="bold" title="${escapeAttr(`${t(lang, 'editor.bold')} (${modKeyLabel('B')})`)}">
             ${icon('bold', 14)}
-            <span>${escapeHtml(t(lang, 'editor.bold'))}</span>
+            <span class="sr-only">${escapeHtml(t(lang, 'editor.bold'))}</span>
           </button>
-          <button type="button" class="btn btn-ghost btn-sm" data-fmt="italic" title="${escapeAttr(`${t(lang, 'editor.italic')} (${modKeyLabel('I')})`)}">
+          <button type="button" class="btn btn-ghost btn-sm is-glyph" data-fmt="italic" title="${escapeAttr(`${t(lang, 'editor.italic')} (${modKeyLabel('I')})`)}">
             ${icon('italic', 14)}
-            <span>${escapeHtml(t(lang, 'editor.italic'))}</span>
+            <span class="sr-only">${escapeHtml(t(lang, 'editor.italic'))}</span>
           </button>
-          <button type="button" class="btn btn-ghost btn-sm" data-fmt="code" title="${escapeAttr(t(lang, 'editor.code'))}">
+          <button type="button" class="btn btn-ghost btn-sm is-glyph" data-fmt="code" title="${escapeAttr(t(lang, 'editor.code'))}">
             ${icon('code', 14)}
-            <span>${escapeHtml(t(lang, 'editor.code'))}</span>
+            <span class="sr-only">${escapeHtml(t(lang, 'editor.code'))}</span>
           </button>
-          <button type="button" class="btn btn-ghost btn-sm" data-fmt="table" title="${escapeAttr(t(lang, 'editor.table'))}">
+          <button type="button" class="btn btn-ghost btn-sm is-glyph" data-fmt="table" title="${escapeAttr(t(lang, 'editor.table'))}">
             ${icon('table', 14)}
-            <span>${escapeHtml(t(lang, 'editor.table'))}</span>
+            <span class="sr-only">${escapeHtml(t(lang, 'editor.table'))}</span>
           </button>
-          <button type="button" class="btn btn-ghost btn-sm" data-fmt="furigana" title="${escapeAttr(t(lang, 'editor.furigana'))}">
-            <span class="mono" style="font-size:11.5px;font-weight:600;">あ</span>
-            <span>${escapeHtml(t(lang, 'editor.furigana'))}</span>
+          <button type="button" class="btn btn-ghost btn-sm is-glyph" data-fmt="furigana" title="${escapeAttr(t(lang, 'editor.furigana'))}">
+            <ruby aria-hidden="true">漢<rt>かん</rt></ruby>
+            <span class="sr-only">${escapeHtml(t(lang, 'editor.furigana'))}</span>
           </button>
-          <button type="button" class="btn btn-ghost btn-sm" data-fmt="math-inline" title="${escapeAttr(t(lang, 'editor.inlineMath'))}">
-            <span class="mono" style="font-weight:600;">$x$</span>
-            <span>${escapeHtml(t(lang, 'editor.inlineMath'))}</span>
+          <button type="button" class="btn btn-ghost btn-sm is-glyph" data-fmt="math-inline" title="${escapeAttr(t(lang, 'editor.inlineMath'))}">
+            <span class="fmt-math" aria-hidden="true">x²</span>
+            <span class="sr-only">${escapeHtml(t(lang, 'editor.inlineMath'))}</span>
           </button>
-          <button type="button" class="btn btn-ghost btn-sm" data-fmt="math-block" title="${escapeAttr(t(lang, 'editor.blockMath'))}">
-            <span class="mono" style="font-weight:600;">$$</span>
-            <span>${escapeHtml(t(lang, 'editor.blockMath'))}</span>
+          <button type="button" class="btn btn-ghost btn-sm is-glyph" data-fmt="math-block" title="${escapeAttr(t(lang, 'editor.blockMath'))}">
+            <span class="fmt-math" aria-hidden="true">∑</span>
+            <span class="sr-only">${escapeHtml(t(lang, 'editor.blockMath'))}</span>
           </button>
           ${showCloze ? `
             <button type="button" id="btn-insert-cloze" class="btn btn-soft btn-sm" data-fmt="cloze" title="${escapeAttr(`${t(lang, 'editor.addCloze')} (${modKeyLabel('Shift+C')})`)}">
@@ -935,9 +940,9 @@ export function renderEditorView(containerEl, state, actions) {
             <div class="field-label">
               <label for="editor-field-${idx}">${escapeHtml(localizeFieldName(lang, fname))}</label>
               <span style="display:inline-flex;align-items:center;gap:6px;">
-                <span class="field-hint">${escapeHtml(fname)}</span>
+                ${localizeFieldName(lang, fname) === fname ? '' : `<span class="field-hint">${escapeHtml(fname)}</span>`}
                 <button type="button" class="field-pin-btn${pins[idx] ? ' is-pinned' : ''}" data-pin-field="${idx}" title="${escapeAttr(t(lang, 'editor.pinField'))}" aria-label="${escapeAttr(t(lang, 'editor.pinField'))}">
-                  ${icon('pin', 12)}
+                  ${icon('pin', 15)}
                 </button>
               </span>
             </div>
@@ -1018,7 +1023,7 @@ export function renderEditorView(containerEl, state, actions) {
         ? `
           <div class="segmented" role="group" aria-label="Cloze ordinal">
             ${clozeOrds.map((ord) => `
-              <button type="button" class="segmented-item${Number(ed.clozeOrdinal) === Number(ord) ? ' is-active' : ''}" data-cloze-ord="${Number(ord)}" style="height:24px;padding:0 8px;font-size:11.5px;">
+              <button type="button" class="segmented-item${Number(ed.clozeOrdinal) === Number(ord) ? ' is-active' : ''}" data-cloze-ord="${Number(ord)}" >
                 c${Number(ord)}
               </button>
             `).join('')}
@@ -1034,13 +1039,13 @@ export function renderEditorView(containerEl, state, actions) {
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           ${clozeSwitcher}
           <div class="segmented" role="group" aria-label="Preview side">
-            <button type="button" class="segmented-item${ed.previewSide === 'front' ? ' is-active' : ''}" data-preview-side="front" style="height:24px;padding:0 10px;font-size:12px;">
+            <button type="button" class="segmented-item${ed.previewSide === 'front' ? ' is-active' : ''}" data-preview-side="front" >
               ${escapeHtml(t(lang, 'inspector.front'))}
             </button>
-            <button type="button" class="segmented-item${ed.previewSide === 'back' ? ' is-active' : ''}" data-preview-side="back" style="height:24px;padding:0 10px;font-size:12px;">
+            <button type="button" class="segmented-item${ed.previewSide === 'back' ? ' is-active' : ''}" data-preview-side="back" >
               ${escapeHtml(t(lang, 'inspector.back'))}
             </button>
-            <button type="button" class="segmented-item${ed.previewSide === 'both' ? ' is-active' : ''}" data-preview-side="both" style="height:24px;padding:0 10px;font-size:12px;">
+            <button type="button" class="segmented-item${ed.previewSide === 'both' ? ' is-active' : ''}" data-preview-side="both" >
               ${escapeHtml(t(lang, 'editor.bothSides'))}
             </button>
           </div>
@@ -1054,8 +1059,10 @@ export function renderEditorView(containerEl, state, actions) {
   // Only display the native renderer's result, including for unsaved templates.
   const frontHtml = ed.preview?.front_html || '';
   const backHtml = ed.preview?.back_html || '';
+  const frontAudio = ed.preview?.front_audio ?? [];
+  const backAudio = ed.preview?.back_audio ?? [];
   const css = ed.preview?.css ?? nt?.css ?? '';
-  const previewRenderSig = JSON.stringify([hasAnyContent, ed.previewSide, lang, frontHtml, backHtml, css]);
+  const previewRenderSig = JSON.stringify([hasAnyContent, ed.previewSide, lang, frontHtml, backHtml, frontAudio, backAudio, css]);
   if (previewRenderSig !== lastPreviewRenderSig) {
     lastPreviewRenderSig = previewRenderSig;
     const surfaceEl = pageEl.querySelector('#editor-preview-surface');
@@ -1066,8 +1073,8 @@ export function renderEditorView(containerEl, state, actions) {
       if (prevBothFront) stopCardAudio(prevBothFront);
       if (prevBothBack) stopCardAudio(prevBothBack);
 
-      if (!hasAnyContent && !frontHtml && !backHtml) {
-        surfaceEl.innerHTML = `<div style="padding:36px 16px;text-align:center;color:var(--ink-subtle);font-size:13.5px;">${escapeHtml(pick(lang, '在左侧输入内容后，此处将实时渲染卡片效果（支持 Markdown、KaTeX 公式、注音、图片与语音）', 'Type in the fields on the left to preview live card rendering (Markdown, KaTeX math, furigana, images & audio).'))}</div>`;
+      if (!hasAnyContent && isBlankHtml(frontHtml) && isBlankHtml(backHtml) && !frontAudio.length && !backAudio.length) {
+        surfaceEl.innerHTML = `<div class="editor-preview-empty">${escapeHtml(pick(lang, '填写正面后，卡片会出现在这里。支持 Markdown、公式、注音、图片和录音。', 'Fill in the front and your card appears here. Markdown, math, furigana, images and audio all work.'))}</div>`;
       } else if (ed.previewSide === 'both') {
         surfaceEl.innerHTML = `
           <div class="editor-preview-stack">
@@ -1081,14 +1088,14 @@ export function renderEditorView(containerEl, state, actions) {
             </div>
           </div>
         `;
-        renderCardInto(surfaceEl.querySelector('[data-preview-both-front]'), { html: frontHtml, css, audio: [], lang, side: 'front' });
-        renderCardInto(surfaceEl.querySelector('[data-preview-both-back]'), { html: backHtml, css, audio: [], lang, side: 'back' });
+        renderCardInto(surfaceEl.querySelector('[data-preview-both-front]'), { html: frontHtml, css, audio: frontAudio, lang, side: 'front' });
+        renderCardInto(surfaceEl.querySelector('[data-preview-both-back]'), { html: backHtml, css, audio: backAudio, lang, side: 'back' });
       } else {
         const html = ed.previewSide === 'back' ? backHtml : frontHtml;
         renderCardInto(surfaceEl, {
           html,
           css,
-          audio: [],
+          audio: ed.previewSide === 'back' ? backAudio : frontAudio,
           lang,
           side: ed.previewSide === 'back' ? 'back' : 'front',
         });

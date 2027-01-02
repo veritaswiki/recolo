@@ -1102,7 +1102,7 @@ priv fn parse_deck_path_segments(full_path: str) -> Vec<str> fails { Error } {
 
 /// Ensures every deck along `full_path` (`Parent`, `Parent::Child`, `Parent::Child::Leaf`)
 /// exists and is active inside an open transaction, returning the leaf `DeckRecord`.
-priv fn ensure_deck_path_in_tx(
+fn ensure_deck_path_in_tx(
     mut tx: bsqlite.Database,
     full_path: str,
     preset_uid: str,
@@ -1556,6 +1556,9 @@ pub fn bulk_reset_cards(
                 retracted_events = retracted_events + 1u64
             }
         }
+        for uid in unique_uids {
+            delete_card_schedule_baseline_in_tx(mut tx, uid)?
+        }
         if retracted_events > 0u64 {
             set_meta(mut tx, "hlc_last_ms", "${cur_hlc.ms}")?
             set_meta(mut tx, "hlc_last_counter", "${cur_hlc.counter}")?
@@ -1841,7 +1844,7 @@ pub struct VaultMediaHealth {
     pub unused_files: Vec<str>,
 }
 
-/// Audits `<vault_dir>/media/` against all media filenames referenced by live notes in `db`,
+/// Audits `<vault_dir>/media/` against filenames referenced by live notes and templates in `db`,
 /// reporting missing referenced media and unreferenced files on disk.
 pub fn check_vault_media_health(
     mut db: bsqlite.Database,
@@ -1885,6 +1888,8 @@ pub fn check_vault_media_health(
     )?
     let ref_set: Map<str, bool> = Map.new()
     let ref_list: Vec<str> = Vec.new()
+    let types = list_note_type_bundles(mut db, false)?
+    collect_template_media(types.view_of(), mut ref_set, mut ref_list)
     let i: u64 = 0u64
     while i < rows.len() {
         let fvals: Vec<str> = try { decode_str_list_json(cell_str(rows, i, 3u64))? } catch {
@@ -1902,8 +1907,12 @@ pub fn check_vault_media_health(
                 ref_list.push(mn.clone())
             }
         }
-        let mrefs: Vec<str> = try { decode_str_list_json(cell_str(rows, i, 4u64))? } catch {
+        let raw_refs = cell_str(rows, i, 4u64)
+        let mrefs: Vec<str> = try { decode_str_list_json(raw_refs)? } catch {
             std.json.Bad { .. } => Vec.new(),
+        }
+        if raw_refs.contains("&") {
+            let _ = repair_escaped_media_refs(fvals.view_of(), disk_set, mut mrefs)
         }
         for mr in mrefs {
             let stripped = if mr.starts_with("media/") {
@@ -1925,15 +1934,21 @@ pub fn check_vault_media_health(
         i = i + 1u64
     }
 
+    // Match full backup validation even when a filesystem decomposes Unicode names.
+    let disk_nfc: Map<str, bool> = Map.new()
+    for dname in disk_files { disk_nfc.insert(recolo.domain.normalize_nfc(dname), true) }
+    let referenced_nfc: Map<str, bool> = Map.new()
     let missing_files: Vec<str> = Vec.new()
     for rname in ref_list {
-        if !disk_set.contains(rname) {
+        let key = recolo.domain.normalize_nfc(rname)
+        if !disk_nfc.contains(key) {
             missing_files.push(rname.clone())
         }
+        referenced_nfc.insert(key, true)
     }
     let unused_files: Vec<str> = Vec.new()
     for dname in disk_files {
-        if !ref_set.contains(dname) {
+        if !referenced_nfc.contains(recolo.domain.normalize_nfc(dname)) {
             unused_files.push(dname.clone())
         }
     }

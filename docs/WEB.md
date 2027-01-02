@@ -2,6 +2,8 @@
 
 Web 版由本机的 Node.js 网关启动一个长期运行的 Recolo 原生进程。页面、公式字体和媒体都从本机读取。卡片、复习历史和调度状态写到指定的学习库，浏览器只保存界面偏好。
 
+需要登录后跨设备学习时，可使用 [Codex Sites 私有云端版](CLOUD.md)。两种运行方式之间可以用完整备份迁移学习库。
+
 ## 启动和退出
 
 需要 Node.js 22 或更新版本。已有支持 `--rpc` 的本仓库构建时，可以直接指定 `--bin`。从源码构建需要 Blood 0.0.26 和 Clang。Linux 还需要 OpenBLAS 开发库，Debian 或 Ubuntu 可安装 `clang libopenblas-dev`。Apple Silicon Mac 需要 Xcode 命令行工具。单独运行 Web 无需安装桌面图形库，也无需 `npm install`。
@@ -28,7 +30,7 @@ blood --frozen build recolo.app.main --release -o build/recolo-web-core
 
 - 普通模式默认打开 `~/.recolo/vault`。示例模式默认打开 `~/.recolo/demo`，仅在没有活动卡组时填充。
 - `--vault` 优先于 `RECOLO_VAULT`，两者都覆盖示例库默认值。其他选项支持 `RECOLO_BIN`、`RECOLO_PORT`、`RECOLO_HOST` 和 `RECOLO_DEMO=1`。启动脚本按仓库根目录解析相对路径。
-- 网关没有账户、密码或 TLS。保持默认的本机监听，避免将服务暴露到局域网或公网。能连接服务的本机程序可读取和修改学习库。
+- 网关默认开放给本机程序。Node 入口可通过 `RECOLO_AUTH_TOKEN` 为 API 和媒体设置共享令牌，客户端可发送 `Authorization: Bearer <token>`。内置网页没有令牌登录界面。网关本身不提供账号和 TLS，请保留默认的本机监听。
 - 同一学习库一次由一个新版 Recolo 进程打开。切换到桌面端前先退出网关，反向切换时先退出桌面端。旧版本未实现这把锁，升级前请先退出旧版并备份。不要删除运行中学习库的 `.recolo.lock` 文件。
 
 ## 复习和编辑
@@ -55,6 +57,10 @@ blood --frozen build recolo.app.main --release -o build/recolo-web-core
 **网页恢复会替换当前学习库的记录和媒体。** 先保存草稿、下载当前库的独立备份，再核对设置页显示的路径。首次验证旧备份时，建议运行 `scripts/run-web.sh --vault "$(mktemp -d)" --port 0`，在这个新库中先恢复并核对卡片、复习记录和媒体。网页不接受裸 SQLite 文件或仅含媒体引用的导出。
 
 原生核心会先在同一文件系统的私有目录校验备份，再替换数据库和媒体。若切换期间进程中断，下次打开时会尝试回滚到原库。若看到恢复冲突，请退出所有相关进程，保留整个目录的独立副本，包括隐藏目录、SQLite 附属文件和媒体。不要手动移除 `.recolo-restore-pending`，其中可能保留原始数据。
+
+## 界面约定
+
+颜色、字体、图表和控件的规则见[设计系统](DESIGN-SYSTEM.md)。样式变量集中在 `apps/web/public/css/tokens.css`，页面使用的开放字体随程序在本机提供，不请求外部字体服务。
 
 ## 开发验证
 

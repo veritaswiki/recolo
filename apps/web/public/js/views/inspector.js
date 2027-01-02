@@ -326,10 +326,10 @@ function renderCardInspector(paneEl, card, loading, lang) {
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
           <span class="inspector-section-title">${escapeHtml(t(lang, 'inspector.preview'))}</span>
           <div class="segmented" role="group" aria-label="Preview side">
-            <button type="button" class="segmented-item${previewSide === 'front' ? ' is-active' : ''}" data-inspector-side="front" style="height:23px;padding:0 9px;font-size:11.5px;">
+            <button type="button" class="segmented-item${previewSide === 'front' ? ' is-active' : ''}" data-inspector-side="front">
               ${escapeHtml(t(lang, 'inspector.front'))}
             </button>
-            <button type="button" class="segmented-item${previewSide === 'back' ? ' is-active' : ''}" data-inspector-side="back" style="height:23px;padding:0 9px;font-size:11.5px;">
+            <button type="button" class="segmented-item${previewSide === 'back' ? ' is-active' : ''}" data-inspector-side="back">
               ${escapeHtml(t(lang, 'inspector.back'))}
             </button>
           </div>

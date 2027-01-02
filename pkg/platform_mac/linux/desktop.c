@@ -70,6 +70,11 @@ int32_t recolo_mac_surface_desktop_init(uint32_t tick) {
             "<test name=\"family\" qual=\"any\"><string>sans-serif</string></test>"
             "<edit name=\"family\" mode=\"prepend_first\" binding=\"strong\">"
             "<string>Noto Sans CJK SC</string><string>Source Han Sans SC</string></edit>"
+            "</match><match target=\"pattern\">"
+            "<test name=\"family\" qual=\"any\"><string>serif</string></test>"
+            "<edit name=\"family\" mode=\"prepend_first\" binding=\"strong\">"
+            "<string>Noto Serif CJK SC</string><string>Source Han Serif SC</string>"
+            "<string>Source Serif 4</string><string>Noto Serif</string></edit>"
             "</match></fontconfig>";
         FcConfig *fc = FcConfigGetCurrent();
         if (fc) FcConfigParseAndLoadFromMemory(fc, config, FcTrue);

@@ -39,43 +39,43 @@ typedef struct {
 static Theme card_theme(bool night) {
     if (night) {
         return (Theme){
-            .bg           = { 0x27 / 255.0, 0x27 / 255.0, 0x25 / 255.0 },
-            .ink          = { 0xf3 / 255.0, 0xf1 / 255.0, 0xec / 255.0 },
-            .muted        = { 0xa4 / 255.0, 0xa0 / 255.0, 0x96 / 255.0 },
-            .border       = { 0x38 / 255.0, 0x37 / 255.0, 0x33 / 255.0 },
-            .surface_tint = { 0x1f / 255.0, 0x1f / 255.0, 0x1d / 255.0 },
-            .code_bg      = { 0x1e / 255.0, 0x1e / 255.0, 0x1c / 255.0 },
-            .accent       = { 0xe0 / 255.0, 0x75 / 255.0, 0x50 / 255.0 },
-            .accent_soft  = { 0x3b / 255.0, 0x26 / 255.0, 0x1f / 255.0 },
-            .ok           = { 0x4f / 255.0, 0xba / 255.0, 0x7f / 255.0 },
-            .ok_soft      = { 0x1d / 255.0, 0x33 / 255.0, 0x27 / 255.0 },
-            .info         = { 0x6a / 255.0, 0xa6 / 255.0, 0xd6 / 255.0 },
-            .info_soft    = { 0x1f / 255.0, 0x2e / 255.0, 0x3b / 255.0 },
-            .warn         = { 0xe2 / 255.0, 0x9a / 255.0, 0x47 / 255.0 },
-            .warn_soft    = { 0x36 / 255.0, 0x29 / 255.0, 0x1a / 255.0 },
-            .danger       = { 0xe5 / 255.0, 0x6b / 255.0, 0x5e / 255.0 },
-            .danger_soft  = { 0x3a / 255.0, 0x21 / 255.0, 0x1f / 255.0 },
-            .missed_bg    = { 0x32 / 255.0, 0x31 / 255.0, 0x2d / 255.0 },
+            .bg           = { 0x26 / 255.0, 0x26 / 255.0, 0x24 / 255.0 },
+            .ink          = { 0xfa / 255.0, 0xf9 / 255.0, 0xf5 / 255.0 },
+            .muted        = { 0xb9 / 255.0, 0xb7 / 255.0, 0xad / 255.0 },
+            .border       = { 0x3b / 255.0, 0x3b / 255.0, 0x38 / 255.0 },
+            .surface_tint = { 0x30 / 255.0, 0x30 / 255.0, 0x2e / 255.0 },
+            .code_bg      = { 0x1a / 255.0, 0x1a / 255.0, 0x18 / 255.0 },
+            .accent       = { 0xf0 / 255.0, 0xa8 / 255.0, 0x8e / 255.0 },
+            .accent_soft  = { 0x48 / 255.0, 0x29 / 255.0, 0x1e / 255.0 },
+            .ok           = { 0x93 / 255.0, 0xc9 / 255.0, 0x6a / 255.0 },
+            .ok_soft      = { 0x21 / 255.0, 0x39 / 255.0, 0x1a / 255.0 },
+            .info         = { 0x93 / 255.0, 0xb8 / 255.0, 0xe6 / 255.0 },
+            .info_soft    = { 0x24 / 255.0, 0x36 / 255.0, 0x4f / 255.0 },
+            .warn         = { 0xdc / 255.0, 0xb1 / 255.0, 0x58 / 255.0 },
+            .warn_soft    = { 0x3a / 255.0, 0x30 / 255.0, 0x14 / 255.0 },
+            .danger       = { 0xf0 / 255.0, 0x9a / 255.0, 0x96 / 255.0 },
+            .danger_soft  = { 0x47 / 255.0, 0x25 / 255.0, 0x23 / 255.0 },
+            .missed_bg    = { 0x38 / 255.0, 0x38 / 255.0, 0x35 / 255.0 },
         };
     }
     return (Theme){
         .bg           = { 1.0,          1.0,          1.0          },
-        .ink          = { 0x1f / 255.0, 0x1e / 255.0, 0x1c / 255.0 },
-        .muted        = { 0x65 / 255.0, 0x62 / 255.0, 0x5b / 255.0 },
-        .border       = { 0xdf / 255.0, 0xdd / 255.0, 0xd6 / 255.0 },
-        .surface_tint = { 0xf4 / 255.0, 0xf3 / 255.0, 0xef / 255.0 },
-        .code_bg      = { 0xf2 / 255.0, 0xf0 / 255.0, 0xea / 255.0 },
-        .accent       = { 0xa6 / 255.0, 0x3d / 255.0, 0x1c / 255.0 },
-        .accent_soft  = { 0xfa / 255.0, 0xec / 255.0, 0xe6 / 255.0 },
-        .ok           = { 0x1f / 255.0, 0x7a / 255.0, 0x4c / 255.0 },
-        .ok_soft      = { 0xe6 / 255.0, 0xf4 / 255.0, 0xec / 255.0 },
-        .info         = { 0x2c / 255.0, 0x66 / 255.0, 0x93 / 255.0 },
-        .info_soft    = { 0xe8 / 255.0, 0xf1 / 255.0, 0xf8 / 255.0 },
-        .warn         = { 0xb5 / 255.0, 0x65 / 255.0, 0x1d / 255.0 },
-        .warn_soft    = { 0xfb / 255.0, 0xf0 / 255.0, 0xe2 / 255.0 },
-        .danger       = { 0xc4 / 255.0, 0x3c / 255.0, 0x2d / 255.0 },
-        .danger_soft  = { 0xfc / 255.0, 0xea / 255.0, 0xe8 / 255.0 },
-        .missed_bg    = { 0xf2 / 255.0, 0xf0 / 255.0, 0xea / 255.0 },
+        .ink          = { 0x14 / 255.0, 0x14 / 255.0, 0x13 / 255.0 },
+        .muted        = { 0x5b / 255.0, 0x5a / 255.0, 0x54 / 255.0 },
+        .border       = { 0xe3 / 255.0, 0xe1 / 255.0, 0xd8 / 255.0 },
+        .surface_tint = { 0xf5 / 255.0, 0xf4 / 255.0, 0xed / 255.0 },
+        .code_bg      = { 0xf0 / 255.0, 0xee / 255.0, 0xe6 / 255.0 },
+        .accent       = { 0x98 / 255.0, 0x45 / 255.0, 0x2a / 255.0 },
+        .accent_soft  = { 0xf8 / 255.0, 0xe5 / 255.0, 0xdc / 255.0 },
+        .ok           = { 0x26 / 255.0, 0x5b / 255.0, 0x19 / 255.0 },
+        .ok_soft      = { 0xe9 / 255.0, 0xf1 / 255.0, 0xdc / 255.0 },
+        .info         = { 0x2f / 255.0, 0x60 / 255.0, 0xa4 / 255.0 },
+        .info_soft    = { 0xe1 / 255.0, 0xeb / 255.0, 0xf8 / 255.0 },
+        .warn         = { 0x5a / 255.0, 0x48 / 255.0, 0x15 / 255.0 },
+        .warn_soft    = { 0xf6 / 255.0, 0xee / 255.0, 0xdf / 255.0 },
+        .danger       = { 0x7f / 255.0, 0x2c / 255.0, 0x28 / 255.0 },
+        .danger_soft  = { 0xf7 / 255.0, 0xec / 255.0, 0xec / 255.0 },
+        .missed_bg    = { 0xf0 / 255.0, 0xee / 255.0, 0xe6 / 255.0 },
     };
 }
 
@@ -1498,9 +1498,6 @@ RlPixels *rl_render(const char *vault, const char *html, unsigned width, bool ni
             case BLK_QUOTE:
                 rounded_rect(cr, col_x, y, (double)col_w, (double)b->measured_h, 8.0);
                 cairo_set_source_rgb(cr, d.th.surface_tint.r, d.th.surface_tint.g, d.th.surface_tint.b);
-                cairo_fill(cr);
-                rounded_rect(cr, col_x, y + 2.0, 3.5, (double)b->measured_h - 4.0, 2.0);
-                cairo_set_source_rgb(cr, d.th.accent.r, d.th.accent.g, d.th.accent.b);
                 cairo_fill(cr);
                 paint_inline_pills(cr, b->layout, b->span.pills, &d.th, col_x + 18.0, y + 10.0);
                 cairo_set_source_rgb(cr, d.th.muted.r, d.th.muted.g, d.th.muted.b);

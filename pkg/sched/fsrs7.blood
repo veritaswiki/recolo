@@ -63,7 +63,7 @@ pub struct Fsrs7PreviewRow {
 }
 
 priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
-    if x < lo {
+    if std.f32.is_nan(x) || x < lo {
         lo
     } else if x > hi {
         hi
@@ -203,8 +203,16 @@ priv struct Fsrs7CurveCoeffs {
 }
 
 priv fn fsrs7_curve_coeffs(w: [f32; 34], state: Fsrs7State) -> Fsrs7CurveCoeffs {
-    let s = std.f32.max(state.stability, FSRS7_S_MIN)
-    let s_fast = std.f32.max(state.stability_fast, FSRS7_S_MIN)
+    let s = if std.f32.is_nan(state.stability) || state.stability < FSRS7_S_MIN {
+        FSRS7_S_MIN
+    } else {
+        state.stability
+    }
+    let s_fast = if std.f32.is_nan(state.stability_fast) || state.stability_fast < FSRS7_S_MIN {
+        FSRS7_S_MIN
+    } else {
+        state.stability_fast
+    }
     let d = clamp_f32(state.difficulty, FSRS7_D_MIN, FSRS7_D_MAX)
 
     let decay1_mag = clamp_f32(w[23] * std.f32.pow(s_fast, w[33] - 0.3), 0.01, 0.95)
@@ -231,7 +239,7 @@ priv fn fsrs7_curve_coeffs(w: [f32; 34], state: Fsrs7State) -> Fsrs7CurveCoeffs 
 
 @inline
 priv fn fsrs7_eval_curve_components(c: Fsrs7CurveCoeffs, t_days: f32) -> (f32, f32) {
-    let t = std.f32.max(t_days, 0.0)
+    let t = if std.f32.is_nan(t_days) || t_days < 0.0 { 0.0 } else { t_days }
     let b1 = std.f32.fma(c.factor1_over_s_fast, t, 1.0)
     let r1 = std.f32.exp(c.decay1 * std.f32.ln(b1))
     let b2 = std.f32.fma(c.factor2_d_over_s, t, 1.0)
@@ -248,7 +256,7 @@ priv fn fsrs7_eval_curve_with_coeffs(c: Fsrs7CurveCoeffs, t_days: f32) -> f32 {
 
 @inline
 priv fn fsrs7_eval_curve_and_deriv_with_coeffs(c: Fsrs7CurveCoeffs, t_days: f32) -> (f32, f32) {
-    let t = std.f32.max(t_days, 0.0)
+    let t = if std.f32.is_nan(t_days) || t_days < 0.0 { 0.0 } else { t_days }
     let b1 = std.f32.fma(c.factor1_over_s_fast, t, 1.0)
     let r1 = std.f32.exp(c.decay1 * std.f32.ln(b1))
     let dr1_dt = (c.decay1 * c.factor1_over_s_fast) * (r1 / b1)
@@ -356,7 +364,7 @@ pub fn fsrs7_next_state(
     rating: recolo.domain.Rating,
 ) -> Fsrs7State {
     let w = model.params
-    let dt = std.f32.max(delta_t_days, 0.0)
+    let dt = if std.f32.is_nan(delta_t_days) || delta_t_days < 0.0 { 0.0 } else { delta_t_days }
     let st = Fsrs7State {
         stability: clamp_f32(prev.stability, FSRS7_S_MIN, FSRS7_S_MAX),
         stability_fast: clamp_f32(prev.stability_fast, FSRS7_S_MIN, FSRS7_S_MAX),

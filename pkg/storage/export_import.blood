@@ -173,10 +173,90 @@ priv fn render_deck_markdown(deck: DeckRecord, notes: [NoteRecord], indices: [u6
     out
 }
 
-priv fn encode_review_events_jsonl(events: [ReviewEventRecord]) -> str {
+@derive(Eq, Show, std.Json)
+priv struct ReviewEventWithBaselineJson {
+    pub event_uid: str,
+    pub device_uid: str,
+    pub hlc_ms: i64,
+    pub hlc_counter: i64,
+    pub card_uid: str,
+    pub note_uid: str,
+    pub deck_uid: str,
+    pub preset_uid: str,
+    pub reviewed_at_ms: i64,
+    pub day_offset: i64,
+    pub duration_ms: i64,
+    pub rating: i64,
+    pub state_before: i64,
+    pub is_first_review: bool,
+    pub elapsed_seconds: Option<f64>,
+    pub elapsed_days: Option<f64>,
+    pub scheduler_kind: str,
+    pub model_sha256: Option<str>,
+    pub feature_schema_ver: i64 = 1,
+    pub baseline: ReviewBaselineJson,
+}
+
+priv fn encode_review_events_jsonl(
+    events: [ReviewEventRecord],
+    retractions: [EventRetractionRecord],
+    card_baselines: [CardScheduleBaseline],
+) -> str {
+    let retracted_set: Map<str, bool> = Map.new()
+    for r in retractions {
+        retracted_set.insert(r.target_event_uid.clone(), true)
+    }
+    let baseline_map: Map<str, CardScheduleBaseline> = Map.new()
+    for b in card_baselines {
+        baseline_map.insert(b.card_uid.clone(), b.clone())
+    }
+    let seen_effective_card: Map<str, bool> = Map.new()
+
     let out = std.text.with_capacity(events.len() * 128)
     for ev in events {
-        out.push(std.json.encode<ReviewEventRecord>(ev))
+        let emit_baseline: Option<CardScheduleBaseline> = if retracted_set.contains(ev.event_uid) {
+            .None
+        } else if !seen_effective_card.contains(ev.card_uid) {
+            seen_effective_card.insert(ev.card_uid.clone(), true)
+            match baseline_map.lookup(ev.card_uid) {
+                .Some(base) => if !ev.is_first_review && base.state == ev.state_before {
+                    .Some(base)
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        match emit_baseline {
+            .Some(base) => {
+                let with_base = ReviewEventWithBaselineJson {
+                    event_uid: ev.event_uid.clone(),
+                    device_uid: ev.device_uid.clone(),
+                    hlc_ms: ev.hlc_ms,
+                    hlc_counter: ev.hlc_counter,
+                    card_uid: ev.card_uid.clone(),
+                    note_uid: ev.note_uid.clone(),
+                    deck_uid: ev.deck_uid.clone(),
+                    preset_uid: ev.preset_uid.clone(),
+                    reviewed_at_ms: ev.reviewed_at_ms,
+                    day_offset: ev.day_offset,
+                    duration_ms: ev.duration_ms,
+                    rating: ev.rating,
+                    state_before: ev.state_before,
+                    is_first_review: ev.is_first_review,
+                    elapsed_seconds: ev.elapsed_seconds,
+                    elapsed_days: ev.elapsed_days,
+                    scheduler_kind: ev.scheduler_kind.clone(),
+                    model_sha256: ev.model_sha256.clone(),
+                    feature_schema_ver: ev.feature_schema_ver,
+                    baseline: baseline_to_json(base),
+                }
+                out.push(std.json.encode<ReviewEventWithBaselineJson>(with_base))
+            }
+            .None => out.push(std.json.encode<ReviewEventRecord>(ev)),
+        }
         out.push("\n")
     }
     out
@@ -191,17 +271,145 @@ priv fn encode_retractions_jsonl(rets: [EventRetractionRecord]) -> str {
     out
 }
 
-priv fn decode_review_events_jsonl(raw: str) -> Vec<ReviewEventRecord> fails { std.json.Bad } {
-    let out: Vec<ReviewEventRecord> = Vec.new()
+priv fn is_baseline_int_key(k: str) -> bool {
+    k == "state" || k == "fsrs_due_at_ms" || k == "due_at_ms" || k == "due_day"
+        || k == "review_count" || k == "lapses" || k == "last_review_ms"
+        || k == "last_review_day" || k == "last_global_new_seen" || k == "last_global_rev_seen"
+}
+
+priv fn is_baseline_float_key(k: str) -> bool {
+    k == "fsrs_s" || k == "fsrs_s_fast" || k == "fsrs_d"
+        || k == "cum_elapsed_days" || k == "cum_elapsed_seconds"
+}
+
+priv fn parse_and_validate_review_baseline(
+    val: std.json.Value,
+    ev: ReviewEventRecord,
+) -> ReviewBaselineJson fails { Error } {
+    match val {
+        .Object { keys, values } => {
+            if keys.len() != 16u64 || values.len() != 16u64 {
+                fail Error.CorruptExport { msg: "review_events baseline must contain exactly 16 keys" }
+            }
+            let seen: Map<str, bool> = Map.new()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if seen.contains(k) {
+                    fail Error.CorruptExport { msg: "duplicate baseline key '${k}'" }
+                }
+                if is_baseline_int_key(k) {
+                    if !(v is .Number { .. }) || v.as_i64() is .None {
+                        fail Error.CorruptExport { msg: "expected integer in review_events baseline.${k}" }
+                    }
+                } else if is_baseline_float_key(k) {
+                    let ok_f = match v {
+                        .Number { .. } => match v.as_f64() {
+                            .Some(f) => std.f64.is_finite(f),
+                            .None => false,
+                        },
+                        _ => false,
+                    }
+                    if !ok_f {
+                        fail Error.CorruptExport { msg: "expected finite number in review_events baseline.${k}" }
+                    }
+                } else if k == "first_review_day" {
+                    if !v.is_null() && (!(v is .Number { .. }) || v.as_i64() is .None) {
+                        fail Error.CorruptExport { msg: "expected integer or null in review_events baseline.first_review_day" }
+                    }
+                } else {
+                    fail Error.CorruptExport { msg: "unexpected key '${k}' in review_events baseline" }
+                }
+                seen.insert(k.clone(), true)
+            }
+            if seen.len() != 16u64 {
+                fail Error.CorruptExport { msg: "review_events baseline is missing required keys" }
+            }
+        }
+        _ => fail Error.CorruptExport { msg: "review_events baseline must be a JSON object" },
+    }
+
+    let b = try { std.json.decode<ReviewBaselineJson>(std.json.Value.encode(val))? } catch {
+        std.json.Bad { .. } => fail Error.CorruptExport { msg: "malformed review_events baseline payload" },
+    }
+
+    if ev.is_first_review {
+        fail Error.CorruptExport { msg: "review_events baseline is forbidden when is_first_review is true" }
+    }
+    if b.state < 0 || b.state > 3 || b.state != ev.state_before {
+        fail Error.CorruptExport { msg: "review_events baseline.state must equal event.state_before in 0..=3" }
+    }
+    if !std.f64.is_finite(b.fsrs_s) || !(b.fsrs_s > 0.0)
+        || !std.f64.is_finite(b.fsrs_s_fast) || !(b.fsrs_s_fast > 0.0)
+        || !std.f64.is_finite(b.fsrs_d) || !(b.fsrs_d >= 1.0 && b.fsrs_d <= 10.0)
+        || !std.f64.is_finite(b.cum_elapsed_days)
+        || !std.f64.is_finite(b.cum_elapsed_seconds)
+    {
+        fail Error.CorruptExport { msg: "review_events baseline FSRS memory or elapsed fields out of range" }
+    }
+    if b.review_count < 1 || b.lapses < 0 {
+        fail Error.CorruptExport { msg: "review_events baseline review_count/lapses out of range" }
+    }
+    if b.last_review_ms < 0 || b.last_review_ms > MAX_SAFE_BASELINE_MS
+        || b.due_at_ms < 0 || b.due_at_ms > MAX_SAFE_BASELINE_MS
+        || b.fsrs_due_at_ms < 0 || b.fsrs_due_at_ms > MAX_SAFE_BASELINE_MS
+    {
+        fail Error.CorruptExport { msg: "review_events baseline timestamp out of range" }
+    }
+    b
+}
+
+priv fn decode_review_events_jsonl(raw: str) -> Vec<(ReviewEventRecord, Option<ReviewBaselineJson>)>
+    fails { std.json.Bad, Error }
+{
+    let out: Vec<(ReviewEventRecord, Option<ReviewBaselineJson>)> = Vec.new()
     let lines = raw.lines()
     for line in lines {
         let trimmed = line.trim()
         if trimmed.is_empty() {
             continue
         }
-        out.push(std.json.decode<ReviewEventRecord>(trimmed)?)
+        let ev = std.json.decode<ReviewEventRecord>(trimmed)?
+        // Fast path for ordinary/legacy event lines without a `baseline` key (or unicode escapes).
+        if !trimmed.contains("\"baseline\"") && !trimmed.contains("\\u") {
+            out.push((ev, .None))
+            continue
+        }
+        let parsed = std.json.Value.parse(trimmed)?
+        let baseline_opt: Option<ReviewBaselineJson> = match parsed {
+            .Object { keys, values } => {
+                let found_idx: Option<u64> = .None
+                for i in 0u64..keys.len() {
+                    if keys[i] == "baseline" {
+                        if found_idx is .Some(_) {
+                            fail Error.CorruptExport { msg: "duplicate baseline field in review_events.jsonl" }
+                        }
+                        found_idx = .Some(i)
+                    }
+                }
+                match found_idx {
+                    .Some(idx) => {
+                        if values[idx].is_null() {
+                            .None
+                        } else {
+                            .Some(parse_and_validate_review_baseline(values[idx], ev)?)
+                        }
+                    }
+                    .None => .None,
+                }
+            }
+            _ => fail Error.CorruptExport { msg: "review_events.jsonl line must be a JSON object" },
+        }
+        out.push((ev, baseline_opt))
     }
     out
+}
+
+priv fn review_event_before_in_total_order(a: ReviewEventRecord, b: ReviewEventRecord) -> bool {
+    if a.hlc_ms != b.hlc_ms { return a.hlc_ms < b.hlc_ms }
+    if a.hlc_counter != b.hlc_counter { return a.hlc_counter < b.hlc_counter }
+    if a.device_uid != b.device_uid { return a.device_uid < b.device_uid }
+    a.event_uid < b.event_uid
 }
 
 priv fn decode_retractions_jsonl(raw: str) -> Vec<EventRetractionRecord> fails { std.json.Bad } {
@@ -217,17 +425,27 @@ priv fn decode_retractions_jsonl(raw: str) -> Vec<EventRetractionRecord> fails {
     out
 }
 
-priv fn build_media_manifest(notes: [NoteRecord]) -> MediaManifest
+priv fn build_media_manifest(notes: [NoteRecord], decks: [DeckRecord]) -> MediaManifest
     fails { Error, std.json.Bad }
 {
+    let live_decks: Map<str, bool> = Map.new()
+    for d in decks {
+        if d.deleted_at_ms is .None {
+            live_decks.insert(d.uid.clone(), true)
+        }
+    }
     // Each note occurs once. The last contributor to a path is sufficient
     // to deduplicate its repeated references, with no growing vector copies.
     let by_path: Map<str, u64> = Map.new()
     let grouped: Vec<Vec<str>> = Vec.new()
     let paths: Vec<str> = Vec.new()
     for n in notes {
+        let is_live = n.deleted_at_ms is .None && live_decks.contains(n.deck_uid)
         for r in decode_str_list_json(n.media_refs_json)? {
             let clean = validate_media_rel_path(r)?
+            if !is_live {
+                continue
+            }
             let slot = match by_path.lookup(clean) {
                 .Some(i) => i,
                 .None => {
@@ -262,6 +480,7 @@ pub struct ExportReadData {
     decks: Vec<DeckRecord>,
     notes: Vec<NoteRecord>,
     cards: Vec<CardRecord>,
+    card_baselines: Vec<CardScheduleBaseline>,
     daily_counters: Vec<DailyCounterRecord>,
     review_events: Vec<ReviewEventRecord>,
     retractions: Vec<EventRetractionRecord>,
@@ -378,6 +597,7 @@ pub fn capture_export(mut db: bsqlite.Database) -> ExportReadData
         let decks = list_decks(mut tx, true)?
         let notes = list_notes(mut tx, true)?
         let cards = list_cards(mut tx, true)?
+        let card_baselines = list_card_schedule_baselines(mut tx)?
         let daily_counters = list_daily_counters(mut tx)?
         let review_events = list_all_review_events(mut tx)?
         let retractions = list_all_retractions(mut tx)?
@@ -388,6 +608,7 @@ pub fn capture_export(mut db: bsqlite.Database) -> ExportReadData
             decks,
             notes,
             cards,
+            card_baselines,
             daily_counters,
             review_events,
             retractions,
@@ -400,7 +621,7 @@ priv fn write_export(move data: ExportReadData, export_dir: str, rwkv_ref: Optio
     fails { std.sys.IoError, Error, std.json.Bad }
 {
     let ExportReadData {
-        meta, presets, note_types, decks, notes, cards, daily_counters, review_events, retractions,
+        meta, presets, note_types, decks, notes, cards, card_baselines, daily_counters, review_events, retractions,
     } = move data
 
     let decks_dir = std.path.join(export_dir, "decks")
@@ -457,7 +678,7 @@ priv fn write_export(move data: ExportReadData, export_dir: str, rwkv_ref: Optio
         deck_files.push(rel)
     }
 
-    let media_manifest = build_media_manifest(notes.view_of())?
+    let media_manifest = build_media_manifest(notes.view_of(), decks.view_of())?
     let media_ref_count = media_manifest.entries.len()
     let media_manifest_path = std.path.join(media_dir, "manifest.json")
     std.sys.write_text(media_manifest_path, std.json.encode<MediaManifest>(media_manifest))?
@@ -473,7 +694,10 @@ priv fn write_export(move data: ExportReadData, export_dir: str, rwkv_ref: Optio
     std.sys.write_text(snapshot_path, std.json.encode<VaultSnapshot>(snapshot))?
 
     let events_path = std.path.join(export_dir, "review_events.jsonl")
-    std.sys.write_text(events_path, encode_review_events_jsonl(review_events.view_of()))?
+    std.sys.write_text(
+        events_path,
+        encode_review_events_jsonl(review_events.view_of(), retractions.view_of(), card_baselines.view_of()),
+    )?
 
     let retractions_path = std.path.join(export_dir, "event_retractions.jsonl")
     std.sys.write_text(retractions_path, encode_retractions_jsonl(retractions.view_of()))?
@@ -550,6 +774,39 @@ pub fn import_vault_into_db(
         let _ = validate_media_rel_path(entry.rel_path)?
     }
 
+    // Validate that every event carrying a baseline (even retracted) references an existing card.
+    let card_exists: Map<str, bool> = Map.new()
+    for c in snapshot.cards {
+        card_exists.insert(c.uid.clone(), true)
+    }
+    for (ev, base_opt) in review_events {
+        if base_opt is .Some(_) && !card_exists.contains(ev.card_uid) {
+            fail Error.CorruptExport { msg: "review_events baseline references unknown card '${ev.card_uid}'" }
+        }
+    }
+
+    let retracted_set: Map<str, bool> = Map.new()
+    for r in retractions {
+        retracted_set.insert(r.target_event_uid.clone(), true)
+    }
+
+    let first_eff_idx_by_card: Map<str, u64> = Map.new()
+    for idx in 0u64..review_events.len() {
+        let (ev, _base_opt) = review_events[idx]
+        if retracted_set.contains(ev.event_uid) {
+            continue
+        }
+        match first_eff_idx_by_card.lookup(ev.card_uid) {
+            .None => first_eff_idx_by_card.insert(ev.card_uid.clone(), idx),
+            .Some(prev_idx) => {
+                let (prev_ev, _prev_base) = review_events[prev_idx]
+                if review_event_before_in_total_order(ev, prev_ev) {
+                    first_eff_idx_by_card.insert(ev.card_uid.clone(), idx)
+                }
+            }
+        }
+    }
+
     // Sort decks by depth ascending so parent rows always precede children.
     let sorted_decks = snapshot.decks.clone()
     sorted_decks.sort_by(|a: DeckRecord, b: DeckRecord| -> std.Ordering {
@@ -567,6 +824,7 @@ pub fn import_vault_into_db(
         ensure_empty_table_for_import(mut tx, "event_retractions", "SELECT COUNT(*) FROM event_retractions")?
         ensure_empty_table_for_import(mut tx, "daily_counters", "SELECT COUNT(*) FROM daily_counters")?
         ensure_empty_table_for_import(mut tx, "card_rwkv_curve", "SELECT COUNT(*) FROM card_rwkv_curve")?
+        ensure_empty_table_for_import(mut tx, "card_schedule_baselines", "SELECT COUNT(*) FROM card_schedule_baselines")?
 
         let target_meta = VaultMeta {
             schema_version: SCHEMA_VERSION,
@@ -711,8 +969,14 @@ pub fn import_vault_into_db(
             let st_c = tx.prepare(
                 r#"INSERT INTO cards (
                     uid, note_uid, deck_uid, ordinal,
-                    suspended, buried_until_day, updated_at_ms, deleted_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
+                    state, due_at_ms, due_day,
+                    first_review_day, last_review_ms, last_review_day,
+                    cum_elapsed_days, cum_elapsed_seconds,
+                    last_global_new_seen, last_global_rev_seen,
+                    review_count, lapses, suspended, buried_until_day,
+                    fsrs_s, fsrs_s_fast, fsrs_d, fsrs_due_at_ms,
+                    updated_at_ms, deleted_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
             )?
             let c_res: Result<(), bsqlite.Error> = try {
                 for c in snapshot.cards {
@@ -720,10 +984,26 @@ pub fn import_vault_into_db(
                     st_c.bind(2u32, bsqlite.OwnedVal.text(c.note_uid.clone()))?
                     st_c.bind(3u32, bsqlite.OwnedVal.text(c.deck_uid.clone()))?
                     st_c.bind(4u32, bsqlite.OwnedVal.Int(c.ordinal))?
-                    st_c.bind(5u32, bsqlite.OwnedVal.bool(c.suspended))?
-                    st_c.bind(6u32, bsqlite.OwnedVal.Int(c.buried_until_day))?
-                    st_c.bind(7u32, bsqlite.OwnedVal.Int(c.updated_at_ms))?
-                    st_c.bind(8u32, opt_i64_param(c.deleted_at_ms))?
+                    st_c.bind(5u32, bsqlite.OwnedVal.Int(c.state))?
+                    st_c.bind(6u32, bsqlite.OwnedVal.Int(c.due_at_ms))?
+                    st_c.bind(7u32, bsqlite.OwnedVal.Int(c.due_day))?
+                    st_c.bind(8u32, opt_i64_param(c.first_review_day))?
+                    st_c.bind(9u32, opt_i64_param(c.last_review_ms))?
+                    st_c.bind(10u32, opt_i64_param(c.last_review_day))?
+                    st_c.bind(11u32, bsqlite.OwnedVal.Real(c.cum_elapsed_days))?
+                    st_c.bind(12u32, bsqlite.OwnedVal.Real(c.cum_elapsed_seconds))?
+                    st_c.bind(13u32, bsqlite.OwnedVal.Int(c.last_global_new_seen))?
+                    st_c.bind(14u32, bsqlite.OwnedVal.Int(c.last_global_rev_seen))?
+                    st_c.bind(15u32, bsqlite.OwnedVal.Int(c.review_count))?
+                    st_c.bind(16u32, bsqlite.OwnedVal.Int(c.lapses))?
+                    st_c.bind(17u32, bsqlite.OwnedVal.bool(c.suspended))?
+                    st_c.bind(18u32, bsqlite.OwnedVal.Int(c.buried_until_day))?
+                    st_c.bind(19u32, opt_f64_param(c.fsrs_s))?
+                    st_c.bind(20u32, opt_f64_param(c.fsrs_s_fast))?
+                    st_c.bind(21u32, opt_f64_param(c.fsrs_d))?
+                    st_c.bind(22u32, bsqlite.OwnedVal.Int(c.fsrs_due_at_ms))?
+                    st_c.bind(23u32, bsqlite.OwnedVal.Int(c.updated_at_ms))?
+                    st_c.bind(24u32, opt_i64_param(c.deleted_at_ms))?
                     step_and_reset_stmt(mut st_c, mut tx)?
                 }
             }
@@ -741,7 +1021,7 @@ pub fn import_vault_into_db(
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
             )?
             let ev_res: Result<(), bsqlite.Error> = try {
-                for ev in review_events {
+                for (ev, _base_opt) in review_events {
                     st_ev.bind(1u32, bsqlite.OwnedVal.text(ev.event_uid.clone()))?
                     st_ev.bind(2u32, bsqlite.OwnedVal.text(ev.device_uid.clone()))?
                     st_ev.bind(3u32, bsqlite.OwnedVal.Int(ev.hlc_ms))?
@@ -787,6 +1067,26 @@ pub fn import_vault_into_db(
                 }
             }
             finish_prepared_stmt_bsqlite(move st_ret, mut tx, ret_res)?
+        }
+
+        // Populate `card_schedule_baselines` BEFORE `rebuild_projections_in_tx`:
+        // - For cards with >= 1 effective event, only accept a baseline attached to their FIRST
+        //   effective event in total HLC order (never resurrecting retracted pre-reset baselines).
+        // - For cards with 0 effective events, persist their valid history-free schedule from `snapshot.cards`.
+        for c in snapshot.cards {
+            match first_eff_idx_by_card.lookup(c.uid) {
+                .Some(first_idx) => {
+                    let (_first_ev, base_opt) = review_events[first_idx]
+                    if base_opt is .Some(b) {
+                        upsert_card_schedule_baseline_in_tx(mut tx, baseline_from_json(c.uid.clone(), b))?
+                    }
+                }
+                .None => {
+                    if baseline_from_card(c) is .Some(base) {
+                        upsert_card_schedule_baseline_in_tx(mut tx, base)?
+                    }
+                }
+            }
         }
 
         rebuild_projections_in_tx(mut tx, tz_offset_s)?

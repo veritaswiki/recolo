@@ -226,6 +226,96 @@ test "parse_cli_args defaults to CliMode.Gui on empty args and -psn_* while hono
     assert parse_cli_args(["--gui", "--vault", "/tmp/gui-vault"]).1 == .Some("/tmp/gui-vault")
 }
 
+priv fn assert_cli_err(args: [str], expected_substr: str) {
+    match parse_cli_options(args) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains(expected_substr),
+    }
+}
+
+test "CLI parser rejects missing, flag-like, empty, duplicate --vault values and misplaced drill flags" {
+    // Valid forms including --vault=... and spaces; seed_demo is never inferred from a vault path.
+    match parse_cli_options(["--vault=/tmp/eq-vault"]) {
+        .Ok(o) => {
+            assert o.mode == .Gui
+            assert o.vault == .Some("/tmp/eq-vault")
+            assert !o.seed_demo
+        }
+        .Err(_) => assert false,
+    }
+    match parse_cli_options(["--rpc", "--vault", "/tmp/my vault"]) {
+        .Ok(o) => {
+            assert o.mode == .Rpc
+            assert o.vault == .Some("/tmp/my vault")
+            assert !o.seed_demo
+        }
+        .Err(_) => assert false,
+    }
+    match parse_cli_options(["--rpc", "--seed-demo", "--vault", "/tmp/demo"]) {
+        .Ok(o) => {
+            assert o.mode == .Rpc
+            assert o.vault == .Some("/tmp/demo")
+            assert o.seed_demo
+        }
+        .Err(_) => assert false,
+    }
+    match parse_cli_options(["--seed-demo", "--rpc"]) {
+        .Ok(o) => {
+            assert o.mode == .Rpc
+            assert o.vault == .None
+            assert o.seed_demo
+        }
+        .Err(_) => assert false,
+    }
+    match parse_cli_options(["--vault", "/tmp/seed-demo"]) {
+        .Ok(o) => {
+            assert o.mode == .Gui
+            assert o.vault == .Some("/tmp/seed-demo")
+            assert !o.seed_demo
+        }
+        .Err(_) => assert false,
+    }
+
+    // Missing trailing value.
+    assert_cli_err(["--vault"], "missing value for --vault")
+    assert_cli_err(["--rpc", "--vault"], "missing value for --vault")
+    assert_cli_err(["--gui", "--vault"], "missing value for --vault")
+    assert_cli_err(["--vault", "/tmp/a", "--vault"], "missing value for --vault")
+
+    // Next switch or dash-prefixed token consumed as value.
+    assert_cli_err(["--vault", "--rpc"], "missing value for --vault")
+    assert_cli_err(["--rpc", "--vault", "--seed-demo"], "missing value for --vault")
+    assert_cli_err(["--vault", "-x"], "missing value for --vault")
+    assert_cli_err(["--vault", "-"], "missing value for --vault")
+    assert_cli_err(["--vault", "--vault", "/tmp/x"], "missing value for --vault")
+    assert_cli_err(["--vault=--rpc"], "missing value for --vault")
+
+    // Empty or whitespace-only values.
+    assert_cli_err(["--vault", ""], "non-empty")
+    assert_cli_err(["--vault", "   "], "non-empty")
+    assert_cli_err(["--vault="], "non-empty")
+    assert_cli_err(["--vault=   "], "non-empty")
+
+    assert_cli_err(["--seed-demo", "--vaul", "/tmp/demo"], "unknown option")
+    assert_cli_err(["--rpc", "--vault-dir=/tmp/demo"], "unknown option")
+
+    // Duplicate --vault.
+    assert_cli_err(["--vault", "/tmp/a", "--vault", "/tmp/b"], "only be specified once")
+    assert_cli_err(["--vault=/tmp/a", "--vault", "/tmp/b"], "only be specified once")
+    assert_cli_err(["--vault", "/tmp/a", "--vault=/tmp/b"], "only be specified once")
+
+    // Misplaced or malformed recovery drill flags.
+    assert_cli_err(["--rpc", "--drill-write"], "recovery drill")
+    assert_cli_err(["--rpc", "--drill-write", "/tmp/d"], "recovery drill")
+    assert_cli_err(["--vault", "/tmp/v", "--drill-check", "/tmp/d"], "recovery drill")
+    assert_cli_err(["--gui", "--drill-backup"], "recovery drill")
+    assert_cli_err(["--gui", "--drill-restore", "/tmp/d"], "recovery drill")
+    assert_cli_err(["--drill-write=/tmp/d"], "recovery drill")
+    assert_cli_err(["--drill-check="], "recovery drill")
+    assert_cli_err(["--drill-backup="], "recovery drill")
+    assert_cli_err(["--drill-restore=/tmp/d"], "recovery drill")
+}
+
 test "DesktopSession v0.5 handles subdecks, multi-cloze, templates, Card Browser bulk ops, and Suspend/Bury" {
     provide {
         std.sys.MemFs,

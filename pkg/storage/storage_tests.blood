@@ -617,6 +617,28 @@ test "deterministic E_eff rebuild: normal order, latest+middle retraction, and o
         let dc_ooo = list_daily_counters(mut db_ooo)?
         assert dc_norm == dc_ret
         assert dc_norm == dc_ooo
+
+        // Deleting the first of two consecutive failures changes the second
+        // from a relearning step into a lapse. Its recorded interval is stale.
+        let failure = CommitReviewRequest {
+            card_uid: "card-r1",
+            rating: .Again,
+            duration_ms: 1_500,
+            reviewed_at_ms: base_ms + 5 * day_ms,
+            event_uid: .Some("ev-09"),
+        }
+        let expected = commit_review(mut db_norm, failure)?
+        let _ = commit_review(mut db_ret, CommitReviewRequest {
+            card_uid: "card-r1",
+            rating: .Again,
+            duration_ms: 1_000,
+            reviewed_at_ms: base_ms + 4 * day_ms,
+            event_uid: .Some("ev-08"),
+        })?
+        let repeated = commit_review(mut db_ret, failure)?
+        assert repeated.event.state_before == recolo.domain.CardState.Relearning.to_i64()
+        let _ = retract_review_event(mut db_ret, "ev-08", "user_delete", base_ms + 6 * day_ms, 0, .Some("ret-08"))?
+        assert get_card(mut db_ret, "card-r1")? == .Some(expected.card)
     }
 }
 
@@ -1503,5 +1525,97 @@ test "create_note and update_note validate media_refs and decode_str_list_json r
             e => fail e,
         }
         assert bad_update
+    }
+}
+
+test "tail undo matches full rebuild after mid-history retraction or multi-device first-review merge" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let t0: i64 = 1_700_000_000_000
+
+        // Case 1: Mid-history retraction AFTER Card A's prior review promotes Card B's second review
+        // (stored with immutable is_first_review=0) to effective first review.
+        let db1 = open_vault_db("/vault-tail-repro/c1.sqlite3")?
+        defer close_vault_db(move db1)
+        let _ = ensure_vault_meta(mut db1, t0, 0)?
+        let p1 = create_preset(mut db1, NewPreset { uid: .Some("p1"), name: "P", updated_at_ms: t0 })?
+        let d1 = create_deck(mut db1, NewDeck { uid: .Some("d1"), name: "D", preset_uid: p1.uid.clone(), updated_at_ms: t0 })?
+        let n1 = create_note(mut db1, NewNote { uid: .Some("n1"), deck_uid: d1.uid.clone(), front_md: "Q1", back_md: "A1", created_at_ms: t0 })?
+        let ca = create_card(mut db1, NewCard { uid: .Some("ca"), note_uid: n1.uid.clone(), deck_uid: d1.uid.clone(), ordinal: 0, updated_at_ms: t0 })?
+        let cb = create_card(mut db1, NewCard { uid: .Some("cb"), note_uid: n1.uid.clone(), deck_uid: d1.uid.clone(), ordinal: 1, updated_at_ms: t0 })?
+
+        let _ = commit_review(mut db1, CommitReviewRequest {
+            card_uid: ca.uid.clone(), rating: .Good, duration_ms: 1_000, reviewed_at_ms: t0 + 1_000, event_uid: .Some("ev-a1"),
+        })?
+        let _ = commit_review(mut db1, CommitReviewRequest {
+            card_uid: cb.uid.clone(), rating: .Good, duration_ms: 1_000, reviewed_at_ms: t0 + 2_000, event_uid: .Some("ev-b1"),
+        })?
+        let _ = commit_review(mut db1, CommitReviewRequest {
+            card_uid: cb.uid.clone(), rating: .Good, duration_ms: 1_000, reviewed_at_ms: t0 + 3_000, event_uid: .Some("ev-b2"),
+        })?
+        // Mid-history retraction of ev-b1 at t0+2000 (> ev-a1 at t0+1000).
+        let _ = retract_review_event(mut db1, "ev-b1", "user_delete", t0 + 3_500, 0, .Some("ret-b1"))?
+        // Now review Card A again and undo that strict tail review.
+        let _ = commit_review(mut db1, CommitReviewRequest {
+            card_uid: ca.uid.clone(), rating: .Good, duration_ms: 1_000, reviewed_at_ms: t0 + 4_000, event_uid: .Some("ev-a2"),
+        })?
+        let _ = retract_review_event(mut db1, "ev-a2", "undo", t0 + 4_500, 0, .Some("ret-a2"))?
+
+        let .Some(ca_after_undo) = get_card(mut db1, ca.uid)? else { assert false }
+        let _ = rebuild_projections(mut db1, 0)?
+        let .Some(ca_after_rebuild) = get_card(mut db1, ca.uid)? else { assert false }
+        assert ca_after_undo == ca_after_rebuild
+        assert ca_after_undo.last_global_new_seen == 1
+        assert ca_after_undo.last_global_rev_seen == 1
+
+        // Case 2: Out-of-order multi-device merge leaves two effective events on Card B both marked is_first_review=true.
+        let db2 = open_vault_db("/vault-tail-repro/c2.sqlite3")?
+        defer close_vault_db(move db2)
+        let _ = ensure_vault_meta(mut db2, t0, 0)?
+        let p2 = create_preset(mut db2, NewPreset { uid: .Some("p2"), name: "P", updated_at_ms: t0 })?
+        let d2 = create_deck(mut db2, NewDeck { uid: .Some("d2"), name: "D", preset_uid: p2.uid.clone(), updated_at_ms: t0 })?
+        let n2 = create_note(mut db2, NewNote { uid: .Some("n2"), deck_uid: d2.uid.clone(), front_md: "Q2", back_md: "A2", created_at_ms: t0 })?
+        let ca2 = create_card(mut db2, NewCard { uid: .Some("ca2"), note_uid: n2.uid.clone(), deck_uid: d2.uid.clone(), ordinal: 0, updated_at_ms: t0 })?
+        let cb2 = create_card(mut db2, NewCard { uid: .Some("cb2"), note_uid: n2.uid.clone(), deck_uid: d2.uid.clone(), ordinal: 1, updated_at_ms: t0 })?
+
+        let _ = commit_review(mut db2, CommitReviewRequest {
+            card_uid: ca2.uid.clone(), rating: .Good, duration_ms: 1_000, reviewed_at_ms: t0 + 1_000, event_uid: .Some("ev2-a1"),
+        })?
+        let ev_b_local = commit_review(mut db2, CommitReviewRequest {
+            card_uid: cb2.uid.clone(), rating: .Good, duration_ms: 1_000, reviewed_at_ms: t0 + 3_000, event_uid: .Some("ev2-b-local"),
+        })?
+        let ev_b_remote = ReviewEventRecord {
+            event_uid: "ev2-b-remote",
+            device_uid: "remote-dev",
+            hlc_ms: t0 + 2_000,
+            hlc_counter: 0,
+            card_uid: cb2.uid.clone(),
+            note_uid: n2.uid.clone(),
+            deck_uid: d2.uid.clone(),
+            preset_uid: p2.uid.clone(),
+            reviewed_at_ms: t0 + 2_000,
+            day_offset: ev_b_local.event.day_offset,
+            duration_ms: 1_000,
+            rating: 3,
+            state_before: 0,
+            is_first_review: true,
+            elapsed_seconds: .None,
+            elapsed_days: .None,
+            scheduler_kind: "fsrs7",
+            model_sha256: .None,
+            feature_schema_ver: 1,
+        }
+        assert merge_remote_review_event(mut db2, ev_b_remote, t0 + 3_500)?
+        let _ = rebuild_projections(mut db2, 0)?
+        let _ = commit_review(mut db2, CommitReviewRequest {
+            card_uid: ca2.uid.clone(), rating: .Good, duration_ms: 1_000, reviewed_at_ms: t0 + 4_000, event_uid: .Some("ev2-a2"),
+        })?
+        let _ = retract_review_event(mut db2, "ev2-a2", "undo", t0 + 4_500, 0, .Some("ret2-a2"))?
+
+        let .Some(ca2_after_undo) = get_card(mut db2, ca2.uid)? else { assert false }
+        let _ = rebuild_projections(mut db2, 0)?
+        let .Some(ca2_after_rebuild) = get_card(mut db2, ca2.uid)? else { assert false }
+        assert ca2_after_undo == ca2_after_rebuild
+        assert ca2_after_undo.last_global_new_seen == 1
+        assert ca2_after_undo.last_global_rev_seen == 1
     }
 }

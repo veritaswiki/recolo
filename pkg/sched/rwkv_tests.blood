@@ -1182,4 +1182,74 @@ test "rwkv_step_preview_batch and deduplicated shared InstantJobSnapshot match s
     }
 }
 
+test "RWKV softmax rejects partial -Inf logit before softmax with RwkvError.NonFiniteOutput" {
+    let weights = gen_synthetic_weights(0x5257_4B56u32)
+    // Make head_p fc0 output finite ~1e20f32 (tensor 501 bias) and row 0 of head_p fc1 (tensor 502)
+    // overflow to -Inf while rows 1..3 remain finite 0.0f32.
+    let off501 = RWKV_TENSOR_OFFSETS[501u64]
+    let end501 = RWKV_TENSOR_OFFSETS[502u64]
+    let off502 = RWKV_TENSOR_OFFSETS[502u64]
+    let end502 = RWKV_TENSOR_OFFSETS[503u64]
+    for j in off501..end501 {
+        weights[j] = 1e20f32
+    }
+    for j in off502..(off502 + 512u64) {
+        weights[j] = -1e20f32
+    }
+    for j in (off502 + 512u64)..end502 {
+        weights[j] = 0.0f32
+    }
+    let st = RwkvFiveState.fresh()
+    let feats: [f32; 92] = [0.0f32; 92]
+    let rejected = match try rwkv_step_weights_simd(weights.view_of(), feats, mut st, true) {
+        .Err(RwkvError.NonFiniteOutput) => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "run_instant_rerank_shared honors Shared<Atomic<bool>> cancellation on Blas backend" {
+    provide { blas.Ref } {
+        let weights = gen_synthetic_weights(0xB1A5_CA0Cu32)
+        let gguf = build_synthetic_gguf(weights, .None, .None)
+        let loaded = load_rwkv_gguf_strict(gguf, gguf.len())?
+        let model = loaded.model
+        let st = RwkvFiveState.fresh()
+        let ep = QueueEpoch { session_generation: 1u64, state_revision: 1u64, pool_digest: [77u8; 32] }
+        let job = InstantJobSnapshot {
+            epoch: ep,
+            model_identity: model.identity.clone(),
+            candidates: [
+                InstantCandidate {
+                    card_uid: "c1", note_uid: "n1", deck_uid: "d1", preset_uid: "p1",
+                    state_before: .Review,
+                    elapsed: .Subsequent { seconds: 86400.0f32, days: 1.0f32 },
+                    feature_ctx: RwkvFeatureContext {
+                        elapsed_days_cumulative: 1.0,
+                        elapsed_seconds_cumulative: 86400.0,
+                        day_offset: 1,
+                        day_offset_diff: 1,
+                        first_review_day: .Some(0),
+                        diff_new_cards: 0u64,
+                        diff_reviews: 0u64,
+                        cum_new_cards_today: 0u64,
+                        cum_reviews_today: 0u64,
+                        note_id_is_nan: false,
+                        deck_id_is_nan: false,
+                        preset_id_is_nan: false,
+                    },
+                    five_state: RwkvFiveState.clone_state(st),
+                },
+            ],
+        }
+        let shared_cancel = std.sync.Shared.new_atomic<bool>(true)
+        defer std.sync.Shared.release(move shared_cancel)
+        let outcome = run_instant_rerank_shared(model, .Blas, job, shared_cancel)?
+        assert match outcome {
+            .Cancelled { evaluated_count: 0u64, .. } => true,
+            _ => false,
+        }
+    }
+}
+
 

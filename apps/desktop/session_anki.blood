@@ -102,6 +102,46 @@ fn handle_import_anki_package(mut s: DesktopSession)
             s.ui.status_notice = msg
             .None
         }
+        recolo.storage.Error.InvalidArgument { msg: detail } => {
+            let msg = recolo.ui.notice("Anki 导入失败，卡包内容无效（${detail}）", "Anki import rejected: invalid package content (${detail})")
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        recolo.storage.Error.CorruptExport { msg: detail } => {
+            let msg = recolo.ui.notice("Anki 导入失败，卡包数据损坏（${detail}）", "Anki import failed: corrupt package data (${detail})")
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        recolo.storage.Error.NotFound { entity, uid } => {
+            let msg = recolo.ui.notice("Anki 导入失败，缺少关联项 ${entity}（${uid}）", "Anki import failed: missing ${entity} '${uid}'")
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        recolo.storage.Error.Conflict { msg: detail } => {
+            let msg = recolo.ui.notice("Anki 导入失败，数据冲突（${detail}）", "Anki import failed: conflict (${detail})")
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        std.json.Bad { .. } => {
+            let msg = recolo.ui.notice("Anki 导入失败，卡包内 JSON 元数据损坏。", "Anki import failed: malformed JSON metadata in package")
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
+        recolo.sched.Error.InvalidElapsed
+        | recolo.sched.Error.InvalidParameters
+        | recolo.sched.Error.InvalidRetention
+        | recolo.sched.Error.InvalidState
+        | recolo.sched.Error.InvalidInput => {
+            let msg = recolo.ui.notice("Anki 导入失败，复习记录回放异常。", "Anki import failed: scheduler replay error on review history")
+            s.ui.last_anki_status = msg.clone()
+            s.ui.status_notice = msg
+            .None
+        }
         bsqlite.Error.Unsupported => {
             let msg = recolo.ui.notice("Anki 导入失败，暂不支持 collection.anki21b 的 SQLite 结构或排序规则。", "Anki import failed: unsupported SQLite schema or collation in collection.anki21b")
             s.ui.last_anki_status = msg.clone()
@@ -143,7 +183,23 @@ fn handle_import_anki_package(mut s: DesktopSession)
         _ => ?
     }
     if import_res is .Some(rep) {
-        let summary = recolo.ui.notice("已从 Anki 导入 ${rep.deck_count} 个卡组、${rep.note_count} 条笔记、${rep.card_count} 张卡片、${rep.revlog_count} 条复习记录和 ${rep.media_files_imported} 个媒体文件。", "Imported Anki package: ${rep.deck_count} deck(s), ${rep.note_count} note(s), ${rep.card_count} card(s), ${rep.revlog_count} review(s), ${rep.media_files_imported} media.")
+        let skip_zh = std.text.with_capacity(64u64)
+        let skip_en = std.text.with_capacity(64u64)
+        if rep.notes_skipped_duplicate > 0u64 {
+            skip_zh.push("跳过 ${rep.notes_skipped_duplicate} 条重复笔记")
+            skip_en.push("${rep.notes_skipped_duplicate} duplicate note(s) skipped")
+        }
+        if rep.media_files_skipped > 0u64 {
+            if !skip_zh.is_empty() { skip_zh.push("、") }
+            if !skip_en.is_empty() { skip_en.push(", ") }
+            skip_zh.push("跳过 ${rep.media_files_skipped} 个冲突或已有媒体")
+            skip_en.push("${rep.media_files_skipped} media skipped")
+        }
+        let summary = if skip_zh.is_empty() {
+            recolo.ui.notice("已从 Anki 导入 ${rep.deck_count} 个卡组、${rep.note_count} 条笔记、${rep.card_count} 张卡片、${rep.revlog_count} 条复习记录和 ${rep.media_files_imported} 个媒体文件。", "Imported Anki package: ${rep.deck_count} deck(s), ${rep.note_count} note(s), ${rep.card_count} card(s), ${rep.revlog_count} review(s), ${rep.media_files_imported} media.")
+        } else {
+            recolo.ui.notice("已从 Anki 导入 ${rep.deck_count} 个卡组、${rep.note_count} 条笔记、${rep.card_count} 张卡片、${rep.revlog_count} 条复习记录和 ${rep.media_files_imported} 个媒体文件（${skip_zh}）。", "Imported Anki package: ${rep.deck_count} deck(s), ${rep.note_count} note(s), ${rep.card_count} card(s), ${rep.revlog_count} review(s), ${rep.media_files_imported} media (${skip_en}).")
+        }
         if s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_) {
             let taken_store = std.mem.replace(mut s.rwkv_store, .None)
             let reconcile_failed = false

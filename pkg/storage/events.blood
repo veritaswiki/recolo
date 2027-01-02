@@ -108,6 +108,14 @@ priv fn project_card_with_fsrs7(
     } else {
         let prev_ms = card.last_review_ms ?? ev.reviewed_at_ms
         let dt_ms = if ev.reviewed_at_ms > prev_ms { ev.reviewed_at_ms - prev_ms } else { 0 }
+        // Anki can have more than one learning or relearning step. Prefer
+        // the recorded state when the original interval still matches.
+        // A middle retraction or merge can change the preceding review.
+        if dt_ms > 0 && ev.elapsed_seconds is .Some(original_s)
+            && round_nonneg_f64_to_i64(original_s * 1000.0) == dt_ms
+        {
+            prev_state_enum = recolo.domain.CardState.from_i64(ev.state_before) ?? prev_state_enum
+        }
         elapsed_s_f64 = dt_ms.to_f64() / 1000.0
         elapsed_d_f64 = elapsed_s_f64 / 86_400.0
         recolo.sched.ElapsedKind.subsequent_seconds(elapsed_s_f64.to_f32())?
@@ -540,6 +548,25 @@ pub fn commit_review(mut db: bsqlite.Database, req: CommitReviewRequest) -> Comm
         }
         let model = parse_fsrs7_params_json(preset.fsrs7_params_json)?
 
+        // Capture the pre-grade schedule baseline for history-free imported cards
+        // on their first real grade (zero effective review_events so far).
+        if baseline_from_card(card) is .Some(base) {
+            let eff_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(card.uid)]
+            let eff_rows = tx.query_params(
+                r#"SELECT 1 FROM review_events e
+                   WHERE e.card_uid = ?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM event_retractions r
+                         WHERE r.target_event_uid = e.event_uid
+                     )
+                   LIMIT 1"#,
+                eff_p.view_of(),
+            )?
+            if eff_rows.is_empty() {
+                upsert_card_schedule_baseline_in_tx(mut tx, base)?
+            }
+        }
+
         // Advance local HLC deterministically (tolerating clock rollback or same-ms bursts).
         let next_hlc = recolo.domain.hlc_advance_local(
             recolo.domain.HlcTimestamp { ms: meta.hlc_last_ms, counter: meta.hlc_last_counter },
@@ -942,6 +969,48 @@ priv fn rebuild_projections_in_tx_opts(
     }
     let _ = tx.exec("DELETE FROM daily_counters")?
 
+    // Restore persisted pre-history scheduling baselines onto cards that have review_events rows
+    // BEFORE checking `events.is_empty()`, so undone baseline cards keep their baseline and
+    // cards with effective events start FSRS-7 replay from their baseline rather than `New`.
+    let baselines = list_card_schedule_baselines(mut tx)?
+    if !baselines.is_empty() {
+        let base_st = tx.prepare(
+            r#"UPDATE cards SET
+                state = ?, due_at_ms = ?, due_day = ?,
+                first_review_day = ?, last_review_ms = ?, last_review_day = ?,
+                cum_elapsed_days = ?, cum_elapsed_seconds = ?,
+                last_global_new_seen = ?, last_global_rev_seen = ?,
+                review_count = ?, lapses = ?,
+                fsrs_s = ?, fsrs_s_fast = ?, fsrs_d = ?,
+                fsrs_due_at_ms = ?
+               WHERE uid = ?
+                 AND EXISTS (SELECT 1 FROM review_events re WHERE re.card_uid = cards.uid)"#,
+        )?
+        let base_res: Result<(), bsqlite.Error> = try {
+            for b in baselines {
+                base_st.bind(1u32, bsqlite.OwnedVal.Int(b.state))?
+                base_st.bind(2u32, bsqlite.OwnedVal.Int(b.due_at_ms))?
+                base_st.bind(3u32, bsqlite.OwnedVal.Int(b.due_day))?
+                base_st.bind(4u32, opt_i64_param(b.first_review_day))?
+                base_st.bind(5u32, bsqlite.OwnedVal.Int(b.last_review_ms))?
+                base_st.bind(6u32, bsqlite.OwnedVal.Int(b.last_review_day))?
+                base_st.bind(7u32, bsqlite.OwnedVal.Real(b.cum_elapsed_days))?
+                base_st.bind(8u32, bsqlite.OwnedVal.Real(b.cum_elapsed_seconds))?
+                base_st.bind(9u32, bsqlite.OwnedVal.Int(b.last_global_new_seen))?
+                base_st.bind(10u32, bsqlite.OwnedVal.Int(b.last_global_rev_seen))?
+                base_st.bind(11u32, bsqlite.OwnedVal.Int(b.review_count))?
+                base_st.bind(12u32, bsqlite.OwnedVal.Int(b.lapses))?
+                base_st.bind(13u32, bsqlite.OwnedVal.Real(b.fsrs_s))?
+                base_st.bind(14u32, bsqlite.OwnedVal.Real(b.fsrs_s_fast))?
+                base_st.bind(15u32, bsqlite.OwnedVal.Real(b.fsrs_d))?
+                base_st.bind(16u32, bsqlite.OwnedVal.Int(b.fsrs_due_at_ms))?
+                base_st.bind(17u32, bsqlite.OwnedVal.text(b.card_uid))?
+                step_and_reset_stmt(mut base_st, mut tx)?
+            }
+        }
+        finish_prepared_stmt_storage(move base_st, mut tx, base_res)?
+    }
+
     // Replay `E_eff` strictly ordered by (hlc_ms, hlc_counter, device_uid, event_uid).
     let events = list_effective_events(mut tx)?
     if events.is_empty() {
@@ -1164,8 +1233,9 @@ priv fn try_apply_tail_undo_projection_in_tx(
         .Some(c) => c,
         .None => return false,
     }
+    let baseline_opt = get_card_schedule_baseline(mut tx, tail.card_uid)?
     let remaining = list_effective_card_events_in_tx(mut tx, tail.card_uid)?
-    let was_first = remaining.is_empty()
+    let was_first = remaining.is_empty() && baseline_opt is .None
     let new_dec: i64 = if was_first { 1 } else { 0 }
 
     // Verify `daily_counters` has the expected day bucket before mutating incrementally.
@@ -1198,22 +1268,6 @@ priv fn try_apply_tail_undo_projection_in_tx(
     let last_gr: i64 = 0
     if !remaining.is_empty() {
         let last_ev = remaining[remaining.len() - 1u64]
-        // Only use `e.is_first_review` subtraction when no prior mid-history retraction exists <= `last_ev`.
-        let prior_ret_p: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.Int(last_ev.hlc_ms),
-            bsqlite.OwnedVal.Int(last_ev.hlc_ms),
-            bsqlite.OwnedVal.Int(last_ev.hlc_counter),
-        ]
-        let prior_ret = tx.query_params(
-            r#"SELECT 1 FROM event_retractions r
-               JOIN review_events e ON e.event_uid = r.target_event_uid
-               WHERE e.hlc_ms < ? OR (e.hlc_ms = ? AND e.hlc_counter <= ?)
-               LIMIT 1"#,
-            prior_ret_p.view_of(),
-        )?
-        if !prior_ret.is_empty() {
-            return false
-        }
         let after_p: Vec<bsqlite.OwnedVal> = [
             bsqlite.OwnedVal.Int(last_ev.hlc_ms),
             bsqlite.OwnedVal.Int(last_ev.hlc_ms),
@@ -1223,9 +1277,13 @@ priv fn try_apply_tail_undo_projection_in_tx(
             bsqlite.OwnedVal.text(last_ev.device_uid),
             bsqlite.OwnedVal.text(last_ev.event_uid),
         ]
+        // List effective events strictly after `last_ev` for existing cards and compute exact
+        // effective `after_new` per distinct card without relying on immutable `e.is_first_review`
+        // (which can diverge after mid-history retractions or out-of-order multi-device merges).
         let after_rows = tx.query_params(
-            r#"SELECT COUNT(*), COALESCE(SUM(CASE WHEN e.is_first_review != 0 THEN 1 ELSE 0 END), 0)
+            r#"SELECT e.card_uid
                FROM review_events e
+               JOIN cards c ON c.uid = e.card_uid
                WHERE (e.hlc_ms > ?
                    OR (e.hlc_ms = ? AND (e.hlc_counter > ?
                        OR (e.hlc_counter = ? AND (e.device_uid > ?
@@ -1233,8 +1291,51 @@ priv fn try_apply_tail_undo_projection_in_tx(
                  AND NOT EXISTS (SELECT 1 FROM event_retractions r WHERE r.target_event_uid = e.event_uid)"#,
             after_p.view_of(),
         )?
-        let after_rev = if after_rows.is_empty() { 0 } else { cell_i64(after_rows, 0, 0) }
-        let after_new = if after_rows.is_empty() { 0 } else { cell_i64(after_rows, 0, 1) }
+        let after_rev = after_rows.len().to_i64()
+        let after_new: i64 = 0
+        if !after_rows.is_empty() {
+            let seen_after: Map<str, bool> = Map.new()
+            let distinct_after: Vec<str> = Vec.new()
+            let ai: u64 = 0u64
+            while ai < after_rows.len() {
+                let cuid = cell_str(after_rows, ai, 0u64)
+                if !seen_after.contains(cuid) {
+                    seen_after.insert(cuid.clone(), true)
+                    distinct_after.push(cuid)
+                }
+                ai = ai + 1u64
+            }
+            for cuid in distinct_after {
+                if get_card_schedule_baseline(mut tx, cuid)? is .Some(_) {
+                    continue
+                }
+                let prior_p: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(cuid),
+                    bsqlite.OwnedVal.Int(last_ev.hlc_ms),
+                    bsqlite.OwnedVal.Int(last_ev.hlc_ms),
+                    bsqlite.OwnedVal.Int(last_ev.hlc_counter),
+                    bsqlite.OwnedVal.Int(last_ev.hlc_counter),
+                    bsqlite.OwnedVal.text(last_ev.device_uid),
+                    bsqlite.OwnedVal.text(last_ev.device_uid),
+                    bsqlite.OwnedVal.text(last_ev.event_uid),
+                ]
+                let prior_rows = tx.query_params(
+                    r#"SELECT 1
+                       FROM review_events e
+                       WHERE e.card_uid = ?
+                         AND (e.hlc_ms < ?
+                             OR (e.hlc_ms = ? AND (e.hlc_counter < ?
+                                 OR (e.hlc_counter = ? AND (e.device_uid < ?
+                                     OR (e.device_uid = ? AND e.event_uid <= ?))))))
+                         AND NOT EXISTS (SELECT 1 FROM event_retractions r WHERE r.target_event_uid = e.event_uid)
+                       LIMIT 1"#,
+                    prior_p.view_of(),
+                )?
+                if prior_rows.is_empty() {
+                    after_new = after_new + 1
+                }
+            }
+        }
         if after_rev > total_rev_after || after_new > total_new_after {
             return false
         }
@@ -1242,8 +1343,8 @@ priv fn try_apply_tail_undo_projection_in_tx(
         last_gn = total_new_after - after_new
     }
 
-    // Recompute ONLY this single card's FSRS-7 projection from scratch over its `k_card` events.
-    let rebuilt = CardRecord {
+    // Recompute ONLY this single card's FSRS-7 projection from scratch (or from its baseline) over its `k_card` events.
+    let base_card = CardRecord {
         uid: cur_card.uid.clone(),
         note_uid: cur_card.note_uid.clone(),
         deck_uid: cur_card.deck_uid.clone(),
@@ -1269,6 +1370,10 @@ priv fn try_apply_tail_undo_projection_in_tx(
         rwkv_due_at_ms: if clear_rwkv_curves { .None } else { cur_card.rwkv_due_at_ms },
         updated_at_ms: cur_card.updated_at_ms,
         deleted_at_ms: cur_card.deleted_at_ms,
+    }
+    let rebuilt = match baseline_opt {
+        .Some(base) => apply_baseline_to_card(base_card, base),
+        .None => base_card,
     }
 
     if !remaining.is_empty() {

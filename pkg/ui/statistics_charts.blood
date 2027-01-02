@@ -10,17 +10,17 @@ priv fn stats_segment(mut v: ui.View<Msg>, key: str, name: str, active: bool, th
                       move action: StatsAction, wide: bool = false, tab: bool = false) {
     let p = palette(th)
     let id = v.scope_id().child(key)
-    let bg = if tab { p.accent_soft } else { p.surface }
+    let bg = if tab { p.accent_soft } else { raised_fill(th) }
     let style = v.style(ui.Style {
         bg: .Some(if active { bg } else { ui.Color.clear() }),
         hover_bg: .Some(if active { bg } else { p.hover_bg }),
         pressed_bg: .Some(p.hover_bg),
         color: .Some(if active && tab { p.accent } else if active { p.text } else { p.muted }),
         hover_color: .Some(if active && tab { p.accent } else { p.text }),
-        font: ui.Font.aligned(if tab { 13.5 } else { 12.5 }, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center),
-        radius: if tab { 9.0 } else { 7.0 }, corners: .Rounded, focus_for: id,
+        font: ui.Font.aligned(if tab { 13.5 } else { 12.5 }, ui.FACE_MEDIUM, .Center),
+        radius: if tab { 17.0 } else { 14.0 }, corners: .Capsule, focus_for: id,
         pad: ui.Insets.xy(if wide { 3.0 } else if tab { 11.0 } else { 9.0 }, 2.0),
-        border_w: if active { 1.0 } else { 0.0 },
+        border_w: if active && !tab { 1.0 } else { 0.0 },
         border: .Some(if tab { p.accent_border } else { p.border.with_alpha(0.75) }),
         shadow_alpha: if active && !tab { p.shadow_alpha * 1.4 } else { 0.0 },
         shadow_blur: if active && !tab { 4.0 } else { 0.0 },
@@ -28,7 +28,7 @@ priv fn stats_segment(mut v: ui.View<Msg>, key: str, name: str, active: bool, th
     })
     if tab {
         v.row(key, ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style }) { mut v =>
-            label_text(mut v, "tab-label", name, 13.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if active { p.accent } else { p.muted })
+            label_text(mut v, "tab-label", name, 13.5, ui.FACE_MEDIUM, if active { p.accent } else { p.muted })
         }
         v.on_click(.Stats { action: move action })
         v.describe_click_label(name)
@@ -53,14 +53,20 @@ priv fn period_row(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
 priv fn figure(mut v: ui.View<Msg>, key: str, name: str, value: str, th: ui.tokens.Theme, small: bool = false) {
     let p = palette(th)
     v.col(key, ui.Box { gap: 4.0 }) { mut v =>
-        fill_text(mut v, "name", name, 12.0, ui.FACE_MEDIUM, p.muted, .Left)
-        fill_text(mut v, "value", value, if small { 17.0 } else { 22.0 }, ui.FACE_SEMIBOLD, p.text, .Left)
+        fill_text(mut v, "name", name, 12.5, ui.FACE_REGULAR, p.muted, .Left)
+        fill_text(mut v, "value", value, if small { 18.0 } else { 26.0 }, ui.FACE_MEDIUM, p.text, .Left)
     }
 }
 
-priv fn graph_axis(mut v: ui.View<Msg>, left: str, mid: str, right: str, th: ui.tokens.Theme) {
+/// Wide charts carry a value scale on the left; their captions start after it.
+priv fn axis_lead(w: f32) -> f32 {
+    if w >= 480.0 { 42.0 } else { 0.0 }
+}
+
+priv fn graph_axis(mut v: ui.View<Msg>, left: str, mid: str, right: str, th: ui.tokens.Theme, w: f32) {
     let p = palette(th)
     v.row("scale", ui.Box { gap: 3.0 }) { mut v =>
+        if axis_lead(w) > 0.0 { v.spacer("lead", .Fixed { pt: axis_lead(w) - 3.0 }, .Fixed { pt: 1.0 }) }
         fill_text(mut v, "start", left, 11.5, ui.FACE_REGULAR, p.muted, .Left)
         fill_text(mut v, "middle", mid, 11.5, ui.FACE_REGULAR, p.muted, .Center)
         fill_text(mut v, "end", right, 11.5, ui.FACE_REGULAR, p.muted, .Right)
@@ -77,11 +83,12 @@ priv fn graph_action(kind: GraphType, index: u64) -> StatsAction {
     }
 }
 
-/// Top-rounded bar chart with hoisted styles and crisp Y-axis scale ticks.
-/// Keeps full column interactive (including zeroes) without shifting bar X positions.
+/// Context bars are stone; the one bar being talked about is clay, with its value
+/// above it. `focal` names that bar until the reader picks another. Every column
+/// stays interactive, including zeroes, without shifting the bars.
 priv fn bar_graph(mut v: ui.View<Msg>, th: ui.tokens.Theme, kind: GraphType, values: Vec<u64>, labels: Vec<str>,
-                  selected: Option<u64>, color: ui.Color, width: f32, height: f32,
-                  top_tick: str = "", mid_tick: str = "") {
+                  selected: Option<u64>, focal: Option<u64>, width: f32, height: f32,
+                  top_tick: str = "", mid_tick: str = "", focal_value: str = "") {
     if values.is_empty() { return }
     let peak = 0u64
     for n in values { if n > peak { peak = n } }
@@ -91,21 +98,25 @@ priv fn bar_graph(mut v: ui.View<Msg>, th: ui.tokens.Theme, kind: GraphType, val
     let base_st = v.style(ui.Style { bg: .Some(p.border) })
     let top_lbl = if !top_tick.is_empty() { top_tick } else if peak > 0u64 { pretty_number(peak) } else { "" }
     let mid_lbl = if !mid_tick.is_empty() { mid_tick } else if peak >= 2u64 { pretty_number(peak / 2u64) } else { "" }
-    let show_y = width >= 480.0 && !top_lbl.is_empty()
+    // Half of a small odd peak is not a whole number, so that line goes unlabelled.
+    let mid_ok = peak % 2u64 == 0u64 || peak >= 20u64
+    let show_y = axis_lead(width) > 0.0 && !top_lbl.is_empty()
     let y_w: f32 = if show_y { 36.0 } else { 0.0 }
     let plot_w = width - y_w - (if show_y { 6.0 } else { 0.0 })
     let bar_w_eff = bounded(plot_w / values.len().to_f32() * 0.62, 3.0, 44.0)
     let top_r_eff = bounded(bar_w_eff * 0.26, 2.0, 5.0)
     let bar_radii_eff = ui.CornerRadii.new(top_r_eff, top_r_eff, 0.0, 0.0)
-    let fill_base_eff = v.style(ui.Style { bg: .Some(color), radii: .Some(bar_radii_eff) })
-    let fill_dim_eff = v.style(ui.Style { bg: .Some(color.with_alpha(0.46)), radii: .Some(bar_radii_eff) })
-    let fill_on_eff = v.style(ui.Style { bg: .Some(p.accent), radii: .Some(bar_radii_eff) })
+    let fill_base = v.style(ui.Style { bg: .Some(p.bar), radii: .Some(bar_radii_eff) })
+    let fill_now = v.style(ui.Style { bg: .Some(p.now), radii: .Some(bar_radii_eff) })
+    let marked = selected ?? (focal ?? values.len())
+    let room = plot_w / values.len().to_f32()
     v.row("chart-frame", ui.Box { h: .Fixed { pt: height }, gap: if show_y { 6.0 } else { 0.0 } }) { mut v =>
         if show_y {
             v.col("y-axis", ui.Box { w: .Fixed { pt: y_w }, h: .Fill }) { mut v =>
+                v.spacer("y-head", .Fill, .Fixed { pt: 13.0 })
                 cell_text(mut v, "y-top", short_line(top_lbl, y_w, 6.0), y_w, 10.0, ui.FACE_MEDIUM, p.muted, .Right)
                 v.spacer("y-sp1", .Fill, .Fill)
-                cell_text(mut v, "y-mid", short_line(mid_lbl, y_w, 6.0), y_w, 10.0, ui.FACE_MEDIUM, p.muted, .Right)
+                cell_text(mut v, "y-mid", if mid_ok { short_line(mid_lbl, y_w, 6.0) } else { " " }, y_w, 10.0, ui.FACE_MEDIUM, p.muted, .Right)
                 v.spacer("y-sp2", .Fill, .Fill)
                 cell_text(mut v, "y-zero", "0", y_w, 10.0, ui.FACE_MEDIUM, p.muted, .Right)
             }
@@ -113,28 +124,34 @@ priv fn bar_graph(mut v: ui.View<Msg>, th: ui.tokens.Theme, kind: GraphType, val
         }
         v.stack("chart", ui.Box { h: .Fill }) { mut v =>
             v.col("guides", ui.Box { h: .Fill }) { mut v =>
-                for i in 0u64..4u64 {
+                // The top line is the height of the tallest bar; its value sits above it.
+                v.spacer("head", .Fill, .Fixed { pt: 20.0 })
+                for i in 0u64..3u64 {
                     if i > 0u64 { v.spacer("space-${i}", .Fill, .Fill) }
-                    v.rect("rule-${i}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: if i == 3u64 { base_st } else { guide_st } })
+                    v.rect("rule-${i}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: if i == 2u64 { base_st } else { guide_st } })
                 }
             }
             v.decorative()
             v.row("bars", ui.Box { h: .Fill }) { mut v =>
-                let has_sel = selected is .Some(_)
                 for i in 0u64..values.len() {
                     let n = values[i]
                     let on = selected == .Some(i)
                     let key = "bar-${i}"
                     let id = v.scope_id().child(key)
                     let st = v.style(ui.Style {
-                        bg: .Some(if on { p.accent.with_alpha(0.11) } else { ui.Color.clear() }),
-                        hover_bg: .Some(color.with_alpha(0.14)), pressed_bg: .Some(color.with_alpha(0.22)),
-                        radius: 5.0, focus_for: id,
+                        bg: .Some(if on { p.subtle_fill } else { ui.Color.clear() }),
+                        hover_bg: .Some(p.subtle_fill), pressed_bg: .Some(p.hover_bg),
+                        radius: 7.0, corners: .Rounded, focus_for: id,
                     })
                     v.col(key, ui.Box { w: .Fill, h: .Fill, style: st, justify: .End, align: .Center }) { mut v =>
                         if n > 0u64 && peak > 0u64 {
-                            let h = bounded(n.to_f32() / peak.to_f32() * (height - 8.0), 4.0, height - 4.0)
-                            let bar_st = if on { fill_on_eff } else if has_sel { fill_dim_eff } else { fill_base_eff }
+                            let h = bounded(n.to_f32() / peak.to_f32() * (height - 20.0), 4.0, height - 20.0)
+                            let bar_st = if i == marked { fill_now } else { fill_base }
+                            let text = if focal_value.is_empty() { pretty_number(n) } else { focal_value.clone() }
+                            if i == marked && (focal_value.is_empty() || selected is .None) && text.len().to_f32() * 7.5 <= room {
+                                label_text(mut v, "amount", text, 11.5, ui.FACE_MEDIUM, p.text)
+                                v.decorative()
+                            }
                             v.rect("value", ui.Box { w: .Fixed { pt: bar_w_eff }, h: .Fixed { pt: h }, style: bar_st })
                             v.decorative()
                         }

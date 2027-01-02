@@ -379,7 +379,7 @@ export class RpcBridge {
       stdoutByteLen += chunk.length;
       stdoutBuf += stdoutDecoder.write(chunk);
 
-      if (stdoutByteLen > this.maxLineBytes && stdoutBuf.indexOf('\n') === -1) {
+      const abortOversized = () => {
         this._logError(`stdout line exceeded ${this.maxLineBytes} bytes; restarting core`);
         stdoutBuf = '';
         stdoutByteLen = 0;
@@ -394,6 +394,10 @@ export class RpcBridge {
         } catch {
           // Ignore kill error.
         }
+      };
+
+      if (stdoutByteLen > this.maxLineBytes && stdoutBuf.indexOf('\n') === -1) {
+        abortOversized();
         return;
       }
 
@@ -402,6 +406,10 @@ export class RpcBridge {
       while (newlineIdx !== -1) {
         consumedAny = true;
         const rawLine = stdoutBuf.slice(0, newlineIdx);
+        if (Buffer.byteLength(rawLine, 'utf8') > this.maxLineBytes) {
+          abortOversized();
+          return;
+        }
         stdoutBuf = stdoutBuf.slice(newlineIdx + 1);
         const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
         if (line.trim().length > 0) {
@@ -411,6 +419,10 @@ export class RpcBridge {
       }
       if (consumedAny) {
         stdoutByteLen = stdoutBuf.length === 0 ? 0 : Buffer.byteLength(stdoutBuf, 'utf8');
+        if (stdoutByteLen > this.maxLineBytes) {
+          abortOversized();
+          return;
+        }
       }
     });
 

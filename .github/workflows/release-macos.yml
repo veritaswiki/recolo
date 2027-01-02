@@ -85,10 +85,8 @@ jobs:
           env -u RECOLO_SPARKLE_ARCHIVE scripts/fetch-sparkle.sh "$RUNNER_TEMP/sdk"
           python3 -m pip install --no-deps --only-binary=:all: --require-hashes -r scripts/update-requirements.txt
           python3 -B scripts/test-update-feed.py --sparkle-tool "$RUNNER_TEMP/sdk/bin/sign_update"
-      - name: Install latest official Blood
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh | sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood from package.lock
+        run: scripts/install-locked-blood.sh
       - name: Check locked packages and run both cold suites
         env:
           BLOOD_NO_VERDICT_CACHE: '1'

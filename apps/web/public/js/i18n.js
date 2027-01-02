@@ -1,7 +1,9 @@
 /**
  * Recolo Bilingual i18n Engine (Simplified Chinese & English)
- * Warm, editorial, native copy across every screen, shortcut, tooltip, and status.
+ * Native copy across every screen, shortcut, tooltip, and status.
  */
+
+import { isCloud } from './rpc.js';
 
 export const DICT = {
   // Brand & Navigation
@@ -9,7 +11,7 @@ export const DICT = {
   'nav.decks': { zh: '卡组', en: 'Decks' },
   'nav.review': { zh: '复习', en: 'Review' },
   'nav.browser': { zh: '浏览', en: 'Browser' },
-  'nav.editor': { zh: '新建', en: 'Editor' },
+  'nav.editor': { zh: '制卡', en: 'Editor' },
   'nav.statistics': { zh: '统计', en: 'Statistics' },
   'nav.settings': { zh: '设置', en: 'Settings' },
   'nav.myDecks': { zh: '我的卡组', en: 'My Decks' },
@@ -36,6 +38,9 @@ export const DICT = {
   'decks.viewStats': { zh: '查看统计', en: 'View Stats' },
   'decks.startReview': { zh: '开始复习', en: 'Start Review' },
   'decks.studyDeck': { zh: '复习', en: 'Study' },
+  'decks.perCell': { zh: '每刻度 {count} 张', en: '{count} cards per tick' },
+  'decks.today': { zh: '今天', en: 'Today' },
+  'decks.allClear': { zh: '今日已清', en: 'Clear for today' },
   'decks.searchPlaceholder': { zh: '筛选卡组名称或路径…', en: 'Filter decks by name or path…' },
   'decks.deckCount': { zh: '{count} 个卡组', en: '{count} decks' },
   'decks.viewGrid': { zh: '网格', en: 'Grid' },
@@ -221,7 +226,7 @@ export const DICT = {
   'settings.language': { zh: '界面语言', en: 'Display Language' },
   'settings.languageDesc': { zh: '立即切换整个工作区与卡片提示语言', en: 'Switch interface and study chrome language immediately' },
   'settings.theme': { zh: '主题风格', en: 'Theme' },
-  'settings.themeDesc': { zh: '温暖纸张浅色与暖黑曜石暗色', en: 'Warm Editorial Paper (Light) and Warm Obsidian (Dark)' },
+  'settings.themeDesc': { zh: '浅色适合白天，深色适合夜间', en: 'Light for daytime, dark for night' },
   'settings.themeLight': { zh: '浅色', en: 'Light' },
   'settings.themeDark': { zh: '深色', en: 'Dark' },
   'settings.reducedMotion': { zh: '减少动态效果', en: 'Reduced Motion' },
@@ -343,7 +348,7 @@ export function pick(lang, zh, en) {
  * @returns {string}
  */
 export function t(lang, key, vars = {}) {
-  const entry = DICT[key];
+  const entry = (isCloud && CLOUD_LABELS[key]) || DICT[key];
   let out = entry ? (lang === 'en' ? entry.en : entry.zh) : key;
   if (vars && typeof vars === 'object') {
     for (const [k, v] of Object.entries(vars)) {
@@ -476,3 +481,18 @@ export function localizeCardState(lang, state) {
     default: return state || '';
   }
 }
+
+const CLOUD_LABELS = {
+  'shell.vaultConnected': { zh: '私人云端学习库', en: 'Private cloud vault' },
+  'shell.vaultOffline': { zh: '云端连接中断', en: 'Cloud disconnected' },
+  'shell.coreLatency': { zh: '云端处理耗时 {ms} ms', en: 'Cloud processing {ms} ms' },
+  'shell.dropSub': { zh: '卡包会保存到你的私人云端学习库', en: 'Your package will be saved to your private cloud vault' },
+  'decks.emptyTitle': { zh: '开始你的第一次学习', en: 'Start your first study session' },
+  'decks.emptyDesc': {
+    zh: '卡片与复习记录保存在你的私人云端学习库。新建卡组、导入 Anki 卡包，或在设置中恢复 Recolo 备份。',
+    en: 'Cards and reviews stay in your private cloud vault. Create a deck, import an Anki package, or restore a Recolo backup in Settings.',
+  },
+  'settings.fsrsTuning': { zh: 'FSRS-7 目标保持率与参数优化', en: 'FSRS-7 retention and optimization' },
+  'settings.importApkgDesc': { zh: '导入 Anki 卡片、模板与媒体，按作答历史重算间隔', en: 'Import cards, templates and media. Recalculate intervals from review history.' },
+  'settings.exportApkgDesc': { zh: '导出 Anki 兼容卡包。保留完整调度状态请选择下载完整备份。', en: 'Export a compatible Anki package. Use a full backup to preserve exact scheduling.' },
+};

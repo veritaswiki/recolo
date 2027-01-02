@@ -4,9 +4,9 @@ For installation and everyday learning, see the [user guide](https://recolo.wiki
 
 ## Current project and verification status
 
-The source uses Blood 0.0.26 and 22 pinned dependencies. The [f936349 source merge](https://github.com/veritaswiki/recolo/commit/f936349cf5e3009ac7918e12dd4d1b27124084d1) integrates vault integrity, restore protection and concurrent-edit guards. The [December 30 CI run](https://github.com/veritaswiki/recolo/actions/runs/52715371681) stopped during Fetch locked Blood packages on both macOS ARM64 and Linux; downstream tests did not execute. Existing reported local regressions are documented in [PROJECT-STATUS.md](PROJECT-STATUS.md), not an independent pass of that run. Physical Apple Silicon Mac Layer C acceptance remains pending.
+The source uses Blood 0.0.26 and 22 pinned dependencies. The [f936349 source merge](https://github.com/veritaswiki/recolo/commit/f936349cf5e3009ac7918e12dd4d1b27124084d1) integrates vault integrity, restore protection and concurrent-edit guards. The historical [December 30 CI run 52715371681](https://github.com/veritaswiki/recolo/actions/runs/52715371681) stopped during Fetch locked Blood packages on both macOS ARM64 and Linux; downstream tests did not execute in that run. Check current status in [GitHub Actions](https://github.com/veritaswiki/recolo/actions) and [PR #4 checks](https://github.com/veritaswiki/recolo/pull/4/checks). Reported local regressions are documented in [PROJECT-STATUS.md](PROJECT-STATUS.md). Physical Apple Silicon Mac Layer C acceptance remains pending.
 
-v0.5.3 is the published macOS release. 0.5.4 is the source candidate; `0.6.0-web` is a gateway identification string, not a stable release.
+v0.5.3 is the published macOS release. 0.5.4 is the source candidate; `0.7.0-web` and `0.7.0-cloud` identify the local gateway and private cloud Worker, not new stable releases.
 
 The default scheduler is FSRS-7. Hybrid requires a lawful user-supplied [compatible GGUF](BYO-WEIGHTS-GGUF-SPEC.md); the repository does not distribute model weights.
 
@@ -14,7 +14,7 @@ The local Web gateway has no authentication or TLS. Keep it on localhost. Use is
 
 ## Build from source
 
-See [BLOOD-UPGRADE.md](BLOOD-UPGRADE.md) for compiler and compatibility details. Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and the platform dependencies first. In the repository root run:
+See [BLOOD-UPGRADE.md](BLOOD-UPGRADE.md) for compiler and compatibility details. Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and the platform dependencies first. If your local version differs, run `scripts/install-locked-blood.sh` from the repository root and then `export PATH="$PWD/build/blood/bin:$PATH"`. In the repository root run:
 
 ### Linux desktop
 

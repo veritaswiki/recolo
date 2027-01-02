@@ -190,6 +190,9 @@ fn local_basic_type(uid: str) -> bool {
 }
 
 fn fsrs_state_from_card(card: recolo.storage.CardRecord) -> Option<recolo.sched.Fsrs7State> {
+    if card.review_count == 0 {
+        return .None
+    }
     match (card.fsrs_s, card.fsrs_s_fast, card.fsrs_d) {
         (.Some(s), .Some(sf), .Some(d)) => .Some(recolo.sched.Fsrs7State {
             stability: s.to_f32(),
@@ -201,6 +204,9 @@ fn fsrs_state_from_card(card: recolo.storage.CardRecord) -> Option<recolo.sched.
 }
 
 fn elapsed_for_card(card: recolo.storage.CardRecord, now_ms: i64) -> recolo.sched.ElapsedKind {
+    if card.review_count == 0 {
+        return recolo.sched.ElapsedKind.FirstReview
+    }
     match card.last_review_ms {
         .None => recolo.sched.ElapsedKind.FirstReview,
         .Some(last_ms) => {
@@ -210,6 +216,144 @@ fn elapsed_for_card(card: recolo.storage.CardRecord, now_ms: i64) -> recolo.sche
             recolo.sched.ElapsedKind.Subsequent { seconds: secs, days }
         }
     }
+}
+
+/// Shared counterfactual preview calculation for BOTH GUI (`session_review.blood`) and
+/// RPC (`rpc_projection.blood`) so displayed intervals strictly match `commit_review` / `commit_review_rwkv`.
+fn compute_card_preview_items(
+    mut s: DesktopSession,
+    card: recolo.storage.CardRecord,
+    preset_uid: str,
+    desired_ret: f32,
+    max_interval_days: i64,
+    fsrs_model: recolo.sched.Fsrs7Model,
+    card_state: recolo.domain.CardState,
+    prev_fsrs: Option<recolo.sched.Fsrs7State>,
+    elapsed: recolo.sched.ElapsedKind,
+    target: recolo.sched.ReviewTarget,
+    current_day: i64,
+    last_global_day: Option<i64>,
+    cum_new_global: i64,
+    cum_rev_global: i64,
+    new_today: u64,
+    reviewed_today: u64,
+) -> Vec<recolo.ui.ReviewPreviewItem>
+    needs { std.sys.Fs, blas.Blas }
+    fails { recolo.sched.Error }
+{
+    let max_days_f32 = if max_interval_days < 1 { 1.0f32 } else { max_interval_days.to_f32() }
+    let has_rwkv = s.active_scheduler is .RwkvCurve { .. } || s.active_scheduler is .RwkvHybrid { .. }
+    if has_rwkv && s.rwkv_model is .Some(_) {
+        let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+        let states = match move taken_store {
+            .Some(st) => {
+                let st_mut = move st
+                let loaded_st = try {
+                    recolo.storage.StateStore.load_five_state(mut st_mut, target)?
+                } catch {
+                    recolo.storage.StateStoreError.Io { .. }
+                    | recolo.storage.StateStoreError.CorruptHeader { .. }
+                    | recolo.storage.StateStoreError.CorruptPayload { .. }
+                    | recolo.storage.StateStoreError.UidHashMismatch { .. }
+                    | recolo.storage.StateStoreError.CorruptSlotIndex { .. }
+                    | recolo.storage.StateStoreError.CorruptManifest { .. }
+                    | recolo.storage.StateStoreError.CorruptUndoRing { .. }
+                    | recolo.storage.StateStoreError.IdentityMismatch
+                    | recolo.storage.StateStoreError.CheckpointNotFound { .. }
+                    | recolo.storage.StateStoreError.CorruptCheckpoint { .. }
+                    | recolo.storage.StateStoreError.SlotOutOfRange { .. }
+                    | recolo.storage.StateStoreError.InvalidArgument { .. }
+                    | recolo.storage.StateStoreError.RwkvEngine { .. }
+                    | recolo.storage.StateStoreError.Scheduler { .. } => {
+                        recolo.sched.RwkvFiveState.fresh()
+                    }
+                }
+                s.rwkv_store = .Some(move st_mut)
+                loaded_st
+            }
+            .None => recolo.sched.RwkvFiveState.fresh(),
+        }
+        let is_first = card.review_count == 0
+        let (elapsed_d_f64, elapsed_s_f64): (f64, f64) = match elapsed {
+            .FirstReview => (0.0, 0.0),
+            .Subsequent { seconds, days } => (days.to_f64(), seconds.to_f64()),
+        }
+        let cum_d = if is_first { 0.0 } else { card.cum_elapsed_days + elapsed_d_f64 }
+        let cum_s = if is_first { 0.0 } else { card.cum_elapsed_seconds + elapsed_s_f64 }
+        let day_diff = match last_global_day {
+            .Some(prev_day) => if current_day > prev_day { current_day - prev_day } else { 0 },
+            .None => 0,
+        }
+        let diff_new = if !is_first && cum_new_global > card.last_global_new_seen {
+            (cum_new_global - card.last_global_new_seen).to_u64()
+        } else {
+            0u64
+        }
+        let diff_rev = if !is_first && cum_rev_global > card.last_global_rev_seen {
+            (cum_rev_global - card.last_global_rev_seen).to_u64()
+        } else {
+            0u64
+        }
+        let new_inc: u64 = if is_first { 1u64 } else { 0u64 }
+        let base_input = recolo.sched.ReviewInput {
+            card_uid: card.uid.clone(),
+            note_uid: card.note_uid.clone(),
+            deck_uid: card.deck_uid.clone(),
+            preset_uid: preset_uid.clone(),
+            state_before: card_state,
+            elapsed,
+            mode: .CounterfactualPreview {
+                rating: .Good,
+                duration: .EstimatedMs { ms: DEFAULT_ESTIMATED_REVIEW_MS },
+            },
+        }
+        let ctx = recolo.sched.RwkvFeatureContext {
+            elapsed_days_cumulative: cum_d,
+            elapsed_seconds_cumulative: cum_s,
+            day_offset: current_day,
+            day_offset_diff: day_diff,
+            first_review_day: card.first_review_day,
+            diff_new_cards: diff_new,
+            diff_reviews: diff_rev,
+            cum_new_cards_today: new_today + new_inc,
+            cum_reviews_today: reviewed_today,
+            note_id_is_nan: card.note_uid.is_empty(),
+            deck_id_is_nan: card.deck_uid.is_empty(),
+            preset_id_is_nan: preset_uid.is_empty(),
+        }
+        let max_curve_s = max_days_f32 * 86_400.0f32
+        let set = recolo.sched.counterfactual_preview(
+            s.active_scheduler,
+            s.rwkv_model,
+            s.rwkv_backend,
+            base_input,
+            ctx,
+            states,
+            desired_ret,
+            1.0f32,
+            max_curve_s,
+            DEFAULT_ESTIMATED_REVIEW_MS,
+            fsrs_model,
+            prev_fsrs,
+        )?
+        return recolo.ui.preview_items_from_curve(set)
+    }
+
+    let rows = recolo.sched.fsrs7_preview_all(
+        fsrs_model,
+        prev_fsrs,
+        target,
+        card_state,
+        elapsed,
+        DEFAULT_ESTIMATED_REVIEW_MS,
+        desired_ret,
+    )?
+    for i in 0u64..rows.len() {
+        if rows[i].interval_days > max_days_f32 {
+            rows[i].interval_days = max_days_f32
+        }
+    }
+    recolo.ui.preview_items_from_fsrs7(rows.view_of())
 }
 
 /// Periodically checkpoints WAL in PASSIVE mode every `WAL_PASSIVE_CHECKPOINT_INTERVAL` commits

@@ -28,18 +28,17 @@ priv fn stats_header(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f
         }
         let id = v.scope_id().child("scope")
         let style = v.style(ui.Style {
-            bg: .Some(if expanded { p.subtle_fill } else { p.surface }), radius: 9.0, corners: .Rounded,
+            bg: .Some(if expanded { p.subtle_fill } else { p.surface }), radius: 17.0, corners: .Capsule,
             hover_bg: .Some(p.subtle_fill), border: .Some(if expanded { p.subtle_line } else { p.border }), border_w: 1.0,
-            pad: ui.Insets.xy(11.0, 4.0), focus_for: id,
-            shadow_alpha: p.shadow_alpha, shadow_blur: 4.0, shadow_dy: 1.0,
+            pad: ui.Insets.xy(13.0, 4.0), focus_for: id,
         })
         let minimal = w < 471.0 && !s.chinese
-        let amount = if s.statistics.scope is .None { if s.chinese { 132.0 } else { 146.0 } } else { scope_width }
+        let amount = if s.statistics.scope is .None { if s.chinese { 138.0 } else { 152.0 } } else { scope_width }
         v.row("scope", ui.Box { w: .Fixed { pt: if minimal { 56.0 } else { amount } }, h: .Fixed { pt: 34.0 }, gap: 7.0, style, align: .Center }) { mut v =>
             symbol(mut v, "scope-symbol", "deck", 15.5, p.muted)
             v.decorative()
             if !minimal {
-                fill_text(mut v, "value", deck_title(title, amount - 58.0, 7.5), 13.0, ui.FACE_MEDIUM, p.text, .Left)
+                fill_text(mut v, "value", deck_title(title, amount - 62.0, 7.5), 13.0, ui.FACE_MEDIUM, p.text, .Left)
             }
             symbol(mut v, "dropdown", if expanded { "close" } else { "down" }, 13.5, p.muted)
             v.decorative()
@@ -55,7 +54,7 @@ priv fn stats_scope_picker(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme
         section_title(mut v, "title", tr(s, "统计范围", "Choose decks"), th)
         detail(mut v, "hint", tr(s, "包含子卡组。切换范围会保留当前复习队列。", "Includes subdecks. Your review queue stays the same."), th)
         if s.decks.len() > 6u64 {
-            let spec = field_spec(mut v, "filter", th, 35.0)
+            let spec = field_spec(mut v, "filter", th, 35.0, s.statistics.scope_query.is_empty())
             v.field("filter", tr(s, "搜索卡组…", "Find a deck…"), s.statistics.scope_query, spec, |move text| Msg.Stats { action: .SearchScope { text: move text } })
         }
         row_action(mut v, "all", tr(s, "全部卡组", "All decks"), s.statistics.scope is .None, th, .Stats { action: .Scope { uid: .None } }, w - 56.0)

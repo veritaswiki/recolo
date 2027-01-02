@@ -1,7 +1,7 @@
 /**
  * Recolo Animated Interactive SVG Chart Engine
  * Zero external charting libraries — crisp vector SVG bar charts, maturity donut,
- * 52-week terracotta contribution heatmap, monthly calendar, and clamped floating tooltips.
+ * 52-week activity heatmap, monthly calendar, and clamped floating tooltips.
  */
 
 import { pick } from './i18n.js';
@@ -48,6 +48,11 @@ function niceAxis(maxVal, tickCount = 4) {
   return { max: niceMax, ticks };
 }
 
+/** True when charts are drawn for a phone-width viewport. */
+export function isCompactChart() {
+  return typeof window !== 'undefined' && window.innerWidth <= 560;
+}
+
 function pad2(n) {
   return n < 10 ? `0${n}` : String(n);
 }
@@ -83,7 +88,7 @@ function heatLevel(count, maxRef) {
  *   labelKey?: string,
  *   formatValue?: (v: number) => string,
  *   formatTooltip?: (point: any, value: number) => string,
- *   accentVar?: string,
+ *   highlight?: 'first' | 'last' | 'max' | '', // bar drawn in clay and labelled with its value
  *   emptyLabel?: string,
  * }} [opts]
  * @returns {string}
@@ -94,7 +99,7 @@ export function renderBarChartSvg({
   labelKey = 'label',
   formatValue = (v) => String(Math.round(v)),
   formatTooltip,
-  accentVar = '--accent',
+  highlight = '',
   emptyLabel = 'No data',
   wide,
 } = {}) {
@@ -115,11 +120,13 @@ export function renderBarChartSvg({
     ? wide
     : (points.length === 24 && typeof points[0]?.hour === 'number');
 
-  const W = isWide ? 880 : 560;
+  // Phones get a smaller canvas so the type stays near its nominal size.
+  const compact = isCompactChart();
+  const W = compact ? 340 : isWide ? 880 : 560;
   const H = isWide ? 216 : 204;
-  const padL = 42;
+  const padL = compact ? 30 : 42;
   const padR = 12;
-  const padT = 14;
+  const padT = 22;
   const padB = 28;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
@@ -140,15 +147,15 @@ export function renderBarChartSvg({
 
   const n = points.length;
   const slotW = plotW / n;
-  const barGap = n > 60 ? 1 : n > 24 ? 2.2 : (isWide ? 8 : 5);
-  const barW = Math.max(2, Math.min(isWide ? 26 : 28, slotW - barGap));
-  const rx = Math.min(4.5, barW / 2);
+  const barGap = n > 60 ? 1 : n > 24 ? 2.2 : (isWide && !compact ? 8 : 5);
+  const barW = Math.max(2, Math.min(24, slotW - barGap));
+  const rx = Math.min(4, barW / 2);
 
   // Pick evenly spaced X-axis labels that never overlap
-  const maxXLabels = isWide ? 8 : 6;
+  const maxXLabels = compact ? 4 : isWide ? 8 : 6;
   const step = n <= maxXLabels ? 1 : Math.ceil((n - 1) / (maxXLabels - 1));
 
-  const fillColor = accentVar.startsWith('--') ? `var(${accentVar})` : accentVar;
+  const nowIdx = { first: 0, last: n - 1, max: values.indexOf(maxVal) }[highlight] ?? -1;
 
   const barsSvg = points
     .map((pt, idx) => {
@@ -178,7 +185,12 @@ export function renderBarChartSvg({
           `L ${(bx + barW).toFixed(1)} ${(by + bh).toFixed(1)}`,
           'Z',
         ].join(' ');
-        barShape = `<path class="chart-bar" d="${d}" fill="${fillColor}" style="animation-delay:${delay}ms"/>`;
+        const isNow = idx === nowIdx;
+        barShape = `<path class="chart-bar${isNow ? ' is-now' : ''}" d="${d}" style="animation-delay:${delay}ms"/>`;
+        if (isNow) {
+          const atEnd = n > 12 && idx === n - 1;
+          barShape += `<text class="chart-value-label" x="${(atEnd ? W - padR : slotX + slotW / 2).toFixed(1)}" y="${(by - 7).toFixed(1)}" text-anchor="${atEnd ? 'end' : 'middle'}">${escapeHtml(formatValue(val))}</text>`;
+        }
       }
 
       const showX = idx === 0 || idx === n - 1 || (idx % step === 0 && n - 1 - idx >= Math.ceil(step * 0.55));
@@ -210,18 +222,20 @@ export function renderBarChartSvg({
    2. Smooth SVG Maturity Donut Ring + Interactive Legend
    -------------------------------------------------------------------------- */
 /**
- * Render an interactive SVG donut chart paired with a crisp breakdown legend.
+ * Render an interactive SVG donut chart beside a caller-supplied legend.
  * @param {{
  *   segments?: Array<{ label: string, value: number, color: string }>,
  *   centerValue?: string | number,
  *   centerLabel?: string,
- * }} [opts]
+ *   legendHtml?: string,
+ * }} [opts] `legendHtml` is trusted markup placed beside the ring
  * @returns {string}
  */
 export function renderDonutSvg({
   segments = [],
   centerValue = '0',
   centerLabel = '',
+  legendHtml = '',
 } = {}) {
   const safeSegments = Array.isArray(segments) ? segments : [];
   const total = safeSegments.reduce((acc, s) => acc + Math.max(0, Number(s?.value || 0)), 0);
@@ -229,8 +243,8 @@ export function renderDonutSvg({
   const size = 184;
   const cx = size / 2;
   const cy = size / 2;
-  const r = 68;
-  const strokeW = 20;
+  const r = 74;
+  const strokeW = 14;
   const circ = 2 * Math.PI * r;
 
   const nonZero = safeSegments.filter((s) => Number(s?.value || 0) > 0);
@@ -260,20 +274,6 @@ export function renderDonutSvg({
         .join('')
     : '';
 
-  const legendHtml = safeSegments
-    .map((seg) => {
-      const val = Math.max(0, Number(seg?.value || 0));
-      const pct = total > 0 ? Math.round((val / total) * 100) : 0;
-      const color = seg.color?.startsWith('--') ? `var(${seg.color})` : (seg.color || 'var(--accent)');
-      return (
-        `<div class="donut-legend-row" data-tip="${escapeAttr(`${seg.label}\n${val} (${pct}%)`)}">` +
-        `<span class="donut-legend-left"><span class="donut-swatch" style="background:${color}"></span>${escapeHtml(seg.label)}</span>` +
-        `<span class="donut-legend-right"><span class="donut-legend-count">${val}</span><span class="donut-legend-pct">${pct}%</span></span>` +
-        `</div>`
-      );
-    })
-    .join('');
-
   return (
     `<div class="donut-layout">` +
     `<div class="donut-svg-wrap">` +
@@ -284,19 +284,19 @@ export function renderDonutSvg({
     `<text class="donut-center-label" x="${cx}" y="${cy + 20}" text-anchor="middle" dominant-baseline="central">${escapeHtml(centerLabel)}</text>` +
     `</svg>` +
     `</div>` +
-    `<div class="donut-legend">${legendHtml}</div>` +
+    legendHtml +
     `</div>`
   );
 }
 
 /* --------------------------------------------------------------------------
-   3. 52-Week / 365-Day Terracotta Contribution Heatmap
+   3. 52-Week / 365-Day Activity Heatmap
    -------------------------------------------------------------------------- */
 const MONTHS_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const MONTHS_ZH = ['1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月'];
 
 /**
- * Render a 52/53-week (365-day) clickable contribution heatmap with terracotta ramp.
+ * Render a 52/53-week (365-day) clickable activity heatmap.
  * @param {{
  *   days?: Array<{ day_iso?: string, date?: string, reviews?: number, count?: number }>,
  *   lang?: string,

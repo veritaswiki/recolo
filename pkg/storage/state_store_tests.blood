@@ -2320,3 +2320,31 @@ test "Layer B [Perf Audit]: O(1) EffStreamCache commit/undo and O(k_card) tail-u
     }
 }
 
+test "open_and_reconcile_state_store preserves FSRS-7 visible due_at_ms when active_scheduler is Fsrs7" {
+    let model = make_fast_synthetic_model(0xF5F5_0001u32)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, blas.Ref } {
+        let t0: i64 = 1_700_000_000_000
+        let db = open_vault_db("/vault_fsrs_keep_due/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        seed_state_test_vault(mut db)?
+
+        // Commit a review under FSRS-7 (active_scheduler remains default "fsrs7").
+        let out = commit_review(mut db, CommitReviewRequest {
+            card_uid: "card-1", rating: .Good, duration_ms: 2000, reviewed_at_ms: t0,
+            tz_offset_s: 0, scheduler_kind: "fsrs7",
+        })?
+        let fsrs_due = out.card.fsrs_due_at_ms
+        let fsrs_due_day = out.card.due_day
+        assert out.card.due_at_ms == fsrs_due
+
+        // Importing/reconciling an RWKV store while FSRS-7 is active MUST NOT overwrite visible due_at_ms!
+        let (store, _act) = open_and_reconcile_state_store(
+            mut db, "/vault_fsrs_keep_due", model, .SimdF32x4, StateLruConfig {}, 0,
+        )?
+        let _ = store
+        let .Some(after) = get_card(mut db, "card-1")? else { assert false }
+        assert after.due_at_ms == fsrs_due
+        assert after.due_day == fsrs_due_day
+    }
+}
+

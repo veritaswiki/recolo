@@ -386,6 +386,9 @@ pub fn decode_anki_media_entries(bytes: [u8]) -> AnkiMediaEntries fails { AnkiCo
             .Some(f) => {
                 match f.number() {
                     1u32 => {
+                        if out.len() >= ANKI_MAX_ZIP_ENTRIES {
+                            fail AnkiCodecError.SizeLimitExceeded
+                        }
                         let child = try { r.child(bytes, f)? } catch { e => fail map_proto_error(e) }
                         let entry = decode_anki_media_entry_reader(mut child, bytes)?
                         out.push(entry)
@@ -654,25 +657,37 @@ pub fn decode_anki_deck_kind_normal(bytes: [u8]) -> AnkiDeckKindNormal fails { A
     AnkiDeckKindNormal { config_id, extend_new, extend_review, description, markdown_description }
 }
 
-/// Encodes an `AnkiDeckConfig` protobuf message (`3=new_per_day`, `4=reviews_per_day`, `10=maximum_review_interval`, `34=desired_retention`).
+/// Encodes an `AnkiDeckConfig` protobuf message using standard Anki schema 18 `DeckConfig.Config`
+/// field numbers (`9=new_per_day`, `10=reviews_per_day`, `16=maximum_review_interval`,
+/// `37=desired_retention`).
 pub fn encode_anki_deck_config(config: AnkiDeckConfig) -> Vec<u8> {
     let w = proto.Writer.new()
-    w.uint32(3u32, config.new_per_day)
-    w.uint32(4u32, config.reviews_per_day)
-    w.uint32(10u32, config.maximum_review_interval)
-    w.float(34u32, config.desired_retention)
+    w.uint32(9u32, config.new_per_day)
+    w.uint32(10u32, config.reviews_per_day)
+    w.uint32(16u32, config.maximum_review_interval)
+    w.float(37u32, config.desired_retention)
     w.finish()
 }
 
-/// Decodes an `AnkiDeckConfig` protobuf message, skipping unknown fields safely.
+/// Decodes an `AnkiDeckConfig` protobuf message, accepting standard Anki schema 18
+/// `DeckConfig.Config` fields (`9=new_per_day`, `10=reviews_per_day`,
+/// `16=maximum_review_interval`, `37=desired_retention`, safely skipping `3`/`4` FSRS float
+/// params and `34` enum) as well as legacy Recolo wire fields (`3=new_per_day`,
+/// `4=reviews_per_day`, `10=maximum_review_interval`, `34=desired_retention`), while skipping
+/// unknown fields and rejecting contradictory mixed wire formats.
 pub fn decode_anki_deck_config(bytes: [u8]) -> AnkiDeckConfig fails { AnkiCodecError } {
     let r = try { proto.Reader.new(bytes, proto_options(ANKI_CONFIG_PROTO_MAX_BYTES))? } catch {
         e => fail map_proto_error(e),
     }
-    let new_per_day: u32 = 0
-    let reviews_per_day: u32 = 0
-    let maximum_review_interval: u32 = 0
-    let desired_retention: f32 = 0.0f32
+    let std_new_per_day: Option<u32> = .None
+    let std_max_interval: Option<u32> = .None
+    let std_desired_retention: Option<f32> = .None
+    let legacy_new_per_day: Option<u32> = .None
+    let legacy_reviews_per_day: Option<u32> = .None
+    let legacy_desired_retention: Option<f32> = .None
+    let field10: Option<u32> = .None
+    let has_standard_marker: bool = false
+    let has_legacy_marker: bool = false
     loop {
         let field_opt = try { r.next(bytes)? } catch { e => fail map_proto_error(e) }
         match field_opt {
@@ -680,23 +695,102 @@ pub fn decode_anki_deck_config(bytes: [u8]) -> AnkiDeckConfig fails { AnkiCodecE
             .Some(f) => {
                 match f.number() {
                     3u32 => {
-                        new_per_day = try { r.uint32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                        match f.wire() {
+                            .LengthDelimited => {
+                                let payload = try { r.bytes_view(bytes, f)? } catch { e => fail map_proto_error(e) }
+                                if (payload.len() % 4u64) != 0u64 {
+                                    fail AnkiCodecError.ProtoError
+                                }
+                                has_standard_marker = true
+                            }
+                            .Fixed32 => {
+                                let _ = try { r.float(bytes, f)? } catch { e => fail map_proto_error(e) }
+                                has_standard_marker = true
+                            }
+                            .Varint => {
+                                let v = try { r.uint32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                                legacy_new_per_day = .Some(v)
+                                has_legacy_marker = true
+                            }
+                            _ => fail AnkiCodecError.ProtoError,
+                        }
                     }
                     4u32 => {
-                        reviews_per_day = try { r.uint32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                        match f.wire() {
+                            .LengthDelimited => {
+                                let payload = try { r.bytes_view(bytes, f)? } catch { e => fail map_proto_error(e) }
+                                if (payload.len() % 4u64) != 0u64 {
+                                    fail AnkiCodecError.ProtoError
+                                }
+                                has_standard_marker = true
+                            }
+                            .Fixed32 => {
+                                let _ = try { r.float(bytes, f)? } catch { e => fail map_proto_error(e) }
+                                has_standard_marker = true
+                            }
+                            .Varint => {
+                                let v = try { r.uint32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                                legacy_reviews_per_day = .Some(v)
+                                has_legacy_marker = true
+                            }
+                            _ => fail AnkiCodecError.ProtoError,
+                        }
+                    }
+                    9u32 => {
+                        let v = try { r.uint32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                        std_new_per_day = .Some(v)
+                        has_standard_marker = true
                     }
                     10u32 => {
-                        maximum_review_interval = try { r.uint32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                        let v = try { r.uint32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                        field10 = .Some(v)
+                    }
+                    16u32 => {
+                        let v = try { r.uint32(bytes, f)? } catch { e => fail map_proto_error(e) }
+                        std_max_interval = .Some(v)
+                        has_standard_marker = true
                     }
                     34u32 => {
-                        desired_retention = try { r.float(bytes, f)? } catch { e => fail map_proto_error(e) }
+                        match f.wire() {
+                            .Varint => {
+                                let _ = try { r.uint64(bytes, f)? } catch { e => fail map_proto_error(e) }
+                                has_standard_marker = true
+                            }
+                            .Fixed32 => {
+                                let v = try { r.float(bytes, f)? } catch { e => fail map_proto_error(e) }
+                                legacy_desired_retention = .Some(v)
+                                has_legacy_marker = true
+                            }
+                            _ => fail AnkiCodecError.ProtoError,
+                        }
+                    }
+                    37u32 => {
+                        let v = try { r.float(bytes, f)? } catch { e => fail map_proto_error(e) }
+                        std_desired_retention = .Some(v)
+                        has_standard_marker = true
                     }
                     _ => ()
                 }
             }
         }
     }
-    AnkiDeckConfig { new_per_day, reviews_per_day, maximum_review_interval, desired_retention }
+    if has_legacy_marker && has_standard_marker {
+        fail AnkiCodecError.ProtoError
+    }
+    if has_legacy_marker {
+        return AnkiDeckConfig {
+            new_per_day: legacy_new_per_day ?? 0u32,
+            reviews_per_day: legacy_reviews_per_day ?? 0u32,
+            maximum_review_interval: field10 ?? 0u32,
+            desired_retention: legacy_desired_retention ?? 0.0f32,
+        }
+    }
+    AnkiDeckConfig {
+        new_per_day: std_new_per_day ?? 0u32,
+        reviews_per_day: field10 ?? 0u32,
+        maximum_review_interval: std_max_interval ?? 0u32,
+        desired_retention: std_desired_retention ?? 0.0f32,
+    }
 }
 
 priv fn zstd_decompress_reuse(

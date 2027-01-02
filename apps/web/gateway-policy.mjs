@@ -26,7 +26,9 @@ export function isWebMethod(method) {
   return READ_METHODS.has(method) || WRITE_METHODS.has(method);
 }
 
-export function isMutatingMethod(method) {
+export function isMutatingMethod(method, params = {}) {
+  if (method === 'media.check') return params.delete_unused === true;
+  if (method === 'preset.evaluate_fsrs') return params.optimize === true && params.apply === true;
   return WRITE_METHODS.has(method) || ['anki.import', 'backup.restore', 'scheduler.import_gguf'].includes(method);
 }
 

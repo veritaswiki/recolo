@@ -27,7 +27,7 @@ priv fn card_ring(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, size: f
         v.decorative()
         v.col("count", ui.Box { h: .Fill, gap: 2.0, align: .Center, justify: .Center }) { mut v =>
             let pt: f32 = if profile.total >= 1000000u64 { 15.0 } else if size < 154.0 { 20.0 } else { 25.0 }
-            label_text(mut v, "value", pretty_number(profile.total), pt, ui.FACE_SEMIBOLD, p.text)
+            label_text(mut v, "value", pretty_number(profile.total), pt, ui.FACE_MEDIUM, p.text)
             label_text(mut v, "caption", tr(s, "卡片总数", "Total cards"), 12.0, ui.FACE_MEDIUM, p.muted)
         }
     }
@@ -42,7 +42,7 @@ priv fn card_legend(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
             v.row_at("category", i, ui.Box { gap: 7.0, align: .Center }) { mut v =>
                 graph_dot(mut v, "dot", graph_ink(th, i))
                 fill_text(mut v, "label", category_name(s, i), 13.0, ui.FACE_MEDIUM, p.text, .Left)
-                label_text(mut v, "count", pretty_number(n), 13.0, ui.FACE_SEMIBOLD, p.text)
+                label_text(mut v, "count", pretty_number(n), 13.0, ui.FACE_MEDIUM, p.text)
                 cell_text(mut v, "pct", stat_pct(n, profile.total), 53.0, 12.5, ui.FACE_REGULAR, p.muted, .Right)
             }
         }
@@ -120,8 +120,7 @@ priv fn memory_histogram(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, 
         let text = tr(s, "${pretty_number(n)} 张", "${pretty_number(n)} cards")
         labels.push("${bucket_label(s, i)} · ${text} · ${stat_pct(n, total)}")
     }
-    let ink = graph_ink(th, match metric { .Intervals => 0u64, .Stability => 3u64, .Difficulty => 7u64, .Recall => 4u64 })
-    let avg = match metric {
+        let avg = match metric {
         .Difficulty => stat_decimal(p.difficulty_sum / total.to_f64()),
         .Recall => "${stat_decimal(100.0 * p.probability_sum / total.to_f64())}%",
         _ => {
@@ -131,7 +130,7 @@ priv fn memory_histogram(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, 
     }
     let index = s.statistics.selected_bucket ?? peak
     v.row("detail", ui.Box { gap: 7.0, align: .Center, h: .Fixed { pt: 28.0 } }) { mut v =>
-        graph_dot(mut v, "swatch", if s.statistics.selected_bucket is .Some(_) { pal_t.accent } else { ink })
+        graph_dot(mut v, "swatch", pal_t.now)
         fill_text(mut v, "choice", labels[index], 13.0, ui.FACE_MEDIUM, pal_t.text, .Left)
         v.describe_live_polite()
         if s.statistics.selected_bucket is .Some(i) {
@@ -139,8 +138,9 @@ priv fn memory_histogram(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, 
         }
         label_text(mut v, "mean", tr(s, "平均 ${avg}", "Mean ${avg}"), 12.5, ui.FACE_MEDIUM, pal_t.muted)
     }
-    bar_graph(mut v, th, .Memory, values, labels, .Some(index), ink, w, 110.0)
+    bar_graph(mut v, th, .Memory, values, labels, s.statistics.selected_bucket, .Some(peak), w, 122.0)
     v.row("axis", ui.Box {}) { mut v =>
+        if axis_lead(w) > 0.0 { v.spacer("lead", .Fixed { pt: axis_lead(w) }, .Fixed { pt: 1.0 }) }
         for i in 0u64..count {
             let edges: [str; 8] = ["<1", "1", "3", "7", "14", "21", "30", "90+"]
             let text = match metric {

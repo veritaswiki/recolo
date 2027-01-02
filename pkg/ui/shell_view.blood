@@ -21,10 +21,8 @@ priv fn draw_nav(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, layout: 
     if below { v.spacer("above-nav", .Fill, .Fixed { pt: 36.0 }) }
     let safe = if below { 0.0 } else { inset }
     let usable = w - safe
-    let nav_bg = if focus { p.bg } else { p.surface }
-    let bar = v.style(ui.Style { bg: .Some(nav_bg), pad: ui.Insets { left: 9.0 + safe, right: 12.0, top: 0.0, bottom: 0.0 } })
-    // Reserve 1pt for bottom hairline when not in focus mode so total nav band stays 51pt / 43pt.
-    let bar_h: f32 = if short_window(mut v) { if focus { 43.0 } else { 42.0 } } else { if focus { 51.0 } else { 50.0 } }
+    let bar = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets { left: 9.0 + safe, right: 12.0, top: 0.0, bottom: 0.0 } })
+    let bar_h: f32 = if short_window(mut v) { 43.0 } else { 51.0 }
     v.row("nav", ui.Box { h: .Fixed { pt: bar_h }, gap: 3.0, align: .Center, style: bar }) { mut v =>
         if layout.left < 1.0 && !focus {
             icon_button(mut v, "expand", "left", tr(s, "显示侧栏", "Show sidebar"), false, th, .ToggleSidebar { sheet: w < 744.0 })
@@ -60,10 +58,7 @@ priv fn draw_nav(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, layout: 
             }
         } else {
             v.spacer("inset", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
-            symbol(mut v, "page-icon", page_icon(s.route), 17.5, p.accent)
-            v.decorative()
-            v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
-            label_text(mut v, "title", route_name(s, s.route), 15.0, ui.FACE_SEMIBOLD, p.text)
+            label_text(mut v, "title", route_name(s, s.route), 18.0, FACE_DISPLAY, p.text)
             v.describe_heading()
         }
         v.spacer("nav-push", .Fill, .Fixed { pt: 1.0 })
@@ -89,7 +84,6 @@ priv fn draw_nav(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, layout: 
         }
         icon_button(mut v, "cmd-palette-btn", "search", tr(s, "搜索命令或卡组", "Open commands"), s.modal_open, th, .SetModalOpen { open: !s.modal_open })
     }
-    if !focus { divider_h(mut v, "nav-rule", th) }
 }
 
 priv fn draw_notice(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
@@ -108,8 +102,8 @@ priv fn draw_notice(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
         .Ok => p.ok,
         _ => p.accent,
     }
-    let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(16.0, 4.0) })
-    v.row("notice-bar", ui.Box { gap: 9.0, align: .Center, style: st }) { mut v =>
+    let st = v.style(ui.Style { bg: .Some(bg), radius: 14.0, corners: .Rounded, pad: ui.Insets.xy(16.0, 4.0) })
+    v.row("notice-lane", ui.Box { pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 6.0 } }) { mut v => v.row("notice-bar", ui.Box { gap: 9.0, align: .Center, style: st }) { mut v =>
         let dot_st = v.style(ui.Style { bg: .Some(dot_ink), radius: 3.5, corners: .Circle })
         v.rect("tone-dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
         v.decorative()
@@ -125,8 +119,7 @@ priv fn draw_notice(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
             v.describe_live_polite()
         }
         act_btn(mut v, "notice-dismiss", tr(state, "关闭", "Dismiss"), .Ghost, th, .DismissNotice)
-    }
-    divider_h(mut v, "notice-rule", th)
+    } }
 }
 
 fn sidebar_action(s: AppState, width: f32) -> Msg {

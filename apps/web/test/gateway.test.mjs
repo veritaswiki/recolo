@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { createGatewayServer, detectCoreBinary, parseArgs } from '../server.mjs';
-import { RpcError } from '../rpc-bridge.mjs';
+import { RpcBridge, RpcError } from '../rpc-bridge.mjs';
 
 async function fixture(t, perform = async () => ({})) {
   const vaultDir = await fs.mkdtemp(path.join(os.tmpdir(), 'recolo-gateway-test-'));
@@ -32,10 +32,10 @@ async function fixture(t, perform = async () => ({})) {
   });
   const { url } = await gateway.listen();
   const request = (route, init) => fetch(url + route, { signal: AbortSignal.timeout(8000), ...init });
-  const rpc = (method, headers = {}) => request('/api/rpc', {
+  const rpc = (method, headers = {}, params = {}) => request('/api/rpc', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify({ method, params: {} }),
+    body: JSON.stringify({ method, params }),
   });
   return { url, request, rpc, calls, vaultDir, bridge };
 }
@@ -128,6 +128,8 @@ test('SSE reports successful writes with the originating tab identifier only', a
   const reader = events.body.pipeThrough(new TextDecoderStream()).getReader();
   try {
     assert.equal((await rpc('vault.state')).status, 200);
+    assert.equal((await rpc('media.check')).status, 200);
+    assert.equal((await rpc('preset.evaluate_fsrs', {}, { optimize: true, apply: false })).status, 200);
     assert.equal((await rpc('deck.create', { 'X-Recolo-Client': 'tab_1' })).status, 200);
     let received = '';
     while (!received.includes('data: ')) received += (await reader.read()).value;
@@ -135,6 +137,12 @@ test('SSE reports successful writes with the originating tab identifier only', a
     assert.equal(event.method, 'deck.create');
     assert.equal(event.source, 'tab_1');
     assert.equal(typeof event.ts, 'number');
+    assert.equal((await rpc('media.check', { 'X-Recolo-Client': 'tab_2' }, { delete_unused: true })).status, 200);
+    let cleanup = '';
+    while (!cleanup.includes('data: ')) cleanup += (await reader.read()).value;
+    const change = JSON.parse(cleanup.split('data: ')[1].split('\n')[0]);
+    assert.equal(change.method, 'media.check');
+    assert.equal(change.source, 'tab_2');
   } finally {
     await reader.cancel();
   }
@@ -190,4 +198,60 @@ test('full backup handles long UTF-8 media names and rejects partial archives be
     assert.equal((await res.json()).error.code, 'INVALID_BACKUP_ARCHIVE');
   }
   assert.equal(restores, 2);
+});
+
+test('non-ASCII attachments serve safely and media uploads prevent case-only and dot-dot collisions', async (t) => {
+  const { vaultDir, request } = await fixture(t);
+  const media = path.join(vaultDir, 'media');
+  await fs.mkdir(media, { recursive: true });
+  await fs.writeFile(path.join(media, '笔记.txt'), 'utf8-attachment');
+  const dl = await request('/media/' + encodeURIComponent('笔记.txt'));
+  assert.equal(dl.status, 200);
+  assert.equal(dl.headers.get('content-type'), 'application/octet-stream');
+  assert.match(dl.headers.get('content-disposition'), /attachment; filename="[^"]*"; filename\*=UTF-8''%E7%AC%94%E8%AE%B0\.txt/);
+  assert.equal(await dl.text(), 'utf8-attachment');
+
+  const upload = async (name, body) => {
+    const res = await request('/api/upload/media', { method: 'POST', headers: { 'X-Filename': name }, body });
+    assert.equal(res.status, 200);
+    return (await res.json()).result;
+  };
+  const first = await upload('Photo.png', 'img-a');
+  const sameCaseFold = await upload('photo.png', 'img-a');
+  assert.equal(sameCaseFold.deduplicated, true);
+  assert.equal(sameCaseFold.filename, first.filename);
+  const diffCaseFold = await upload('photo.png', 'img-b');
+  assert.equal(diffCaseFold.deduplicated, false);
+  assert.notEqual(diffCaseFold.filename.toLowerCase(), first.filename.toLowerCase());
+  const dotdot = await upload('foo..bar.wav', 'audio-1');
+  const trailingDots = await upload('clip..wav', 'audio-2');
+  assert.ok(!dotdot.filename.includes('..'), dotdot.filename);
+  assert.ok(!trailingDots.filename.includes('..'), trailingDots.filename);
+});
+
+test('RpcBridge enforces maxLineBytes even when an oversized response ends with a newline', async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'recolo-bridge-limit-'));
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const script = path.join(tmp, 'fake-core.mjs');
+  await fs.writeFile(script, [
+    `#!${process.execPath}`,
+    'import readline from "node:readline";',
+    'const rl = readline.createInterface({ input: process.stdin });',
+    'rl.on("line", (line) => {',
+    '  const req = JSON.parse(line);',
+    '  const result = req.method === "big" ? { pad: "x".repeat(2000) } : { ok: true };',
+    '  process.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + "\\n");',
+    '});',
+  ].join('\n'), { mode: 0o755 });
+  const bridge = new RpcBridge({
+    binPath: script,
+    vaultDir: tmp,
+    maxLineBytes: 512,
+    baseBackoffMs: 20,
+    logger: { error() {} },
+  });
+  t.after(() => bridge.close());
+  await assert.rejects(() => bridge.call('big'), (err) => err.code === 'RESPONSE_TOO_LARGE');
+  const small = await bridge.call('small');
+  assert.deepEqual(small, { ok: true });
 });

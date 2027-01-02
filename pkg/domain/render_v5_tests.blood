@@ -621,3 +621,226 @@ test "wave1 domain upgrades: HTML5 entities, NUL/C1 safety, compound .card CSS, 
     assert !snip.contains("{{")
     assert !snip.contains(r#"$"#)
 }
+
+priv fn build_css_media_test_stylesheet() -> str {
+    let out = std.text.with_capacity(2048)
+    out.push("/* url('/media/commented.png') */\n")
+    out.push(".card {\n")
+    out.push("  background: url('/media/paper.png?version=2#layer') center;\n")
+    out.push("  border-image: url(\"./media/border%20one.png\");\n")
+    out.push("  mask: URL( media/icon.svg );\n")
+    out.push("  list-style-image: Url( 'recolo-asset://media/%E6%97%A5%E6%9C%AC.png#top' );\n")
+    out.push("  cursor: url(bare_cursor.png), auto;\n")
+    out.push("  --escaped-quote: url('it\\'s.png');\n")
+    out.push("  --comment-wrapped: url(/* c */ \"commented_ok.png\" /* c2 */ );\n")
+    out.push("  --css-hex: url(/media/back\\67 round.png);\n")
+    out.push("  --css-lit: url('/media/background\\.png');\n")
+    out.push("  --css-space: url(/media/my\\ card\\ bg.png);\n")
+    out.push("  --css-hex-pct: url('/media/back\\67 round%20v2.png?v=1#top');\n")
+    out.push("  --css-frag: url(/media/background.png#test);\n")
+    out.push("  --css-line-cont: url('/media/line\\\ncont.png');\n")
+    out.push("  --dup: url(paper.png);\n")
+    out.push("}\n")
+    out.push("@media (max-width: 600px) { .card { background: URL( \"./media/narrow.png\" ) } }\n")
+    out.push("@font-face { font-family: Custom; src: url('font.woff2?v=1#iefix') format('woff2'), url(font.ttf); }\n")
+    out.push(".card::after { content: \"url(/media/in_double_string.png) \\\"url(/media/still_string.png)\\\"\"; }\n")
+    out.push(".card::before { content: 'url(/media/in_single_string.png)'; }\n")
+    out.push(".bad {\n")
+    out.push("  a: my-url(non_boundary.png);\n")
+    out.push("  b: _url(underscore_boundary.png);\n")
+    out.push("  c: äurl(non_ascii_boundary.png);\n")
+    out.push("  d: url(https://example.org/ext.png);\n")
+    out.push("  e: url(http://example.org/ext2.png);\n")
+    out.push("  f: url(//example.org/proto.png);\n")
+    out.push("  g: url(data:image/png;base64,AAA);\n")
+    out.push("  h: url(javascript:alert(1));\n")
+    out.push("  i: url(vbscript:msgbox(1));\n")
+    out.push("  j: url(file:///etc/passwd);\n")
+    out.push("  k: url(../escape.png);\n")
+    out.push("  l: url(./relative.png);\n")
+    out.push("  m: url(/api/health);\n")
+    out.push("  n: url(#local);\n")
+    out.push("  o: url(?v=1);\n")
+    out.push("  p: url('/media/%2e%2e%2fsecret.png');\n")
+    out.push("  q: url('/media/bad%ZZ.png');\n")
+    out.push("  r: url('/media/bad%2.png');\n")
+    out.push("  s: url('/media/bad%FF.png');\n")
+    out.push("  t: url('/media/a%252fb.png');\n")
+    out.push("  u: url('/media/media/nested.png');\n")
+    out.push("  v: url(\"a\\\\b.png\");\n")
+    out.push("  v2: url(/media/a\\\\b.png);\n")
+    out.push("  v3: url(/media/a\\5c b.png);\n")
+    out.push("  v4: url(\\68 ttps://example.org/ev.png);\n")
+    out.push("  v5: url(https\\3a//example.org/ev.png);\n")
+    out.push("  v6: url(/media/\\2e\\2e/secret.png);\n")
+    out.push("  v7: url(/media/\\2e\\2e\\2f secret.png);\n")
+    out.push("  v8: url(/media/\\25 2e\\25 2e\\25 2f secret.png);\n")
+    out.push("  v9: url(/media/bad\\09 tab.png);\n")
+    out.push("  v10: url(\\2f api\\2f x);\n")
+    out.push("  v11: url(/media/unquoted\\\nnewline.png);\n")
+    out.push("  w: url(two words.png);\n")
+    out.push("  x: url(\"trailing.png\" extra);\n")
+    out.push("  y: url(/* url(inside_url_comment.png) */);\n")
+    out.push("  z: url(foo.png/* url(inside_unquoted_comment.png) */);\n")
+    out.push("}\n")
+    out.push("/* unclosed comment url('/media/unclosed_comment.png')")
+    out
+}
+
+test "render_v5 extract_css_media_filenames extracts local url() media without weakening CSS sanitization" {
+    let css = build_css_media_test_stylesheet()
+    let found = extract_css_media_filenames(css)
+    assert found.len() == 14u64
+    assert found[0] == "paper.png"
+    assert found[1] == "border one.png"
+    assert found[2] == "icon.svg"
+    assert found[3] == "日本.png"
+    assert found[4] == "bare_cursor.png"
+    assert found[5] == "it's.png"
+    assert found[6] == "commented_ok.png"
+    assert found[7] == "background.png"
+    assert found[8] == "my card bg.png"
+    assert found[9] == "background v2.png"
+    assert found[10] == "linecont.png"
+    assert found[11] == "narrow.png"
+    assert found[12] == "font.woff2"
+    assert found[13] == "font.ttf"
+
+    // Security invariant: sanitize_and_scope_css must STILL block url(...) even for local/escaped media!
+    let scoped = sanitize_and_scope_css(
+        ".card { color: #111; background: url('/media/paper.png'); mask: url(mark.png); border-image: url(/media/back\\67 round.png); list-style-image: url('/media/background\\.png'); }",
+        ".recolo-note-scope",
+    )
+    assert scoped == ".recolo-note-scope { color: #111; }"
+    assert !scoped.contains("url(")
+    assert !scoped.contains("paper.png")
+    assert !scoped.contains("mark.png")
+    assert !scoped.contains("background")
+}
+
+test "render_v5 FrontSide placeholder cannot bypass img src, inline style, sound, or math sanitization" {
+    let tags: Vec<str> = []
+    // 1. img[src="{{FrontSide}}"] with traversal payload in Front
+    let f_img: Vec<TemplateField> = [TemplateField { name: "Front", value: "../../recolo.sqlite3" }]
+    let r_img = render_note_card(
+        "{{Front}}",
+        r#"<img src="{{FrontSide}}">"#,
+        "",
+        f_img.view_of(),
+        tags.view_of(),
+        "Default",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert !r_img.back_html.contains("recolo.sqlite3")
+    assert !r_img.back_html.contains("..")
+
+    // 2. style="color: {{FrontSide}}" with forbidden CSS url() and position: fixed
+    let f_css: Vec<TemplateField> = [
+        TemplateField {
+            name: "Front",
+            value: "red; background-image: url(https://tracker.invalid/px); position: fixed; inset: 0",
+        },
+    ]
+    let r_css = render_note_card(
+        "{{Front}}",
+        r#"<div style="color: {{FrontSide}}">x</div>"#,
+        "",
+        f_css.view_of(),
+        tags.view_of(),
+        "Default",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert !r_css.back_html.contains("tracker.invalid")
+    assert !r_css.back_html.contains("url(")
+    assert !r_css.back_html.contains("position")
+
+    // 3. [sound:{{FrontSide}}] must not emit placeholder token into back_sounds
+    let f_snd: Vec<TemplateField> = [TemplateField { name: "Front", value: "../secret.mp3" }]
+    let r_snd = render_note_card(
+        "{{Front}}",
+        "[sound:{{FrontSide}}]",
+        "",
+        f_snd.view_of(),
+        tags.view_of(),
+        "Default",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert r_snd.back_sounds.is_empty()
+
+    // 4. Math delimiter containing {{FrontSide}} must not inject raw HTML into .recolo-math-inline
+    let f_math: Vec<TemplateField> = [TemplateField { name: "Front", value: "<b>hi</b>" }]
+    let r_math = render_note_card(
+        "{{Front}}",
+        r#"\({{FrontSide}}\)"#,
+        "",
+        f_math.view_of(),
+        tags.view_of(),
+        "Default",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert !r_math.back_html.contains("<b>hi</b>")
+}
+
+test "render_v5 CSS selector scoping handles quotes, parens, brackets, and commas without scope escape" {
+    let s1 = sanitize_and_scope_css(r#"*:not([x=")"].card) { display: none; }"#, ".recolo-note-scope")
+    assert s1.starts_with(".recolo-note-scope ")
+    let s2 = sanitize_and_scope_css(r#"div:has([x=")"] .card) { color: red; }"#, ".recolo-note-scope")
+    assert s2.starts_with(".recolo-note-scope ")
+    let s3 = sanitize_and_scope_css(r#"div[title="a,b"] { color: blue; }"#, ".recolo-note-scope")
+    assert s3 == r#".recolo-note-scope div[title="a,b"] { color: blue; }"#
+}
+
+test "render_v5 must_find_type_answer_info ignores falsy sections and Mustache comments" {
+    let tags: Vec<str> = []
+    let fields: Vec<TemplateField> = [
+        TemplateField { name: "Front", value: "Question" },
+        TemplateField { name: "Back", value: "Answer" },
+        TemplateField { name: "Typed", value: "" },
+    ]
+    let r_falsy = render_note_card(
+        "{{Front}}{{#Typed}}{{type:Back}}{{/Typed}}{{!type:Back}}",
+        "{{FrontSide}}<hr id=answer>{{Back}}",
+        "",
+        fields.view_of(),
+        tags.view_of(),
+        "Default",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert !r_falsy.has_type_answer
+    assert r_falsy.type_answer_expected is .None
+
+    let fields_truthy: Vec<TemplateField> = [
+        TemplateField { name: "Front", value: "Question" },
+        TemplateField { name: "Back", value: "Answer" },
+        TemplateField { name: "Typed", value: "1" },
+    ]
+    let r_truthy = render_note_card(
+        "{{Front}}{{#Typed}}{{type:Back}}{{/Typed}}",
+        "{{FrontSide}}<hr id=answer>{{Back}}",
+        "",
+        fields_truthy.view_of(),
+        tags.view_of(),
+        "Default",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert r_truthy.has_type_answer
+    assert r_truthy.type_answer_expected == .Some("Answer")
+}

@@ -179,12 +179,11 @@ fn draw_palette(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
     })
     let row_active_st = v.style(ui.Style {
         bg: .Some(p.accent_soft), hover_bg: .Some(p.accent_soft),
-        border_w: 1.0, border: .Some(p.accent_border),
-        radius: 8.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0),
+        radius: 10.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0),
     })
     let row_idle_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover_bg),
-        radius: 8.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0),
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(p.subtle_fill),
+        radius: 10.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0),
     })
     v.stack("command-palette", ui.Box { h: .Fill, style: scrim }) { mut v =>
         v.rect("backdrop", ui.Box.fill())
@@ -193,7 +192,7 @@ fn draw_palette(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
         v.col("center", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top, left: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             let style = v.style(ui.Style {
                 overlay: true, blocks_input: true, bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border),
-                radius: 16.0, corners: .Squircle, pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 10.0 },
+                radius: 20.0, corners: .Rounded, pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 10.0 },
                 shadow_alpha: if th is .Dark { 0.44 } else { 0.16 }, shadow_dy: 12.0, shadow_blur: 32.0,
                 fade_enter: !s.reduce_motion, enter_dy: if s.reduce_motion { 0.0 } else { 6.0 },
                 transition: .Curve(motion.Spring { duration: 0.15, bounce: 0.0 }),
@@ -206,7 +205,7 @@ fn draw_palette(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
                     symbol(mut v, "icon", "search", 17.5, p.muted)
                     v.decorative()
                     let q_st = v.style(ui.Style {
-                        bg: .Some(p.surface), color: .Some(p.text), caret_ink: .Some(p.accent),
+                        bg: .Some(p.surface), color: .Some(if s.palette_query.is_empty() { p.subtle } else { p.text }), caret_ink: .Some(p.now),
                         radius: 8.0, pad: ui.Insets.xy(4.0, 6.0),
                         font: ui.Font.sized(14.5, ui.FACE_REGULAR),
                     })
@@ -230,14 +229,14 @@ fn draw_palette(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
                             if s.palette_query.trim().is_empty() && item.group != prev_group {
                                 prev_group = item.group
                                 v.row("grp-${i}", ui.Box { pad: ui.Insets { left: 10.0, top: if i == first { 2.0 } else { 8.0 }, right: 8.0, bottom: 2.0 } }) { mut v =>
-                                    fill_text(mut v, "heading", palette_group_name(s, item.group), 11.0, ui.FACE_SEMIBOLD, p.muted, .Left)
+                                    fill_text(mut v, "heading", palette_group_name(s, item.group), 12.0, ui.FACE_REGULAR, p.muted, .Left)
                                 }
                             }
                             let active = i == s.palette_cursor
                             v.row_at("option", i, ui.Box { style: if active { row_active_st } else { row_idle_st }, h: .Fixed { pt: 34.0 }, align: .Center, gap: 9.0 }) { mut v =>
                                 symbol(mut v, "icon", item.icon, 15.5, if active { p.accent } else { p.muted })
                                 v.decorative()
-                                fill_text(mut v, "label", short_line(item.label, w - 168.0, 8.0), 13.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, p.text, .Left)
+                                fill_text(mut v, "label", short_line(item.label, w - 168.0, 8.0), 13.5, ui.FACE_MEDIUM, p.text, .Left)
                                 if !item.hint.is_empty() {
                                     let is_shortcut = item.hint.starts_with("⌘") || item.hint.starts_with("Ctrl") || item.hint.starts_with("⇧")
                                     if is_shortcut {

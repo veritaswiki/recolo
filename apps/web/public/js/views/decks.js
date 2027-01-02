@@ -1,7 +1,7 @@
 /**
  * Recolo Decks Home View
- * Warm Editorial Hero with Custom Study & Start Review CTAs,
- * Grid & Collapsible Tree List views, Inline Deck Creator,
+ * Today's brief: serif headline, queue ruler (one tick per card), study actions,
+ * deck families & collapsible list views, Inline Deck Creator,
  * Viewport-clamped `#popover-root` Portal Menus & Empty State.
  */
 
@@ -18,6 +18,7 @@ import {
   openLimitsModal,
   openCustomStudyModal,
 } from './shell.js';
+import { renderSheet } from '../sheet.js';
 
 let creatingDeck = false;
 let openPopoverUid = '';
@@ -304,63 +305,103 @@ function renderInlineCreateHtml(decks, lang) {
   `;
 }
 
+function deckCounts(d) {
+  const due = Number(d.due_count || 0);
+  const fresh = Number(d.new_count || 0);
+  const done = Number(d.reviewed_today || 0) + Number(d.new_today || 0);
+  return { due, fresh, done, ready: due + fresh };
+}
+
+function renderCountsHtml({ due, fresh, done }, lang) {
+  const parts = [];
+  if (due > 0) parts.push(`<span class="count-due">${escapeHtml(t(lang, 'decks.due'))} ${due}</span>`);
+  if (fresh > 0) parts.push(`<span class="count-new">${escapeHtml(t(lang, 'decks.new'))} ${fresh}</span>`);
+  if (!parts.length && done > 0) parts.push(`<span>${escapeHtml(t(lang, 'decks.allClear'))}</span>`);
+  return parts.join('');
+}
+
+function renderDeckMenuBtn(d, lang) {
+  return `
+    <button type="button" class="btn btn-ghost btn-icon btn-sm" data-popover-toggle="${escapeAttr(d.uid)}" aria-haspopup="menu" aria-expanded="${openPopoverUid === d.uid ? 'true' : 'false'}" aria-label="${escapeAttr(pick(lang, '卡组更多操作', 'Deck actions'))}">
+      ${icon('moreHorizontal', 15)}
+    </button>
+  `;
+}
+
+/** Tile with the deck's first character; the color comes from `--deck-color`. */
+function deckTileHtml(name, color = '') {
+  const glyph = [...String(name || '').trim()][0]?.toUpperCase() || '·';
+  return `<span class="deck-tile" aria-hidden="true"${color ? ` style="--deck-color:${color}"` : ''}>${escapeHtml(glyph)}</span>`;
+}
+
+/** Nest every deck under the nearest top-level deck that is present in `decks`. */
+function groupDeckFamilies(decks) {
+  const families = [];
+  const byRoot = new Map();
+  for (const d of decks) {
+    const root = String(d.full_path || d.name || '').split('::')[0];
+    let family = byRoot.get(root);
+    if (!family) {
+      family = { root, head: null, children: [] };
+      byRoot.set(root, family);
+      families.push(family);
+    }
+    if (d.full_path === root) family.head = d;
+    else family.children.push(d);
+  }
+  return families;
+}
+
 function renderDeckGridHtml(decks, state) {
   const lang = state.lang;
+  const cardAttrs = (d, kind) =>
+    `class="deck-card ${kind}${state.selectedDeckPath === d.full_path ? ' is-selected' : ''}" data-deck-card="${escapeAttr(d.full_path)}" data-deck-uid="${escapeAttr(d.uid)}"`;
+  const nameBtn = (d, label) => `
+    <button type="button" class="deck-title" data-inspect-deck="${escapeAttr(d.full_path)}" title="${escapeAttr(formatDeckPath(d.full_path))}">${escapeHtml(label)}</button>
+  `;
+
+  const headHtml = (d) => {
+    const counts = deckCounts(d);
+    return `
+      <article ${cardAttrs(d, 'is-head')}>
+        <div class="deck-card-head">
+          ${deckTileHtml(d.name || d.full_path)}
+          ${nameBtn(d, d.name || d.full_path)}
+          ${renderDeckMenuBtn(d, lang)}
+        </div>
+        <div class="deck-card-foot">
+          <span class="deck-counts">${renderCountsHtml(counts, lang)}<span>${escapeHtml(t(lang, 'decks.totalCards', { count: Number(d.total_count || 0) }))}</span></span>
+          <button type="button" class="btn ${counts.ready > 0 ? 'btn-soft' : 'btn-ghost'} btn-sm" data-study-deck="${escapeAttr(d.full_path)}">${escapeHtml(t(lang, 'decks.studyDeck'))}</button>
+        </div>
+      </article>
+    `;
+  };
+
+  const childHtml = (d, root, hasHead) => {
+    const counts = deckCounts(d);
+    const path = String(d.full_path || '');
+    const label = formatDeckPath(hasHead ? path.slice(root.length + 2) : path);
+    const study = `${t(lang, 'decks.studyDeck')} ${formatDeckPath(path)}`;
+    return `
+      <article ${cardAttrs(d, 'is-child')}>
+        ${nameBtn(d, label)}
+        <span class="deck-counts">${renderCountsHtml(counts, lang)}</span>
+        <button type="button" class="btn btn-ghost btn-icon btn-sm${counts.ready > 0 ? ' is-ready' : ''}" data-study-deck="${escapeAttr(d.full_path)}" title="${escapeAttr(study)}" aria-label="${escapeAttr(study)}">
+          ${icon('arrowRight', 15)}
+        </button>
+        ${renderDeckMenuBtn(d, lang)}
+      </article>
+    `;
+  };
+
   return `
     <div class="deck-grid">
-      ${decks.map((d) => {
-        const parts = String(d.full_path || d.name || '').split('::');
-        const leaf = d.name || parts[parts.length - 1] || '';
-        const parentPath = parts.length > 1 ? formatDeckPath(parts.slice(0, -1).join('::')) : '';
-        const due = Number(d.due_count || 0);
-        const nw = Number(d.new_count || 0);
-        const done = Number(d.reviewed_today || 0) + Number(d.new_today || 0);
-        const total = Number(d.total_count || 0);
-        const denom = Math.max(1, done + due + nw);
-        const pct = due + nw === 0 && done > 0 ? 100 : Math.min(100, Math.round((done / denom) * 100));
-        const selected = state.selectedDeckPath === d.full_path;
-        const menuOpen = openPopoverUid === d.uid;
-        const color = deckColorVar(d.full_path);
-
-        return `
-          <article class="deck-card${selected ? ' is-selected' : ''}" data-deck-card="${escapeAttr(d.full_path)}" data-deck-uid="${escapeAttr(d.uid)}">
-            <div class="deck-card-head">
-              <div class="deck-card-ident" data-inspect-deck="${escapeAttr(d.full_path)}">
-                <span class="deck-dot" style="--deck-color:${color}"></span>
-                <div class="deck-card-titles">
-                  ${parentPath ? `<span class="deck-path">${escapeHtml(parentPath)}</span>` : ''}
-                  <span class="deck-title">${escapeHtml(leaf)}</span>
-                </div>
-              </div>
-              <div style="display:flex;align-items:center;gap:2px;flex-shrink:0;">
-                <button type="button" class="btn btn-ghost btn-icon btn-sm" data-inspect-deck="${escapeAttr(d.full_path)}" title="${escapeAttr(t(lang, 'inspector.deckSummary'))}" aria-label="${escapeAttr(t(lang, 'inspector.deckSummary'))}">
-                  ${icon('inspector', 14)}
-                </button>
-                <div class="popover-wrap">
-                  <button type="button" class="btn btn-ghost btn-icon btn-sm" data-popover-toggle="${escapeAttr(d.uid)}" aria-haspopup="menu" aria-expanded="${menuOpen ? 'true' : 'false'}" aria-label="${escapeAttr(pick(lang, '卡组更多操作', 'Deck actions'))}">
-                    ${icon('moreHorizontal', 15)}
-                  </button>
-                </div>
-              </div>
-            </div>
-            <div class="deck-stats">
-              <span class="pill pill-sm ${due > 0 ? 'pill-due' : 'pill-neutral'}">${escapeHtml(t(lang, 'decks.due'))} ${due}</span>
-              <span class="pill pill-sm ${nw > 0 ? 'pill-new' : 'pill-neutral'}">${escapeHtml(t(lang, 'decks.new'))} ${nw}</span>
-              ${done > 0 ? `<span class="pill pill-sm pill-done">${escapeHtml(t(lang, 'decks.done'))} ${done}</span>` : ''}
-            </div>
-            <div class="deck-progress-track">
-              <div class="deck-progress-fill" style="width:${pct}%;--deck-color:${color}"></div>
-            </div>
-            <div class="deck-card-foot">
-              <span class="deck-total-label">${escapeHtml(t(lang, 'decks.totalCards', { count: total }))}</span>
-              <button type="button" class="btn btn-soft btn-sm btn-pill deck-quick-study" data-study-deck="${escapeAttr(d.full_path)}">
-                <span>${escapeHtml(t(lang, 'decks.studyDeck'))}</span>
-                ${icon('arrowRight', 13)}
-              </button>
-            </div>
-          </article>
-        `;
-      }).join('')}
+      ${groupDeckFamilies(decks).map(({ root, head, children }) => `
+        <section class="deck-family" style="--deck-color:${deckColorVar(root)}">
+          ${head ? headHtml(head) : ''}
+          ${children.length ? `<div class="deck-children">${children.map((d) => childHtml(d, root, Boolean(head))).join('')}</div>` : ''}
+        </section>
+      `).join('')}
     </div>
   `;
 }
@@ -375,10 +416,8 @@ function renderDeckListHtml(decks, state) {
   return `
     <div class="deck-list">
       ${rows.map(({ deck: d, depth, leaf, hasChildren, collapsed }) => {
-        const due = Number(d.due_count || 0);
-        const nw = Number(d.new_count || 0);
+        const counts = deckCounts(d);
         const total = Number(d.total_count || 0);
-        const menuOpen = openPopoverUid === d.uid;
         const color = deckColorVar(d.full_path);
 
         const toggleHtml = hasChildren
@@ -388,22 +427,12 @@ function renderDeckListHtml(decks, state) {
         return `
           <div class="deck-row" style="--depth:${depth}" data-deck-uid="${escapeAttr(d.uid)}">
             ${toggleHtml}
-            <span class="deck-dot" style="margin-top:0;--deck-color:${color}"></span>
-            <span class="deck-row-name" data-inspect-deck="${escapeAttr(d.full_path)}">${escapeHtml(leaf)}</span>
-            <div class="deck-row-counts">
-              <span class="pill pill-sm ${due > 0 ? 'pill-due' : 'pill-neutral'}">${escapeHtml(t(lang, 'decks.due'))} ${due}</span>
-              <span class="pill pill-sm ${nw > 0 ? 'pill-new' : 'pill-neutral'}">${escapeHtml(t(lang, 'decks.new'))} ${nw}</span>
-              <span class="deck-total-label" style="min-width:56px;text-align:right;">${total}</span>
-              <button type="button" class="btn btn-soft btn-sm btn-pill" data-study-deck="${escapeAttr(d.full_path)}">
-                <span>${escapeHtml(t(lang, 'decks.studyDeck'))}</span>
-                ${icon('arrowRight', 13)}
-              </button>
-              <div class="popover-wrap">
-                <button type="button" class="btn btn-ghost btn-icon btn-sm" data-popover-toggle="${escapeAttr(d.uid)}" aria-haspopup="menu" aria-expanded="${menuOpen ? 'true' : 'false'}" aria-label="${escapeAttr(pick(lang, '卡组更多操作', 'Deck actions'))}">
-                  ${icon('moreHorizontal', 15)}
-                </button>
-              </div>
-            </div>
+            ${deckTileHtml(leaf, color)}
+            <button type="button" class="deck-row-name" data-inspect-deck="${escapeAttr(d.full_path)}">${escapeHtml(leaf)}</button>
+            <span class="deck-counts">${renderCountsHtml(counts, lang)}</span>
+            <span class="deck-total-label">${escapeHtml(t(lang, 'decks.totalCards', { count: total }))}</span>
+            <button type="button" class="btn ${counts.ready > 0 ? 'btn-soft' : 'btn-ghost'} btn-sm" data-study-deck="${escapeAttr(d.full_path)}">${escapeHtml(t(lang, 'decks.studyDeck'))}</button>
+            ${renderDeckMenuBtn(d, lang)}
           </div>
         `;
       }).join('')}
@@ -444,10 +473,6 @@ function wireDecksEvents(containerEl) {
     }
     if (target.closest('#btn-import-apkg')) {
       currentActions.triggerApkgPicker();
-      return;
-    }
-    if (target.closest('[data-action="view-stats"]')) {
-      currentActions.navigate('statistics');
       return;
     }
     if (target.closest('[data-action="clear-deck-scope"]')) {
@@ -578,7 +603,7 @@ export function renderDecksView(containerEl, state, actions) {
   if (isEmpty) {
     closeDeckPopover();
     const inlineHtml = renderInlineCreateHtml([], lang);
-    const sig = `empty|${lang}|${creatingDeck}`;
+    const sig = `empty|${lang}|${creatingDeck}|${state.vault?.can_seed_demo}`;
     if (lastRenderedEmpty === true && lastDecksBodySig === sig && containerEl.querySelector('[data-decks-empty="1"]')) return;
     lastRenderedEmpty = true;
     lastDecksBodySig = sig;
@@ -593,10 +618,12 @@ export function renderDecksView(containerEl, state, actions) {
           <h1 class="empty-state-title">${escapeHtml(t(lang, 'decks.emptyTitle'))}</h1>
           <p class="empty-state-desc">${escapeHtml(t(lang, 'decks.emptyDesc'))}</p>
           <div class="empty-state-actions">
+            ${state.vault?.can_seed_demo === false ? '' : `
             <button type="button" id="btn-seed-demo" class="btn btn-accent btn-lg btn-pill">
               ${icon('sparkles', 16)}
               <span>${escapeHtml(t(lang, 'decks.seedDemo'))}</span>
             </button>
+            `}
             <button type="button" id="btn-new-deck" class="btn btn-primary btn-lg btn-pill">
               ${icon('plus', 16)}
               <span>${escapeHtml(t(lang, 'decks.newDeck'))}</span>
@@ -624,22 +651,25 @@ export function renderDecksView(containerEl, state, actions) {
     containerEl.innerHTML = `
       <div class="page-container" data-decks-page="1">
         <section class="hero-card" data-decks-hero>
-          <div data-hero-meta></div>
-          <div class="hero-actions">
-            <div class="search-capsule">
-              ${icon('search', 16)}
-              <input id="deck-search" type="search" autocomplete="off" spellcheck="false" placeholder="${escapeAttr(t(lang, 'decks.searchPlaceholder'))}" value="${escapeAttr(state.deckSearch || '')}">
-              <button type="button" class="btn btn-ghost btn-icon btn-sm" data-action="clear-deck-search" aria-label="${escapeAttr(pick(lang, '清空筛选', 'Clear'))}" ${state.deckSearch ? '' : 'hidden'}>
-                ${icon('x', 13)}
-              </button>
+          <div class="hero-main">
+            <div data-hero-meta></div>
+            <div class="hero-actions">
+              <button type="button" id="btn-custom-study" class="btn btn-secondary btn-lg"><span></span></button>
+              <button type="button" id="btn-start-review" class="btn btn-primary btn-lg"><span></span></button>
             </div>
-            <button type="button" id="btn-start-review" class="btn btn-primary btn-hero-cta">
-              <span>${escapeHtml(t(lang, 'decks.startReview'))}</span>
-              ${icon('arrowRight', 16)}
+          </div>
+          <div data-hero-sheet></div>
+        </section>
+        <div class="toolbar">
+          <div class="search-capsule search-capsule-sm">
+            ${icon('search', 15)}
+            <input id="deck-search" type="search" autocomplete="off" spellcheck="false" placeholder="${escapeAttr(t(lang, 'decks.searchPlaceholder'))}" value="${escapeAttr(state.deckSearch || '')}">
+            <button type="button" class="btn btn-ghost btn-icon btn-sm" data-action="clear-deck-search" aria-label="${escapeAttr(pick(lang, '清空筛选', 'Clear'))}" ${state.deckSearch ? '' : 'hidden'}>
+              ${icon('x', 13)}
             </button>
           </div>
-        </section>
-        <div class="toolbar" data-decks-toolbar></div>
+          <div class="toolbar-right" data-decks-toolbar></div>
+        </div>
         <div data-decks-inline></div>
         <div data-decks-body></div>
       </div>
@@ -659,56 +689,42 @@ export function renderDecksView(containerEl, state, actions) {
     clearSearchBtn.hidden = !(state.deckSearch || '').length;
   }
 
-  const startBtn = pageEl.querySelector('#btn-start-review');
-  if (startBtn) {
-    const labelSpan = startBtn.querySelector('span');
-    if (labelSpan) labelSpan.textContent = t(lang, 'decks.startReview');
-  }
+  const startLabel = pageEl.querySelector('#btn-start-review span');
+  if (startLabel) startLabel.textContent = t(lang, 'decks.startReview');
+  const customLabel = pageEl.querySelector('#btn-custom-study span');
+  if (customLabel) customLabel.textContent = t(lang, 'decks.customStudy');
 
-  // 1. Hero Top / Headline / Metrics / Progress + Custom Study button
+  // 1. Today: headline, queue ruler (one tick per card) and its key
   const metrics = getScopedMetrics(state);
-  const heroPct = metrics.ready === 0 && metrics.done > 0
-    ? 100
-    : Math.min(100, Math.round((metrics.done / Math.max(1, metrics.done + metrics.ready)) * 100));
   const heroSig = `${lang}|${state.selectedDeckPath}|${metrics.due}|${metrics.newCount}|${metrics.done}|${metrics.resetLabel}`;
   if (heroSig !== lastHeroSig) {
     lastHeroSig = heroSig;
     const heroMetaEl = pageEl.querySelector('[data-hero-meta]');
+    const heroSheetEl = pageEl.querySelector('[data-hero-sheet]');
     const headline = metrics.ready > 0
-      ? t(lang, 'decks.heroReady', { count: metrics.ready })
-      : t(lang, 'decks.heroDone');
+      ? escapeHtml(t(lang, 'decks.heroReady', { count: '\u0001' })).replace('\u0001', `<span class="hero-num">${metrics.ready}</span>`)
+      : escapeHtml(t(lang, 'decks.heroDone'));
 
     if (heroMetaEl) {
       heroMetaEl.innerHTML = `
-        <div class="hero-top">
-          <div class="hero-scope">
-            ${state.selectedDeckPath ? `<span class="deck-tree-dot" style="--deck-color:${deckColorVar(state.selectedDeckPath)}"></span>` : icon('layers', 14)}
-            <span>${escapeHtml(metrics.scopeTitle)}</span>
-            <span style="opacity:0.45;">·</span>
-            <span>${escapeHtml(t(lang, 'decks.resetAt', { time: metrics.resetLabel }))}</span>
-            ${state.selectedDeckPath ? `<button type="button" class="btn btn-ghost btn-sm btn-pill" data-action="clear-deck-scope" style="height:22px;padding:0 8px;font-size:11.5px;">${icon('x', 11)} ${escapeHtml(t(lang, 'nav.allDecks'))}</button>` : ''}
-          </div>
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <button type="button" id="btn-custom-study" class="btn btn-soft btn-sm btn-pill">
-              ${icon('zap', 13)}
-              <span>${escapeHtml(t(lang, 'decks.customStudy'))}</span>
-            </button>
-            <button type="button" class="btn btn-ghost btn-sm btn-pill" data-action="view-stats">
-              <span>${escapeHtml(t(lang, 'decks.viewStats'))}</span>
-              ${icon('arrowRight', 13)}
-            </button>
-          </div>
+        <div class="hero-scope">
+          <span class="pill pill-neutral">${icon('calendar', 13)}${escapeHtml(t(lang, 'decks.today'))}</span>
+          <span class="pill pill-neutral">${escapeHtml(metrics.scopeTitle)}</span>
+          ${state.selectedDeckPath ? `<button type="button" class="btn btn-ghost btn-icon btn-sm" data-action="clear-deck-scope" title="${escapeAttr(t(lang, 'nav.allDecks'))}" aria-label="${escapeAttr(t(lang, 'nav.allDecks'))}">${icon('x', 13)}</button>` : ''}
         </div>
-        <h1 class="hero-headline" style="margin-top:12px;">${escapeHtml(headline)}</h1>
-        <div class="hero-metrics" style="margin-top:12px;">
-          <span class="pill pill-due">${escapeHtml(t(lang, 'decks.due'))} ${metrics.due}</span>
-          <span class="pill pill-new">${escapeHtml(t(lang, 'decks.new'))} ${metrics.newCount}</span>
-          <span class="pill pill-done">${escapeHtml(t(lang, 'decks.done'))} ${metrics.done}</span>
-        </div>
-        <div class="hero-progress-wrap" style="margin-top:14px;">
-          <div class="hero-progress-track">
-            <div class="hero-progress-fill" style="width:${heroPct}%"></div>
-          </div>
+        <h1 class="hero-headline">${headline}</h1>
+      `;
+    }
+    if (heroSheetEl) {
+      const sheet = renderSheet({ done: metrics.done, due: metrics.due, fresh: metrics.newCount, max: 80 });
+      const key = (kind, label, n) => `<span class="sheet-key pill-${kind}"><i class="cell is-${kind}"></i>${escapeHtml(label)} <b>${n}</b></span>`;
+      heroSheetEl.innerHTML = `
+        ${sheet.html ? `<div class="sheet" aria-hidden="true">${sheet.html}</div>` : ''}
+        <div class="hero-metrics">
+          ${key('done', t(lang, 'decks.done'), metrics.done)}
+          ${key('due', t(lang, 'decks.due'), metrics.due)}
+          ${key('new', t(lang, 'decks.new'), metrics.newCount)}
+          <span class="hero-reset">${sheet.perCell > 1 ? `${escapeHtml(t(lang, 'decks.perCell', { count: sheet.perCell }))} · ` : ''}${escapeHtml(t(lang, 'decks.resetAt', { time: metrics.resetLabel }))}</span>
         </div>
       `;
     }
@@ -724,14 +740,12 @@ export function renderDecksView(containerEl, state, actions) {
   });
 
   // 2. Toolbar
-  const toolbarSig = `${lang}|${filteredDecks.length}|${state.deckViewMode}`;
+  const toolbarSig = `${lang}|${state.deckViewMode}`;
   if (toolbarSig !== lastToolbarSig) {
     lastToolbarSig = toolbarSig;
     const toolbarEl = pageEl.querySelector('[data-decks-toolbar]');
     if (toolbarEl) {
       toolbarEl.innerHTML = `
-        <div class="toolbar-left">
-          <span class="pill pill-neutral">${escapeHtml(t(lang, 'decks.deckCount', { count: filteredDecks.length }))}</span>
           <div class="segmented" role="group" aria-label="View mode">
             <button type="button" class="segmented-item${state.deckViewMode === 'grid' ? ' is-active' : ''}" data-deck-view="grid">
               ${icon('grid', 14)}
@@ -742,17 +756,14 @@ export function renderDecksView(containerEl, state, actions) {
               <span>${escapeHtml(t(lang, 'decks.viewList'))}</span>
             </button>
           </div>
-        </div>
-        <div class="toolbar-right">
           <button type="button" id="btn-import-apkg" class="btn btn-secondary btn-sm">
             ${icon('upload', 14)}
             <span>${escapeHtml(t(lang, 'decks.importApkg'))}</span>
           </button>
-          <button type="button" id="btn-new-deck" class="btn btn-accent btn-sm">
+          <button type="button" id="btn-new-deck" class="btn btn-secondary btn-sm">
             ${icon('plus', 14)}
             <span>${escapeHtml(t(lang, 'decks.newDeck'))}</span>
           </button>
-        </div>
       `;
     }
   }

@@ -1,0 +1,6 @@
+CREATE TABLE vaults (
+  owner TEXT PRIMARY KEY NOT NULL,
+  revision INTEGER NOT NULL,
+  data BLOB NOT NULL,
+  updated_at INTEGER NOT NULL
+);

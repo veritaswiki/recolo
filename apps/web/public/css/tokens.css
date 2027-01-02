@@ -1,120 +1,187 @@
 /* ==========================================================================
-   Recolo Design Tokens — Warm Editorial Paper (Light) & Warm Obsidian (Dark)
-   Zero clichés: organic stone, parchment, ink, and terracotta craft.
+   Recolo Design Tokens
+   An independent implementation of the Claude Duet look: warm paper, ink
+   actions, hairline rings, pill controls, serif headlines.
+   Neutrals and semantic pairs follow the public style variables at
+   claude.com/docs/connectors/building/mcp-apps/design-guidelines.
+   Color carries meaning:
+     ink   = action, selection
+     clay  = "now": what is due, today, the live position   (--clay)
+     blue  = new / informational                            (--info)
    ========================================================================== */
+
+/* Open fonts (OFL, see /fonts/LICENSE). CJK falls through to platform fonts. */
+@font-face {
+  font-family: "Hanken Grotesk";
+  src: url("/fonts/hanken-grotesk-latin.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-00FF, U+0131, U+0152-0153, U+20AC, U+2212;
+}
+
+@font-face {
+  font-family: "Hanken Grotesk";
+  src: url("/fonts/hanken-grotesk-latin-ext.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0100-0130, U+0132-0151, U+0154-02BA, U+1E00-1E9F, U+1EF2-1EFF;
+}
+
+/* Latin punctuation such as ’ “ ” – only when the interface is in English;
+   inside Chinese text those marks must stay full-width. */
+@font-face {
+  font-family: "Hanken Grotesk Punctuation";
+  src: url("/fonts/hanken-grotesk-latin.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+00B7, U+2013-2014, U+2018-2019, U+201C-201D, U+2026;
+}
+
+@font-face {
+  font-family: "Source Serif 4";
+  src: url("/fonts/source-serif-4-latin.woff2") format("woff2");
+  font-weight: 200 900;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-00FF, U+0131, U+0152-0153, U+20AC, U+2212;
+}
 
 :root,
 :root[data-theme="light"] {
   color-scheme: light;
 
   /* Surfaces */
-  --bg-canvas: #f4f3ef;
-  --bg-sidebar: #eeece7;
+  --bg-canvas: #faf9f5;
+  --bg-sidebar: #f5f4ed;
   --bg-surface: #ffffff;
-  --bg-recessed: #ebe9e3;
-  --bg-hover: #e5e2da;
-  --bg-active: #dedad0;
-  --bg-hero: #f7efe7;
-  --bg-glass: rgba(255, 255, 255, 0.88);
+  --bg-recessed: #f0eee6;
+  --bg-hover: #efede5;
+  --bg-active: #e8e6dc;
+  --bg-glass: rgba(255, 255, 255, 0.9);
   --bg-popover: #ffffff;
 
-  /* Ink & Typography */
-  --ink: #1d1c1a;
-  --ink-muted: #5c5850;
-  --ink-subtle: #676259;
-  --ink-inverse: #f4f2ed;
+  /* Ink */
+  --ink: #141413;
+  --ink-muted: #4d4c48;
+  --ink-subtle: #6b6a64;
+  --ink-inverse: #faf9f5;
 
-  /* Borders & Hairlines */
-  --border: #dfddd5;
-  --border-strong: #cfccc2;
-  --border-subtle: rgba(29, 28, 26, 0.06);
-  --border-hero: #e7d9cc;
+  /* Rules */
+  --border: rgba(31, 30, 29, 0.13);
+  --border-strong: rgba(31, 30, 29, 0.32);
+  --border-subtle: rgba(31, 30, 29, 0.08);
 
-  /* Brand Accent — Terracotta */
-  --accent: #a63d1c;
-  --accent-hover: #8e3316;
-  --accent-soft: #faece6;
-  --accent-border: #e8c4b5;
-  --accent-ring: rgba(166, 61, 28, 0.24);
+  /* Action and selection are ink */
+  --accent: #141413;
+  --accent-hover: #3d3d3a;
+  --accent-soft: #eceae2;
+  --accent-border: rgba(31, 30, 29, 0.3);
+  --accent-ring: rgba(20, 20, 19, 0.1);
   --accent-ink: #ffffff;
 
-  /* Primary High-Contrast Action (Editorial Ink Capsule) */
-  --primary-bg: #1d1c1a;
-  --primary-hover: #32302c;
+  --primary-bg: #141413;
+  --primary-hover: #30302e;
   --primary-ink: #ffffff;
 
-  /* Semantic Palette */
-  --ok: #1f7a4c;
-  --ok-soft: #e6f4ec;
-  --ok-border: #b8dfca;
+  /* Clay marks the present moment */
+  --clay: #d97757;
+  --clay-strong: #c6613f;
+  --due: #98452a;
+  --due-soft: #f8e5dc;
+  --due-border: #eabfac;
 
-  --warn: #9b5213;
-  --warn-soft: #fbf0e2;
-  --warn-border: #e8cda8;
+  /* Queue ruler ticks (see js/sheet.js) */
+  --cell-done: #141413;
+  --cell-due: #d97757;
+  --cell-new: #b0aea5;
 
-  --danger: #c43c2d;
-  --danger-soft: #fceae8;
-  --danger-border: #ebbab5;
+  /* Semantic */
+  --ok: #265b19;
+  --ok-soft: #e9f1dc;
+  --ok-border: #bcd3a2;
 
-  --info: #2c6693;
-  --info-soft: #e8f1f8;
-  --info-border: #bdd6ea;
+  --warn: #5a4815;
+  --warn-soft: #f6eedf;
+  --warn-border: #dfcba2;
 
-  /* Terracotta Heatmap Ramp (0..4) */
-  --heat-0: #eae7e0;
-  --heat-1: #f2cfc1;
-  --heat-2: #df9b82;
-  --heat-3: #c46645;
-  --heat-4: #9f3c1c;
+  --danger: #7f2c28;
+  --danger-soft: #f7ecec;
+  --danger-border: #dfb3b1;
 
-  /* Deck Identity Dots (Warm Earth & Coastal Slate — zero purple/neon) */
-  --deck-0: #a63d1c;
-  --deck-1: #2c6693;
-  --deck-2: #1f7a4c;
-  --deck-3: #9b5213;
-  --deck-4: #7a5c44;
-  --deck-5: #3a7577;
+  --info: #2f60a4;
+  --info-soft: #e1ebf8;
+  --info-border: #b3cbea;
 
-  /* Specular Sheen, Elevation & Scrims */
-  --surface-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.85);
-  --shadow-xs: 0 1px 2px rgba(29, 28, 26, 0.05);
-  --shadow-sm: 0 1px 2px rgba(29, 28, 26, 0.04), 0 3px 10px -2px rgba(29, 28, 26, 0.05);
-  --shadow-md: 0 1px 3px rgba(29, 28, 26, 0.05), 0 10px 26px -6px rgba(29, 28, 26, 0.09);
-  --shadow-lg: 0 4px 12px rgba(29, 28, 26, 0.08), 0 22px 48px -12px rgba(29, 28, 26, 0.16);
-  --shadow-card:
-    0 1px 2px rgba(29, 28, 26, 0.04),
-    0 8px 24px -6px rgba(29, 28, 26, 0.07),
-    0 20px 44px -18px rgba(29, 28, 26, 0.06);
-  --scrim: rgba(24, 23, 22, 0.28);
-  --selection-bg: rgba(166, 61, 28, 0.17);
-  --scroll-thumb: rgba(99, 95, 87, 0.24);
-  --scroll-thumb-hover: rgba(99, 95, 87, 0.42);
+  /* Rating marks; the text beside them stays ink */
+  --rate-again: #b8453f;
+  --rate-hard: #d1a041;
+  --rate-good: #5f9438;
+  --rate-easy: #4a7fd6;
+
+  /* Charts: context in stone, the point of interest in clay */
+  --chart-bar: #b9b6aa;
+  --chart-bar-hover: #87867f;
+  --chart-now: #d97757;
+
+  /* Activity ramp (0..4) */
+  --heat-0: #efede5;
+  --heat-1: #f4d7ca;
+  --heat-2: #e9ab92;
+  --heat-3: #d97757;
+  --heat-4: #a0472a;
+
+  /* Maturity: a card deepens as it settles */
+  --mat-new: #f0c9b8;
+  --mat-learning: #e39c80;
+  --mat-young: #cb6849;
+  --mat-mature: #833820;
+  --mat-suspended: #c9c6ba;
+
+  /* Deck tiles */
+  --deck-0: #3f6fc0;
+  --deck-1: #bd5a38;
+  --deck-2: #2f7d4f;
+  --deck-3: #86650f;
+  --deck-4: #ad4672;
+  --deck-5: #6a4c93;
+
+  /* Elevation: a hairline plus a soft drop that stays under the object */
+  --shadow-xs: 0 1px 2px rgba(11, 11, 11, 0.04);
+  --shadow-sm: 0 7px 16px -9px rgba(11, 11, 11, 0.1);
+  --shadow-md: 0 2px 8px rgba(20, 20, 19, 0.06), 0 12px 28px -8px rgba(20, 20, 19, 0.18);
+  --shadow-lg: 0 4px 16px rgba(20, 20, 19, 0.08), 0 24px 56px -14px rgba(20, 20, 19, 0.26);
+  --shadow-card: 0 0 0 0.7px rgba(11, 11, 11, 0.14), 0 14px 32px -18px rgba(11, 11, 11, 0.2);
+  --scrim: rgba(20, 20, 19, 0.32);
+  --tooltip-bg: #141413;
+  --selection-bg: rgba(217, 119, 87, 0.28);
+  --scroll-thumb: rgba(31, 30, 29, 0.2);
+  --scroll-thumb-hover: rgba(31, 30, 29, 0.38);
 
   /* Typography */
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "Segoe UI", system-ui, sans-serif;
-  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", system-ui, sans-serif;
-  --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+  --cjk-sans: "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei";
+  --font-sans: "Hanken Grotesk", -apple-system, BlinkMacSystemFont, var(--cjk-sans), "Segoe UI", system-ui, sans-serif;
+  --font-display: "Source Serif 4", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "Noto Serif SC", var(--cjk-sans), serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", var(--cjk-sans), monospace;
 
-  /* Spacing & Radii */
-  --r-xs: 6px;
-  --r-sm: 8px;
-  --r-md: 12px;
-  --r-lg: 16px;
-  --r-xl: 22px;
+  /* Radii */
+  --r-xs: 7px;
+  --r-sm: 10px;
+  --r-md: 14px;
+  --r-lg: 18px;
+  --r-xl: 24px;
   --r-pill: 999px;
 
   /* Motion */
-  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --dur-fast: 120ms;
-  --dur-base: 190ms;
-  --dur-slow: 280ms;
+  --ease-spring: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-out: cubic-bezier(0.25, 1, 0.5, 1);
+  --dur-fast: 140ms;
+  --dur-base: 220ms;
+  --dur-slow: 420ms;
 
   /* Shell Geometry */
-  --sidebar-w: 248px;
-  --inspector-w: 340px;
-  --topbar-h: 52px;
-  --mobile-nav-h: 60px;
+  --sidebar-w: 232px;
+  --inspector-w: 360px;
+  --topbar-h: 60px;
+  --mobile-nav-h: 76px;
 
   /* Z-index layers */
   --z-sticky: 20;
@@ -127,89 +194,99 @@
   --z-drop: 160;
 }
 
+:root:lang(en) {
+  --font-sans: "Hanken Grotesk", "Hanken Grotesk Punctuation", -apple-system, BlinkMacSystemFont, var(--cjk-sans), "Segoe UI", system-ui, sans-serif;
+}
+
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  /* Surfaces */
-  --bg-canvas: #151514;
-  --bg-sidebar: #1c1c1a;
-  --bg-surface: #242422;
-  --bg-recessed: #2e2d2a;
-  --bg-hover: #353430;
-  --bg-active: #3e3d38;
-  --bg-hero: #211e1c;
-  --bg-glass: rgba(36, 36, 34, 0.94);
-  --bg-popover: #292926;
+  --bg-canvas: #1a1a18;
+  --bg-sidebar: #141413;
+  --bg-surface: #262624;
+  --bg-recessed: #30302e;
+  --bg-hover: #30302e;
+  --bg-active: #3d3d3a;
+  --bg-glass: rgba(38, 38, 36, 0.92);
+  --bg-popover: #30302e;
 
-  /* Ink & Typography */
-  --ink: #f4f2ed;
-  --ink-muted: #aea99f;
-  --ink-subtle: #9e988e;
-  --ink-inverse: #151514;
+  --ink: #faf9f5;
+  --ink-muted: #c2c0b6;
+  --ink-subtle: #a3a198;
+  --ink-inverse: #141413;
 
-  /* Borders & Hairlines */
-  --border: #353430;
-  --border-strong: #494741;
-  --border-subtle: rgba(255, 255, 255, 0.05);
-  --border-hero: #3b332e;
+  --border: rgba(222, 220, 209, 0.14);
+  --border-strong: rgba(222, 220, 209, 0.34);
+  --border-subtle: rgba(222, 220, 209, 0.08);
 
-  /* Brand Accent — Warm Terracotta Ember */
-  --accent: #e67e58;
-  --accent-hover: #f0906c;
-  --accent-soft: #3a251e;
-  --accent-border: #5d382a;
-  --accent-ring: rgba(230, 126, 88, 0.30);
-  --accent-ink: #1a1412;
+  --accent: #faf9f5;
+  --accent-hover: #dedcd1;
+  --accent-soft: #383835;
+  --accent-border: rgba(222, 220, 209, 0.32);
+  --accent-ring: rgba(250, 249, 245, 0.14);
+  --accent-ink: #141413;
 
-  /* Primary High-Contrast Action (Warm Ivory Capsule) */
-  --primary-bg: #f4f2ed;
-  --primary-hover: #ffffff;
-  --primary-ink: #151514;
+  --primary-bg: #faf9f5;
+  --primary-hover: #dedcd1;
+  --primary-ink: #141413;
 
-  /* Semantic Palette */
-  --ok: #52c487;
-  --ok-soft: #1c3226;
-  --ok-border: #2c523e;
+  --clay-strong: #e38a6c;
+  --due: #f0a88e;
+  --due-soft: #48291e;
+  --due-border: #6f4131;
 
-  --warn: #e69e4a;
-  --warn-soft: #352818;
-  --warn-border: #5c4427;
+  --cell-done: #faf9f5;
+  --cell-new: #73726c;
 
-  --danger: #eb6f62;
-  --danger-soft: #3a201e;
-  --danger-border: #623531;
+  --ok: #93c96a;
+  --ok-soft: #21391a;
+  --ok-border: #3f6429;
 
-  --info: #6eabdb;
-  --info-soft: #1e2d3a;
-  --info-border: #314b61;
+  --warn: #dcb158;
+  --warn-soft: #3a3014;
+  --warn-border: #66531f;
 
-  /* Terracotta Heatmap Ramp Dark (0..4) */
-  --heat-0: #2c2b28;
-  --heat-1: #4d2d22;
-  --heat-2: #7c412c;
-  --heat-3: #b4593a;
-  --heat-4: #e67e58;
+  --danger: #f09a96;
+  --danger-soft: #472523;
+  --danger-border: #7a3f3c;
 
-  /* Deck Identity Dots */
-  --deck-0: #e67e58;
-  --deck-1: #6eabdb;
-  --deck-2: #52c487;
-  --deck-3: #e69e4a;
-  --deck-4: #b5947a;
-  --deck-5: #5db2b5;
+  --info: #93b8e6;
+  --info-soft: #24364f;
+  --info-border: #3d5a82;
 
-  /* Specular Top Sheen & Obsidian Elevation */
-  --surface-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.30), 0 4px 12px rgba(0, 0, 0, 0.24), var(--surface-sheen);
-  --shadow-md: 0 2px 6px rgba(0, 0, 0, 0.36), 0 12px 30px -4px rgba(0, 0, 0, 0.44), var(--surface-sheen);
-  --shadow-lg: 0 6px 16px rgba(0, 0, 0, 0.45), 0 26px 56px -12px rgba(0, 0, 0, 0.64), var(--surface-sheen);
-  --shadow-card:
-    0 1px 3px rgba(0, 0, 0, 0.34),
-    0 12px 30px -6px rgba(0, 0, 0, 0.46),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  --scrim: rgba(8, 8, 7, 0.64);
-  --selection-bg: rgba(230, 126, 88, 0.28);
-  --scroll-thumb: rgba(166, 161, 151, 0.24);
-  --scroll-thumb-hover: rgba(166, 161, 151, 0.42);
+  --rate-again: #cd5c58;
+  --rate-good: #7ab948;
+  --rate-easy: #80aadd;
+
+  --chart-bar: #5e5d59;
+  --chart-bar-hover: #9c9a92;
+
+  --heat-0: #30302e;
+  --heat-1: #4d2f25;
+  --heat-2: #8a4630;
+  --heat-3: #d97757;
+  --heat-4: #f4bda7;
+
+  --mat-new: #6b3a2a;
+  --mat-learning: #a8553a;
+  --mat-young: #dc7f60;
+  --mat-mature: #f7cfbf;
+  --mat-suspended: #5e5d59;
+
+  --deck-0: #80aadd;
+  --deck-1: #e58e70;
+  --deck-2: #7fc296;
+  --deck-3: #d1a041;
+  --deck-4: #e28fb0;
+  --deck-5: #b39bdd;
+
+  --shadow-sm: none;
+  --shadow-md: 0 2px 6px rgba(0, 0, 0, 0.3), 0 14px 32px -6px rgba(0, 0, 0, 0.5);
+  --shadow-lg: 0 6px 16px rgba(0, 0, 0, 0.4), 0 28px 60px -12px rgba(0, 0, 0, 0.66);
+  --shadow-card: 0 0 0 0.7px rgba(222, 220, 209, 0.18), 0 16px 34px -16px rgba(0, 0, 0, 0.6);
+  --scrim: rgba(0, 0, 0, 0.58);
+  --tooltip-bg: #3d3d3a;
+  --selection-bg: rgba(217, 119, 87, 0.42);
+  --scroll-thumb: rgba(222, 220, 209, 0.2);
+  --scroll-thumb-hover: rgba(222, 220, 209, 0.38);
 }

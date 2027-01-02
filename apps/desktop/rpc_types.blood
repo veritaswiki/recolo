@@ -440,6 +440,8 @@ struct RpcEditorPreviewResult {
     active_cloze: u32,
     front_html: str,
     back_html: str,
+    front_audio: Vec<str>,
+    back_audio: Vec<str>,
     css: str,
     cloze_ordinals: Vec<u32>,
 }
@@ -787,8 +789,17 @@ fn rpc_note_revision(note: recolo.storage.NoteRecord) -> str {
     recolo.domain.sha256_to_hex(std.crypto.sha256(std.json.encode<recolo.storage.NoteRecord>(note)))
 }
 
+fn normalize_note_type_bundle_for_revision(
+    bundle: recolo.storage.NoteTypeBundle,
+) -> recolo.storage.NoteTypeBundle {
+    let copy = bundle.clone()
+    copy.note_type.anki_mid = .None
+    copy
+}
+
 fn rpc_template_revision(bundle: recolo.storage.NoteTypeBundle) -> str {
-    recolo.domain.sha256_to_hex(std.crypto.sha256(std.json.encode<recolo.storage.NoteTypeBundle>(bundle)))
+    let normalized = normalize_note_type_bundle_for_revision(bundle)
+    recolo.domain.sha256_to_hex(std.crypto.sha256(std.json.encode<recolo.storage.NoteTypeBundle>(normalized)))
 }
 
 fn rpc_review_revision(
@@ -797,7 +808,10 @@ fn rpc_review_revision(
     let hash = std.crypto.Sha256.new()
     hash.update(std.json.encode<recolo.storage.CardRecord>(card))
     hash.update(std.json.encode<recolo.storage.NoteRecord>(note))
-    if bundle is .Some(b) { hash.update(std.json.encode<recolo.storage.NoteTypeBundle>(b)) }
+    if bundle is .Some(b) {
+        let normalized = normalize_note_type_bundle_for_revision(b)
+        hash.update(std.json.encode<recolo.storage.NoteTypeBundle>(normalized))
+    }
     recolo.domain.sha256_to_hex(hash.finish())
 }
 
@@ -956,6 +970,9 @@ fn rpc_param_opt_i64(params: std.json.Value, key: str) -> Option<i64> fails { Rp
     if v.is_null() { return .None }
     if v.as_i64() is .Some(n) { return .Some(n) }
     if v.as_f64() is .Some(f) && std.f64.is_finite(f) {
+        if f < -9_223_372_036_854_774_784.0 || f > 9_223_372_036_854_774_784.0 {
+            fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' is out of 64-bit integer range." }
+        }
         let rounded = if f >= 0.0 { f + 0.5 } else { f - 0.5 }
         return .Some(rounded.to_i64())
     }

@@ -1,6 +1,6 @@
 namespace recolo.ui
 
-// Unified design system & shared Apple/Linear-grade view primitives.
+// Design tokens and shared view primitives. See docs/DESIGN-SYSTEM.md.
 // Pure styling over `ui.View`; zero IO, zero scattered raw hex literals.
 // ---------------------------------------------------------------------------
 
@@ -15,8 +15,9 @@ priv enum Tone {
 
 priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
-/// Complete warm editorial (Light) and warm obsidian (Dark) design tokens,
-/// synced with `platform_mac` card surfaces and verified for WCAG AA contrast.
+/// The same warm paper and ink system as the Web app (`css/tokens.css`), synced
+/// with the card surfaces in `platform_mac`. Ink means action and selection.
+/// Clay (`now`) means only the present: due cards, today, the current position.
 priv struct Palette {
     bg: ui.Color,
     sidebar_bg: ui.Color,
@@ -32,8 +33,10 @@ priv struct Palette {
     accent_hover: ui.Color,
     accent_soft: ui.Color,
     accent_border: ui.Color,
-    hero_bg: ui.Color,
-    hero_border: ui.Color,
+    now: ui.Color,
+    now_ink: ui.Color,
+    now_soft: ui.Color,
+    bar: ui.Color,
     primary_bg: ui.Color,
     primary_ink: ui.Color,
     ok: ui.Color,
@@ -51,131 +54,132 @@ priv struct Palette {
 priv fn palette(th: ui.tokens.Theme) -> Palette {
     match th {
         ui.tokens.Theme.Dark => Palette {
-            bg: rgb(0x191918u32),
-            sidebar_bg: rgb(0x1f1f1du32),
-            surface: rgb(0x272725u32),
-            subtle_fill: rgb(0x302f2cu32),
-            hover_bg: rgb(0x353430u32),
-            text: rgb(0xf3f1ecu32),
-            muted: rgb(0xa4a096u32),
-            subtle: rgb(0x98948bu32),
-            subtle_line: rgb(0x78746cu32),
-            border: rgb(0x383733u32),
-            accent: rgb(0xf08e69u32),
-            accent_hover: rgb(0xf59d7bu32),
-            accent_soft: rgb(0x3b261fu32),
-            accent_border: rgb(0x5e382bu32),
-            hero_bg: rgb(0x252220u32),
-            hero_border: rgb(0x3d3632u32),
-            primary_bg: rgb(0xf3f1ecu32),
-            primary_ink: rgb(0x191918u32),
-            ok: rgb(0x5cc98du32),
-            ok_soft: rgb(0x1d3327u32),
-            warn: rgb(0xebb05bu32),
-            warn_soft: rgb(0x36291au32),
-            danger: rgb(0xf58c82u32),
-            danger_soft: rgb(0x3a211fu32),
-            info: rgb(0x82bde9u32),
-            info_soft: rgb(0x1f2e3bu32),
-            scrim: rgb(0x0d0c0bu32).with_alpha(0.62),
-            shadow_alpha: 0.24,
+            bg: rgb(0x1a1a18u32),
+            sidebar_bg: rgb(0x141413u32),
+            surface: rgb(0x262624u32),
+            subtle_fill: rgb(0x30302eu32),
+            hover_bg: rgb(0x383835u32),
+            text: rgb(0xfaf9f5u32),
+            muted: rgb(0xb9b7adu32),
+            subtle: rgb(0xa3a198u32),
+            subtle_line: rgb(0x73726cu32),
+            border: rgb(0x3b3b38u32),
+            accent: rgb(0xfaf9f5u32),
+            accent_hover: rgb(0xdedcd1u32),
+            accent_soft: rgb(0x3d3d3au32),
+            accent_border: rgb(0x3d3d3au32),
+            now: rgb(0xd97757u32),
+            now_ink: rgb(0xf0a88eu32),
+            now_soft: rgb(0x48291eu32),
+            bar: rgb(0x5e5d59u32),
+            primary_bg: rgb(0xfaf9f5u32),
+            primary_ink: rgb(0x141413u32),
+            ok: rgb(0x93c96au32),
+            ok_soft: rgb(0x21391au32),
+            warn: rgb(0xdcb158u32),
+            warn_soft: rgb(0x3a3014u32),
+            danger: rgb(0xf09a96u32),
+            danger_soft: rgb(0x472523u32),
+            info: rgb(0x93b8e6u32),
+            info_soft: rgb(0x24364fu32),
+            scrim: rgb(0x0b0b0bu32).with_alpha(0.62),
+            shadow_alpha: 0.22,
         },
         ui.tokens.Theme.Light => Palette {
-            bg: rgb(0xf4f3efu32),
-            sidebar_bg: rgb(0xeeece7u32),
+            bg: rgb(0xfaf9f5u32),
+            sidebar_bg: rgb(0xf5f4edu32),
             surface: rgb(0xffffffu32),
-            subtle_fill: rgb(0xebe9e3u32),
-            hover_bg: rgb(0xe6e3dcu32),
-            text: rgb(0x1f1e1cu32),
-            muted: rgb(0x65625bu32),
-            subtle: rgb(0x67635bu32),
-            subtle_line: rgb(0x8a867du32),
-            border: rgb(0xdfddd6u32),
-            accent: rgb(0xa63d1cu32),
-            accent_hover: rgb(0x8f3316u32),
-            accent_soft: rgb(0xfaece6u32),
-            accent_border: rgb(0xebc8b9u32),
-            hero_bg: rgb(0xf7efe7u32),
-            hero_border: rgb(0xe7d9ccu32),
-            primary_bg: rgb(0x1f1e1cu32),
+            subtle_fill: rgb(0xf0eee6u32),
+            hover_bg: rgb(0xebe9dfu32),
+            text: rgb(0x141413u32),
+            muted: rgb(0x5b5a54u32),
+            subtle: rgb(0x6b6a64u32),
+            subtle_line: rgb(0x8f8d84u32),
+            border: rgb(0xe3e1d8u32),
+            accent: rgb(0x141413u32),
+            accent_hover: rgb(0x3d3d3au32),
+            accent_soft: rgb(0xe8e6dcu32),
+            accent_border: rgb(0xe8e6dcu32),
+            now: rgb(0xd97757u32),
+            now_ink: rgb(0x98452au32),
+            now_soft: rgb(0xf8e5dcu32),
+            bar: rgb(0xb9b6aau32),
+            primary_bg: rgb(0x141413u32),
             primary_ink: rgb(0xffffffu32),
-            ok: rgb(0x1a7044u32),
-            ok_soft: rgb(0xe6f4ecu32),
-            warn: rgb(0x944e0fu32),
-            warn_soft: rgb(0xfbf0e2u32),
-            danger: rgb(0xb83224u32),
-            danger_soft: rgb(0xfceae8u32),
-            info: rgb(0x2c6693u32),
-            info_soft: rgb(0xe8f1f8u32),
-            scrim: rgb(0x181716u32).with_alpha(0.24),
-            shadow_alpha: 0.045,
+            ok: rgb(0x265b19u32),
+            ok_soft: rgb(0xe9f1dcu32),
+            warn: rgb(0x5a4815u32),
+            warn_soft: rgb(0xf6eedfu32),
+            danger: rgb(0x7f2c28u32),
+            danger_soft: rgb(0xf7ececu32),
+            info: rgb(0x2f60a4u32),
+            info_soft: rgb(0xe1ebf8u32),
+            scrim: rgb(0x141413u32).with_alpha(0.28),
+            shadow_alpha: 0.05,
         },
     }
+}
+
+/// Slot for the display face, registered by the desktop host. Page headlines
+/// only, always at regular width and never heavier than medium.
+pub const FACE_DISPLAY: u8 = 16u8
+
+priv fn headline(mut v: ui.View<Msg>, key: str, s: str, pt: f32, color: ui.Color, align: ui.TextAlign = .Left) {
+    fill_text(mut v, key, s, pt, FACE_DISPLAY, color, align)
 }
 
 fn rail_color(th: ui.tokens.Theme) -> ui.Color { palette(th).sidebar_bg }
 
-/// Harmonious warm earth/sage/slate/terracotta/ochre deck identity accents.
+/// Deck identity: one ink per top-level deck, shared by everything inside it.
 fn deck_ink(i: u64, th: ui.tokens.Theme) -> ui.Color {
-    if th is .Dark {
-        return match i % 5u64 {
-            0 => rgb(0xe8805au32),
-            1 => rgb(0x5ec28eu32),
-            2 => rgb(0x74addau32),
-            3 => rgb(0xe2a255u32),
-            _ => rgb(0xd48ba2u32),
-        }
-    }
-    match i % 5u64 {
-        0 => rgb(0xa63d1cu32),
-        1 => rgb(0x1f7a4cu32),
-        2 => rgb(0x2c6693u32),
-        3 => rgb(0x9c5a18u32),
-        _ => rgb(0x8e415bu32),
-    }
+    let light: [u32; 6] = [0x3f6fc0u32, 0xbd5a38u32, 0x2f7d4fu32, 0x86650fu32, 0xad4672u32, 0x6a4c93u32]
+    let dark: [u32; 6] = [0x80aaddu32, 0xe58e70u32, 0x7fc296u32, 0xd1a041u32, 0xe28fb0u32, 0xb39bddu32]
+    rgb(if th is .Dark { dark[i % 6u64] } else { light[i % 6u64] })
 }
 
-/// Unified warm editorial data-viz palette (terracotta, ochre, coral, slate, sage, stone, plum, clay).
+priv fn deck_color(s: AppState, index: u64, th: ui.tokens.Theme) -> ui.Color {
+    let i = index
+    while i > 0u64 && s.decks[i].depth > 0 { i = i - 1u64 }
+    deck_ink(i, th)
+}
+
+/// Card categories deepen as a card settles: new, learning, relearning, young,
+/// mature. Suspended and buried cards fall back to stone.
 priv fn graph_ink(th: ui.tokens.Theme, index: u64) -> ui.Color {
-    let light: [u32; 8] = [
-        0xa63d1cu32, 0xc77722u32, 0xc43c2du32, 0x2c6693u32,
-        0x1f7a4cu32, 0x8a867du32, 0x8e5673u32, 0xb85c38u32,
-    ]
-    let dark: [u32; 8] = [
-        0xe07550u32, 0xe29a47u32, 0xe56b5eu32, 0x6aa6d6u32,
-        0x4fba7fu32, 0x9c988fu32, 0xc98ab0u32, 0xd98962u32,
-    ]
-    rgb(if th is .Dark { dark[index % 8u64] } else { light[index % 8u64] })
+    let light: [u32; 7] = [0xf0c9b8u32, 0xe39c80u32, 0xd97757u32, 0xb9573bu32, 0x833820u32, 0xc9c6bau32, 0x9c9a90u32]
+    let dark: [u32; 7] = [0x6b3a2au32, 0x8a4630u32, 0xa8553au32, 0xdc7f60u32, 0xf7cfbfu32, 0x5e5d59u32, 0x87867fu32]
+    rgb(if th is .Dark { dark[index % 7u64] } else { light[index % 7u64] })
 }
 
-/// Five-step warm terracotta/clay intensity ramp for activity heatmaps & month calendars.
+/// Small marks beside a rating. The words stay ink, so colour is never alone.
+priv fn rating_mark(th: ui.tokens.Theme, r: recolo.domain.Rating) -> ui.Color {
+    let dark = th is .Dark
+    rgb(match r {
+        recolo.domain.Rating.Again => if dark { 0xcd5c58u32 } else { 0xb8453fu32 },
+        recolo.domain.Rating.Hard => 0xd1a041u32,
+        recolo.domain.Rating.Good => if dark { 0x7ab948u32 } else { 0x5f9438u32 },
+        recolo.domain.Rating.Easy => if dark { 0x80aaddu32 } else { 0x4a7fd6u32 },
+    })
+}
+
+/// Five-step paper-to-clay intensity ramp for activity heatmaps and month calendars.
 priv fn heatmap_level(n: u64) -> u64 {
     if n == 0u64 { 0u64 } else if n < 5u64 { 1u64 } else if n < 15u64 { 2u64 }
     else if n < 30u64 { 3u64 } else { 4u64 }
 }
 
 priv fn heatmap_color(th: ui.tokens.Theme, level: u64) -> ui.Color {
-    let light: [u32; 5] = [0xeae7e0u32, 0xf2cfc1u32, 0xdf9b82u32, 0xc46645u32, 0x9f3c1cu32]
-    let dark: [u32; 5] = [0x2f2e2bu32, 0x4d2d22u32, 0x7c412cu32, 0xb4593au32, 0xe07550u32]
+    let light: [u32; 5] = [0xefede5u32, 0xf4d7cau32, 0xe9ab92u32, 0xd97757u32, 0xa0472au32]
+    let dark: [u32; 5] = [0x30302eu32, 0x4d2f25u32, 0x8a4630u32, 0xd97757u32, 0xf4bda7u32]
     let i = if level > 4u64 { 4u64 } else { level }
     rgb(if th is .Dark { dark[i] } else { light[i] })
 }
 
-/// Month-calendar cell fills & contrast-guaranteed text ink (WCAG AA >= 4.5:1 on every level).
-priv fn calendar_cell_bg(th: ui.tokens.Theme, level: u64) -> ui.Color {
-    let light: [u32; 5] = [0xeae7e0u32, 0xf4d5c8u32, 0xe5a991u32, 0xb84f2cu32, 0x8f3114u32]
-    let dark: [u32; 5] = [0x2f2e2bu32, 0x4d2d22u32, 0x7c412cu32, 0xa34d30u32, 0xe07550u32]
-    let i = if level > 4u64 { 4u64 } else { level }
-    rgb(if th is .Dark { dark[i] } else { light[i] })
-}
-
+/// Month-calendar text on `heatmap_color` (WCAG AA >= 4.5:1 on every level).
 priv fn calendar_cell_ink(th: ui.tokens.Theme, level: u64) -> ui.Color {
     let p = palette(th)
-    if th is .Dark {
-        if level >= 4u64 { p.primary_ink } else { p.text }
-    } else {
-        if level >= 3u64 { p.primary_ink } else { p.text }
-    }
+    let flip = if th is .Dark { level >= 3u64 } else { level >= 4u64 }
+    if flip { p.primary_ink } else { p.text }
 }
 
 priv fn compact(mut v: ui.View<Msg>) -> bool { v.width() < 780.0 }
@@ -186,8 +190,8 @@ priv fn panel(mut v: ui.View<Msg>, th: ui.tokens.Theme, gap: f32, pad: f32) -> u
     let p = palette(th)
     let st = v.style(ui.Style {
         bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0,
-        radius: 14.0, corners: .Rounded, pad: ui.Insets.all(pad),
-        shadow_alpha: p.shadow_alpha, shadow_blur: 10.0, shadow_dy: 2.0,
+        radius: 18.0, corners: .Rounded, pad: ui.Insets.all(pad),
+        shadow_alpha: p.shadow_alpha, shadow_blur: 14.0, shadow_dy: 5.0,
     })
     ui.Box { gap, style: st }
 }
@@ -228,7 +232,7 @@ priv fn badge(mut v: ui.View<Msg>, key: str, label: str, tone: ui.kit.BadgeTone,
     let p = palette(th)
     let ink = match tone {
         .Danger => p.danger,
-        .Warn => p.warn,
+        .Warn => p.now_ink,
         .Link => p.info,
         .Accent => p.accent,
         .Ok => p.ok,
@@ -236,61 +240,43 @@ priv fn badge(mut v: ui.View<Msg>, key: str, label: str, tone: ui.kit.BadgeTone,
     }
     let bg = match tone {
         .Danger => p.danger_soft,
-        .Warn => p.warn_soft,
+        .Warn => p.now_soft,
         .Link => p.info_soft,
         .Accent => p.accent_soft,
         .Ok => p.ok_soft,
         .Neutral => p.subtle_fill,
     }
-    let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(7.0, 2.5), radius: 6.0, corners: .Rounded })
+    let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(9.0, 2.5), radius: 10.0, corners: .Capsule })
     v.row(key, ui.Box { w: .Hug, style: st, align: .Center }) { mut v =>
         label_text(mut v, "label", label, 11.5, ui.FACE_MEDIUM, ink)
     }
 }
 
-priv fn field_spec_font(mut v: ui.View<Msg>, key: str, th: ui.tokens.Theme, h: f32, face: u8, pt: f32) -> ui.FieldSpec {
+priv fn field_spec_font(mut v: ui.View<Msg>, key: str, th: ui.tokens.Theme, h: f32, face: u8, pt: f32, empty: bool = false) -> ui.FieldSpec {
     let p = palette(th)
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
-        bg: .Some(p.surface), color: .Some(p.text), caret_ink: .Some(p.accent),
+        bg: .Some(p.surface), color: .Some(if empty { p.subtle } else { p.text }), caret_ink: .Some(p.now),
         border_w: 1.0, border: .Some(p.border),
         hover_border: .Some(p.subtle_line), pressed_border: .Some(p.accent),
-        radius: 9.0, corners: .Rounded, focus_for: id,
-        pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(pt, face),
+        radius: 10.0, corners: .Rounded, focus_for: id,
+        pad: ui.Insets.xy(12.0, 5.0), font: ui.Font.sized(pt, face),
     })
     ui.FieldSpec { w: .Fill, h: .Fixed { pt: h }, style: st }
 }
 
-priv fn field_spec(mut v: ui.View<Msg>, key: str, th: ui.tokens.Theme, h: f32) -> ui.FieldSpec {
-    field_spec_font(mut v, key, th, h, ui.FACE_REGULAR, 13.5)
+/// `empty` quiets the hint so it never reads like something already typed.
+priv fn field_spec(mut v: ui.View<Msg>, key: str, th: ui.tokens.Theme, h: f32, empty: bool = false) -> ui.FieldSpec {
+    field_spec_font(mut v, key, th, h, ui.FACE_REGULAR, 13.5, empty)
 }
 
 priv fn tone_color(th: ui.tokens.Theme, tone: Tone) -> ui.Color {
     let p = palette(th)
     match tone {
         Tone.Red => p.danger,
-        Tone.Orange => p.warn,
+        Tone.Orange => p.now_ink,
         Tone.Green => p.ok,
         Tone.Blue => p.info,
-    }
-}
-
-priv fn tone_soft(th: ui.tokens.Theme, tone: Tone) -> ui.Color {
-    let p = palette(th)
-    match tone {
-        Tone.Red => p.danger_soft,
-        Tone.Orange => p.warn_soft,
-        Tone.Green => p.ok_soft,
-        Tone.Blue => p.info_soft,
-    }
-}
-
-priv fn rating_tone(r: recolo.domain.Rating) -> Tone {
-    match r {
-        recolo.domain.Rating.Again => Tone.Red,
-        recolo.domain.Rating.Hard => Tone.Orange,
-        recolo.domain.Rating.Good => Tone.Green,
-        recolo.domain.Rating.Easy => Tone.Blue,
     }
 }
 
@@ -352,7 +338,7 @@ priv fn action_style_radius(
         else if ghost { ui.Color.clear() }
         else if danger { p.danger_soft }
         else { p.surface }
-    let hover = if primary { p.primary_bg.with_alpha(0.88) }
+    let hover = if primary { p.accent_hover }
         else if danger { p.danger.with_alpha(0.16) }
         else if ghost { p.hover_bg }
         else { p.subtle_fill }
@@ -368,22 +354,22 @@ priv fn action_style_radius(
         else { p.subtle_line }
     let id = v.scope_id().child(key)
     let pad = if large { ui.Insets.xy(18.0, 10.0) }
-        else if compact(mut v) { ui.Insets.xy(8.0, 6.0) }
-        else { ui.Insets.xy(11.0, 6.0) }
+        else if compact(mut v) { ui.Insets.xy(10.0, 6.0) }
+        else { ui.Insets.xy(14.0, 6.0) }
     v.style(ui.Style {
-        font: ui.Font.aligned(if large { 14.0 } else { 13.0 }, if primary || large { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center),
+        font: ui.Font.aligned(if large { 14.0 } else { 13.0 }, ui.FACE_MEDIUM, .Center),
         text_align: .Some(.Center),
         bg: .Some(bg), color: .Some(ink),
         hover_color: .Some(if ghost { p.text } else { ink }),
         border_w: 1.0, border: .Some(border),
         hover_bg: .Some(hover), pressed_bg: .Some(pressed),
         hover_border: .Some(hover_b),
-        corners: .Rounded, radius, pad, focus_for: id,
+        corners: .Capsule, radius, pad, focus_for: id,
     })
 }
 
 priv fn action_style(mut v: ui.View<Msg>, key: str, kind: ui.kit.ButtonKind, th: ui.tokens.Theme, large: bool) -> ui.StyleId {
-    action_style_radius(mut v, key, kind, th, large, if large { 12.0 } else { 8.0 })
+    action_style_radius(mut v, key, kind, th, large, if large { 23.0 } else { 16.0 })
 }
 
 priv fn act_btn(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, th: ui.tokens.Theme, move msg: Msg) {
@@ -421,7 +407,7 @@ priv fn key_action_btn(
         else { p.text }
     let st = action_style(mut v, key, kind, th, false)
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: 7.0, align: .Center, justify: .Center, style: st }) { mut v =>
-        label_text(mut v, "label", label, 13.0, if primary { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, ink)
+        label_text(mut v, "label", label, 13.0, ui.FACE_MEDIUM, ink)
         keycap(mut v, shortcut_key, ink)
     }
     v.on_click(move msg)
@@ -442,9 +428,9 @@ priv fn select_trigger(
     let st = v.style(ui.Style {
         bg: .Some(p.surface), hover_bg: .Some(p.subtle_fill), pressed_bg: .Some(p.hover_bg),
         border_w: 1.0, border: .Some(p.border), hover_border: .Some(p.subtle_line),
-        radius: 9.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0), focus_for: id,
+        radius: 10.0, corners: .Rounded, pad: ui.Insets.xy(12.0, 0.0), focus_for: id,
     })
-    let short = short_line(label, budget - 34.0, 8.2)
+    let short = short_line(label, budget - 38.0, 8.2)
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 6.0, align: .Center, style: st }) { mut v =>
         fill_text(mut v, "value", short, 13.0, ui.FACE_MEDIUM, p.text, .Left)
         symbol(mut v, "chev", "down", 13.5, p.muted)
@@ -454,7 +440,7 @@ priv fn select_trigger(
     v.describe_click_label(label)
 }
 
-/// Compact frosted pill button used inside editorial hero banners.
+/// Quiet pill link with an icon, used on page headers.
 priv fn hero_pill_btn(
     mut v: ui.View<Msg>,
     key: str,
@@ -467,15 +453,14 @@ priv fn hero_pill_btn(
     let p = palette(th)
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
-        bg: .Some(p.surface.with_alpha(0.78)), hover_bg: .Some(p.surface), pressed_bg: .Some(p.subtle_fill),
-        border_w: 1.0, border: .Some(p.border.with_alpha(0.85)),
-        radius: 14.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0), focus_for: id,
-        shadow_alpha: p.shadow_alpha, shadow_blur: 4.0, shadow_dy: 1.0,
+        bg: .Some(p.surface), hover_bg: .Some(p.subtle_fill), pressed_bg: .Some(p.hover_bg),
+        border_w: 1.0, border: .Some(p.border), hover_border: .Some(p.subtle_line),
+        radius: 15.0, corners: .Capsule, pad: ui.Insets.xy(12.0, 0.0), focus_for: id,
     })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style: st }) { mut v =>
-        symbol(mut v, "symbol", icon, 14.5, p.accent)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center, style: st }) { mut v =>
+        symbol(mut v, "symbol", icon, 14.5, p.muted)
         v.decorative()
-        label_text(mut v, "label", label, 12.0, ui.FACE_MEDIUM, p.text)
+        label_text(mut v, "label", label, 12.5, ui.FACE_MEDIUM, p.text)
         if trailing_next {
             symbol(mut v, "next", "next", 11.5, p.muted)
             v.decorative()
@@ -499,7 +484,7 @@ priv fn toggle_switch(
     let track = v.style(ui.Style {
         bg: .Some(if on { p.accent } else { p.subtle_fill }),
         hover_bg: .Some(if on { p.accent_hover } else { p.hover_bg }),
-        border_w: 1.0, border: .Some(if on { p.accent } else { p.border }),
+        border_w: 1.0, border: .Some(if on { p.accent } else { p.subtle_line }),
         radius: 12.0, corners: .Capsule, pad: ui.Insets.all(2.0), focus_for: id,
     })
     let knob = v.style(ui.Style {
@@ -569,11 +554,11 @@ priv fn row_action(mut v: ui.View<Msg>, key: str, label: str, active: bool, th: 
     let id = v.scope_id().child(key)
     let p = palette(th)
     let st = v.style(ui.Style {
-        font: ui.Font.aligned(13.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Left),
+        font: ui.Font.aligned(13.5, ui.FACE_MEDIUM, .Left),
         color: .Some(if active { p.accent } else { p.text }),
         bg: .Some(if active { p.accent_soft } else { ui.Color.clear() }),
         hover_bg: .Some(if active { p.accent_soft } else { p.hover_bg }),
-        radius: if budget > 0.0 && budget < 188.0 { 3.5 } else { 8.0 }, corners: .Rounded,
+        radius: if budget > 0.0 && budget < 188.0 { 3.5 } else { 10.0 }, corners: .Rounded,
         pad: ui.Insets.xy(10.0, 4.0), focus_for: id,
     })
     let available = if budget > 0.0 { budget } else { v.width() - 130.0 }
@@ -624,7 +609,7 @@ priv fn pill_button(
     let bg = if active { p.accent_soft } else { ui.Color.clear() }
     let ink = if active { p.accent } else { p.muted }
     let border = if active { p.accent_border } else { p.border }
-    let face = if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let face = ui.FACE_MEDIUM
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         font: ui.Font.sized(12.0, face),
@@ -643,11 +628,16 @@ priv fn pill_button(
     v.describe_radio(active)
 }
 
+/// The chosen segment sits above its track, so in the dark it is the lighter one.
+priv fn raised_fill(th: ui.tokens.Theme) -> ui.Color {
+    if th is .Dark { rgb(0x4a4945u32) } else { palette(th).surface }
+}
+
 /// Segmented control container (macOS / Linear pill bar) + individual segment button.
 priv fn segments_box(mut v: ui.View<Msg>, th: ui.tokens.Theme, full: bool = false) -> ui.Box {
     let p = palette(th)
     let style = v.style(ui.Style {
-        bg: .Some(p.subtle_fill), radius: 9.0, corners: .Rounded, pad: ui.Insets.all(3.0),
+        bg: .Some(p.subtle_fill), radius: 17.0, corners: .Capsule, pad: ui.Insets.all(3.0),
     })
     ui.Box { w: if full { .Fill } else { .Hug }, gap: 2.0, align: .Center, style }
 }
@@ -662,16 +652,17 @@ priv fn segment_btn(
     wide: bool = false,
 ) {
     let p = palette(th)
+    let raised = raised_fill(th)
     let id = v.scope_id().child(key)
     let style = v.style(ui.Style {
-        bg: .Some(if active { p.surface } else { ui.Color.clear() }),
-        hover_bg: .Some(if active { p.surface } else { p.hover_bg }),
+        bg: .Some(if active { raised } else { ui.Color.clear() }),
+        hover_bg: .Some(if active { raised } else { p.hover_bg }),
         pressed_bg: .Some(p.hover_bg),
         color: .Some(if active { p.text } else { p.muted }),
         hover_color: .Some(p.text),
-        font: ui.Font.aligned(12.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center),
-        radius: 7.0, corners: .Rounded, focus_for: id,
-        pad: ui.Insets.xy(if wide { 6.0 } else { 10.0 }, 2.0),
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center),
+        radius: 14.0, corners: .Capsule, focus_for: id,
+        pad: ui.Insets.xy(if wide { 6.0 } else { 12.0 }, 2.0),
         border_w: if active { 1.0 } else { 0.0 },
         border: .Some(p.border.with_alpha(0.75)),
         shadow_alpha: if active { p.shadow_alpha * 1.4 } else { 0.0 },
@@ -682,7 +673,7 @@ priv fn segment_btn(
     v.describe_radio(active)
 }
 
-/// One segment of the top or section navigation with a warm terracotta active pill.
+/// One segment of the top or section navigation. The current one is a filled pill.
 priv fn nav_tab(
     mut v: ui.View<Msg>,
     key: str,
@@ -694,7 +685,7 @@ priv fn nav_tab(
     let p = palette(th)
     let bg = if active { p.accent_soft } else { ui.Color.clear() }
     let ink = if active { p.accent } else { p.muted }
-    let face = if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let face = ui.FACE_MEDIUM
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         font: ui.Font.sized(13.0, face),
@@ -702,11 +693,9 @@ priv fn nav_tab(
         hover_bg: .Some(if active { p.accent_soft } else { p.subtle_fill }),
         color: .Some(ink),
         hover_color: .Some(if active { p.accent } else { p.text }),
-        border_w: if active { 1.0 } else { 0.0 },
-        border: .Some(if active { p.accent_border } else { ui.Color.clear() }),
-        radius: 8.0,
-        corners: .Rounded,
-        pad: ui.Insets.xy(if compact(mut v) { 7.0 } else { 12.0 }, 6.0),
+        radius: 16.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(if compact(mut v) { 7.0 } else { 14.0 }, 7.0),
         focus_for: id,
     })
     v.button_styled(key, label, st, move msg)
@@ -715,8 +704,7 @@ priv fn nav_tab(
 
 priv fn keycap(mut v: ui.View<Msg>, value: str, ink: ui.Color, key: str = "keycap") {
     let st = v.style(ui.Style {
-        bg: .Some(ink.with_alpha(0.09)), border: .Some(ink.with_alpha(0.24)),
-        border_w: 1.0, radius: 5.0, corners: .Rounded, pad: ui.Insets.xy(5.0, 0.0),
+        bg: .Some(ink.with_alpha(0.09)), radius: 5.0, corners: .Rounded, pad: ui.Insets.xy(5.0, 0.0),
     })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, style: st }) { mut v =>
         label_text(mut v, "key", value, 10.5, ui.FACE_MEDIUM, ink)
@@ -724,35 +712,27 @@ priv fn keycap(mut v: ui.View<Msg>, value: str, ink: ui.Color, key: str = "keyca
     v.decorative()
 }
 
-/// Rating dock button: elevates `Good` (3) subtly as the primary recall outcome
-/// and softens interval captions for fast visual scanning.
+/// Four equal ratings. Recall is the reader's call, so none is pushed forward:
+/// each is the same white pill, told apart by its name, number and small mark.
 priv fn dock_button(mut v: ui.View<Msg>, key: str, rating: recolo.domain.Rating, name: str, interval: str, th: ui.tokens.Theme) {
     let p = palette(th)
-    let tone = rating_tone(rating)
-    let c = tone_color(th, tone)
-    let soft = tone_soft(th, tone)
-    let is_good = rating is .Good
+    let mark = rating_mark(th, rating)
     let number = "${rating.to_i64()}"
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
-        bg: .Some(if is_good { soft } else { soft.with_alpha(0.68) }),
-        hover_bg: .Some(c.with_alpha(if th is .Dark { 0.20 } else { 0.14 })),
-        pressed_bg: .Some(c.with_alpha(if th is .Dark { 0.28 } else { 0.20 })),
-        border_w: if is_good { 1.3 } else { 1.0 },
-        border: .Some(c.with_alpha(if is_good { 0.44 } else { 0.24 })),
-        hover_border: .Some(c.with_alpha(0.64)),
-        radius: 11.0, corners: .Squircle, focus_for: id,
-        shadow_alpha: if is_good { p.shadow_alpha } else { 0.0 },
-        shadow_blur: if is_good { 6.0 } else { 0.0 },
-        shadow_dy: if is_good { 1.0 } else { 0.0 },
+        bg: .Some(p.surface), hover_bg: .Some(p.subtle_fill), pressed_bg: .Some(p.hover_bg),
+        border_w: 1.0, border: .Some(p.border), hover_border: .Some(mark), pressed_border: .Some(mark),
+        radius: 24.0, corners: .Capsule, focus_for: id,
+        shadow_alpha: p.shadow_alpha, shadow_blur: 8.0, shadow_dy: 3.0,
     })
-    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, align: .Center, justify: .Center, style: st, gap: 1.0 }) { mut v =>
-        v.row("grade", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            keycap(mut v, number, c)
-            label_text(mut v, "label", name, 13.5, ui.FACE_SEMIBOLD, c)
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: st, gap: 1.0 }) { mut v =>
+        v.row("grade", ui.Box { w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            graph_dot(mut v, "mark", mark, 8.0)
+            label_text(mut v, "label", name, 13.5, ui.FACE_MEDIUM, p.text)
+            label_text(mut v, "number", number, 11.5, ui.FACE_REGULAR, p.muted)
         }
         if !interval.is_empty() {
-            label_text(mut v, "interval", interval, 11.0, ui.FACE_MEDIUM, p.muted)
+            label_text(mut v, "interval", interval, 11.5, ui.FACE_REGULAR, p.muted)
         }
     }
     v.on_click(.Rate { rating })
@@ -776,7 +756,7 @@ priv fn empty_block(mut v: ui.View<Msg>, key: str, copy: EmptyCopy, th: ui.token
             symbol(mut v, "symbol", sym, 28.0, p.subtle_line)
             v.decorative()
         }
-        fill_text(mut v, "title", title, 15.0, ui.FACE_SEMIBOLD, p.text, .Center)
+        headline(mut v, "title", title, 19.0, p.text, .Center)
         if !detail.is_empty() {
             fill_text(mut v, "detail", detail, 13.0, ui.FACE_REGULAR, p.muted, .Center)
         }
@@ -805,17 +785,16 @@ priv fn card_state_tone(label: str) -> ui.kit.BadgeTone {
 priv fn stat_tile(mut v: ui.View<Msg>, key: str, value: str, caption: str, c: ui.Color, th: ui.tokens.Theme) {
     let p = palette(th)
     let st = v.style(ui.Style {
-        bg: .Some(p.bg), border_w: 1.0, border: .Some(p.border.with_alpha(0.75)),
-        radius: 10.0, corners: .Rounded, pad: ui.Insets.xy(14.0, 10.0),
+        bg: .Some(p.bg), radius: 12.0, corners: .Rounded, pad: ui.Insets.xy(14.0, 10.0),
     })
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st }) { mut v =>
-        label_text(mut v, "value", value, 24.0, ui.FACE_SEMIBOLD, c)
+        label_text(mut v, "value", value, 24.0, ui.FACE_MEDIUM, c)
         label_text(mut v, "caption", caption, 12.0, ui.FACE_MEDIUM, p.muted)
     }
 }
 
 priv fn deck_count_color(th: ui.tokens.Theme, n: u64, tone: Tone) -> ui.Color {
-    if n == 0u64 { palette(th).subtle } else { tone_color(th, tone) }
+    if n == 0u64 { palette(th).muted } else { tone_color(th, tone) }
 }
 
 /// Respect explicit `NoticeTone` first, falling back to bilingual copy heuristics for `.Auto`.

@@ -101,7 +101,8 @@ priv fn report_additions(mut db: bsqlite.Database, clock: ReportClock, mut tz: T
     let sql = "SELECT n.created_at_ms FROM notes n JOIN decks d ON d.uid = n.deck_uid WHERE n.deleted_at_ms IS NULL AND d.deleted_at_ms IS NULL"
     sql.push(report_filter(prefix))
     sql.push(" ORDER BY n.created_at_ms DESC")
-    let out: Vec<recolo.domain.AddedDay> = Vec.new()
+    let counts: Map<i64, u64> = Map.new()
+    let days: Vec<i64> = Vec.new()
     let st = db.prepare(sql)?
     let done: Result<(), bsqlite.Error> = try {
         bind_report_scope(mut st, prefix)?
@@ -111,15 +112,27 @@ priv fn report_additions(mut db: bsqlite.Database, clock: ReportClock, mut tz: T
                 .Row => {
                     let day = clock.day_cached(mut tz, st.column(0)?.as_i64() ?? 0)
                     if day > clock.today { continue }
-                    if !out.is_empty() && out[out.len() - 1u64].day == day {
-                        let i = out.len() - 1u64
-                        out[i].notes = out[i].notes + 1u64
-                    } else { out.push(recolo.domain.AddedDay { day, notes: 1u64 }) }
+                    match counts.lookup(day) {
+                        .Some(prev) => counts.insert(day, prev + 1u64),
+                        .None => {
+                            counts.insert(day, 1u64)
+                            days.push(day)
+                        }
+                    }
                 }
             }
         }
     }
     finish_prepared_stmt_bsqlite(move st, mut db, done)?
+    days.sort()
+    let out: Vec<recolo.domain.AddedDay> = Vec.with_capacity(days.len())
+    let idx = days.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let day = days[idx]
+        let notes = counts.lookup(day) ?? 0u64
+        out.push(recolo.domain.AddedDay { day, notes })
+    }
     out
 }
 

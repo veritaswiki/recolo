@@ -3,7 +3,7 @@
  * Consumes `recolo.rpc.v2` via `/api/rpc`, `/api/events`, and `/api/upload/*` / `/api/download/*`.
  */
 
-import { rpc, uploadFile, subscribeEvents, clientId } from './rpc.js';
+import { rpc, uploadFile, subscribeEvents, clientId, isCloud } from './rpc.js';
 import { store, toast, createInitialState, applyThemeAndLang, loadPersistedPrefs, savePersistedPrefs } from './store.js';
 import { t, pick, formatDeckPath } from './i18n.js';
 import { stopAllCardAudio } from './card_renderer.js';
@@ -72,6 +72,32 @@ function showError(err, fallbackZh = '操作失败', fallbackEn = 'Action failed
   if (err?.code === 'STALE_REVIEW') actions.refreshState({ includeReview: true, silent: true });
   const detail = messages[err?.code] || err?.message || pick(lang, fallbackZh, fallbackEn);
   toast(`${t(lang, 'common.errorPrefix')}${detail}`, { tone: 'error', duration: 5200 });
+}
+
+async function downloadArchive(url, filename) {
+  let objectUrl;
+  try {
+    // Local exports can be very large. Cloud transfers are size-limited, so
+    // inspect the response before saving a possible JSON error as a backup.
+    if (isCloud) {
+      const res = await fetch(url, { headers: { 'X-Recolo-Client': clientId } });
+      if (!res.ok || !res.headers.get('Content-Disposition')?.startsWith('attachment')) {
+        const failure = await res.json().catch(() => null);
+        throw new Error(failure?.error?.message || pick(store.get().lang, '无法下载，请重新登录后再试。', 'Sign in and retry the download.'));
+      }
+      objectUrl = URL.createObjectURL(await res.blob());
+    }
+    const link = document.createElement('a');
+    link.href = objectUrl || url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } catch (err) {
+    showError(err);
+  } finally {
+    if (objectUrl) setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
+  }
 }
 
 function getRouteFromLocation() {
@@ -277,7 +303,7 @@ export const actions = {
       const vault = await rpc('vault.state', {
         deck_prefix: prefix,
         include_review: needReview,
-      });
+      }, { isCurrent: () => seq === stateReqSeq });
 
       if (seq !== stateReqSeq) return null;
       const latest = store.get();
@@ -323,7 +349,7 @@ export const actions = {
     } catch (err) {
       if (seq !== stateReqSeq) return null;
       store.set({ ready: true, loading: false, error: err?.message || 'Core unavailable' });
-      if (!silent) showError(err, '无法连接到本地 Recolo 核心', 'Could not reach local Recolo core');
+      if (!silent) showError(err, '无法连接到 Recolo', 'Could not reach Recolo');
       return null;
     }
   },
@@ -1478,21 +1504,11 @@ export const actions = {
 
   exportApkg(deckPrefix = '') {
     const qs = deckPrefix ? `?deck_prefix=${encodeURIComponent(deckPrefix)}` : '';
-    const link = document.createElement('a');
-    link.href = `/api/download/apkg${qs}`;
-    link.download = 'recolo-export.apkg';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    return downloadArchive(`/api/download/apkg${qs}`, 'recolo-export.apkg');
   },
 
   downloadBackup() {
-    const link = document.createElement('a');
-    link.href = '/api/download/backup';
-    link.download = 'recolo-backup.tar.gz';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    return downloadArchive('/api/download/backup', 'recolo-backup.tar.gz');
   },
 
   async restoreBackupFile(file) {
@@ -1723,6 +1739,8 @@ function wireGlobalKeyboard() {
 
       if (!state.review.revealed) {
         if (ev.code === 'Space' || ev.key === ' ' || ev.key === 'Enter') {
+          // Let the focused hint disclosure or its media controls handle activation.
+          if (ev.target instanceof Element && ev.target.closest('details.recolo-hint')) return;
           ev.preventDefault();
           actions.revealAnswer();
           return;
@@ -1830,11 +1848,15 @@ function wireGlobalDropOverlay() {
       return;
     }
     const gguf = files.find((f) => /\.gguf$/i.test(f.name));
-    if (gguf) {
+    if (gguf && !isCloud) {
       actions.uploadGgufFile(gguf);
       return;
     }
     const lang = store.get().lang;
+    if (isCloud) {
+      toast(pick(lang, '请拖入 Anki 卡包。GGUF 模型仅支持本地版。', 'Drop an Anki package. GGUF models require the local app.'), { tone: 'warn' });
+      return;
+    }
     toast(pick(lang, '请拖入 .apkg 卡包文件（或在设置页拖入 .gguf 模型）', 'Drop an Anki .apkg deck file (or drop .gguf in Settings)'), { tone: 'warn' });
   });
 }

@@ -1548,6 +1548,13 @@ test "v5: Wave 2 Search DSL, column sorting, note deck sync, bulk reset/set_due,
             ["<div class=\"box\">B-Tree</div> <img src=\"diagram.png\"> [sound:missing.mp3]", "Balanced search tree"],
         )
         assert mrefs == ["media/diagram.png"]
+        let names = extract_note_referenced_media_names([
+            "<img src=\"A&amp;B.png\"><img src='recolo-asset://media/A&#38;B.png'>",
+            "<img SRC = \"A&#x26;B.png\"><img src=\"A&amp;amp;B.png\">",
+            "<img src='..&#47;bad.png'><img src='https&#58;//example.org/bad.png'>",
+            "[sound:raw&amp;name.wav]",
+        ])
+        assert names == ["A&B.png", "A&amp;B.png", "raw&amp;name.wav"]
 
         let n1 = create_typed_note_with_cards(mut db, NewTypedNote {
             uid: .Some("nw2-1"),
@@ -1716,6 +1723,1290 @@ CREATE TABLE revlog (
         assert leg_rep2.card_count == 0u64
         assert leg_rep2.notes_skipped_duplicate == 1u64
         assert query_card_browser(mut db, CardBrowserFilter { deck_prefix: .Some("Legacy::Deck") })?.len() == 1u64
+    }
+}
+
+priv fn read_apkg_notetype_mids(pkg_path: str) -> (Map<str, i64>, Vec<i64>)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, recolo.domain.AnkiCodecError, bsqlite.Error, std.os.Errno }
+{
+    let zip_bytes = std.sys.Fs.read(pkg_path)?
+    let unpacked = recolo.domain.unpack_anki_package_universal(zip_bytes.view_of())?
+    let db = bsqlite.Database.open_memory_with_key(unpacked.db_sqlite_bytes.view_of(), .Reader, random_sip_key()?)?
+    defer bsqlite.Database.close(move db)
+    let nt_rows = db.query("SELECT name, id FROM notetypes ORDER BY id ASC")?
+    let by_name: Map<str, i64> = Map.new()
+    let i: u64 = 0u64
+    while i < nt_rows.len() {
+        by_name.insert(cell_str(nt_rows, i, 0u64), cell_i64(nt_rows, i, 1u64))
+        i = i + 1u64
+    }
+    let note_rows = db.query("SELECT mid FROM notes ORDER BY id ASC")?
+    let note_mids: Vec<i64> = Vec.with_capacity(note_rows.len())
+    let ni: u64 = 0u64
+    while ni < note_rows.len() {
+        note_mids.push(cell_i64(note_rows, ni, 0u64))
+        ni = ni + 1u64
+    }
+    (by_name, note_mids)
+}
+
+priv fn build_legacy_apkg_for_models(
+    tmp_sqlite_path: str,
+    models_json: str,
+    decks_json: str,
+    notes_specs: [(i64, str, i64, i64, str)],
+) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.sys.IoError, std.os.Errno, recolo.domain.AnkiCodecError }
+{
+    {
+        let ldb = bsqlite.Database.open_rw_with_key(tmp_sqlite_path, random_sip_key()?)?
+        defer bsqlite.Database.close(move ldb)
+        let _ = ldb.exec("PRAGMA journal_mode=DELETE;")?
+        let _ = ldb.exec("PRAGMA synchronous=OFF;")?
+        let _ = ldb.exec(r#"
+CREATE TABLE col (
+    id INTEGER PRIMARY KEY, crt INTEGER NOT NULL, mod INTEGER NOT NULL, scm INTEGER NOT NULL,
+    ver INTEGER NOT NULL, dty INTEGER NOT NULL, usn INTEGER NOT NULL, ls INTEGER NOT NULL,
+    conf TEXT NOT NULL, models TEXT NOT NULL, decks TEXT NOT NULL, dconf TEXT NOT NULL, tags TEXT NOT NULL
+);
+CREATE TABLE notes (
+    id INTEGER PRIMARY KEY, guid TEXT NOT NULL, mid INTEGER NOT NULL, mod INTEGER NOT NULL,
+    usn INTEGER NOT NULL, tags TEXT NOT NULL, flds TEXT NOT NULL, sfld INTEGER NOT NULL,
+    csum INTEGER NOT NULL, flags INTEGER NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE cards (
+    id INTEGER PRIMARY KEY, nid INTEGER NOT NULL, did INTEGER NOT NULL, ord INTEGER NOT NULL,
+    mod INTEGER NOT NULL, usn INTEGER NOT NULL, type INTEGER NOT NULL, queue INTEGER NOT NULL,
+    due INTEGER NOT NULL, ivl INTEGER NOT NULL, factor INTEGER NOT NULL, reps INTEGER NOT NULL,
+    lapses INTEGER NOT NULL, left INTEGER NOT NULL, odue INTEGER NOT NULL, odid INTEGER NOT NULL,
+    flags INTEGER NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE revlog (
+    id INTEGER PRIMARY KEY, cid INTEGER NOT NULL, usn INTEGER NOT NULL, ease INTEGER NOT NULL,
+    ivl INTEGER NOT NULL, lastIvl INTEGER NOT NULL, factor INTEGER NOT NULL, time INTEGER NOT NULL,
+    type INTEGER NOT NULL
+);
+"#)?
+        let p_col: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(models_json),
+            bsqlite.OwnedVal.text(decks_json),
+        ]
+        let _ = ldb.exec_params(
+            "INSERT INTO col VALUES (1, 1700000000, 1700000000000, 1700000000000, 11, 0, 0, 0, '{}', ?, ?, '{}', '{}')",
+            p_col.view_of(),
+        )?
+        let ci: i64 = 1
+        for (nid, guid, mid, did, flds) in notes_specs {
+            let p_n: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(nid),
+                bsqlite.OwnedVal.text(guid),
+                bsqlite.OwnedVal.Int(mid),
+                bsqlite.OwnedVal.text(flds),
+            ]
+            let _ = ldb.exec_params(
+                "INSERT INTO notes VALUES (?, ?, ?, 1700000000, 0, '', ?, '', 0, 0, '')",
+                p_n.view_of(),
+            )?
+            let p_c: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(10000 + nid),
+                bsqlite.OwnedVal.Int(nid),
+                bsqlite.OwnedVal.Int(did),
+                bsqlite.OwnedVal.Int(ci),
+            ]
+            let _ = ldb.exec_params(
+                "INSERT INTO cards VALUES (?, ?, ?, 0, 1700000000, 0, 0, 0, ?, 0, 2500, 0, 0, 0, 0, 0, 0, '')",
+                p_c.view_of(),
+            )?
+            ci = ci + 1
+        }
+    }
+    let db_bytes = std.sys.Fs.read(tmp_sqlite_path)?
+    let empty_media: Vec<recolo.domain.AnkiMediaFile> = Vec.new()
+    recolo.domain.pack_legacy_anki21_package(db_bytes.view_of(), empty_media.view_of())?
+}
+
+test "v5: persistent Anki model IDs survive same-vault collisions, reserved MIDs, upgrades, target protection and empty-vault import" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+        let root = "/v5-persist-mids"
+        std.sys.Fs.make_dir_all(root)?
+
+        let decks_dual = "{\"1\":{\"id\":1,\"name\":\"External\",\"mod\":1700000000,\"collapsed\":false,\"conf\":1,\"dyn\":0},\"2\":{\"id\":2,\"name\":\"Vocab\",\"mod\":1700000000,\"collapsed\":false,\"conf\":1,\"dyn\":0}}"
+        let models_dual = "{\"1700000000000\":{\"id\":1700000000000,\"name\":\"External cloze\",\"type\":1,\"mod\":1700000000,\"css\":\".card{}\",\"sortf\":0,\"flds\":[{\"name\":\"Text\",\"ord\":0},{\"name\":\"Back Extra\",\"ord\":1}],\"tmpls\":[{\"name\":\"Cloze\",\"ord\":0,\"qfmt\":\"{{cloze:Text}}\",\"afmt\":\"{{cloze:Text}}<br>{{Back Extra}}\"}]},\"1700000000003\":{\"id\":1700000000003,\"name\":\"External vocab\",\"type\":0,\"mod\":1700000000,\"css\":\".card{}\",\"sortf\":0,\"flds\":[{\"name\":\"Word\",\"ord\":0},{\"name\":\"Meaning\",\"ord\":1}],\"tmpls\":[{\"name\":\"Card 1\",\"ord\":0,\"qfmt\":\"{{Word}}\",\"afmt\":\"{{FrontSide}}<hr>{{Meaning}}\"}]}}"
+        let dual_pkg_path = "${root}/dual-colliding.apkg"
+        let dual_bytes = build_legacy_apkg_for_models(
+            "${root}/dual.sqlite",
+            models_dual,
+            decks_dual,
+            [
+                (1001, "dual-cloze-1", 1_700_000_000_000, 1, join_anki_flds(["Fill {{c1::native}}", "Extra"])),
+                (1002, "dual-vocab-1", 1_700_000_000_003, 2, join_anki_flds(["Term", "Meaning"])),
+            ],
+        )?
+        std.sys.Fs.write(dual_pkg_path, dual_bytes)?
+
+        let decks_ext = "{\"1\":{\"id\":1,\"name\":\"External\",\"mod\":1700000000,\"collapsed\":false,\"conf\":1,\"dyn\":0}}"
+        let models_ext = "{\"1700000000000\":{\"id\":1700000000000,\"name\":\"External cloze\",\"type\":1,\"mod\":1700000000,\"css\":\".card{}\",\"sortf\":0,\"flds\":[{\"name\":\"Text\",\"ord\":0},{\"name\":\"Back Extra\",\"ord\":1}],\"tmpls\":[{\"name\":\"Cloze\",\"ord\":0,\"qfmt\":\"{{cloze:Text}}\",\"afmt\":\"{{cloze:Text}}<br>{{Back Extra}}\"}]}}"
+        let ext_pkg1_path = "${root}/ext-1.apkg"
+        std.sys.Fs.write(
+            ext_pkg1_path,
+            build_legacy_apkg_for_models(
+                "${root}/ext1.sqlite",
+                models_ext,
+                decks_ext,
+                [(1011, "ext-guid-1", 1_700_000_000_000, 1, join_anki_flds(["Fill {{c1::first}}", "Extra"]))],
+            )?,
+        )?
+        let ext_pkg2_path = "${root}/ext-2.apkg"
+        std.sys.Fs.write(
+            ext_pkg2_path,
+            build_legacy_apkg_for_models(
+                "${root}/ext2.sqlite",
+                models_ext,
+                decks_ext,
+                [(1012, "ext-guid-2", 1_700_000_000_000, 1, join_anki_flds(["Fill {{c1::second}}", "Extra 2"]))],
+            )?,
+        )?
+
+        // 1. Same-vault collision + legal unconflicted MID reservation + reopen + full backup roundtrip.
+        let src_dir = "${root}/src"
+        let src_db_path = "${src_dir}/recolo.sqlite3"
+        let basic_before_apkg = "${root}/basic-before.apkg"
+        std.sys.Fs.make_dir_all(src_dir)?
+        {
+            let db = open_vault_db(src_db_path)?
+            defer close_vault_db(move db)
+            let p = create_preset(mut db, NewPreset { uid: .Some("p-mids"), name: "Default", updated_at_ms: base_ms })?
+            let d = ensure_deck_path(mut db, "Questions", p.uid, base_ms)?
+            let _ = create_typed_note_with_cards(mut db, NewTypedNote {
+                uid: .Some("n-basic-1"),
+                deck_uid: d.uid,
+                note_type_uid: BUILTIN_NOTETYPE_BASIC_UID,
+                fields: ["Original term", "Answer", ""],
+                created_at_ms: base_ms,
+            })?
+            let _ = export_anki_package(
+                mut db,
+                src_dir,
+                basic_before_apkg,
+                AnkiExportOptions { deck_prefix: .Some("Questions"), include_scheduling: true, include_media: false },
+                0,
+            )?
+        }
+        let (before_mids, before_note_mids) = read_apkg_notetype_mids(basic_before_apkg)?
+        assert before_mids.lookup("Basic") == .Some(1_700_000_000_000)
+        assert before_note_mids == [1_700_000_000_000]
+
+        // Reopen before importing colliding dual package.
+        {
+            let db = open_vault_db(src_db_path)?
+            defer close_vault_db(move db)
+            let rep = import_anki_package(mut db, src_dir, dual_pkg_path, 0)?
+            assert rep.note_count == 2u64
+        }
+
+        // Reopen again before exporting and taking full backup.
+        let all_after_apkg = "${root}/all-after.apkg"
+        let backup_dir = "${root}/src-backup"
+        {
+            let db = open_vault_db(src_db_path)?
+            defer close_vault_db(move db)
+            let _ = export_anki_package(mut db, src_dir, all_after_apkg, AnkiExportOptions { include_media: false }, 0)?
+            let _ = export_vault(mut db, backup_dir, .None)?
+        }
+        let (after_mids, after_note_mids) = read_apkg_notetype_mids(all_after_apkg)?
+        assert after_mids.lookup("Basic") == .Some(1_700_000_000_000)
+        assert after_mids.lookup("External vocab") == .Some(1_700_000_000_003)
+        assert after_mids.lookup("External cloze") == .Some(1_700_000_000_004)
+        assert after_note_mids.len() == 3u64
+
+        // Full backup restore preserves all persisted anki_mids identically.
+        let restored_dir = "${root}/restored"
+        let restored_apkg = "${root}/restored.apkg"
+        std.sys.Fs.make_dir_all(restored_dir)?
+        {
+            let rdb = open_vault_db("${restored_dir}/recolo.sqlite3")?
+            defer close_vault_db(move rdb)
+            let _ = import_vault_into_db(mut rdb, backup_dir, 0)?
+            let _ = export_anki_package(mut rdb, restored_dir, restored_apkg, AnkiExportOptions { include_media: false }, 0)?
+        }
+        let (restored_mids, _) = read_apkg_notetype_mids(restored_apkg)?
+        assert restored_mids.lookup("Basic") == .Some(1_700_000_000_000)
+        assert restored_mids.lookup("External vocab") == .Some(1_700_000_000_003)
+        assert restored_mids.lookup("External cloze") == .Some(1_700_000_000_004)
+
+        // 2. Legacy DB upgrade (`anki_mid = NULL` on all note_types) -> reopen -> colliding import.
+        let leg_dir = "${root}/legacy-upgrade"
+        let leg_db_path = "${leg_dir}/recolo.sqlite3"
+        let leg_apkg = "${root}/legacy-after.apkg"
+        std.sys.Fs.make_dir_all(leg_dir)?
+        {
+            let db = open_vault_db(leg_db_path)?
+            defer close_vault_db(move db)
+            let p = create_preset(mut db, NewPreset { uid: .Some("p-leg"), name: "Default", updated_at_ms: base_ms })?
+            let d = ensure_deck_path(mut db, "Questions", p.uid, base_ms)?
+            let _ = create_typed_note_with_cards(mut db, NewTypedNote {
+                uid: .Some("n-leg-1"),
+                deck_uid: d.uid,
+                note_type_uid: BUILTIN_NOTETYPE_BASIC_UID,
+                fields: ["Legacy term", "Legacy answer", ""],
+                created_at_ms: base_ms,
+            })?
+            let _ = db.exec("UPDATE note_types SET anki_mid = NULL")?
+        }
+        {
+            let db = open_vault_db(leg_db_path)?
+            defer close_vault_db(move db)
+            let _ = import_anki_package(mut db, leg_dir, ext_pkg1_path, 0)?
+            let _ = export_anki_package(mut db, leg_dir, leg_apkg, AnkiExportOptions { include_media: false }, 0)?
+        }
+        let (leg_mids, _) = read_apkg_notetype_mids(leg_apkg)?
+        assert leg_mids.lookup("Basic") == .Some(1_700_000_000_000)
+        assert leg_mids.lookup("External cloze") == .Some(1_700_000_000_003)
+
+        // 3. Target vault collision protection + dup/fresh GUID idempotence + incompatible missing-field rejection + legal CSS update.
+        let tgt_dir = "${root}/target-protect"
+        std.sys.Fs.make_dir_all(tgt_dir)?
+        {
+            let db = open_vault_db("${tgt_dir}/recolo.sqlite3")?
+            defer close_vault_db(move db)
+            let _ = import_anki_package(mut db, tgt_dir, basic_before_apkg, 0)?
+            let basic_before_bundle = match get_note_type_bundle(mut db, BUILTIN_NOTETYPE_BASIC_UID)? {
+                .Some(b) => b,
+                .None => { assert false; list_note_type_bundles(mut db, false)?[0] }
+            }
+            assert basic_before_bundle.note_type.anki_mid == .Some(1_700_000_000_000)
+
+            let _ = import_anki_package(mut db, tgt_dir, ext_pkg1_path, 0)?
+            assert list_note_type_bundles(mut db, false)?.len() == 4u64
+            let _ = import_anki_package(mut db, tgt_dir, ext_pkg1_path, 0)?
+            let _ = import_anki_package(mut db, tgt_dir, ext_pkg2_path, 0)?
+            assert list_note_type_bundles(mut db, false)?.len() == 4u64
+            match get_note_type_bundle(mut db, BUILTIN_NOTETYPE_BASIC_UID)? {
+                .Some(b) => {
+                    assert b.fields == basic_before_bundle.fields
+                    assert b.templates == basic_before_bundle.templates
+                    assert b.note_type.anki_mid == .Some(1_700_000_000_000)
+                }
+                .None => assert false,
+            }
+
+            // Incompatible update (missing 'Extra' field) must NOT overwrite Basic in-place.
+            let decks_q = "{\"1\":{\"id\":1,\"name\":\"Questions\",\"mod\":1700000000,\"collapsed\":false,\"conf\":1,\"dyn\":0}}"
+            let models_bad_upd = "{\"1700000000000\":{\"id\":1700000000000,\"name\":\"Basic\",\"type\":0,\"mod\":1700000000,\"css\":\".card{color:red;}\",\"sortf\":0,\"flds\":[{\"name\":\"Front\",\"ord\":0},{\"name\":\"Back\",\"ord\":1}],\"tmpls\":[{\"name\":\"Card 1\",\"ord\":0,\"qfmt\":\"{{Front}}\",\"afmt\":\"{{Back}}\"}]}}"
+            let bad_upd_path = "${root}/bad-update.apkg"
+            std.sys.Fs.write(
+                bad_upd_path,
+                build_legacy_apkg_for_models(
+                    "${root}/badupd.sqlite",
+                    models_bad_upd,
+                    decks_q,
+                    [(1020, "bad-upd-guid", 1_700_000_000_000, 1, join_anki_flds(["Q2", "A2"]))],
+                )?,
+            )?
+            let _ = import_anki_package(mut db, tgt_dir, bad_upd_path, 0)?
+            assert list_note_type_bundles(mut db, false)?.len() == 5u64
+            match get_note_type_bundle(mut db, BUILTIN_NOTETYPE_BASIC_UID)? {
+                .Some(b) => {
+                    assert b.fields.len() == 3u64
+                    assert b.note_type.css == ""
+                }
+                .None => assert false,
+            }
+
+            // Legal same-model CSS-only enhancement (exact kind/name/fields/template qfmt+afmt, empty local CSS -> teal).
+            let models_ok_upd = "{\"1700000000000\":{\"id\":1700000000000,\"name\":\"Basic\",\"type\":0,\"mod\":1700000001,\"css\":\".card { color: teal; }\",\"sortf\":0,\"flds\":[{\"name\":\"Front\",\"ord\":0},{\"name\":\"Back\",\"ord\":1},{\"name\":\"Extra\",\"ord\":2}],\"tmpls\":[{\"name\":\"Card 1\",\"ord\":0,\"qfmt\":\"{{Front}}\",\"afmt\":\"{{FrontSide}}\\n\\n<hr id=answer>\\n\\n{{Back}}{{#Extra}}<div class=\\\"extra\\\">{{Extra}}</div>{{/Extra}}\"}]}}"
+            let ok_upd_path = "${root}/ok-update.apkg"
+            std.sys.Fs.write(
+                ok_upd_path,
+                build_legacy_apkg_for_models(
+                    "${root}/okupd.sqlite",
+                    models_ok_upd,
+                    decks_q,
+                    [(1021, "ok-upd-guid", 1_700_000_000_000, 1, join_anki_flds(["Updated term", "Updated answer", ""]))],
+                )?,
+            )?
+            let _ = import_anki_package(mut db, tgt_dir, ok_upd_path, 0)?
+            assert list_note_type_bundles(mut db, false)?.len() == 5u64
+            match get_note_type_bundle(mut db, BUILTIN_NOTETYPE_BASIC_UID)? {
+                .Some(b) => assert b.note_type.css == ".card { color: teal; }",
+                .None => assert false,
+            }
+        }
+
+        // 4. Empty vault import preserves external MID (1700000000000) and shifts built-ins deterministically.
+        let empty_dir = "${root}/empty-vault"
+        let empty_apkg = "${root}/empty-after.apkg"
+        std.sys.Fs.make_dir_all(empty_dir)?
+        {
+            let db = open_vault_db("${empty_dir}/recolo.sqlite3")?
+            defer close_vault_db(move db)
+            let _ = import_anki_package(mut db, empty_dir, ext_pkg1_path, 0)?
+            let _ = export_anki_package(mut db, empty_dir, empty_apkg, AnkiExportOptions { include_media: false }, 0)?
+        }
+        let (empty_mids, _) = read_apkg_notetype_mids(empty_apkg)?
+        assert empty_mids.lookup("External cloze") == .Some(1_700_000_000_000)
+        assert empty_mids.lookup("Basic") == .Some(1_700_000_000_001)
+        assert empty_mids.lookup("Basic (and reversed card)") == .Some(1_700_000_000_002)
+        assert empty_mids.lookup("Cloze") == .Some(1_700_000_000_003)
+    }
+}
+
+test "v5: unreferenced models, duplicate GUIDs, differing templates and custom CSS do not overwrite local Basic" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+        let root = "/v5-protect-basic"
+        std.sys.Fs.make_dir_all(root)?
+
+        let decks_q = "{\"1\":{\"id\":1,\"name\":\"Questions\",\"mod\":1700000000,\"collapsed\":false,\"conf\":1,\"dyn\":0}}"
+        let default_basic_models = "{\"1700000000000\":{\"id\":1700000000000,\"name\":\"Basic\",\"type\":0,\"mod\":1700000000,\"css\":\"\",\"sortf\":0,\"flds\":[{\"name\":\"Front\",\"ord\":0},{\"name\":\"Back\",\"ord\":1},{\"name\":\"Extra\",\"ord\":2}],\"tmpls\":[{\"name\":\"Card 1\",\"ord\":0,\"qfmt\":\"{{Front}}\",\"afmt\":\"{{FrontSide}}\\n\\n<hr id=answer>\\n\\n{{Back}}{{#Extra}}<div class=\\\"extra\\\">{{Extra}}</div>{{/Extra}}\"}]}}"
+        let foreign_custom_models = "{\"1700000000000\":{\"id\":1700000000000,\"name\":\"Basic\",\"type\":0,\"mod\":1700000000,\"css\":\".foreign-front { color: crimson; }\",\"sortf\":0,\"flds\":[{\"name\":\"Front\",\"ord\":0},{\"name\":\"Back\",\"ord\":1},{\"name\":\"Extra\",\"ord\":2}],\"tmpls\":[{\"name\":\"Card 1\",\"ord\":0,\"qfmt\":\"<div class='foreign-front'>{{Front}}</div>\",\"afmt\":\"{{FrontSide}}<hr class='foreign-back'>{{Back}}\"}]}}"
+        let crimson_css_models = "{\"1700000000000\":{\"id\":1700000000000,\"name\":\"Basic\",\"type\":0,\"mod\":1700000000,\"css\":\".card { color: crimson; }\",\"sortf\":0,\"flds\":[{\"name\":\"Front\",\"ord\":0},{\"name\":\"Back\",\"ord\":1},{\"name\":\"Extra\",\"ord\":2}],\"tmpls\":[{\"name\":\"Card 1\",\"ord\":0,\"qfmt\":\"{{Front}}\",\"afmt\":\"{{FrontSide}}\\n\\n<hr id=answer>\\n\\n{{Back}}{{#Extra}}<div class=\\\"extra\\\">{{Extra}}</div>{{/Extra}}\"}]}}"
+
+        // (a) Full APKG with only Cloze notes (carrying unreferenced default Basic=1700000000000)
+        //     and duplicate-GUID APKG with default Basic must NOT overwrite customized local Basic.
+        let cloze_only_src = "${root}/cloze-src"
+        let cloze_only_apkg = "${root}/cloze-only-full.apkg"
+        std.sys.Fs.make_dir_all(cloze_only_src)?
+        {
+            let bdb = open_vault_db("${cloze_only_src}/recolo.sqlite3")?
+            defer close_vault_db(move bdb)
+            let p = create_preset(mut bdb, NewPreset { uid: .Some("p-clz"), name: "Default", updated_at_ms: base_ms })?
+            let d = ensure_deck_path(mut bdb, "ClozeDeck", p.uid, base_ms)?
+            let _ = create_typed_note_with_cards(mut bdb, NewTypedNote {
+                uid: .Some("n-clz-1"),
+                deck_uid: d.uid,
+                note_type_uid: BUILTIN_NOTETYPE_CLOZE_UID,
+                fields: ["Cloze {{c1::only}}", ""],
+                created_at_ms: base_ms,
+            })?
+            let _ = export_anki_package(mut bdb, cloze_only_src, cloze_only_apkg, AnkiExportOptions { include_media: false }, 0)?
+        }
+
+        let vault_a = "${root}/vault-a"
+        std.sys.Fs.make_dir_all(vault_a)?
+        {
+            let db = open_vault_db("${vault_a}/recolo.sqlite3")?
+            defer close_vault_db(move db)
+            let p = create_preset(mut db, NewPreset { uid: .Some("p-a"), name: "Default", updated_at_ms: base_ms })?
+            let d = ensure_deck_path(mut db, "Questions", p.uid, base_ms)?
+            let _ = create_typed_note_with_cards(mut db, NewTypedNote {
+                uid: .Some("n-a-1"),
+                deck_uid: d.uid,
+                note_type_uid: BUILTIN_NOTETYPE_BASIC_UID,
+                fields: ["Local Q", "Local A", ""],
+                anki_guid: .Some("shared-basic-guid"),
+                created_at_ms: base_ms,
+            })?
+            let _ = update_note_type_template(
+                mut db,
+                BUILTIN_NOTETYPE_BASIC_UID,
+                0,
+                "<div class='local-front'>{{Front}}</div>",
+                "{{FrontSide}}<hr class='local-back'>{{Back}}",
+                ".local-front { color: navy; }",
+                base_ms + 10,
+            )?
+
+            let _ = import_anki_package(mut db, vault_a, cloze_only_apkg, 0)?
+            match get_note_type_bundle(mut db, BUILTIN_NOTETYPE_BASIC_UID)? {
+                .Some(b) => {
+                    assert b.note_type.anki_mid == .Some(1_700_000_000_000)
+                    assert b.note_type.css == ".local-front { color: navy; }"
+                    assert b.templates[0].qfmt == "<div class='local-front'>{{Front}}</div>"
+                    assert b.templates[0].afmt == "{{FrontSide}}<hr class='local-back'>{{Back}}"
+                }
+                .None => assert false,
+            }
+            assert list_note_type_bundles(mut db, false)?.len() == 3u64
+
+            let dup_guid_apkg = "${root}/dup-guid-basic.apkg"
+            std.sys.Fs.write(
+                dup_guid_apkg,
+                build_legacy_apkg_for_models(
+                    "${root}/dup-guid.sqlite",
+                    default_basic_models,
+                    decks_q,
+                    [(3001, "shared-basic-guid", 1_700_000_000_000, 1, join_anki_flds(["Dup Q", "Dup A", ""]))],
+                )?,
+            )?
+            let dup_rep = import_anki_package(mut db, vault_a, dup_guid_apkg, 0)?
+            assert dup_rep.note_count == 0u64
+            assert dup_rep.notes_skipped_duplicate == 1u64
+            assert list_note_type_bundles(mut db, false)?.len() == 3u64
+            match get_note_type_bundle(mut db, BUILTIN_NOTETYPE_BASIC_UID)? {
+                .Some(b) => {
+                    assert b.note_type.css == ".local-front { color: navy; }"
+                    assert b.templates[0].qfmt == "<div class='local-front'>{{Front}}</div>"
+                }
+                .None => assert false,
+            }
+
+            // (b1) Direction 1: custom local Basic -> import default foreign Basic (new GUID).
+            let def_f1 = "${root}/def-foreign-1.apkg"
+            let def_f2 = "${root}/def-foreign-2.apkg"
+            std.sys.Fs.write(
+                def_f1,
+                build_legacy_apkg_for_models(
+                    "${root}/def-f1.sqlite",
+                    default_basic_models,
+                    decks_q,
+                    [(3011, "foreign-def-1", 1_700_000_000_000, 1, join_anki_flds(["Foreign Default Q", "Foreign Default A", ""]))],
+                )?,
+            )?
+            std.sys.Fs.write(
+                def_f2,
+                build_legacy_apkg_for_models(
+                    "${root}/def-f2.sqlite",
+                    default_basic_models,
+                    decks_q,
+                    [(3012, "foreign-def-2", 1_700_000_000_000, 1, join_anki_flds(["Foreign Default Q2", "Foreign Default A2", ""]))],
+                )?,
+            )?
+            let _ = import_anki_package(mut db, vault_a, def_f1, 0)?
+            assert list_note_type_bundles(mut db, false)?.len() == 4u64
+            let _ = import_anki_package(mut db, vault_a, def_f1, 0)?
+            let _ = import_anki_package(mut db, vault_a, def_f2, 0)?
+            assert list_note_type_bundles(mut db, false)?.len() == 4u64
+            match get_note_type_bundle(mut db, BUILTIN_NOTETYPE_BASIC_UID)? {
+                .Some(b) => {
+                    assert b.note_type.anki_mid == .Some(1_700_000_000_000)
+                    assert b.note_type.css == ".local-front { color: navy; }"
+                    assert b.templates[0].qfmt == "<div class='local-front'>{{Front}}</div>"
+                }
+                .None => assert false,
+            }
+            let split_found = for b in list_note_type_bundles(mut db, false)? {
+                if b.note_type.uid != BUILTIN_NOTETYPE_BASIC_UID && b.note_type.name == "Basic" {
+                    assert b.note_type.anki_mid == .Some(1_700_000_000_003)
+                    assert b.templates[0].qfmt == "{{Front}}"
+                    assert b.note_type.css == ""
+                    break true
+                }
+            } else {
+                false
+            }
+            assert split_found
+        }
+
+        // (b2) Direction 2: default local Basic -> import custom foreign Basic (new GUID).
+        let vault_b = "${root}/vault-b"
+        std.sys.Fs.make_dir_all(vault_b)?
+        {
+            let db = open_vault_db("${vault_b}/recolo.sqlite3")?
+            defer close_vault_db(move db)
+            let p = create_preset(mut db, NewPreset { uid: .Some("p-b"), name: "Default", updated_at_ms: base_ms })?
+            let d = ensure_deck_path(mut db, "Questions", p.uid, base_ms)?
+            let _ = create_typed_note_with_cards(mut db, NewTypedNote {
+                uid: .Some("n-b-1"),
+                deck_uid: d.uid,
+                note_type_uid: BUILTIN_NOTETYPE_BASIC_UID,
+                fields: ["Default Local Q", "Default Local A", ""],
+                created_at_ms: base_ms,
+            })?
+            let cust_f1 = "${root}/cust-foreign-1.apkg"
+            let cust_f2 = "${root}/cust-foreign-2.apkg"
+            std.sys.Fs.write(
+                cust_f1,
+                build_legacy_apkg_for_models(
+                    "${root}/cust-f1.sqlite",
+                    foreign_custom_models,
+                    decks_q,
+                    [(3021, "foreign-cust-1", 1_700_000_000_000, 1, join_anki_flds(["Foreign Custom Q", "Foreign Custom A", ""]))],
+                )?,
+            )?
+            std.sys.Fs.write(
+                cust_f2,
+                build_legacy_apkg_for_models(
+                    "${root}/cust-f2.sqlite",
+                    foreign_custom_models,
+                    decks_q,
+                    [(3022, "foreign-cust-2", 1_700_000_000_000, 1, join_anki_flds(["Foreign Custom Q2", "Foreign Custom A2", ""]))],
+                )?,
+            )?
+            let _ = import_anki_package(mut db, vault_b, cust_f1, 0)?
+            assert list_note_type_bundles(mut db, false)?.len() == 4u64
+            let _ = import_anki_package(mut db, vault_b, cust_f1, 0)?
+            let _ = import_anki_package(mut db, vault_b, cust_f2, 0)?
+            assert list_note_type_bundles(mut db, false)?.len() == 4u64
+            match get_note_type_bundle(mut db, BUILTIN_NOTETYPE_BASIC_UID)? {
+                .Some(b) => {
+                    assert b.note_type.anki_mid == .Some(1_700_000_000_000)
+                    assert b.note_type.css == ""
+                    assert b.templates[0].qfmt == "{{Front}}"
+                }
+                .None => assert false,
+            }
+        }
+
+        // (c) Locally customized non-empty CSS is protected from incoming empty CSS and conflicting CSS.
+        let vault_c = "${root}/vault-c"
+        std.sys.Fs.make_dir_all(vault_c)?
+        {
+            let db = open_vault_db("${vault_c}/recolo.sqlite3")?
+            defer close_vault_db(move db)
+            let p = create_preset(mut db, NewPreset { uid: .Some("p-c"), name: "Default", updated_at_ms: base_ms })?
+            let d = ensure_deck_path(mut db, "Questions", p.uid, base_ms)?
+            let _ = create_typed_note_with_cards(mut db, NewTypedNote {
+                uid: .Some("n-c-1"),
+                deck_uid: d.uid,
+                note_type_uid: BUILTIN_NOTETYPE_BASIC_UID,
+                fields: ["Navy Q", "Navy A", ""],
+                created_at_ms: base_ms,
+            })?
+            let _ = update_note_type_template(
+                mut db,
+                BUILTIN_NOTETYPE_BASIC_UID,
+                0,
+                "{{Front}}",
+                "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}{{#Extra}}<div class=\"extra\">{{Extra}}</div>{{/Extra}}",
+                ".card { color: navy; }",
+                base_ms + 10,
+            )?
+
+            let empty_css_apkg1 = "${root}/empty-css-1.apkg"
+            let empty_css_apkg2 = "${root}/empty-css-2.apkg"
+            let crimson_css_apkg = "${root}/crimson-css.apkg"
+            std.sys.Fs.write(
+                empty_css_apkg1,
+                build_legacy_apkg_for_models(
+                    "${root}/ec1.sqlite",
+                    default_basic_models,
+                    decks_q,
+                    [(3031, "empty-css-1", 1_700_000_000_000, 1, join_anki_flds(["Empty CSS Q1", "A1", ""]))],
+                )?,
+            )?
+            std.sys.Fs.write(
+                empty_css_apkg2,
+                build_legacy_apkg_for_models(
+                    "${root}/ec2.sqlite",
+                    default_basic_models,
+                    decks_q,
+                    [(3032, "empty-css-2", 1_700_000_000_000, 1, join_anki_flds(["Empty CSS Q2", "A2", ""]))],
+                )?,
+            )?
+            std.sys.Fs.write(
+                crimson_css_apkg,
+                build_legacy_apkg_for_models(
+                    "${root}/cc1.sqlite",
+                    crimson_css_models,
+                    decks_q,
+                    [(3033, "crimson-css-1", 1_700_000_000_000, 1, join_anki_flds(["Crimson Q", "A", ""]))],
+                )?,
+            )?
+
+            let _ = import_anki_package(mut db, vault_c, empty_css_apkg1, 0)?
+            assert list_note_type_bundles(mut db, false)?.len() == 4u64
+            let _ = import_anki_package(mut db, vault_c, empty_css_apkg1, 0)?
+            let _ = import_anki_package(mut db, vault_c, empty_css_apkg2, 0)?
+            assert list_note_type_bundles(mut db, false)?.len() == 4u64
+            let _ = import_anki_package(mut db, vault_c, crimson_css_apkg, 0)?
+            assert list_note_type_bundles(mut db, false)?.len() == 5u64
+            match get_note_type_bundle(mut db, BUILTIN_NOTETYPE_BASIC_UID)? {
+                .Some(b) => {
+                    assert b.note_type.anki_mid == .Some(1_700_000_000_000)
+                    assert b.note_type.css == ".card { color: navy; }"
+                }
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "v5: template edit sync restores cards hidden then re-enabled by qfmt while keeping manual deletes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let base_ms: i64 = 1_700_000_000_000
+        let db = open_vault_db("/v5-tpl-sync/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        let p = create_preset(mut db, NewPreset { uid: .Some("p-ts"), name: "Default", updated_at_ms: base_ms })?
+        let d = create_deck(mut db, NewDeck { uid: .Some("d-ts"), name: "Deck", preset_uid: p.uid.clone(), updated_at_ms: base_ms })?
+        let nt = create_note_type(mut db, NewNoteType {
+            uid: .Some("nt-ts"),
+            name: "TwoCards",
+            kind: "normal",
+            fields: [
+                NewNoteTypeField { ord: 0, name: "Front" },
+                NewNoteTypeField { ord: 1, name: "Back" },
+                NewNoteTypeField { ord: 2, name: "Opt" },
+            ],
+            templates: [
+                NewNoteTypeTemplate { ord: 0, name: "Card 1", qfmt: "{{Front}}", afmt: "{{Back}}" },
+                NewNoteTypeTemplate { ord: 1, name: "Card 2", qfmt: "{{Back}}", afmt: "{{Front}}" },
+            ],
+            updated_at_ms: base_ms,
+        })?
+        let created = create_typed_note_with_cards(mut db, NewTypedNote {
+            uid: .Some("n-ts"),
+            deck_uid: d.uid.clone(),
+            note_type_uid: nt.note_type.uid.clone(),
+            fields: ["Hello", "World", ""],
+            created_at_ms: base_ms + 10,
+        })?
+        assert created.cards.len() == 2u64
+        let c0_uid = created.cards[0].uid.clone()
+        let c1_uid = created.cards[1].uid.clone()
+
+        // 1. Edit template 1 so Card 2 is no longer produced -> Card 2 is soft-deleted.
+        let before_hide = get_note_type_bundle(mut db, nt.note_type.uid)?
+        let _ = update_note_type_template(
+            mut db, nt.note_type.uid, 1, "{{#Opt}}{{Back}}{{/Opt}}", "{{Front}}", "", base_ms + 20,
+        )?
+        let _ = sync_cards_for_note_type(mut db, nt.note_type.uid, base_ms + 20, before_hide)?
+        let .Some(c1_hidden) = get_card(mut db, c1_uid)? else { assert false }
+        assert c1_hidden.deleted_at_ms is .Some(_)
+
+        // 2. Edit template 1 back so Card 2 IS produced again -> Card 2 MUST be restored with original UID!
+        let before_restore = get_note_type_bundle(mut db, nt.note_type.uid)?
+        let _ = update_note_type_template(
+            mut db, nt.note_type.uid, 1, "{{Back}}", "{{Front}}", "", base_ms + 30,
+        )?
+        let _ = sync_cards_for_note_type(mut db, nt.note_type.uid, base_ms + 30, before_restore)?
+        let .Some(c1_restored) = get_card(mut db, c1_uid)? else { assert false }
+        assert c1_restored.deleted_at_ms is .None
+        let .Some(c0_live) = get_card(mut db, c0_uid)? else { assert false }
+        assert c0_live.deleted_at_ms is .None
+
+        // 3. Explicit browser deletion of Card 2 must NOT be undone by an unrelated template edit.
+        assert bulk_soft_delete_cards(mut db, [c1_uid.clone()], base_ms + 40)? == 1u64
+        let before_unrelated = get_note_type_bundle(mut db, nt.note_type.uid)?
+        let _ = update_note_type_template(
+            mut db, nt.note_type.uid, 0, "<b>{{Front}}</b>", "{{Back}}", "", base_ms + 50,
+        )?
+        let _ = sync_cards_for_note_type(mut db, nt.note_type.uid, base_ms + 50, before_unrelated)?
+        let .Some(c1_still_deleted) = get_card(mut db, c1_uid)? else { assert false }
+        assert c1_still_deleted.deleted_at_ms is .Some(_)
+    }
+}
+
+test "v5: Anki round-trip deduplicates local notes, avoids grafting cards onto skipped duplicates, and exports Markdown images" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let root = "/v5-anki-roundtrip-bugs"
+        let vault_dir = "${root}/vault"
+        std.sys.Fs.make_dir_all("${vault_dir}/media")?
+        let db = open_vault_db("${vault_dir}/recolo.sqlite3")?
+        defer close_vault_db(move db)
+        let base_ms: i64 = 1_700_000_000_000
+        let preset = create_preset(mut db, NewPreset { uid: .Some("p1"), name: "Default", updated_at_ms: base_ms })?
+        let deck = ensure_deck_path(mut db, "Default", preset.uid, base_ms)?
+
+        // 1. Local note (anki_guid = None) with Markdown image not listed in media_refs_json.
+        let img_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+        std.sys.Fs.write("${vault_dir}/media/diagram.png", img_bytes)?
+        std.sys.Fs.write("${vault_dir}/media/café.png", [1u8, 2u8])?
+        let local_note = create_note(mut db, NewNote {
+            uid: .Some("local-note-1"),
+            deck_uid: deck.uid.clone(),
+            front_md: "Look: ![diagram](diagram.png) ![café](café.png)",
+            back_md: "Answer",
+            created_at_ms: base_ms + 10,
+        })?
+        let _ = create_card(mut db, NewCard {
+            uid: .Some("local-card-1"),
+            note_uid: local_note.uid,
+            deck_uid: deck.uid.clone(),
+            ordinal: 0,
+            updated_at_ms: base_ms + 10,
+        })?
+
+        // Unicode-equivalent names must also be kept during cleanup and export.
+        let audit = check_vault_media_health(mut db, vault_dir)?
+        assert audit.missing_files.is_empty() && audit.unused_files.is_empty()
+        // Export .apkg -> MUST include both images from Markdown syntax!
+        let apkg_path = "${root}/local-export.apkg"
+        let exp = export_anki_package(mut db, vault_dir, apkg_path, AnkiExportOptions {}, 0)?
+        assert exp.media_files_exported == 2u64
+
+        // Re-importing the native-exported .apkg into the same vault MUST skip local-note-1 as duplicate!
+        let reimp = import_anki_package(mut db, vault_dir, apkg_path, 0)?
+        assert reimp.note_count == 0u64
+        assert reimp.card_count == 0u64
+        assert reimp.notes_skipped_duplicate == 1u64
+        assert count_live_notes(mut db)? == 1u64
+        assert count_live_cards(mut db)? == 1u64
+
+        // 2. Skipped duplicate note in incoming .apkg MUST NOT graft extra cards (ord=1) onto existing note!
+        let existing_guid = create_note(mut db, NewNote {
+            uid: .Some("guid-note-1"),
+            deck_uid: deck.uid.clone(),
+            front_md: "Existing",
+            back_md: "Back",
+            anki_guid: .Some("dup-graft-guid"),
+            created_at_ms: base_ms + 20,
+        })?
+        let _ = create_card(mut db, NewCard {
+            uid: .Some("guid-card-0"),
+            note_uid: existing_guid.uid.clone(),
+            deck_uid: deck.uid.clone(),
+            ordinal: 0,
+            updated_at_ms: base_ms + 20,
+        })?
+        let graft_sql = "${root}/graft.sqlite"
+        {
+            let gdb = bsqlite.Database.open_rw_with_key(graft_sql, random_sip_key()?)?
+            defer bsqlite.Database.close(move gdb)
+            let _ = gdb.exec("PRAGMA journal_mode=DELETE;")?
+            let _ = gdb.exec("CREATE TABLE col (id integer primary key, crt integer, mod integer, scm integer, ver integer, dty integer, usn integer, ls integer, conf text, models text, decks text, dconf text, tags text)")?
+            let _ = gdb.exec("CREATE TABLE notes (id integer primary key, guid text, mid integer, mod integer, usn integer, tags text, flds text, sfld text, csum integer, flags integer, data text)")?
+            let _ = gdb.exec("CREATE TABLE cards (id integer primary key, nid integer, did integer, ord integer, mod integer, usn integer, type integer, queue integer, due integer, ivl integer, factor integer, reps integer, lapses integer, left integer, odue integer, odid integer, flags integer, data text)")?
+            let _ = gdb.exec("CREATE TABLE revlog (id integer primary key, cid integer, usn integer, ease integer, ivl integer, lastIvl integer, factor integer, time integer, type integer)")?
+            let models_json = r#"{"100":{"id":100,"name":"BasicRev","type":0,"mod":1700000000,"css":"","sortf":0,"flds":[{"name":"Front","ord":0},{"name":"Back","ord":1}],"tmpls":[{"name":"Card 1","ord":0,"qfmt":"{{Front}}","afmt":"{{Back}}"},{"name":"Card 2","ord":1,"qfmt":"{{Back}}","afmt":"{{Front}}"}]}}"#
+            let decks_json = r#"{"1":{"id":1,"name":"Default","mod":1700000000,"dyn":0,"conf":1}}"#
+            let dconf_json = r#"{"1":{"id":1,"name":"Default","mod":1700000000,"new":{"perDay":20},"rev":{"perDay":200,"maxIvl":36500}}}"#
+            let p_col: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(models_json),
+                bsqlite.OwnedVal.text(decks_json),
+                bsqlite.OwnedVal.text(dconf_json),
+            ]
+            let _ = gdb.exec_params("INSERT INTO col VALUES (1,0,0,0,11,0,0,0,'{}',?,?,?,'{}')", p_col.view_of())?
+            let flds_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(join_anki_flds(["DupF", "DupB"]))]
+            let _ = gdb.exec_params("INSERT INTO notes VALUES (501,'dup-graft-guid',100,1700000000,0,'',?,'DupF',0,0,'')", flds_p.view_of())?
+            let _ = gdb.exec("INSERT INTO cards VALUES (601,501,1,0,1700000000,0,0,0,0,0,0,0,0,0,0,0,0,'')")?
+            let _ = gdb.exec("INSERT INTO cards VALUES (602,501,1,1,1700000000,0,0,0,0,0,0,0,0,0,0,0,0,'')")?
+        }
+        let graft_bytes = recolo.domain.pack_legacy_anki21_package(std.sys.Fs.read(graft_sql)?.view_of(), [])?
+        let graft_apkg = "${root}/graft.apkg"
+        std.sys.Fs.write(graft_apkg, graft_bytes)?
+        let graft_rep = import_anki_package(mut db, vault_dir, graft_apkg, 0)?
+        assert graft_rep.notes_skipped_duplicate == 1u64
+        assert graft_rep.card_count == 0u64
+        let all_cards = list_cards(mut db, false)?
+        let guid_note_cards: u64 = 0u64
+        for c in all_cards {
+            if c.note_uid == existing_guid.uid { guid_note_cards = guid_note_cards + 1u64 }
+        }
+        assert guid_note_cards == 1u64
+    }
+}
+
+test "v5: Anki import rejects corrupt legacy col JSON and safely bounds extreme timestamps and negative cloze ordinals" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let root = "/v5-anki-hardening"
+        let vault_dir = "${root}/vault"
+        std.sys.Fs.make_dir_all(vault_dir)?
+        let db = open_vault_db("${vault_dir}/recolo.sqlite3")?
+        defer close_vault_db(move db)
+
+        // 1. Corrupt legacy col.models JSON MUST fail instead of silently misimporting as Basic!
+        let bad_json_sql = "${root}/bad-json.sqlite"
+        {
+            let bdb = bsqlite.Database.open_rw_with_key(bad_json_sql, random_sip_key()?)?
+            defer bsqlite.Database.close(move bdb)
+            let _ = bdb.exec("PRAGMA journal_mode=DELETE;")?
+            let _ = bdb.exec("CREATE TABLE col (id integer primary key, crt integer, mod integer, scm integer, ver integer, dty integer, usn integer, ls integer, conf text, models text, decks text, dconf text, tags text)")?
+            let _ = bdb.exec("CREATE TABLE notes (id integer primary key, guid text, mid integer, mod integer, usn integer, tags text, flds text, sfld text, csum integer, flags integer, data text)")?
+            let _ = bdb.exec("CREATE TABLE cards (id integer primary key, nid integer, did integer, ord integer, mod integer, usn integer, type integer, queue integer, due integer, ivl integer, factor integer, reps integer, lapses integer, left integer, odue integer, odid integer, flags integer, data text)")?
+            let _ = bdb.exec("CREATE TABLE revlog (id integer primary key, cid integer, usn integer, ease integer, ivl integer, lastIvl integer, factor integer, time integer, type integer)")?
+            let _ = bdb.exec("INSERT INTO col VALUES (1,0,0,0,11,0,0,0,'{}','{corrupt-json','{}','{}','{}')")?
+            let _ = bdb.exec("INSERT INTO notes VALUES (1,'g1',1,0,0,'','Q','Q',0,0,'')")?
+            let _ = bdb.exec("INSERT INTO cards VALUES (1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,'')")?
+        }
+        let bad_json_apkg = "${root}/bad-json.apkg"
+        std.sys.Fs.write(bad_json_apkg, recolo.domain.pack_legacy_anki21_package(std.sys.Fs.read(bad_json_sql)?.view_of(), [])?)?
+        let failed_corrupt = try {
+            let _ = import_anki_package(mut db, vault_dir, bad_json_apkg, 0)?
+            false
+        } catch {
+            Error.CorruptExport { .. } | std.json.Bad { .. } => true,
+            _ => ?
+        }
+        assert failed_corrupt
+
+        // 2. Extreme i64::MAX mod/revlog timestamps & cloze ord == -1 MUST NOT overflow or insert ordinal 0!
+        let ext_sql = "${root}/extreme.sqlite"
+        {
+            let edb = bsqlite.Database.open_rw_with_key(ext_sql, random_sip_key()?)?
+            defer bsqlite.Database.close(move edb)
+            let _ = edb.exec("PRAGMA journal_mode=DELETE;")?
+            let _ = edb.exec("CREATE TABLE col (id integer primary key, crt integer, mod integer, scm integer, ver integer, dty integer, usn integer, ls integer, conf text, models text, decks text, dconf text, tags text)")?
+            let _ = edb.exec("CREATE TABLE notes (id integer primary key, guid text, mid integer, mod integer, usn integer, tags text, flds text, sfld text, csum integer, flags integer, data text)")?
+            let _ = edb.exec("CREATE TABLE cards (id integer primary key, nid integer, did integer, ord integer, mod integer, usn integer, type integer, queue integer, due integer, ivl integer, factor integer, reps integer, lapses integer, left integer, odue integer, odid integer, flags integer, data text)")?
+            let _ = edb.exec("CREATE TABLE revlog (id integer primary key, cid integer, usn integer, ease integer, ivl integer, lastIvl integer, factor integer, time integer, type integer)")?
+            let models_json = r#"{"200":{"id":200,"name":"ClozeX","type":1,"mod":9223372036854775807,"css":"","sortf":0,"flds":[{"name":"Extra","ord":1},{"name":"Text","ord":0}],"tmpls":[{"name":"Cloze","ord":0,"qfmt":"{{cloze:Text}}","afmt":"{{cloze:Text}}"}]}}"#
+            let decks_json = r#"{"1":{"id":1,"name":"Default","mod":9223372036854775807,"dyn":0,"conf":1}}"#
+            let dconf_json = r#"{"1":{"id":1,"name":"Default","mod":9223372036854775807,"new":{"perDay":999999999999},"rev":{"perDay":999999999999,"maxIvl":999999999999}}}"#
+            let p_col: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(models_json),
+                bsqlite.OwnedVal.text(decks_json),
+                bsqlite.OwnedVal.text(dconf_json),
+            ]
+            let _ = edb.exec_params("INSERT INTO col VALUES (1,0,0,0,11,0,0,0,'{}',?,?,?,'{}')", p_col.view_of())?
+            let flds_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(join_anki_flds(["{{c1::ans}}", "extra"]))]
+            let _ = edb.exec_params("INSERT INTO notes VALUES (9223372036854775807,'ext-guid',200,9223372036854775807,0,'',?,'ans',0,0,'')", flds_p.view_of())?
+            // Card 1: invalid cloze ord == -1 (must be skipped, NOT inserted as ordinal 0!)
+            let _ = edb.exec("INSERT INTO cards VALUES (701,9223372036854775807,1,-1,9223372036854775807,0,0,0,0,0,0,0,0,0,0,0,0,'')")?
+            // Card 2: valid cloze ord == 0 (becomes ordinal 1) with i64::MAX revlog.id
+            let _ = edb.exec("INSERT INTO cards VALUES (702,9223372036854775807,1,0,9223372036854775807,0,0,0,0,0,0,0,0,0,0,0,0,'')")?
+            let _ = edb.exec("INSERT INTO revlog VALUES (9223372036854775807,702,0,3,1,0,2500,1200,0)")?
+        }
+        let ext_apkg = "${root}/extreme.apkg"
+        std.sys.Fs.write(ext_apkg, recolo.domain.pack_legacy_anki21_package(std.sys.Fs.read(ext_sql)?.view_of(), [])?)?
+        let ext_rep = import_anki_package(mut db, vault_dir, ext_apkg, 0)?
+        assert ext_rep.note_count == 1u64
+        // Only card 702 (ord=0 -> ordinal 1) is imported; invalid cloze ord=-1 is skipped.
+        assert ext_rep.card_count == 1u64
+        let cards = list_cards(mut db, false)?
+        assert cards.len() == 1u64 && cards[0].ordinal == 1
+        // Vault HLC must NOT be poisoned near i64::MAX!
+        let meta = read_vault_meta(mut db)?
+        assert meta.hlc_last_ms <= 8_640_000_000_000_000
+    }
+}
+
+test "v5: Anki import rejects non-regular package path and skips non-regular or oversized existing media without failing post-commit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let root = "/v5-anki-media-nofollow"
+        let vault_dir = "${root}/vault"
+        std.sys.Fs.make_dir_all("${vault_dir}/media")?
+        let db = open_vault_db("${vault_dir}/recolo.sqlite3")?
+        defer close_vault_db(move db)
+
+        // 1. Non-regular package_path (directory) MUST fail cleanly with Error.InvalidPath.
+        let dir_pkg = "${root}/not-a-file.apkg"
+        std.sys.Fs.make_dir_all(dir_pkg)?
+        let rejected_dir = try {
+            let _ = import_anki_package(mut db, vault_dir, dir_pkg, 0)?
+            false
+        } catch {
+            Error.InvalidPath { .. } => true,
+            _ => ?
+        }
+        assert rejected_dir
+
+        // 2. Pre-populate `<vault_dir>/media/` with:
+        //    - `dir_clash.png` as a directory (non-regular entry),
+        //    - `big_existing.png` as a regular file exceeding ANKI_MAX_MEDIA_FILE_BYTES (64 MiB + 1 B),
+        //    - `same.png` matching the incoming package's bytes.
+        std.sys.Fs.make_dir_all("${vault_dir}/media/dir_clash.png")?
+        let oversized_len = recolo.domain.ANKI_MAX_MEDIA_FILE_BYTES + 1u64
+        let oversized_bytes: Vec<u8> = Vec.filled(oversized_len, 0x42u8)
+        std.sys.Fs.write("${vault_dir}/media/big_existing.png", oversized_bytes)?
+        let same_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x01u8]
+        std.sys.Fs.write("${vault_dir}/media/same.png", same_bytes)?
+        let fresh_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x02u8]
+
+        // Build a minimal valid legacy .apkg referencing all 4 media files.
+        let pkg_sql = "${root}/media-safety.sqlite"
+        {
+            let mdb = bsqlite.Database.open_rw_with_key(pkg_sql, random_sip_key()?)?
+            defer bsqlite.Database.close(move mdb)
+            let _ = mdb.exec("PRAGMA journal_mode=DELETE;")?
+            let _ = mdb.exec("CREATE TABLE col (id integer primary key, crt integer, mod integer, scm integer, ver integer, dty integer, usn integer, ls integer, conf text, models text, decks text, dconf text, tags text)")?
+            let _ = mdb.exec("CREATE TABLE notes (id integer primary key, guid text, mid integer, mod integer, usn integer, tags text, flds text, sfld text, csum integer, flags integer, data text)")?
+            let _ = mdb.exec("CREATE TABLE cards (id integer primary key, nid integer, did integer, ord integer, mod integer, usn integer, type integer, queue integer, due integer, ivl integer, factor integer, reps integer, lapses integer, left integer, odue integer, odid integer, flags integer, data text)")?
+            let _ = mdb.exec("CREATE TABLE revlog (id integer primary key, cid integer, usn integer, ease integer, ivl integer, lastIvl integer, factor integer, time integer, type integer)")?
+            let models_json = r#"{"300":{"id":300,"name":"BasicM","type":0,"mod":1700000000,"css":"","sortf":0,"flds":[{"name":"Front","ord":0},{"name":"Back","ord":1}],"tmpls":[{"name":"Card 1","ord":0,"qfmt":"{{Front}}","afmt":"{{Back}}"}]}}"#
+            let decks_json = r#"{"1":{"id":1,"name":"Default","mod":1700000000,"dyn":0,"conf":1}}"#
+            let dconf_json = r#"{"1":{"id":1,"name":"Default","mod":1700000000,"new":{"perDay":20},"rev":{"perDay":200,"maxIvl":36500}}}"#
+            let p_col: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(models_json),
+                bsqlite.OwnedVal.text(decks_json),
+                bsqlite.OwnedVal.text(dconf_json),
+            ]
+            let _ = mdb.exec_params("INSERT INTO col VALUES (1,0,0,0,11,0,0,0,'{}',?,?,?,'{}')", p_col.view_of())?
+            let flds_p: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(join_anki_flds([
+                    "<img src=\"dir_clash.png\"><img src=\"big_existing.png\"><img src=\"same.png\"><img src=\"fresh.png\">",
+                    "Back",
+                ])),
+            ]
+            let _ = mdb.exec_params("INSERT INTO notes VALUES (801,'media-safety-guid',300,1700000000,0,'',?,'Q',0,0,'')", flds_p.view_of())?
+            let _ = mdb.exec("INSERT INTO cards VALUES (901,801,1,0,1700000000,0,0,0,0,0,0,0,0,0,0,0,0,'')")?
+        }
+        let media_in: Vec<recolo.domain.AnkiMediaFile> = [
+            recolo.domain.AnkiMediaFile { name: "dir_clash.png", bytes: [0x01u8, 0x02u8] },
+            recolo.domain.AnkiMediaFile { name: "big_existing.png", bytes: [0x03u8, 0x04u8] },
+            recolo.domain.AnkiMediaFile { name: "same.png", bytes: same_bytes.clone() },
+            recolo.domain.AnkiMediaFile { name: "fresh.png", bytes: fresh_bytes.clone() },
+        ]
+        let pkg_path = "${root}/media-safety.apkg"
+        std.sys.Fs.write(
+            pkg_path,
+            recolo.domain.pack_legacy_anki21_package(std.sys.Fs.read(pkg_sql)?.view_of(), media_in.view_of())?,
+        )?
+
+        // Import MUST succeed cleanly without post-commit SizeLimitExceeded on `big_existing.png`,
+        // skipping `dir_clash.png` and `big_existing.png` while importing `same.png` and `fresh.png`!
+        let rep = import_anki_package(mut db, vault_dir, pkg_path, 0)?
+        assert rep.note_count == 1u64
+        assert rep.media_files_skipped == 2u64
+        assert rep.media_files_imported == 2u64
+        assert std.sys.Fs.stat("${vault_dir}/media/big_existing.png")?.len == oversized_len
+        assert std.sys.Fs.read("${vault_dir}/media/fresh.png")? == fresh_bytes
+
+        // Export MUST ignore non-regular `dir_clash.png` directory cleanly (exporting `same.png` + `fresh.png`,
+        // while `big_existing.png` > 64 MiB triggers SizeLimitExceeded when explicitly exported).
+        std.sys.Fs.remove("${vault_dir}/media/big_existing.png")?
+        let exp = export_anki_package(mut db, vault_dir, "${root}/media-safety-out.apkg", AnkiExportOptions {}, 0)?
+        assert exp.media_files_exported == 2u64
+    }
+}
+
+priv fn build_mixed_revlog_apkg(
+    sql_path: str,
+    rev1_ms: i64,
+    rev2_ms: i64,
+    include_valid_revlogs: bool,
+) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.sys.IoError, std.os.Errno, recolo.domain.AnkiCodecError }
+{
+    {
+        let mdb = bsqlite.Database.open_rw_with_key(sql_path, random_sip_key()?)?
+        defer bsqlite.Database.close(move mdb)
+        let _ = mdb.exec("PRAGMA journal_mode=DELETE;")?
+        let _ = mdb.exec("CREATE TABLE col (id integer primary key, crt integer, mod integer, scm integer, ver integer, dty integer, usn integer, ls integer, conf text, models text, decks text, dconf text, tags text)")?
+        let _ = mdb.exec("CREATE TABLE notes (id integer primary key, guid text, mid integer, mod integer, usn integer, tags text, flds text, sfld text, csum integer, flags integer, data text)")?
+        let _ = mdb.exec("CREATE TABLE cards (id integer primary key, nid integer, did integer, ord integer, mod integer, usn integer, type integer, queue integer, due integer, ivl integer, factor integer, reps integer, lapses integer, left integer, odue integer, odid integer, flags integer, data text)")?
+        let _ = mdb.exec("CREATE TABLE revlog (id integer primary key, cid integer, usn integer, ease integer, ivl integer, lastIvl integer, factor integer, time integer, type integer)")?
+        let models_json = r#"{"400":{"id":400,"name":"MixedBasic","type":0,"mod":1700000000,"css":"","sortf":0,"flds":[{"name":"Front","ord":0},{"name":"Back","ord":1}],"tmpls":[{"name":"Card 1","ord":0,"qfmt":"{{Front}}","afmt":"{{Back}}"}]}}"#
+        let decks_json = r#"{"1":{"id":1,"name":"MixedDeck","mod":1700000000,"dyn":0,"conf":1}}"#
+        let dconf_json = r#"{"1":{"id":1,"name":"Default","mod":1700000000,"new":{"perDay":20},"rev":{"perDay":200,"maxIvl":36500}}}"#
+        let p_col: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(models_json),
+            bsqlite.OwnedVal.text(decks_json),
+            bsqlite.OwnedVal.text(dconf_json),
+        ]
+        let _ = mdb.exec_params("INSERT INTO col VALUES (1,0,0,0,11,0,0,0,'{}',?,?,?,'{}')", p_col.view_of())?
+
+        let entries: Vec<(i64, str, str, i64, i64, i64, i64, i64)> = [
+            // (nid, guid, front, type, queue, ivl, reps, lapses)
+            (1001, "mix-guid-a", "Logged Card", 2, 2, 20, 5, 1),
+            (1002, "mix-guid-b", "Mature No Revlog", 2, 2, 60, 10, 2),
+            (1003, "mix-guid-c", "Mature Reschedule Only", 2, 2, 45, 7, 1),
+            (1004, "mix-guid-d", "Suspended Mature Clamped", 2, -1, 40000, 12, 3),
+            (1005, "mix-guid-e", "Fresh New", 0, 0, 0, 0, 0),
+            (1006, "mix-guid-f", "Learning No Revlog", 1, 1, 0, 1, 0),
+        ]
+        let idx: u64 = 0u64
+        while idx < entries.len() {
+            let (nid, guid, front, ctype, cqueue, ivl, reps, lapses) = entries[idx]
+            let cid = 2000 + nid
+            let np: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(nid),
+                bsqlite.OwnedVal.text(guid),
+                bsqlite.OwnedVal.text(join_anki_flds([front.clone(), "Back ${front}"])),
+                bsqlite.OwnedVal.text(front),
+            ]
+            let _ = mdb.exec_params(
+                "INSERT INTO notes VALUES (?, ?, 400, 1700000000, 0, '', ?, ?, 0, 0, '')",
+                np.view_of(),
+            )?
+            let cp: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(cid),
+                bsqlite.OwnedVal.Int(nid),
+                bsqlite.OwnedVal.Int(ctype),
+                bsqlite.OwnedVal.Int(cqueue),
+                bsqlite.OwnedVal.Int(ivl),
+                bsqlite.OwnedVal.Int(reps),
+                bsqlite.OwnedVal.Int(lapses),
+            ]
+            let _ = mdb.exec_params(
+                "INSERT INTO cards VALUES (?, ?, 1, 0, 1700000000, 0, ?, ?, 0, ?, 2500, ?, ?, 0, 0, 0, 0, '')",
+                cp.view_of(),
+            )?
+            idx = idx + 1u64
+        }
+
+        if include_valid_revlogs {
+            // Card A (cid=3001): 2 valid grade revlogs.
+            let rp1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(rev1_ms)]
+            let _ = mdb.exec_params(
+                "INSERT INTO revlog VALUES (?, 3001, 0, 3, 1, 0, 2500, 1500, 0)",
+                rp1.view_of(),
+            )?
+            let rp2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(rev2_ms)]
+            let _ = mdb.exec_params(
+                "INSERT INTO revlog VALUES (?, 3001, 0, 3, 5, 1, 2500, 1200, 1)",
+                rp2.view_of(),
+            )?
+        }
+        // Card C (cid=3003): ONLY non-grade revlogs (type=4 manual reschedule + invalid ease 0 and 5).
+        let rp3: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(rev1_ms + 100)]
+        let _ = mdb.exec_params(
+            "INSERT INTO revlog VALUES (?, 3003, 0, 3, 45, 0, 2500, 0, 4)",
+            rp3.view_of(),
+        )?
+        let rp4: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(rev1_ms + 200)]
+        let _ = mdb.exec_params(
+            "INSERT INTO revlog VALUES (?, 3003, 0, 0, 45, 45, 2500, 500, 1)",
+            rp4.view_of(),
+        )?
+        let rp5: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(rev1_ms + 300)]
+        let _ = mdb.exec_params(
+            "INSERT INTO revlog VALUES (?, 3003, 0, 5, 45, 45, 2500, 500, 1)",
+            rp5.view_of(),
+        )?
+    }
+    recolo.domain.pack_legacy_anki21_package(std.sys.Fs.read(sql_path)?.view_of(), [])?
+}
+
+priv fn card_by_front(mut db: bsqlite.Database, front: str) -> CardRecord
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let notes = list_notes(mut db, false)?
+    let cards = list_cards(mut db, false)?
+    for n in notes {
+        if n.front_md == front {
+            for c in cards {
+                if c.note_uid == n.uid {
+                    return c.clone()
+                }
+            }
+        }
+    }
+    assert false
+    cards[0].clone()
+}
+
+test "v5: per-card preserve_ivl in mixed revlog .apkg works for inline and non-inline paths and agrees across review/undo/rebuild" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let day_ms: i64 = 86_400_000
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000
+        let rev1_ms: i64 = if now_ms > 20 * day_ms { now_ms - 20 * day_ms } else { 1_000_000 }
+        let rev2_ms: i64 = rev1_ms + 3 * day_ms
+        let anchor_ms: i64 = if now_ms > rev2_ms { now_ms } else { rev2_ms }
+        let root = "/v5-mixed-revlog"
+        std.sys.Fs.make_dir_all(root)?
+
+        let mixed_apkg = "${root}/mixed.apkg"
+        let mixed_bytes = build_mixed_revlog_apkg("${root}/mixed.sqlite", rev1_ms, rev2_ms, true)?
+        std.sys.Fs.write(mixed_apkg, mixed_bytes)?
+
+        // === Path 1: Empty vault (`can_project_inline == true`) ===
+        let inline_dir = "${root}/inline-vault"
+        std.sys.Fs.make_dir_all(inline_dir)?
+        let db1 = open_vault_db("${inline_dir}/recolo.sqlite3")?
+        defer close_vault_db(move db1)
+        let meta1 = read_vault_meta(mut db1)?
+        let today1 = recolo.domain.day_offset_since_epoch(now_ms, meta1.epoch_day_utc, 0, meta1.day_rollover_hour)
+
+        let rep1 = import_anki_package(mut db1, inline_dir, mixed_apkg, 0)?
+        assert rep1.note_count == 6u64
+        assert rep1.card_count == 6u64
+        assert rep1.revlog_count == 2u64
+        assert rep1.replayed_events == 2u64
+
+        let a1 = card_by_front(mut db1, "Logged Card")?
+        let b1 = card_by_front(mut db1, "Mature No Revlog")?
+        let c1 = card_by_front(mut db1, "Mature Reschedule Only")?
+        let d1 = card_by_front(mut db1, "Suspended Mature Clamped")?
+        let e1 = card_by_front(mut db1, "Fresh New")?
+        let f1 = card_by_front(mut db1, "Learning No Revlog")?
+
+        // Card A was replayed from its 2 valid revlogs (not interval-seeded to 5 reps).
+        assert a1.state == 2 && a1.review_count == 2 && a1.first_review_day is .Some(_)
+        assert a1.fsrs_s is .Some(_) && a1.last_review_ms == .Some(rev2_ms)
+
+        // Card B had NO revlogs -> preserved schedule!
+        assert b1.state == 2 && b1.review_count == 10 && b1.lapses == 2 && !b1.suspended
+        assert b1.due_at_ms == now_ms + 60 * day_ms && b1.fsrs_due_at_ms == b1.due_at_ms
+        assert b1.due_day == today1 + 60
+        assert b1.last_review_ms == .Some(now_ms) && b1.last_review_day == .Some(today1)
+        assert b1.first_review_day is .None
+        assert b1.fsrs_s == .Some(60.0) && b1.fsrs_s_fast == .Some(60.0) && b1.fsrs_d == .Some(5.0)
+
+        // Card C had ONLY type=4 reschedule & invalid ease -> preserved schedule!
+        assert c1.state == 2 && c1.review_count == 7 && c1.lapses == 1
+        assert c1.due_at_ms == now_ms + 45 * day_ms && c1.fsrs_due_at_ms == c1.due_at_ms
+        assert c1.due_day == today1 + 45
+        assert c1.fsrs_s == .Some(45.0) && c1.fsrs_s_fast == .Some(45.0) && c1.fsrs_d == .Some(5.0)
+
+        // Card D suspended mature card with ivl > 36500 -> clamped to 36500 and preserved!
+        assert d1.suspended && d1.state == 2 && d1.review_count == 12 && d1.lapses == 3
+        assert d1.due_at_ms == now_ms + 36500 * day_ms && d1.due_day == today1 + 36500
+        assert d1.fsrs_s == .Some(36500.0) && d1.fsrs_s_fast == .Some(36500.0) && d1.fsrs_d == .Some(5.0)
+
+        // Card E (New) and Card F (Learning, type != 2) stay New.
+        assert e1.state == 0 && e1.review_count == 0 && e1.fsrs_s is .None
+        assert f1.state == 0 && f1.review_count == 0 && f1.fsrs_s is .None
+
+        // Daily counters reflect ONLY Card A's 2 valid revlogs (1 new, 2 total reviews).
+        let dc1_init = list_daily_counters(mut db1)?
+        let dc1_new: i64 = 0
+        let dc1_rev: i64 = 0
+        for row in dc1_init {
+            dc1_new = dc1_new + row.new_cards_today
+            dc1_rev = dc1_rev + row.reviews_today
+        }
+        assert dc1_new == 1 && dc1_rev == 2
+
+        // Full rebuild right after inline import must agree bit-identically for all cards & counters.
+        let reb1 = rebuild_projections(mut db1, 0)?
+        assert reb1 == 2u64
+        assert get_card(mut db1, a1.uid)? == .Some(a1.clone())
+        assert get_card(mut db1, b1.uid)? == .Some(b1.clone())
+        assert get_card(mut db1, c1.uid)? == .Some(c1.clone())
+        assert get_card(mut db1, d1.uid)? == .Some(d1.clone())
+        assert get_card(mut db1, e1.uid)? == .Some(e1)
+        assert get_card(mut db1, f1.uid)? == .Some(f1)
+        assert list_daily_counters(mut db1)? == dc1_init
+
+        // Review preserved Card B twice (Good, then Again), checking rebuild agreement after each.
+        let grade_t1 = anchor_ms + 10 * day_ms
+        let o_b1 = commit_review(mut db1, CommitReviewRequest {
+            card_uid: b1.uid.clone(),
+            rating: .Good,
+            duration_ms: 2_000u32,
+            reviewed_at_ms: grade_t1,
+            event_uid: .Some("ev-mix-b1"),
+        })?
+        assert !o_b1.event.is_first_review
+        assert o_b1.card.review_count == 11 && o_b1.card.lapses == 2 && o_b1.card.state == 2
+        assert o_b1.interval_days > 30.0f32
+        assert o_b1.daily_counter.new_cards_today == 0 && o_b1.daily_counter.reviews_today == 1
+        assert get_card_schedule_baseline(mut db1, b1.uid)? is .Some(_)
+
+        let _ = rebuild_projections(mut db1, 0)?
+        assert get_card(mut db1, b1.uid)? == .Some(o_b1.card.clone())
+        assert get_card(mut db1, c1.uid)? == .Some(c1.clone())
+
+        let grade_t2 = grade_t1 + 5_000
+        let o_b2 = commit_review(mut db1, CommitReviewRequest {
+            card_uid: b1.uid.clone(),
+            rating: .Again,
+            duration_ms: 1_500u32,
+            reviewed_at_ms: grade_t2,
+            event_uid: .Some("ev-mix-b2"),
+        })?
+        assert o_b2.card.review_count == 12 && o_b2.card.lapses == 3 && o_b2.card.state == 3
+        let _ = rebuild_projections(mut db1, 0)?
+        assert get_card(mut db1, b1.uid)? == .Some(o_b2.card)
+
+        // Tail undo both grades on Card B -> returns to exact preserved schedule, and rebuild agrees.
+        let _ = retract_review_event(mut db1, "ev-mix-b2", "undo", grade_t2 + 1_000, 0, .Some("ret-mix-b2"))?
+        assert get_card(mut db1, b1.uid)? == .Some(o_b1.card)
+        let _ = retract_review_event(mut db1, "ev-mix-b1", "undo", grade_t2 + 2_000, 0, .Some("ret-mix-b1"))?
+        assert get_card(mut db1, b1.uid)? == .Some(b1.clone())
+        assert list_daily_counters(mut db1)? == dc1_init
+        let _ = rebuild_projections(mut db1, 0)?
+        assert get_card(mut db1, b1.uid)? == .Some(b1.clone())
+        assert list_daily_counters(mut db1)? == dc1_init
+
+        // Non-tail (mid-history) retraction on preserved Card C triggers full rebuild and agrees too.
+        let grade_t3 = grade_t2 + 10_000
+        let o_c1 = commit_review(mut db1, CommitReviewRequest {
+            card_uid: c1.uid.clone(),
+            rating: .Good,
+            duration_ms: 1_100u32,
+            reviewed_at_ms: grade_t3,
+            event_uid: .Some("ev-mix-c1"),
+        })?
+        assert !o_c1.event.is_first_review && o_c1.card.review_count == 8 && o_c1.interval_days > 20.0f32
+        let o_a3 = commit_review(mut db1, CommitReviewRequest {
+            card_uid: a1.uid.clone(),
+            rating: .Good,
+            duration_ms: 1_000u32,
+            reviewed_at_ms: grade_t3 + 1_000,
+            event_uid: .Some("ev-mix-a3"),
+        })?
+        let _ = retract_review_event(mut db1, "ev-mix-c1", "undo", grade_t3 + 2_000, 0, .Some("ret-mix-c1"))?
+        assert get_card(mut db1, c1.uid)? == .Some(c1.clone())
+        let .Some(a1_after_mid) = get_card(mut db1, a1.uid)? else { assert false }
+        assert a1_after_mid.state == o_a3.card.state && a1_after_mid.review_count == o_a3.card.review_count
+        assert a1_after_mid.due_at_ms == o_a3.card.due_at_ms && a1_after_mid.fsrs_s == o_a3.card.fsrs_s
+        assert a1_after_mid.last_global_new_seen == o_a3.card.last_global_new_seen
+        assert a1_after_mid.last_global_rev_seen == o_a3.card.last_global_rev_seen - 1
+        let _ = rebuild_projections(mut db1, 0)?
+        assert get_card(mut db1, c1.uid)? == .Some(c1.clone())
+        assert get_card(mut db1, a1.uid)? == .Some(a1_after_mid.clone())
+
+        // Export + restore roundtrip keeps preserved cards (undone B/C and ungraded D) intact.
+        let exp_dir = "${root}/inline-export"
+        let _ = export_vault(mut db1, exp_dir, .None)?
+        let db1_rt = open_vault_db("${root}/inline-restored.sqlite3")?
+        defer close_vault_db(move db1_rt)
+        let _ = import_vault_into_db(mut db1_rt, exp_dir, 0)?
+        assert get_card(mut db1_rt, a1.uid)? == .Some(a1_after_mid)
+        assert get_card(mut db1_rt, b1.uid)? == .Some(b1)
+        assert get_card(mut db1_rt, c1.uid)? == .Some(c1)
+        assert get_card(mut db1_rt, d1.uid)? == .Some(d1)
+
+        // === Path 2: Non-empty vault (`can_project_inline == false`, `else` branch) ===
+        let non_inline_dir = "${root}/non-inline-vault"
+        std.sys.Fs.make_dir_all(non_inline_dir)?
+        let db2 = open_vault_db("${non_inline_dir}/recolo.sqlite3")?
+        defer close_vault_db(move db2)
+        let meta2 = read_vault_meta(mut db2)?
+        let today2 = recolo.domain.day_offset_since_epoch(now_ms, meta2.epoch_day_utc, 0, meta2.day_rollover_hour)
+
+        // Pre-populate 1 existing card + 1 review event so `can_project_inline == false`.
+        let p2 = create_preset(mut db2, NewPreset { uid: .Some("p-pre"), name: "Pre", updated_at_ms: rev1_ms })?
+        let d2_deck = create_deck(mut db2, NewDeck { uid: .Some("d-pre"), name: "PreDeck", preset_uid: p2.uid.clone(), updated_at_ms: rev1_ms })?
+        let n_pre = create_note(mut db2, NewNote {
+            uid: .Some("n-pre"), deck_uid: d2_deck.uid.clone(), front_md: "Pre Existing", back_md: "A", created_at_ms: rev1_ms,
+        })?
+        let c_pre = create_card(mut db2, NewCard {
+            uid: .Some("c-pre"), note_uid: n_pre.uid.clone(), deck_uid: d2_deck.uid.clone(), ordinal: 0, updated_at_ms: rev1_ms,
+        })?
+        let _ = commit_review(mut db2, CommitReviewRequest {
+            card_uid: c_pre.uid.clone(), rating: .Good, duration_ms: 900u32,
+            reviewed_at_ms: rev1_ms, event_uid: .Some("ev-pre-1"),
+        })?
+
+        let rep2 = import_anki_package(mut db2, non_inline_dir, mixed_apkg, 0)?
+        assert rep2.note_count == 6u64
+        assert rep2.card_count == 6u64
+        assert rep2.revlog_count == 2u64
+        assert rep2.replayed_events == 3u64
+
+        let a2 = card_by_front(mut db2, "Logged Card")?
+        let b2 = card_by_front(mut db2, "Mature No Revlog")?
+        let c2 = card_by_front(mut db2, "Mature Reschedule Only")?
+        let d2 = card_by_front(mut db2, "Suspended Mature Clamped")?
+        let e2 = card_by_front(mut db2, "Fresh New")?
+        let f2 = card_by_front(mut db2, "Learning No Revlog")?
+
+        assert a2.state == 2 && a2.review_count == 2 && a2.fsrs_s == a1.fsrs_s && a2.due_at_ms == a1.due_at_ms
+        assert b2.state == 2 && b2.review_count == 10 && b2.lapses == 2
+        assert b2.due_at_ms == now_ms + 60 * day_ms && b2.due_day == today2 + 60
+        assert b2.fsrs_s == .Some(60.0) && b2.fsrs_s_fast == .Some(60.0) && b2.fsrs_d == .Some(5.0)
+        assert c2.state == 2 && c2.review_count == 7 && c2.lapses == 1
+        assert c2.due_at_ms == now_ms + 45 * day_ms && c2.due_day == today2 + 45
+        assert c2.fsrs_s == .Some(45.0) && c2.fsrs_s_fast == .Some(45.0) && c2.fsrs_d == .Some(5.0)
+        assert d2.suspended && d2.state == 2 && d2.review_count == 12 && d2.lapses == 3
+        assert d2.fsrs_s == .Some(36500.0) && d2.due_day == today2 + 36500
+        assert e2.state == 0 && e2.review_count == 0 && e2.fsrs_s is .None
+        assert f2.state == 0 && f2.review_count == 0 && f2.fsrs_s is .None
+
+        // Review, rebuild, undo, rebuild on Path 2's preserved Card B must all agree.
+        let dc2_init = list_daily_counters(mut db2)?
+        let o2_b1 = commit_review(mut db2, CommitReviewRequest {
+            card_uid: b2.uid.clone(),
+            rating: .Good,
+            duration_ms: 2_000u32,
+            reviewed_at_ms: grade_t1,
+            event_uid: .Some("ev-mix2-b1"),
+        })?
+        assert !o2_b1.event.is_first_review
+        assert o2_b1.card.review_count == 11 && o2_b1.interval_days == o_b1.interval_days
+        let _ = rebuild_projections(mut db2, 0)?
+        assert get_card(mut db2, b2.uid)? == .Some(o2_b1.card)
+        let _ = retract_review_event(mut db2, "ev-mix2-b1", "undo", grade_t1 + 1_000, 0, .Some("ret-mix2-b1"))?
+        assert get_card(mut db2, b2.uid)? == .Some(b2.clone())
+        assert list_daily_counters(mut db2)? == dc2_init
+        let _ = rebuild_projections(mut db2, 0)?
+        assert get_card(mut db2, b2.uid)? == .Some(b2)
+
+        // === Path 3: Empty vault with ONLY non-grade (type=4 / invalid ease) revlogs ===
+        let resched_apkg = "${root}/resched-only.apkg"
+        let resched_bytes = build_mixed_revlog_apkg("${root}/resched-only.sqlite", rev1_ms, rev2_ms, false)?
+        std.sys.Fs.write(resched_apkg, resched_bytes)?
+        let dir3 = "${root}/resched-vault"
+        std.sys.Fs.make_dir_all(dir3)?
+        let db3 = open_vault_db("${dir3}/recolo.sqlite3")?
+        defer close_vault_db(move db3)
+        let rep3 = import_anki_package(mut db3, dir3, resched_apkg, 0)?
+        assert rep3.note_count == 6u64 && rep3.card_count == 6u64
+        assert rep3.revlog_count == 0u64 && rep3.replayed_events == 0u64
+        let a3 = card_by_front(mut db3, "Logged Card")?
+        let b3 = card_by_front(mut db3, "Mature No Revlog")?
+        let c3 = card_by_front(mut db3, "Mature Reschedule Only")?
+        assert a3.state == 2 && a3.review_count == 5 && a3.fsrs_s == .Some(20.0)
+        assert b3.state == 2 && b3.review_count == 10 && b3.fsrs_s == .Some(60.0)
+        assert c3.state == 2 && c3.review_count == 7 && c3.fsrs_s == .Some(45.0)
     }
 }
 

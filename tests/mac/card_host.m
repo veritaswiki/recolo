@@ -129,7 +129,7 @@ static void cards(void) {
     ready(@"!!document.querySelector('#question') && typeof window.recoloTypeset === 'function'");
     REQUIRE([evaluate(@"document.documentElement.lang") isEqual:@"zh-Hans"]);
     REQUIRE([evaluate(@"document.documentElement.dataset.motion") isEqual:@"reduced"]);
-    REQUIRE([evaluate(@"getComputedStyle(document.body).backgroundColor") isEqual:@"rgb(39, 39, 37)"]);
+    REQUIRE([evaluate(@"getComputedStyle(document.body).backgroundColor") isEqual:@"rgb(38, 38, 36)"]);
     keys();
     evaluate(@"window.__fixtureMarker = 1;true");
     for (uint64_t i = 1; i <= 20; i++) {

@@ -351,8 +351,11 @@ priv fn tokenize_math(src: str, prefix: str, mut tokens: Vec<MathToken>) -> str 
     out
 }
 
-/// Pass 2: Extracts Cloze `{{cN::answer[::hint]}}` outside code blocks/spans into collision-free placeholders.
-priv fn tokenize_cloze(src: str, prefix: str, mut tokens: Vec<ClozeToken>) -> str {
+priv const MAX_NESTED_CLOZE_DEPTH: u32 = 16u32
+
+/// Pass 2: Extracts Cloze `{{cN::answer[::hint]}}` outside code blocks/spans into collision-free placeholders,
+/// recursively tokenizing nested clozes inside answer bodies (matching `extract_cloze_ordinals`).
+priv fn tokenize_cloze_depth(src: str, prefix: str, mut tokens: Vec<ClozeToken>, depth: u32) -> str {
     let n = src.len()
     if std.text.find_byte_in(src, 0, n, 123) == n {
         return src.clone()
@@ -406,6 +409,13 @@ priv fn tokenize_cloze(src: str, prefix: str, mut tokens: Vec<ClozeToken>) -> st
                                 out.push(src[seg_start..i])
                             }
                             let ans: view str = src[body_start..ans_end]
+                            let ans_owned = if depth < MAX_NESTED_CLOZE_DEPTH
+                                && std.text.find_byte_in(ans, 0, ans.len(), 123) < ans.len()
+                            {
+                                tokenize_cloze_depth(ans.to_owned(), prefix, mut tokens, depth + 1u32)
+                            } else {
+                                ans.to_owned()
+                            }
                             let hint_val: Option<str> = match hint_start {
                                 .Some(h_start) => {
                                     let hint_end = after_close - 2
@@ -419,7 +429,7 @@ priv fn tokenize_cloze(src: str, prefix: str, mut tokens: Vec<ClozeToken>) -> st
                             tokens.push(ClozeToken {
                                 placeholder: ph,
                                 ordinal: ord,
-                                answer: ans.to_owned(),
+                                answer: ans_owned,
                                 hint: hint_val,
                             })
                             i = after_close
@@ -701,9 +711,18 @@ priv fn push_math_token(mut out: str, tok: MathToken) {
     }
 }
 
-/// Appends raw text that may contain math placeholders as escaped HTML text + structured math elements.
-priv fn push_text_with_math(mut out: str, s: str, prefix: str, math_tokens: [MathToken]) {
-    if math_tokens.is_empty() || !s.contains(prefix) {
+/// Appends raw text that may contain nested cloze and/or math placeholders as escaped HTML text
+/// plus structured elements.
+priv fn push_text_with_tokens(
+    mut out: str,
+    s: str,
+    mode: ClozeRenderMode,
+    prefix: str,
+    cloze_tokens: [ClozeToken],
+    math_tokens: [MathToken],
+    depth: u32,
+) {
+    if (math_tokens.is_empty() && cloze_tokens.is_empty()) || !s.contains(prefix) {
         san_push_html_escaped(mut out, s)
         return
     }
@@ -714,6 +733,20 @@ priv fn push_text_with_math(mut out: str, s: str, prefix: str, math_tokens: [Mat
     while i < n {
         match parse_placeholder_at(s, i, prefix) {
             .Some((kind, idx, end)) => {
+                if kind == 67 && idx < cloze_tokens.len() && depth < MAX_NESTED_CLOZE_DEPTH {
+                    if i > seg_start {
+                        san_push_html_escaped(mut out, s[seg_start..i])
+                    }
+                    push_cloze_token_text(
+                        mut out, cloze_tokens[idx], mode, prefix, cloze_tokens, math_tokens, depth + 1u32,
+                    )
+                    seg_start = end
+                    if seg_start >= n {
+                        break
+                    }
+                    i = std.text.find_byte_in(s, seg_start, n, p0)
+                    continue
+                }
                 if kind == 77 && idx < math_tokens.len() {
                     if i > seg_start {
                         san_push_html_escaped(mut out, s[seg_start..i])
@@ -736,6 +769,66 @@ priv fn push_text_with_math(mut out: str, s: str, prefix: str, math_tokens: [Mat
     }
 }
 
+/// Restores any nested cloze and/or math placeholders to plain text for HTML attribute-value context.
+priv fn restore_tokens_plain(
+    s: str,
+    mode: ClozeRenderMode,
+    prefix: str,
+    cloze_tokens: [ClozeToken],
+    math_tokens: [MathToken],
+    depth: u32,
+) -> str {
+    if (cloze_tokens.is_empty() && math_tokens.is_empty()) || !s.contains(prefix) {
+        return s.clone()
+    }
+    let n = s.len()
+    let p0 = std.text.byte(prefix, 0)
+    let out = std.text.with_capacity(n)
+    let seg_start: u64 = 0
+    let i = std.text.find_byte_in(s, 0, n, p0)
+    while i < n {
+        match parse_placeholder_at(s, i, prefix) {
+            .Some((kind, idx, end)) => {
+                if kind == 67 && idx < cloze_tokens.len() && depth < MAX_NESTED_CLOZE_DEPTH {
+                    if i > seg_start {
+                        out.push(s[seg_start..i])
+                    }
+                    out.push(render_cloze_token_plain(
+                        cloze_tokens[idx], mode, prefix, cloze_tokens, math_tokens, depth + 1u32,
+                    ))
+                    seg_start = end
+                    if seg_start >= n {
+                        break
+                    }
+                    i = std.text.find_byte_in(s, seg_start, n, p0)
+                    continue
+                }
+                if kind == 77 && idx < math_tokens.len() {
+                    if i > seg_start {
+                        out.push(s[seg_start..i])
+                    }
+                    push_math_plain(mut out, math_tokens[idx])
+                    seg_start = end
+                    if seg_start >= n {
+                        break
+                    }
+                    i = std.text.find_byte_in(s, seg_start, n, p0)
+                    continue
+                }
+            }
+            .None => ()
+        }
+        i = std.text.find_byte_in(s, i + 1, n, p0)
+    }
+    if seg_start == 0 {
+        return s.clone()
+    }
+    if seg_start < n {
+        out.push(s[seg_start..n])
+    }
+    out
+}
+
 /// Appends a Cloze token directly into `mut out` in HTML text-node context.
 /// In `PreviewAll`, `data-hint` restores any math placeholders to plain LaTeX text and HTML-escapes
 /// the attribute value rather than nesting `<span>` elements inside the attribute.
@@ -744,7 +837,9 @@ priv fn push_cloze_token_text(
     tok: ClozeToken,
     mode: ClozeRenderMode,
     prefix: str,
+    cloze_tokens: [ClozeToken],
     math_tokens: [MathToken],
+    depth: u32,
 ) {
     match mode {
         ClozeRenderMode.Question { active_ordinal } => {
@@ -757,14 +852,14 @@ priv fn push_cloze_token_text(
                         if h.is_empty() {
                             out.push("...")
                         } else {
-                            push_text_with_math(mut out, h, prefix, math_tokens)
+                            push_text_with_tokens(mut out, h, mode, prefix, cloze_tokens, math_tokens, depth)
                         }
                     }
                     .None => out.push("..."),
                 }
                 out.push("]</span>")
             } else {
-                push_text_with_math(mut out, tok.answer, prefix, math_tokens)
+                push_text_with_tokens(mut out, tok.answer, mode, prefix, cloze_tokens, math_tokens, depth)
             }
         }
         ClozeRenderMode.Answer { active_ordinal } => {
@@ -772,10 +867,10 @@ priv fn push_cloze_token_text(
                 out.push("<span class=\"recolo-cloze recolo-cloze-reveal\" data-cloze=\"")
                 std.text.push_u64(mut out, tok.ordinal.to_u64())
                 out.push("\">")
-                push_text_with_math(mut out, tok.answer, prefix, math_tokens)
+                push_text_with_tokens(mut out, tok.answer, mode, prefix, cloze_tokens, math_tokens, depth)
                 out.push("</span>")
             } else {
-                push_text_with_math(mut out, tok.answer, prefix, math_tokens)
+                push_text_with_tokens(mut out, tok.answer, mode, prefix, cloze_tokens, math_tokens, depth)
             }
         }
         ClozeRenderMode.PreviewAll => {
@@ -794,7 +889,7 @@ priv fn push_cloze_token_text(
                 .None => ()
             }
             out.push(">")
-            push_text_with_math(mut out, tok.answer, prefix, math_tokens)
+            push_text_with_tokens(mut out, tok.answer, mode, prefix, cloze_tokens, math_tokens, depth)
             out.push("</span>")
         }
     }
@@ -805,24 +900,26 @@ priv fn render_cloze_token_plain(
     tok: ClozeToken,
     mode: ClozeRenderMode,
     prefix: str,
+    cloze_tokens: [ClozeToken],
     math_tokens: [MathToken],
+    depth: u32,
 ) -> str {
     match mode {
         ClozeRenderMode.Question { active_ordinal } => {
             if tok.ordinal == active_ordinal {
                 let label = match tok.hint {
                     .Some(h) => {
-                        if h.is_empty() { "..." } else { restore_math_plain(h, prefix, math_tokens) }
+                        if h.is_empty() { "..." } else { restore_tokens_plain(h, mode, prefix, cloze_tokens, math_tokens, depth) }
                     }
                     .None => "...",
                 }
                 "[${label}]"
             } else {
-                restore_math_plain(tok.answer, prefix, math_tokens)
+                restore_tokens_plain(tok.answer, mode, prefix, cloze_tokens, math_tokens, depth)
             }
         }
         ClozeRenderMode.Answer { .. } | ClozeRenderMode.PreviewAll => {
-            restore_math_plain(tok.answer, prefix, math_tokens)
+            restore_tokens_plain(tok.answer, mode, prefix, cloze_tokens, math_tokens, depth)
         }
     }
 }
@@ -979,7 +1076,7 @@ priv fn push_restored_attr_value(
                         escaped_out.push(seg)
                         if is_url { raw_check.push(seg) }
                     }
-                    let plain = render_cloze_token_plain(cloze_tokens[idx], mode, prefix, math_tokens)
+                    let plain = render_cloze_token_plain(cloze_tokens[idx], mode, prefix, cloze_tokens, math_tokens, 0u32)
                     san_push_html_escaped(mut escaped_out, plain)
                     if is_url { raw_check.push(plain) }
                     seg_start = end
@@ -1208,7 +1305,7 @@ priv fn restore_html_placeholders(
                         if i > seg_start {
                             out.push(md_html[seg_start..i])
                         }
-                        push_cloze_token_text(mut out, cloze_tokens[idx], mode, prefix, math_tokens)
+                        push_cloze_token_text(mut out, cloze_tokens[idx], mode, prefix, cloze_tokens, math_tokens, 0u32)
                         i = end
                         seg_start = i
                         continue
@@ -1262,7 +1359,7 @@ pub fn render_card_html(markdown: str, mode: ClozeRenderMode) -> str {
     }
     let cloze_tokens: Vec<ClozeToken> = Vec.new()
     let after_cloze = if has_brace {
-        tokenize_cloze(after_math, prefix, mut cloze_tokens)
+        tokenize_cloze_depth(after_math, prefix, mut cloze_tokens, 0u32)
     } else {
         after_math
     }

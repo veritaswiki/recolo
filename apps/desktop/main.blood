@@ -342,20 +342,50 @@ priv enum CliMode {
     SeedDemo,
 }
 
-priv fn parse_cli_args(args: [str]) -> (CliMode, Option<str>) {
+priv struct CliOptions {
+    mode: CliMode,
+    vault: Option<str>,
+    seed_demo: bool,
+}
+
+priv fn is_drill_flag(a: str) -> bool {
+    a == "--drill-write" || a == "--drill-check"
+        || a == "--drill-backup" || a == "--drill-restore"
+}
+
+priv fn is_drill_flag_eq(a: str) -> bool {
+    a.starts_with("--drill-write=") || a.starts_with("--drill-check=")
+        || a.starts_with("--drill-backup=") || a.starts_with("--drill-restore=")
+}
+
+priv fn validate_vault_value(val: str) -> Result<str, str> {
+    if val.trim().is_empty() {
+        return .Err("recolo.app: --vault requires a non-empty directory path")
+    }
+    if val.starts_with("-") {
+        return .Err("recolo.app: missing value for --vault (unexpected option '${val}')")
+    }
+    .Ok(val.clone())
+}
+
+priv fn parse_cli_options(args: [str]) -> Result<CliOptions, str> {
     let mode: CliMode = .Gui
     let explicit_mode = false
+    let seed_demo = false
     let vault: Option<str> = .None
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
-        if a == "--gui" {
+        if is_drill_flag(a) || is_drill_flag_eq(a) {
+            return .Err("recolo.app: recovery drill flags must be passed alone with a dedicated directory")
+        } else if a == "--gui" {
             mode = .Gui
             explicit_mode = true
         } else if a == "--rpc" {
             mode = .Rpc
             explicit_mode = true
         } else if a == "--seed-demo" {
+            seed_demo = true
             if !explicit_mode {
                 mode = .SeedDemo
             }
@@ -370,13 +400,46 @@ priv fn parse_cli_args(args: [str]) -> (CliMode, Option<str>) {
             explicit_mode = true
         } else if a.starts_with("-psn_") {
             ()
-        } else if a == "--vault" && (i + 1u64) < args.len() {
-            vault = .Some(args[i + 1u64].clone())
+        } else if a == "--vault" {
+            if (i + 1u64) >= args.len() {
+                return .Err("recolo.app: missing value for --vault")
+            }
+            let v = match validate_vault_value(args[i + 1u64]) {
+                .Ok(s) => s,
+                .Err(msg) => return .Err(msg),
+            }
+            if vault is .Some(_) {
+                return .Err("recolo.app: --vault may only be specified once")
+            }
+            vault = .Some(v)
             i = i + 1u64
+        } else if a.starts_with("--vault=") {
+            let rest: view str = a[8u64..a.len()]
+            let v = match validate_vault_value(rest.to_owned()) {
+                .Ok(s) => s,
+                .Err(msg) => return .Err(msg),
+            }
+            if vault is .Some(_) {
+                return .Err("recolo.app: --vault may only be specified once")
+            }
+            vault = .Some(v)
+        } else if a.starts_with("--") {
+            // A mistyped --vault must never redirect writes to the default vault.
+            return .Err("recolo.app: unknown option '${a}'")
         }
         i = i + 1u64
     }
-    (mode, vault)
+    .Ok(CliOptions { mode, vault, seed_demo })
+}
+
+priv fn parse_cli_args(args: [str]) -> (CliMode, Option<str>) {
+    match parse_cli_options(args) {
+        .Ok(opts) => (opts.mode, opts.vault),
+        .Err(_) => {
+            assert false
+            (.Gui, .None)
+        }
+    }
 }
 
 priv fn has_cli_flag(args: [str], flag: str) -> bool {
@@ -507,6 +570,8 @@ priv fn run_gui_loop(
 {
     let runner = ui.app.Runner.open<DesktopWindow, recolo.ui.Msg>()
     defer runner.close()
+    // Headlines only. Chinese falls back to the system face where a family lacks it.
+    runner.font(recolo.ui.FACE_DISPLAY, if session.ui.linux_desktop { "serif" } else { "Georgia" })
 
     let focus_target = ui.Id.none()
     let prepared_rev = 0u64
@@ -712,9 +777,8 @@ pub fn main() -> u8 {
         recolo.platform.mac.FileDialogLive,
     } {
         let args = std.os.args()
-        if !args.is_empty() && (args[0u64] == "--drill-write" || args[0u64] == "--drill-check"
-            || args[0u64] == "--drill-backup" || args[0u64] == "--drill-restore") {
-            if args.len() != 2u64 || args[1u64].is_empty() || args[1u64].starts_with("-") {
+        if !args.is_empty() && is_drill_flag(args[0u64]) {
+            if args.len() != 2u64 || args[1u64].trim().is_empty() || args[1u64].starts_with("-") {
                 std.sys.Stdio.eprintln("Expected a dedicated recovery drill directory.")
                 return 2u8
             }
@@ -723,8 +787,16 @@ pub fn main() -> u8 {
             }
             return run_recovery_drill(args[1u64], args[0u64] == "--drill-check")
         }
-        let (mode, vault_opt) = parse_cli_args(args.view_of())
-        let seed_demo = has_cli_flag(args.view_of(), "--seed-demo")
+        let opts = match parse_cli_options(args.view_of()) {
+            .Ok(o) => o,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                return 2u8
+            }
+        }
+        let mode = opts.mode
+        let vault_opt = opts.vault
+        let seed_demo = opts.seed_demo
         match mode {
             .Gui => {
                 let vault_dir = match vault_opt {

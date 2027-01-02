@@ -25,10 +25,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang libopenblas-dev fonts-noto-cjk
 
-      - name: Install latest official blood
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh | sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood from package.lock
+        run: scripts/install-locked-blood.sh
 
       - name: Verify toolchain version
         run: blood --version
@@ -66,6 +64,15 @@ jobs:
           scripts/run-web.sh --help
           npm --prefix apps/web run check
           RECOLO_BIN="$PWD/build/recolo-linux" npm --prefix apps/web test
+
+      - name: Build the private Sites Worker and check native data interchange
+        env:
+          RECOLO_BIN: ${{ github.workspace }}/build/recolo-linux
+        run: |
+          npm --prefix apps/cloud ci
+          npm --prefix apps/cloud run seed
+          npm --prefix apps/cloud run build
+          npm --prefix apps/cloud test
 
       - name: Verify committed study days against system time zones
         run: python3 scripts/check-study-clock.py ./build/recolo-linux
@@ -111,6 +118,8 @@ jobs:
           python3 -B scripts/test-card-web.py --browser webkit
           python3 -B scripts/test-web-e2e.py --core-bin ./build/recolo-linux \
             --engines chromium,webkit --screenshots-dir ./build/web-qa --json-out ./build/web-qa/results.json
+          python3 -B scripts/test-web-e2e.py --cloud --engines chromium,webkit \
+            --screenshots-dir ./build/cloud-qa --json-out ./build/cloud-qa/results.json
 
   macos-arm64:
     name: macOS 15 ARM64 (check, test, native build)
@@ -120,10 +129,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install latest official blood
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh | sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood from package.lock
+        run: scripts/install-locked-blood.sh
 
       - name: Verify toolchain version
         run: blood --version

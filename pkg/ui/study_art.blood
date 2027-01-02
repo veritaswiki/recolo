@@ -1,47 +1,58 @@
 namespace recolo.ui
 
-/// Restrained warm editorial geometric watermark for the home hero banner.
-/// Purely decorative and never displays simulated study data or user content.
-fn hero_tint(th: ui.tokens.Theme) -> ui.Color { palette(th).hero_bg }
+/// What the queue ruler draws: cards behind the reader, then those still ahead.
+@derive(Copy)
+priv struct QueueCount { done: u64, due: u64, fresh: u64 }
 
-/// Subtle architectural corner arcs that give the hero depth without taking
-/// vertical space or competing with the headline and CTA.
-fn paper_edges(mut v: ui.View<Msg>, th: ui.tokens.Theme, w: f32) {
+/// One tick per card in today's queue. The clay dot is the present position.
+/// A queue longer than the track is sampled evenly, so the dot stays in
+/// proportion. The counts are always written out beside it.
+priv fn queue_ruler(mut v: ui.View<Msg>, key: str, q: QueueCount, width: f32, th: ui.tokens.Theme) {
     let p = palette(th)
-    let dark = th is .Dark
-    let arc_ink = p.accent.with_alpha(if dark { 0.14 } else { 0.11 })
-    let line_ink = p.accent_border.with_alpha(if dark { 0.34 } else { 0.58 })
-    let dot_ink = p.accent.with_alpha(if dark { 0.28 } else { 0.24 })
-    let pi = 3.14159265f32
-    v.row("illustration", ui.Box { w: .Fill, h: .Fill, align: .End }) { mut v =>
-        if w >= 520.0 {
-            v.canvas_static("left-motif", ui.Size { w: 124.0, h: 112.0 }) { mut c =>
-                let st1 = pen(line_ink, 1.3)
-                let st2 = pen(arc_ink, 1.5)
-                let dot = pen(dot_ink, 4.5)
-                let origin = ui.canvas.Pt.new(0.0, 112.0)
-                c.arc(origin, 44.0, -pi * 0.5, 0.0, st1)
-                c.arc(origin, 74.0, -pi * 0.5, 0.0, st2)
-                c.arc(origin, 104.0, -pi * 0.48, -0.04, st1)
-                segment(mut c, dot, 52.0, 60.0, 52.2, 60.0)
-                segment(mut c, pen(line_ink, 3.2), 26.0, 92.0, 26.2, 92.0)
-            }
-            v.decorative()
+    let total = q.done + q.due + q.fresh
+    if total == 0u64 { return }
+    let most = (bounded(width, 60.0, 720.0) / 7.0).to_u64()
+    let marks = if total > most { most } else { total }
+    let behind = (q.done * marks + total / 2u64) / total
+    if q.done < total && behind >= marks { behind = marks - 1u64 }
+    if q.done > 0u64 && behind == 0u64 { behind = 1u64 }
+    let due_end = q.done + q.due
+    let step = bounded((bounded(width, 60.0, 720.0) - 16.0) / (marks + 1u64).to_f32(), 5.0, 13.0)
+    let w = step * (marks + 1u64).to_f32() + 12.0
+    v.canvas_static(key, ui.Size { w, h: 18.0 }) { mut c =>
+        for i in 0u64..marks {
+            let card = (i * total) / marks
+            let past = i < behind
+            let ink = if past { p.text } else if card < due_end { p.now } else { p.subtle_line }
+            let slot = if past { i } else { i + 1u64 }
+            let x = 7.0 + step * slot.to_f32()
+            let h: f32 = if !past && card < due_end { 6.0 } else { 4.0 }
+            segment(mut c, ui.canvas.StrokeStyle { width: 1.8, ink, caps: ui.CAP_ROUND }, x, 9.0 - h, x, 9.0 + h)
         }
-        v.spacer("center", .Fill, .Fixed { pt: 1.0 })
-        if w >= 520.0 {
-            v.canvas_static("right-motif", ui.Size { w: 132.0, h: 112.0 }) { mut c =>
-                let st1 = pen(line_ink, 1.3)
-                let st2 = pen(arc_ink, 1.5)
-                let dot = pen(dot_ink, 4.5)
-                let origin = ui.canvas.Pt.new(132.0, 112.0)
-                c.arc(origin, 46.0, pi, pi * 1.5, st1)
-                c.arc(origin, 78.0, pi, pi * 1.5, st2)
-                c.arc(origin, 110.0, pi + 0.04, pi * 1.48, st1)
-                segment(mut c, dot, 76.0, 58.0, 76.2, 58.0)
-                segment(mut c, pen(line_ink, 3.2), 102.0, 88.0, 102.2, 88.0)
-            }
-            v.decorative()
+        let here = 7.0 + step * behind.to_f32()
+        segment(mut c, pen(p.now, 11.0), here, 9.0, here + 0.1, 9.0)
+    }
+    v.decorative()
+}
+
+/// Lower edges of the cards still waiting under the current one. None are drawn
+/// for the last card, so the stack always tells the truth.
+priv fn waiting_cards(mut v: ui.View<Msg>, rest: u64, width: f32, th: ui.tokens.Theme) {
+    let p = palette(th)
+    let layers = if rest > 2u64 { 2u64 } else { rest }
+    let w = bounded(width, 120.0, 1400.0)
+    // Always the same height, so the buttons below hold still on the last card.
+    v.canvas_static("waiting", ui.Size { w, h: 17.0 }) { mut c =>
+        for i in 0u64..layers {
+            let inset = 15.0 * (i + 1u64).to_f32()
+            let y = 8.0 * (i + 1u64).to_f32()
+            let st = ui.canvas.StrokeStyle { width: 1.0, ink: p.subtle_line.with_alpha(if i == 0u64 { 0.62 } else { 0.40 }), caps: ui.CAP_ROUND }
+            // Only the last 8pt of each 24pt corner shows from under the card above.
+            let r = 24.0f32
+            segment(mut c, st, inset + r, y, w - inset - r, y)
+            c.arc(ui.canvas.Pt.new(w - inset - r, y - r), r, 0.85, 1.5708, st)
+            c.arc(ui.canvas.Pt.new(inset + r, y - r), r, 1.5708, 2.2916, st)
         }
     }
+    v.decorative()
 }

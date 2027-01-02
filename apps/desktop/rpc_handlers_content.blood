@@ -140,7 +140,14 @@ priv fn rpc_load_card_detail_history(
     if rows.is_empty() { return (Vec.new(), 0u64) }
 
     ensure_presets_loaded(mut s, false)?
-    let fsrs_state: Option<recolo.sched.Fsrs7State> = .None
+    let fsrs_state: Option<recolo.sched.Fsrs7State> = match recolo.storage.get_card_schedule_baseline(mut s.db, card.uid)? {
+        .Some(base) => .Some(recolo.sched.Fsrs7State {
+            stability: base.fsrs_s.to_f32(),
+            stability_fast: base.fsrs_s_fast.to_f32(),
+            difficulty: base.fsrs_d.to_f32(),
+        }),
+        .None => .None,
+    }
     let asc: Vec<RpcCardHistoryRow> = Vec.with_capacity(rows.len())
     for i in 0u64..rows.len() {
         let reviewed_at_ms = match rows.cell(i, 0u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
@@ -153,21 +160,22 @@ priv fn rpc_load_card_detail_history(
         let is_first = (match rows.cell(i, 7u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }) != 0
         let preset_uid = match rows.cell(i, 8u64) { .Some(v) => v.as_str() ?? "", .None => "" }
 
-        let (desired_ret, model) = match find_preset_by_uid(s.cached_presets.view_of(), preset_uid) {
+        let (desired_ret, max_interval_days, model) = match find_preset_by_uid(s.cached_presets.view_of(), preset_uid) {
             .Some(p) => {
                 let parsed = try { recolo.storage.parse_fsrs7_params_json(p.fsrs7_params_json)? } catch {
                     std.json.Bad { .. } | recolo.sched.Error.InvalidElapsed | recolo.sched.Error.InvalidParameters
                     | recolo.sched.Error.InvalidRetention | recolo.sched.Error.InvalidState
                     | recolo.sched.Error.InvalidInput => recolo.sched.Fsrs7Model.default(),
                 }
-                (p.desired_retention.to_f32(), parsed)
+                (p.desired_retention.to_f32(), p.max_interval_days, parsed)
             }
-            .None => (0.90f32, recolo.sched.Fsrs7Model.default()),
+            .None => (0.90f32, 36500i64, recolo.sched.Fsrs7Model.default()),
         }
 
         let sched_days: Option<f64> = .None
         if recolo.domain.Rating.from_i64(rating_i64) is .Some(rating_enum) {
-            let elapsed_kind = if is_first || fsrs_state is .None {
+            let eval_prev = if is_first { Option<recolo.sched.Fsrs7State>.None } else { fsrs_state }
+            let elapsed_kind = if is_first || eval_prev is .None {
                 recolo.sched.ElapsedKind.FirstReview
             } else {
                 let secs = match elapsed_secs {
@@ -182,7 +190,7 @@ priv fn rpc_load_card_detail_history(
             let dur_u32 = if duration_ms <= 0 { 0u32 } else if duration_ms > 4_294_967_295 { 4_294_967_295u32 } else { duration_ms.to_u32() }
             let eval_res = try recolo.sched.fsrs7_evaluate(
                 model,
-                fsrs_state,
+                eval_prev,
                 recolo.sched.ReviewInput {
                     card_uid: card.uid.clone(),
                     note_uid: card.note_uid.clone(),
@@ -196,7 +204,15 @@ priv fn rpc_load_card_detail_history(
             )
             if eval_res is .Ok(out) {
                 fsrs_state = out.next_state
-                sched_days = .Some(out.interval_days.to_f64())
+                let hi = if max_interval_days < 1 { 1.0f32 } else { max_interval_days.to_f32() }
+                let clamped = if !std.f32.is_finite(out.interval_days) || out.interval_days < recolo.sched.FSRS7_MIN_T {
+                    recolo.sched.FSRS7_MIN_T
+                } else if out.interval_days > hi {
+                    hi
+                } else {
+                    out.interval_days
+                }
+                sched_days = .Some(clamped.to_f64())
             }
         }
 
@@ -321,7 +337,7 @@ fn rpc_handle_browser_card_detail(mut s: DesktopSession, params: std.json.Value)
 }
 
 fn rpc_handle_browser_bulk(mut s: DesktopSession, params: std.json.Value) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, blas.Blas }
     fails {
         RpcErr,
         bsqlite.Error,
@@ -378,6 +394,11 @@ fn rpc_handle_browser_bulk(mut s: DesktopSession, params: std.json.Value) -> str
         "reset" => {
             let count = recolo.storage.bulk_reset_cards(mut s.db, card_uids.view_of(), ts, s.tz_offset_s)?
             s.card_cache = ActiveCardCache {}
+            s.queue_progress = recolo.sched.QueueProgress.empty()
+            let _ = reconcile_loaded_rwkv_store_or_fallback(
+                mut s,
+                recolo.ui.notice("重置卡片后 RWKV 状态同步失败，已切换至 FSRS-7。", "RWKV state reconciliation failed after card reset; fell back to FSRS-7."),
+            )?
             count
         }
         "set_due" => {
@@ -565,6 +586,8 @@ fn rpc_handle_editor_preview(mut s: DesktopSession, params: std.json.Value) -> s
         active_cloze,
         front_html: rendered.front_html,
         back_html: rendered.back_html,
+        front_audio: rendered.front_sounds,
+        back_audio: rendered.back_sounds,
         css,
         cloze_ordinals,
     })
@@ -636,6 +659,10 @@ fn rpc_handle_editor_save_note(mut s: DesktopSession, params: std.json.Value) ->
             require_cards: true,
         })?,
     }
+    if note_uid_opt is .None {
+        s.note_types_loaded = false
+        s.cached_note_types = Vec.new()
+    }
     s.card_cache = ActiveCardCache {}
     s.record_write_commit()?
     std.json.encode<RpcEditorSaveNoteResult>(RpcEditorSaveNoteResult {
@@ -654,8 +681,9 @@ fn rpc_handle_editor_save_template(mut s: DesktopSession, params: std.json.Value
     let qfmt = rpc_param_req_str(params, "qfmt")?
     let afmt = rpc_param_req_str(params, "afmt")?
     let css = rpc_param_opt_str(params, "css")? ?? ""
+    let prev_bundle = recolo.storage.get_note_type_bundle(mut s.db, note_type_uid)?
     if rpc_param_opt_str(params, "expected_revision")? is .Some(expected) {
-        let .Some(bundle) = recolo.storage.get_note_type_bundle(mut s.db, note_type_uid)? else {
+        let .Some(bundle) = prev_bundle else {
             fail RpcErr { code: "NOT_FOUND", message: "Note type not found." }
         }
         if expected != rpc_template_revision(bundle) {
@@ -666,7 +694,7 @@ fn rpc_handle_editor_save_template(mut s: DesktopSession, params: std.json.Value
     let saved = recolo.storage.update_note_type_template(
         mut s.db, note_type_uid, template_ordinal, qfmt, afmt, css, ts,
     )?
-    let _ = recolo.storage.sync_cards_for_note_type(mut s.db, note_type_uid, ts)?
+    let _ = recolo.storage.sync_cards_for_note_type(mut s.db, note_type_uid, ts, prev_bundle)?
     s.note_types_loaded = false
     s.cached_note_types = Vec.new()
     s.card_cache = ActiveCardCache {}

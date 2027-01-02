@@ -613,3 +613,129 @@ test "anki_codec rejects duplicate or case-colliding media names and sha1 or siz
     assert short_sha_rejected
 }
 
+priv fn expect_deck_config_proto_error(bytes: [u8]) -> bool fails { AnkiCodecError } {
+    try {
+        let _ = decode_anki_deck_config(bytes)?
+        false
+    } catch {
+        AnkiCodecError.ProtoError => true,
+        e => fail e,
+    }
+}
+
+test "anki_codec deck config encodes and decodes official Anki schema 18 wire format" {
+    let expected_cfg = AnkiDeckConfig {
+        new_per_day: 20u32,
+        reviews_per_day: 200u32,
+        maximum_review_interval: 36500u32,
+        desired_retention: 0.9f32,
+    }
+
+    // Official Anki 26.11 DeckConfig.Config: 481450c8018001949d02ad026666663f
+    let expected_std_bytes: Vec<u8> = [
+        0x48u8, 0x14u8,
+        0x50u8, 0xc8u8, 0x01u8,
+        0x80u8, 0x01u8, 0x94u8, 0x9du8, 0x02u8,
+        0xadu8, 0x02u8, 0x66u8, 0x66u8, 0x66u8, 0x3fu8,
+    ]
+    assert encode_anki_deck_config(expected_cfg) == expected_std_bytes
+    assert decode_anki_deck_config(expected_std_bytes.view_of())? == expected_cfg
+
+    // Official standard with packed repeated float fields 3 & 4 and nonzero varint field 34:
+    // 1a080000803f0000004022080000404000008040481450c8018001949d02900201ad026666663f
+    let std_with_fsrs_packed: Vec<u8> = [
+        0x1au8, 0x08u8, 0x00u8, 0x00u8, 0x80u8, 0x3fu8, 0x00u8, 0x00u8, 0x00u8, 0x40u8,
+        0x22u8, 0x08u8, 0x00u8, 0x00u8, 0x40u8, 0x40u8, 0x00u8, 0x00u8, 0x80u8, 0x40u8,
+        0x48u8, 0x14u8,
+        0x50u8, 0xc8u8, 0x01u8,
+        0x80u8, 0x01u8, 0x94u8, 0x9du8, 0x02u8,
+        0x90u8, 0x02u8, 0x01u8,
+        0xadu8, 0x02u8, 0x66u8, 0x66u8, 0x66u8, 0x3fu8,
+    ]
+    assert decode_anki_deck_config(std_with_fsrs_packed.view_of())? == expected_cfg
+
+    // Standard with unpacked fixed32 fields 3 & 4: 1d0000803f 2500000040 + standard fields
+    let std_with_fsrs_unpacked: Vec<u8> = [
+        0x1du8, 0x00u8, 0x00u8, 0x80u8, 0x3fu8,
+        0x25u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8,
+        0x48u8, 0x14u8,
+        0x50u8, 0xc8u8, 0x01u8,
+        0x80u8, 0x01u8, 0x94u8, 0x9du8, 0x02u8,
+        0xadu8, 0x02u8, 0x66u8, 0x66u8, 0x66u8, 0x3fu8,
+    ]
+    assert decode_anki_deck_config(std_with_fsrs_unpacked.view_of())? == expected_cfg
+}
+
+test "anki_codec deck config legacy compatibility and field 10 disambiguation" {
+    let expected_cfg = AnkiDeckConfig {
+        new_per_day: 20u32,
+        reviews_per_day: 200u32,
+        maximum_review_interval: 36500u32,
+        desired_retention: 0.9f32,
+    }
+
+    // Legacy Recolo bytes: 181420c80150949d0295026666663f
+    let legacy_bytes: Vec<u8> = [
+        0x18u8, 0x14u8,
+        0x20u8, 0xc8u8, 0x01u8,
+        0x50u8, 0x94u8, 0x9du8, 0x02u8,
+        0x95u8, 0x02u8, 0x66u8, 0x66u8, 0x66u8, 0x3fu8,
+    ]
+    assert decode_anki_deck_config(legacy_bytes.view_of())? == expected_cfg
+    let legacy_ext = append_unknown_fields(legacy_bytes.view_of())
+    assert decode_anki_deck_config(legacy_ext.view_of())? == expected_cfg
+
+    // Standard-only field #10 (no legacy markers) must decode as reviews_per_day, not maximum_review_interval.
+    let field10_only: Vec<u8> = [0x50u8, 0xc8u8, 0x01u8]
+    assert decode_anki_deck_config(field10_only.view_of())? == AnkiDeckConfig {
+        new_per_day: 0u32,
+        reviews_per_day: 200u32,
+        maximum_review_interval: 0u32,
+        desired_retention: 0.0f32,
+    }
+
+    // Legacy partial with field #10 appearing before legacy fixed32 field #34.
+    let legacy_partial: Vec<u8> = [
+        0x50u8, 0x94u8, 0x9du8, 0x02u8,
+        0x95u8, 0x02u8, 0x66u8, 0x66u8, 0x66u8, 0x3fu8,
+    ]
+    assert decode_anki_deck_config(legacy_partial.view_of())? == AnkiDeckConfig {
+        new_per_day: 0u32,
+        reviews_per_day: 0u32,
+        maximum_review_interval: 36500u32,
+        desired_retention: 0.9f32,
+    }
+}
+
+test "anki_codec deck config rejects invalid packed floats, wire types, and mixed layouts" {
+    // Invalid packed float length on field 3 (3 bytes, not a multiple of 4).
+    let bad_packed: [u8; 5] = [0x1au8, 0x03u8, 0x01u8, 0x02u8, 0x03u8]
+    assert expect_deck_config_proto_error(bad_packed)?
+
+    // Invalid wire type on field 34 (LengthDelimited).
+    let bad_f34_wire: [u8; 4] = [0x92u8, 0x02u8, 0x01u8, 0x00u8]
+    assert expect_deck_config_proto_error(bad_f34_wire)?
+
+    // Invalid wire type on field 9 (LengthDelimited).
+    let bad_f9_wire: [u8; 3] = [0x4au8, 0x01u8, 0x00u8]
+    assert expect_deck_config_proto_error(bad_f9_wire)?
+
+    // Mixed contradictory standard field 9 and legacy field 3 varint.
+    let mixed_std_legacy: [u8; 4] = [0x48u8, 0x14u8, 0x18u8, 0x14u8]
+    assert expect_deck_config_proto_error(mixed_std_legacy)?
+}
+
+test "anki_codec decode_anki_media_entries enforces ANKI_MAX_ZIP_ENTRIES cap during decode" {
+    let n_entries = ANKI_MAX_ZIP_ENTRIES + 1u64
+    let raw: Vec<u8> = Vec.with_capacity(n_entries * 2u64)
+    for _ in 0u64..n_entries {
+        raw.push(0x0Au8)
+        raw.push(0x00u8)
+    }
+    let failed_size_limit = match try decode_anki_media_entries(raw.view_of()) {
+        .Err(AnkiCodecError.SizeLimitExceeded) => true,
+        _ => false,
+    }
+    assert failed_size_limit
+}
+

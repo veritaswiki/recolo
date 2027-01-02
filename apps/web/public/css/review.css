@@ -1,0 +1,778 @@
+/* ==========================================================================
+   Recolo Review — Pinned Dock, Independent Stage Scroll &
+   Responsive Viewport Layout (loaded after card.css)
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   Viewport Lock (strictly scoped to Active Review card mode)
+   -------------------------------------------------------------------------- */
+.main-viewport:has(> .review-shell[data-review-mode="card"]) {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* --------------------------------------------------------------------------
+   Shell Geometry (Complete/Loading vs. Full-Height Card Studio)
+   -------------------------------------------------------------------------- */
+.review-shell {
+  --review-max-w: 760px;
+  --review-pad-x: 24px;
+  width: 100%;
+  max-width: var(--review-max-w);
+  min-height: 100%;
+  margin: 0 auto;
+  padding: 16px var(--review-pad-x) 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.review-shell[data-review-mode="card"] {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* --------------------------------------------------------------------------
+   Header & Focus Bar
+   -------------------------------------------------------------------------- */
+.review-header-slot {
+  flex: 0 0 auto;
+  width: 100%;
+  padding: 12px max(var(--review-pad-x), env(safe-area-inset-right, 0px)) 8px max(var(--review-pad-x), env(safe-area-inset-left, 0px));
+}
+
+.app-shell.is-focus .review-header-slot {
+  padding-top: calc(10px + env(safe-area-inset-top, 0px));
+  padding-bottom: 6px;
+}
+
+.review-header {
+  width: 100%;
+  max-width: var(--review-max-w);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.review-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.review-deck-crumb {
+  flex: 1 1 140px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.review-deck-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-template-pill {
+  flex-shrink: 0;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink-subtle);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.review-counters {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px 16px;
+  flex-wrap: wrap;
+}
+
+.review-shell[data-review-mode="card"] .focus-bar {
+  width: 100%;
+  max-width: var(--review-max-w);
+  margin: 0 auto;
+  padding: 2px 0;
+  min-width: 0;
+}
+
+.review-shell .focus-crumb {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.review-shell .focus-crumb-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-shell .focus-crumb-sep {
+  opacity: 0.45;
+  flex-shrink: 0;
+}
+
+.review-shell .focus-crumb-count,
+.review-shell .focus-exit-pill {
+  flex-shrink: 0;
+}
+
+/* --------------------------------------------------------------------------
+   Independent Vertical Scroll Stage (ONLY scroll container in card mode)
+   -------------------------------------------------------------------------- */
+.review-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  padding: 8px max(var(--review-pad-x), env(safe-area-inset-right, 0px)) 16px max(var(--review-pad-x), env(safe-area-inset-left, 0px));
+}
+
+.review-stage-inner {
+  width: 100%;
+  max-width: var(--review-max-w);
+  min-width: 0;
+  margin: auto;
+  padding-bottom: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  isolation: isolate;
+}
+
+.review-stage-inner > :empty {
+  display: none;
+}
+
+/* Cards still waiting show as edges underneath, like a stack of notifications.
+   data-rest is how many edges to show (0..2). */
+.card-stack {
+  position: relative;
+  margin-bottom: 16px;
+}
+
+.card-stack::before,
+.card-stack::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  height: 48px;
+  border-radius: 0 0 var(--r-xl) var(--r-xl);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  transition: transform var(--dur-slow) var(--ease-spring), opacity var(--dur-base) ease;
+}
+
+.card-stack::before {
+  inset: auto 14px -8px;
+  opacity: 0.85;
+}
+
+.card-stack::after {
+  inset: auto 30px -16px;
+  z-index: -2;
+  opacity: 0.6;
+}
+
+.card-stack[data-rest="0"]::before,
+.card-stack[data-rest="0"]::after,
+.card-stack[data-rest="1"]::after {
+  opacity: 0;
+  transform: translateY(-12px);
+}
+
+.review-shell[data-review-mode="card"] .card-surface-shell {
+  min-height: min(46vh, 420px);
+}
+
+/* Non-scrolling Card Surface & Horizontal Overflow Guard */
+.review-shell .card-surface-shell {
+  overflow: visible;
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.review-shell #review-card-surface,
+.review-shell .recolo-card-surface,
+.review-shell .recolo-note-scope {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.review-shell .recolo-note-scope table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+.review-shell .recolo-note-scope pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.review-shell .recolo-note-scope .recolo-math-display,
+.review-shell .recolo-note-scope .math-display,
+.review-shell .recolo-note-scope .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.review-shell .recolo-note-scope img,
+.review-shell .recolo-note-scope video,
+.review-shell .recolo-note-scope svg,
+.review-shell .recolo-note-scope iframe {
+  max-width: 100%;
+}
+
+/* --------------------------------------------------------------------------
+   Telemetry, Type-Answer Input/Diff & Action Tools Strip
+   -------------------------------------------------------------------------- */
+.review-telemetry-strip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-subtle);
+}
+
+.telemetry-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.type-answer-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  padding: 6px 7px 6px 18px;
+  box-shadow: var(--shadow-xs);
+}
+
+.type-answer-bar:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.type-answer-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  outline: none;
+  font-size: 16px;
+  font-family: var(--font-mono);
+  color: var(--ink);
+}
+
+.type-feedback-bar {
+  min-height: 40px;
+  padding: 7px 14px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.type-feedback-bar.is-exact {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+
+.type-feedback-bar.is-mismatch {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.review-tools-strip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.review-tools-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 4px;
+}
+
+/* --------------------------------------------------------------------------
+   Pinned Bottom Action Dock (Never Overlaps Card Content)
+   -------------------------------------------------------------------------- */
+.review-dock {
+  flex: 0 0 auto;
+  width: 100%;
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 12px max(var(--review-pad-x), env(safe-area-inset-right, 0px)) calc(14px + env(safe-area-inset-bottom, 0px)) max(var(--review-pad-x), env(safe-area-inset-left, 0px));
+  background: var(--bg-canvas);
+}
+
+.show-answer-btn {
+  min-width: 300px;
+  max-width: 100%;
+  height: 50px;
+  min-height: 44px;
+  padding: 0 28px;
+  border-radius: var(--r-pill);
+  font-size: 16px;
+  font-weight: 500;
+}
+
+.rating-grid {
+  width: 100%;
+  max-width: var(--review-max-w);
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.rating-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  min-height: 62px;
+  padding-block: 9px;
+  padding-inline: 12px;
+  border-radius: var(--r-xl);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-xs);
+  position: relative;
+  transition:
+    transform 140ms var(--ease-spring),
+    border-color var(--dur-fast) ease,
+    background var(--dur-fast) ease;
+  color: var(--ink);
+}
+
+.rating-btn:hover {
+  border-color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 8%, var(--bg-surface));
+}
+
+.rating-btn:active {
+  transform: scale(0.98);
+}
+
+.rating-key {
+  position: absolute;
+  top: 50%;
+  left: 18px;
+  transform: translateY(-50%);
+  font-size: 12px;
+  color: var(--ink-subtle);
+  line-height: 1;
+}
+
+.rating-label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.rating-label::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: var(--tone);
+  vertical-align: 0.08em;
+}
+
+.rating-interval {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--ink-subtle);
+  line-height: 1.2;
+}
+
+.rating-again { --tone: var(--rate-again); }
+.rating-hard { --tone: var(--rate-hard); }
+.rating-good { --tone: var(--rate-good); }
+.rating-easy { --tone: var(--rate-easy); }
+
+/* --------------------------------------------------------------------------
+   Session Complete State
+   -------------------------------------------------------------------------- */
+.session-complete {
+  margin: auto;
+  width: 100%;
+  max-width: 540px;
+  padding: 40px 28px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  animation: fadeSlideUp var(--dur-base) var(--ease-spring) both;
+}
+
+.session-complete-stats {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 8px 0;
+}
+
+.session-stat-box {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.session-stat-box + .session-stat-box {
+  border-left: 1px solid var(--border-strong);
+}
+
+.session-stat-val {
+  font-size: 34px;
+  font-weight: 500;
+  color: var(--ink);
+  line-height: 1.1;
+}
+
+.session-stat-lbl {
+  font-size: 13px;
+  color: var(--ink-subtle);
+}
+
+/* --------------------------------------------------------------------------
+   Short Viewport Vertical Compaction (Laptop <= 660px & Landscape <= 480px)
+   Note: Height queries only adjust vertical metrics (padding-block, min-height)
+   so they compose cleanly with narrow-width queries.
+   -------------------------------------------------------------------------- */
+@media (max-height: 660px) {
+  .review-header-slot {
+    padding-top: 8px;
+    padding-bottom: 6px;
+  }
+
+  .review-header {
+    gap: 6px;
+  }
+
+  .review-stage {
+    padding-top: 6px;
+    padding-bottom: 12px;
+  }
+
+  .review-stage-inner {
+    gap: 10px;
+  }
+
+  .review-shell[data-review-mode="card"] .card-surface-shell {
+    min-height: 160px;
+    padding-block: clamp(18px, 3vh, 28px);
+  }
+
+  .review-dock {
+    padding-top: 9px;
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .show-answer-btn {
+    height: 44px;
+    min-height: 44px;
+  }
+
+  .rating-btn {
+    min-height: 54px;
+    padding-block: 7px;
+    gap: 3px;
+  }
+}
+
+@media (max-height: 480px) {
+  .review-header-slot {
+    padding-top: 6px;
+    padding-bottom: 4px;
+  }
+
+  .app-shell.is-focus .review-header-slot {
+    padding-top: calc(6px + env(safe-area-inset-top, 0px));
+    padding-bottom: 4px;
+  }
+
+  .review-header {
+    gap: 5px;
+  }
+
+  .review-header .sheet {
+    height: 15px;
+  }
+
+  .review-stage {
+    padding-top: 4px;
+    padding-bottom: 8px;
+  }
+
+  .review-stage-inner {
+    gap: 8px;
+  }
+
+  .review-shell[data-review-mode="card"] .card-surface-shell {
+    min-height: 108px;
+    padding-block: 14px;
+  }
+
+  .review-dock {
+    padding-top: 6px;
+    padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .show-answer-btn {
+    height: 44px;
+    min-height: 44px;
+    font-size: 14px;
+  }
+
+  .rating-btn {
+    min-height: 46px;
+    padding-block: 5px;
+    gap: 2px;
+  }
+
+  .rating-key {
+    left: 12px;
+  }
+
+  .rating-label {
+    font-size: 13.5px;
+  }
+
+  .rating-interval {
+    font-size: 12px;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Mobile & Narrow Viewports (<= 820px, <= 520px, <= 360px)
+   -------------------------------------------------------------------------- */
+@media (max-width: 820px) {
+  /* Focus Mode hides .mobile-tabbar, so clear the mobile bottom nav clearance */
+  .app-shell.is-focus .main-viewport:has(> .review-shell[data-review-mode="card"]),
+  .app-shell.is-focus .main-viewport:has(> .review-shell[data-review-mode="complete"]) {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .review-shell {
+    --review-pad-x: 14px;
+    padding: 12px var(--review-pad-x) 20px;
+  }
+
+  .review-shell[data-review-mode="card"] {
+    padding: 0;
+  }
+
+  /* On <= 820px, .main-viewport already handles safe-area-inset-bottom
+     (both above .mobile-tabbar and in Focus Mode), so avoid double insets. */
+  .review-dock {
+    padding-top: 9px;
+    padding-bottom: 9px;
+  }
+
+  /* Keep toasts away from bottom rating dock during Active Review card mode */
+  body:has(.review-shell[data-review-mode="card"]) .toast-root {
+    top: calc(var(--topbar-h) + 10px);
+    bottom: auto;
+  }
+
+  body:has(.app-shell.is-focus .review-shell[data-review-mode="card"]) .toast-root {
+    top: calc(env(safe-area-inset-top, 0px) + 10px);
+    bottom: auto;
+  }
+}
+
+@media (max-width: 520px) {
+  .review-shell {
+    --review-pad-x: 10px;
+  }
+
+  .review-header-slot {
+    padding-top: 8px;
+    padding-bottom: 6px;
+  }
+
+  .review-meta {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+
+  .review-deck-crumb {
+    flex: 1 1 100%;
+    font-size: 12.5px;
+  }
+
+  .review-counters {
+    width: 100%;
+    gap: 5px;
+  }
+
+  .review-counters #btn-focus {
+    margin-left: auto;
+  }
+
+  .review-header-slot .kbd,
+  .review-tools-strip .kbd,
+  .review-dock .kbd {
+    display: none;
+  }
+
+  .review-shell[data-review-mode="card"] .card-surface-shell {
+    min-height: 150px;
+    padding-inline: 16px;
+  }
+
+  .review-dock {
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+
+  .show-answer-btn {
+    width: 100%;
+    min-width: 0;
+    max-width: 360px;
+    height: 46px;
+    min-height: 44px;
+    padding: 0 20px;
+    font-size: 14.5px;
+  }
+
+  /* Preserve single-row 4-column rating grid on narrow mobile (375px & 320px) */
+  .rating-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .rating-btn {
+    min-height: 50px;
+    padding-block: 6px;
+    padding-inline: 4px;
+    gap: 2px;
+    border-radius: var(--r-lg);
+  }
+
+  .rating-key {
+    display: none;
+  }
+
+  .rating-label {
+    font-size: 13px;
+  }
+
+  .rating-label::before {
+    width: 6px;
+    height: 6px;
+    margin-right: 4px;
+  }
+
+  .rating-interval {
+    font-size: 12px;
+  }
+
+  .session-complete {
+    padding: 28px 18px;
+  }
+
+  .session-stat-val {
+    font-size: 28px;
+  }
+}
+
+@media (max-width: 360px) {
+  .review-shell {
+    --review-pad-x: 8px;
+  }
+
+  .rating-grid {
+    gap: 5px;
+  }
+
+  .rating-btn {
+    min-height: 48px;
+    padding-inline: 3px;
+  }
+
+  .rating-label {
+    font-size: 12.5px;
+  }
+
+  .rating-interval {
+    font-size: 12px;
+  }
+}

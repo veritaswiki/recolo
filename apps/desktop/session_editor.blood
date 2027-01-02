@@ -76,6 +76,10 @@ fn handle_save_typed_note(
     } else {
         recolo.ui.notice("笔记已保存，共 ${outcome.cards.len()} 张卡片。", "Saved note (${outcome.cards.len()} card(s)).")
     }
+    if editing_note_uid is .None {
+        s.note_types_loaded = false
+        s.cached_note_types = Vec.new()
+    }
     s.card_cache = ActiveCardCache {}
     s.record_write_commit()?
     refresh_ui_domains(mut s, RefreshMask.for_note_mutation(), false)?
@@ -89,10 +93,11 @@ fn handle_save_note_type_template(
     afmt: str,
     css: str,
 )
-    needs { std.sys.Fs, std.sys.Clock, blas.Blas, recolo.ui.SurfaceHost }
-    fails { bsqlite.Error, recolo.storage.Error, std.json.Bad, recolo.sched.Error, recolo.ui.PlatformError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, blas.Blas, recolo.ui.SurfaceHost }
+    fails { bsqlite.Error, std.os.Errno, recolo.storage.Error, std.json.Bad, recolo.sched.Error, recolo.ui.PlatformError }
 {
     let ts = now_unix_ms()
+    let prev_bundle = recolo.storage.get_note_type_bundle(mut s.db, note_type_uid)?
     let updated = recolo.storage.update_note_type_template(
         mut s.db,
         note_type_uid,
@@ -102,14 +107,16 @@ fn handle_save_note_type_template(
         css,
         ts,
     )?
+    let _ = recolo.storage.sync_cards_for_note_type(mut s.db, note_type_uid, ts, prev_bundle)?
     if s.ui.editor.note_type_uid == note_type_uid {
         s.ui.editor.template_dirty = s.ui.editor.qfmt != qfmt || s.ui.editor.afmt != afmt || s.ui.editor.css != css
     }
     s.ui.status_notice = recolo.ui.notice("已保存「${updated.note_type.name}」的模板。", "Saved template for '${updated.note_type.name}'.")
     s.note_types_loaded = false
+    s.cached_note_types = Vec.new()
     s.card_cache = ActiveCardCache {}
     s.record_write_commit()?
-    refresh_ui_domains(mut s, RefreshMask { note_types: true, queue: true, browser: true }, false)?
+    refresh_ui_domains(mut s, RefreshMask { decks: true, note_types: true, queue: true, browser: true }, false)?
 }
 
 fn handle_load_note_for_editor(mut s: DesktopSession, note_uid: str)

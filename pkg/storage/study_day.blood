@@ -31,7 +31,6 @@ priv fn nearest_parent(path: str, paths: Map<str, u64>) -> Option<u64> {
         if std.text.byte(path, end) == 58u8 && std.text.byte(path, end - 1u64) == 58u8 {
             let name: view str = path[0u64..end - 1u64]
             if paths.lookup(name.to_owned()) is .Some(idx) { return .Some(idx) }
-            end = end - 1u64
         }
     }
     .None

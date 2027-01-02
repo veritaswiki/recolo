@@ -224,7 +224,11 @@ priv fn require_media(files: Map<str, bool>, reference: str) fails { Error } {
 }
 
 // Check the exported snapshot, not a second read of the live database.
-// Markdown notes can refer to sound or src files not listed in media_refs.
+// Soft-deleted notes (or notes in soft-deleted decks) never block export or
+// restore after unused-media cleanup, while their path syntax is still checked.
+// Live notes always require every path in media_refs_json; live local notes
+// also require inline field references, whereas .apkg-imported notes allow
+// inline-only references that the source package never contained.
 priv fn verify_references(records: str, media: [BackupFile])
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, Error }
 {
@@ -232,12 +236,29 @@ priv fn verify_references(records: str, media: [BackupFile])
     for item in media { files.insert(recolo.domain.normalize_nfc(item.path), true) }
     let raw = std.sys.Fs.read_text(std.path.join(records, "snapshot.json"))?
     let snap = std.json.decode<VaultSnapshot>(raw)?
+    let live_decks: Map<str, bool> = Map.new()
+    for deck in snap.decks {
+        if deck.deleted_at_ms is .None {
+            live_decks.insert(deck.uid.clone(), true)
+        }
+    }
     let names: Vec<str> = Vec.new()
     let seen: Map<str, bool> = Map.new()
     for note in snap.notes {
-        for path in decode_str_list_json(note.media_refs_json)? { require_media(files, path)? }
-        for field in note_field_values(note) {
-            collect_field_media_names(field, mut seen, mut names)
+        let note_refs = decode_str_list_json(note.media_refs_json)?
+        if note.deleted_at_ms is .Some(_) || !live_decks.contains(note.deck_uid) {
+            for path in note_refs { let _ = media_ref_path(path)? }
+            continue
+        }
+        for path in note_refs { require_media(files, path)? }
+        let is_local = match note.anki_guid {
+            .Some(g) => g.is_empty(),
+            .None => true,
+        }
+        if is_local {
+            for field in note_field_values(note) {
+                collect_field_media_names(field, mut seen, mut names)
+            }
         }
     }
     for name in names { require_media(files, "media/${name}")? }
@@ -309,6 +330,26 @@ priv fn sync_records(records_dir: str, summary: ExportReport, checksum: bool) ->
     records
 }
 
+/// Repair only the captured snapshot so the manifest and its checksums use
+/// the same filenames as the media inventory. The source database is untouched.
+priv fn repair_snapshot_media_refs(mut notes: Vec<NoteRecord>, files: [str]) fails { std.json.Bad } {
+    let available: Map<str, bool> = Map.new()
+    for i in 0u64..notes.len() {
+        if !notes[i].media_refs_json.contains("&") { continue }
+        if available.is_empty() {
+            for rel in files {
+                let name: view str = rel[6u64..rel.len()]
+                available.insert(name.to_owned(), true)
+            }
+        }
+        let refs = decode_str_list_json(notes[i].media_refs_json)?
+        let fields = note_field_values(notes[i])
+        if repair_escaped_media_refs(fields.view_of(), available, mut refs) {
+            notes[i].media_refs_json = encode_str_list_json(refs.view_of())
+        }
+    }
+}
+
 /// The GUI sends only a captured snapshot, never its database handle.
 pub fn write_full_backup(
     move data: ExportReadData, vault_dir: str, destination: str,
@@ -320,14 +361,16 @@ pub fn write_full_backup(
     let stage = backup_stage(vault_dir, destination)?
     errdefer discard_stage(stage)
     let records_dir = std.path.join(stage, "records")
+    let source = std.path.join(vault_dir, "media")
+    let has_media = std.sys.Fs.exists(source)?
+    let files = if has_media { media_inventory(vault_dir)? } else { Vec.new() }
+    if !files.is_empty() { repair_snapshot_media_refs(mut data.notes, files.view_of())? }
     let summary = write_export(move data, records_dir, rwkv_ref)?
     let records = sync_records(records_dir, summary, true)?
     std.sys.Fs.make_dir_all(std.path.join(stage, "media"))?
     let media: Vec<BackupFile> = Vec.new()
     let bytes = 0u64
-    let source = std.path.join(vault_dir, "media")
-    if std.sys.Fs.exists(source)? {
-        let files = media_inventory(vault_dir)?
+    if has_media {
         for rel in files {
             let src = checked_file(vault_dir, rel)?
             let file = copy_staged_media_file(src, rel, std.path.join(stage, rel))?

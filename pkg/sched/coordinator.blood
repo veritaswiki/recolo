@@ -95,8 +95,7 @@ pub fn SchedulerCoordinator.switch_to_rwkv(
 pub fn SchedulerCoordinator.rebuild_step(mut c: SchedulerCoordinator, amount: u64) -> SchedulerCoordinator {
     match c.active {
         ActiveScheduler.RwkvRebuildingFallbackFsrs7 { target, want_instant, done, total } => {
-            let requested = done + amount
-            let next = if requested < total { requested } else { total }
+            let next = if done >= total || amount >= total - done { total } else { done + amount }
             if next >= total {
                 let activated_id = clone_model_identity(target)
                 c.active = if want_instant { .RwkvHybrid { id: target, pool_size: 48 } } else { .RwkvCurve { id: target } }
