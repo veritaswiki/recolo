@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { gunzipSync } from 'node:zlib';
+import { pack, unpack } from '../src/tar.mjs';
+import { hash } from '../src/storage.mjs';
 import { client } from './support.mjs';
 
 test('health and static routes never grant access to a vault',async () => {
@@ -180,4 +183,33 @@ test('renaming a deck moves its deleted descendants and rejects reserved destina
   await rpc('deck.rename',{deck_uid:another.deck_uid,name:'Archive'},409);
   assert.equal(await revision(),before);
   assert.equal((await rpc('deck.create',{name:'Archive'})).deck_uid,reserved.deck_uid);
+});
+
+test('backup restore rejects non-finite JSON numbers (1e309) and media uploads sanitize dot-dot stems',async () => {
+  const owner = client('finite-and-dots');
+  await owner.rpc('demo.seed');
+  const raw = await owner.bytes('/api/download/backup');
+  const files = unpack(gunzipSync(raw));
+  const snapText = new TextDecoder().decode(files.get('records/snapshot.json'));
+  const poisoned = snapText.replace(/"max_interval_days":\s*\d+/, '"max_interval_days":1e309');
+  assert.notEqual(poisoned, snapText);
+  const snapBytes = new TextEncoder().encode(poisoned);
+  files.set('records/snapshot.json', snapBytes);
+  const index = JSON.parse(new TextDecoder().decode(files.get('backup.json')));
+  const rec = index.records.find(r => r.path === 'snapshot.json');
+  rec.bytes = snapBytes.length;
+  rec.sha256 = await hash(snapBytes);
+  files.set('backup.json', new TextEncoder().encode(JSON.stringify(index)));
+  const archive = new Uint8Array(await new Response(pack(files, ['media'])).arrayBuffer());
+  const restoreRes = await owner.request('/api/upload/backup', archive);
+  assert.equal(restoreRes.status, 400);
+  assert.equal((await restoreRes.json()).error.code, 'INVALID_BACKUP');
+
+  for (const name of ['foo..bar.wav', 'clip..wav']) {
+    const up = await owner.request('/api/upload/media', 'audio-' + name, { 'X-Filename': name });
+    assert.equal(up.status, 200);
+    const body = (await up.json()).result;
+    assert.ok(!body.filename.includes('..'), body.filename);
+    assert.equal(await (await owner.request(body.url)).text(), 'audio-' + name);
+  }
 });

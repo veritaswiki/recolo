@@ -19,7 +19,7 @@ export async function uploadMedia(ctx,io,name,data) {
   requireValue(data.length,'Empty media file');
   const ext = name.slice(name.lastIndexOf('.')).toLowerCase();
   requireValue(/^\.[a-z0-9]+$/.test(ext) && mime(ext),'Unsupported media format','UNSUPPORTED_MEDIA_TYPE',415);
-  const stem = name.slice(0,-ext.length).replace(/[^\w.-]/g,'_').replace(/^\.+/,'').slice(0,80) || 'media';
+  const stem = name.slice(0,-ext.length).replace(/[^\w.-]/g,'_').replace(/\.{2,}/g,'_').replace(/^\.+|\.+$/g,'').slice(0,80).replace(/\.+$/,'') || 'media';
   const sha256 = await hash(data);
   const files = new Map(ctx.v.files.map(f=>[pathKey(f.path),f]));
   for (const candidate of [stem+ext,stem+'-'+sha256.slice(0,16)+ext]) {
@@ -35,7 +35,8 @@ export async function uploadMedia(ctx,io,name,data) {
 
 export async function serveMedia(ctx,io,request,path) {
   requireValue(validPath(path),'Invalid media path','FORBIDDEN',403);
-  const file = ctx.v.files.find(f => f.path === path);
+  const key = path.normalize('NFC');
+  const file = ctx.v.files.find(f => f.path.normalize('NFC') === key);
   requireValue(file,'Missing media','NOT_FOUND',404);
   const headers = new Headers({
     'Content-Type':mime(path) || 'application/octet-stream',

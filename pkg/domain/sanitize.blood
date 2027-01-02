@@ -808,7 +808,8 @@ priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<s
         return .Some(":root[data-theme='dark'] ${scope_selector}")
     }
 
-    // Pass 1: Detect and remove `.nightMode` / `.night_mode` tokens (case-insensitive).
+    // Pass 1: Detect and remove `.nightMode` / `.night_mode` tokens (case-insensitive)
+    // outside quoted strings and attribute selectors `[...]`.
     let is_night = false
     let n = sel.len()
     let first_dot = std.text.find_byte_in(sel, 0, n, 46)
@@ -817,25 +818,58 @@ priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<s
     } else {
         let stripped = std.text.with_capacity(n)
         let seg_start: u64 = 0
-        let i = first_dot
+        let i: u64 = 0
+        let p1_quote: u8 = 0u8
+        let p1_bracket: u64 = 0
         while i < n {
-            if slice_matches_ci_at(sel, i, ".nightmode") && san_is_word_boundary_after(sel, i + 10) {
-                if i > seg_start { stripped.push(sel[seg_start..i]) }
-                is_night = true
-                seg_start = i + 10
-                if seg_start >= n { break }
-                i = std.text.find_byte_in(sel, seg_start, n, 46)
+            let b = std.text.byte(sel, i)
+            if p1_quote != 0u8 {
+                if b == 92 && i + 1 < n {
+                    i = i + 2
+                    continue
+                }
+                if b == p1_quote {
+                    p1_quote = 0u8
+                }
+                i = i + 1
                 continue
             }
-            if slice_matches_ci_at(sel, i, ".night_mode") && san_is_word_boundary_after(sel, i + 11) {
-                if i > seg_start { stripped.push(sel[seg_start..i]) }
-                is_night = true
-                seg_start = i + 11
-                if seg_start >= n { break }
-                i = std.text.find_byte_in(sel, seg_start, n, 46)
+            if b == 92 && i + 1 < n {
+                i = i + 2
                 continue
             }
-            i = std.text.find_byte_in(sel, i + 1, n, 46)
+            if b == 34 || b == 39 {
+                p1_quote = b
+                i = i + 1
+                continue
+            }
+            if b == 91 {
+                p1_bracket = p1_bracket + 1
+                i = i + 1
+                continue
+            }
+            if b == 93 {
+                if p1_bracket > 0 { p1_bracket = p1_bracket - 1 }
+                i = i + 1
+                continue
+            }
+            if p1_bracket == 0 && b == 46 {
+                if slice_matches_ci_at(sel, i, ".nightmode") && san_is_word_boundary_after(sel, i + 10) {
+                    if i > seg_start { stripped.push(sel[seg_start..i]) }
+                    is_night = true
+                    seg_start = i + 10
+                    i = seg_start
+                    continue
+                }
+                if slice_matches_ci_at(sel, i, ".night_mode") && san_is_word_boundary_after(sel, i + 11) {
+                    if i > seg_start { stripped.push(sel[seg_start..i]) }
+                    is_night = true
+                    seg_start = i + 11
+                    i = seg_start
+                    continue
+                }
+            }
+            i = i + 1
         }
         if !is_night {
             sel
@@ -848,13 +882,16 @@ priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<s
     }
 
     // Pass 2: Replace `.card`, standalone `body`, `html`, `:root` with `scope_selector`.
-    // Track `paren_depth` and top-level sibling combinators (`+`/`~`) so functional
-    // pseudo-classes like `:not(.card)` or `:is(.card, *)` and sibling selectors like
-    // `.card + div` cannot bypass `.recolo-note-scope` prefixing and style the host UI.
+    // Track quotes, backslash escapes, `bracket_depth`, `paren_depth`, and top-level sibling
+    // combinators (`+`/`~`) so quoted characters like `[x=")"]` or functional pseudo-classes
+    // like `:not([x=")"].card)` / `:has([x=")"] .card)` cannot bypass `.recolo-note-scope`
+    // prefixing and style the host UI.
     let m = after_night.len()
     let replaced = std.text.with_capacity(m + scope_selector.len() + 16)
     let seg_start: u64 = 0
     let j: u64 = 0
+    let quote: u8 = 0u8
+    let bracket_depth: u64 = 0
     let paren_depth: u64 = 0
     let has_root_scope = false
     let did_replace = false
@@ -862,6 +899,42 @@ priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<s
     let has_top_sibling_combinator = false
     while j < m {
         let b = std.text.byte(after_night, j)
+        if quote != 0u8 {
+            if b == 92 && j + 1 < m {
+                j = j + 2
+                continue
+            }
+            if b == quote {
+                quote = 0u8
+            }
+            j = j + 1
+            continue
+        }
+        if b == 92 && j + 1 < m {
+            j = j + 2
+            continue
+        }
+        if b == 34 || b == 39 {
+            quote = b
+            j = j + 1
+            continue
+        }
+        if b == 91 {
+            bracket_depth = bracket_depth + 1
+            j = j + 1
+            continue
+        }
+        if b == 93 {
+            if bracket_depth > 0 {
+                bracket_depth = bracket_depth - 1
+            }
+            j = j + 1
+            continue
+        }
+        if bracket_depth > 0 {
+            j = j + 1
+            continue
+        }
         if b == 40 {
             paren_depth = paren_depth + 1
             j = j + 1
@@ -948,6 +1021,7 @@ priv fn san_scope_single_selector(raw_sel: str, scope_selector: str) -> Option<s
 priv fn san_scope_selector_list_into(raw_list: str, scope_selector: str, mut out: str) {
     let n = raw_list.len()
     let i: u64 = 0
+    let quote: u8 = 0u8
     let paren_depth: u64 = 0
     let bracket_depth: u64 = 0
     let seg_start: u64 = 0
@@ -957,16 +1031,35 @@ priv fn san_scope_selector_list_into(raw_list: str, scope_selector: str, mut out
             is_sep = true
         } else {
             let b = std.text.byte(raw_list, i)
-            if b == 40 {
-                paren_depth = paren_depth + 1
-            } else if b == 41 && paren_depth > 0 {
-                paren_depth = paren_depth - 1
+            if quote != 0u8 {
+                if b == 92 && i + 1 < n {
+                    i = i + 2
+                    continue
+                }
+                if b == quote {
+                    quote = 0u8
+                }
+                i = i + 1
+                continue
+            }
+            if b == 92 && i + 1 < n {
+                i = i + 2
+                continue
+            }
+            if b == 34 || b == 39 {
+                quote = b
             } else if b == 91 {
                 bracket_depth = bracket_depth + 1
             } else if b == 93 && bracket_depth > 0 {
                 bracket_depth = bracket_depth - 1
-            } else if b == 44 && paren_depth == 0 && bracket_depth == 0 {
-                is_sep = true
+            } else if bracket_depth == 0 {
+                if b == 40 {
+                    paren_depth = paren_depth + 1
+                } else if b == 41 && paren_depth > 0 {
+                    paren_depth = paren_depth - 1
+                } else if b == 44 && paren_depth == 0 {
+                    is_sep = true
+                }
             }
         }
         if is_sep {

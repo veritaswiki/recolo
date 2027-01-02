@@ -172,6 +172,7 @@ fn refresh_active_review_card(
     policy: recolo.sched.QueuePolicy,
     now_ms: i64,
     current_day: i64,
+    last_global_day: Option<i64>,
     epoch_day: i64,
     rollover_hour: i64,
     cum_new_global: i64,
@@ -224,13 +225,14 @@ fn refresh_active_review_card(
                     if !s.cached_presets.is_empty() { .Some(s.cached_presets[0u64].clone()) } else { .None },
                 ),
             }
-            let (preset_uid, desired_ret, fsrs_model) = match preset {
+            let (preset_uid, desired_ret, max_interval_days, fsrs_model) = match preset {
                 .Some(p) => (
                     p.uid.clone(),
                     p.desired_retention.to_f32(),
+                    p.max_interval_days,
                     recolo.storage.parse_fsrs7_params_json(p.fsrs7_params_json)?,
                 ),
-                .None => (s.default_preset_uid.clone(), 0.90f32, recolo.sched.Fsrs7Model.default()),
+                .None => (s.default_preset_uid.clone(), 0.90f32, 36500i64, recolo.sched.Fsrs7Model.default()),
             }
 
             let prev_card_uid: Option<str> = match s.ui.current_card {
@@ -279,104 +281,24 @@ fn refresh_active_review_card(
                 preset_uid: preset_uid.clone(),
             }
 
-            let has_rwkv = s.active_scheduler is .RwkvCurve { .. } || s.active_scheduler is .RwkvHybrid { .. }
-            let previews = if has_rwkv {
-                let taken_store = std.mem.replace(mut s.rwkv_store, .None)
-                let states = match move taken_store {
-                    .Some(st) => {
-                        let st_mut = move st
-                        let loaded_st = try {
-                            recolo.storage.StateStore.load_five_state(mut st_mut, target)?
-                        } catch {
-                            recolo.storage.StateStoreError.Io { .. }
-                            | recolo.storage.StateStoreError.CorruptHeader { .. }
-                            | recolo.storage.StateStoreError.CorruptPayload { .. }
-                            | recolo.storage.StateStoreError.UidHashMismatch { .. }
-                            | recolo.storage.StateStoreError.CorruptSlotIndex { .. }
-                            | recolo.storage.StateStoreError.CorruptManifest { .. }
-                            | recolo.storage.StateStoreError.CorruptUndoRing { .. }
-                            | recolo.storage.StateStoreError.IdentityMismatch
-                            | recolo.storage.StateStoreError.CheckpointNotFound { .. }
-                            | recolo.storage.StateStoreError.CorruptCheckpoint { .. }
-                            | recolo.storage.StateStoreError.SlotOutOfRange { .. }
-                            | recolo.storage.StateStoreError.InvalidArgument { .. }
-                            | recolo.storage.StateStoreError.RwkvEngine { .. }
-                            | recolo.storage.StateStoreError.Scheduler { .. } => {
-                                recolo.sched.RwkvFiveState.fresh()
-                            }
-                        }
-                        s.rwkv_store = .Some(move st_mut)
-                        loaded_st
-                    }
-                    .None => recolo.sched.RwkvFiveState.fresh(),
-                }
-                let base_input = recolo.sched.ReviewInput {
-                    card_uid: card.uid.clone(),
-                    note_uid: card.note_uid.clone(),
-                    deck_uid: card.deck_uid.clone(),
-                    preset_uid: preset_uid.clone(),
-                    state_before: card_state,
-                    elapsed,
-                    mode: .CounterfactualPreview {
-                        rating: .Good,
-                        duration: .EstimatedMs { ms: DEFAULT_ESTIMATED_REVIEW_MS },
-                    },
-                }
-                let day_diff = match card.last_review_day {
-                    .Some(prev_day) => if current_day > prev_day { current_day - prev_day } else { 0 },
-                    .None => 0,
-                }
-                let diff_new = if cum_new_global > card.last_global_new_seen {
-                    (cum_new_global - card.last_global_new_seen).to_u64()
-                } else {
-                    0u64
-                }
-                let diff_rev = if cum_rev_global > card.last_global_rev_seen {
-                    (cum_rev_global - card.last_global_rev_seen).to_u64()
-                } else {
-                    0u64
-                }
-                let ctx = recolo.sched.RwkvFeatureContext {
-                    elapsed_days_cumulative: card.cum_elapsed_days,
-                    elapsed_seconds_cumulative: card.cum_elapsed_seconds,
-                    day_offset: current_day,
-                    day_offset_diff: day_diff,
-                    first_review_day: card.first_review_day,
-                    diff_new_cards: diff_new,
-                    diff_reviews: diff_rev,
-                    cum_new_cards_today: new_today,
-                    cum_reviews_today: reviewed_today,
-                    note_id_is_nan: false,
-                    deck_id_is_nan: false,
-                    preset_id_is_nan: false,
-                }
-                let set = recolo.sched.counterfactual_preview(
-                    s.active_scheduler,
-                    s.rwkv_model,
-                    s.rwkv_backend,
-                    base_input,
-                    ctx,
-                    states,
-                    desired_ret,
-                    DEFAULT_MIN_INTERVAL_S,
-                    DEFAULT_MAX_INTERVAL_S,
-                    DEFAULT_ESTIMATED_REVIEW_MS,
-                    fsrs_model,
-                    prev_fsrs,
-                )?
-                recolo.ui.preview_items_from_curve(set)
-            } else {
-                let rows = recolo.sched.fsrs7_preview_all(
-                    fsrs_model,
-                    prev_fsrs,
-                    target,
-                    card_state,
-                    elapsed,
-                    DEFAULT_ESTIMATED_REVIEW_MS,
-                    desired_ret,
-                )?
-                recolo.ui.preview_items_from_fsrs7(rows.view_of())
-            }
+            let previews = compute_card_preview_items(
+                mut s,
+                card,
+                preset_uid,
+                desired_ret,
+                max_interval_days,
+                fsrs_model,
+                card_state,
+                prev_fsrs,
+                elapsed,
+                target,
+                current_day,
+                last_global_day,
+                cum_new_global,
+                cum_rev_global,
+                new_today,
+                reviewed_today,
+            )?
 
             let ret_now: Option<f32> = match prev_fsrs {
                 .Some(st) => {
@@ -546,7 +468,11 @@ fn handle_undo_last_review(mut s: DesktopSession)
     }
 {
     let target_uid: Option<str> = match s.queue_progress.latest_event_uid() {
-        .Some(u) => .Some(u),
+        .Some(u) => if rpc_effective_event_card_uid(mut s.db, u)? is .Some(_) {
+            .Some(u)
+        } else {
+            recolo.storage.latest_effective_event_uid(mut s.db)?
+        },
         .None => recolo.storage.latest_effective_event_uid(mut s.db)?,
     }
     match target_uid {

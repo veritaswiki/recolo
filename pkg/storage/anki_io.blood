@@ -882,6 +882,90 @@ priv fn normalize_anki_sqlite_schema_unicase_inplace(mut buf: Vec<u8>) {
     }
 }
 
+priv const MAX_SAFE_ANKI_MS: i64 = 8_640_000_000_000_000
+priv const MAX_SAFE_ANKI_SECS: i64 = 8_640_000_000_000
+
+priv fn clamp_anki_ts_secs_to_ms(secs: i64, fallback_ms: i64) -> i64 {
+    if secs > 0 && secs <= MAX_SAFE_ANKI_SECS { secs * 1000 } else { fallback_ms }
+}
+
+priv fn clamp_anki_ts_ms(ms: i64, fallback_ms: i64) -> i64 {
+    if ms > 0 && ms <= MAX_SAFE_ANKI_MS { ms } else { fallback_ms }
+}
+
+priv fn clamp_i64_to_u32_bounded(v: i64, fallback: u32, max_val: i64) -> u32 {
+    if v <= 0 { fallback } else if v > max_val { max_val.to_u32() } else { v.to_u32() }
+}
+
+priv fn clamp_i64_to_i32_bounded(v: i64, lo: i64, hi: i64) -> i32 {
+    if v < lo { lo.to_i32() } else if v > hi { hi.to_i32() } else { v.to_i32() }
+}
+
+priv fn existing_regular_file_matches_bytes_nofollow(path: str, expected: [u8]) -> bool
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let fd = match try std.sys.Fs.open(path, .ReadNonBlockNoFollow) {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || st.len != expected.len() {
+        return false
+    }
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+    let off = 0u64
+    while off < st.len {
+        chunk.clear()
+        let want = if st.len - off > 65_536u64 { 65_536u64 } else { st.len - off }
+        let n = std.sys.Fs.read_at(fd, off, want, mut chunk)?
+        if n == 0u64 {
+            return false
+        }
+        let view = chunk.view_of()
+        for bi in 0u64..n {
+            if view[bi] != expected[off + bi] {
+                return false
+            }
+        }
+        off = off + n
+    }
+    true
+}
+
+priv fn read_regular_file_nofollow_bounded(path: str, max_bytes: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, recolo.domain.AnkiCodecError }
+{
+    let fd = match try std.sys.Fs.open(path, .ReadNonBlockNoFollow) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) {
+        return .None
+    }
+    if st.len > max_bytes {
+        fail recolo.domain.AnkiCodecError.SizeLimitExceeded
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+    let off = 0u64
+    while off < st.len {
+        chunk.clear()
+        let want = if st.len - off > 65_536u64 { 65_536u64 } else { st.len - off }
+        let n = std.sys.Fs.read_at(fd, off, want, mut chunk)?
+        if n == 0u64 { break }
+        for bi in 0u64..n {
+            out.push(chunk.view_of()[bi])
+        }
+        off = off + n
+    }
+    .Some(out)
+}
+
 /// Reads an Anki schema 18 SQLite database in read-only memory after normalizing
 /// `sqlite_schema` `COLLATE unicase` -> `COLLATE NOCASE ` in place and using ONLY plain scans or
 /// `ORDER BY` integer PKs.
@@ -889,7 +973,7 @@ priv fn read_anki_collection_memory(
     mut sqlite_bytes: Vec<u8>,
 ) -> ParsedAnkiCollection
     needs { std.sys.Fs, std.sys.Random }
-    fails { bsqlite.Error, std.os.Errno, recolo.domain.AnkiCodecError }
+    fails { bsqlite.Error, std.os.Errno, Error, recolo.domain.AnkiCodecError }
 {
     normalize_anki_sqlite_schema_unicase_inplace(mut sqlite_bytes)
     let key = random_sip_key()?
@@ -1001,8 +1085,11 @@ priv fn read_anki_collection_memory(
             let dconf_raw = cell_str(col_rows, 0u64, 2u64)
 
             if notetypes.is_empty() && !models_raw.trim().is_empty() {
-                match try std.json.Value.parse(models_raw) {
-                    .Ok(.Object { keys, values }) => {
+                let parsed_models = try { std.json.Value.parse(models_raw)? } catch {
+                    std.json.Bad { .. } => fail Error.CorruptExport { msg: "Corrupt legacy Anki col.models JSON." },
+                }
+                match parsed_models {
+                    .Object { keys, values } => {
                         let mi: u64 = 0u64
                         while mi < keys.len() && mi < values.len() {
                             let mv = values[mi]
@@ -1016,7 +1103,7 @@ priv fn read_anki_collection_memory(
                                     .Err(_) => "Anki Model",
                                 }
                                 let mtype = match try mv.get("type") {
-                                    .Ok(tv) => (tv.as_i64() ?? 0).to_i32(),
+                                    .Ok(tv) => clamp_i64_to_i32_bounded(tv.as_i64() ?? 0, 0, 1),
                                     .Err(_) => 0i32,
                                 }
                                 let mmod = match try mv.get("mod") {
@@ -1028,7 +1115,7 @@ priv fn read_anki_collection_memory(
                                     .Err(_) => "",
                                 }
                                 let msort = match try mv.get("sortf") {
-                                    .Ok(sv) => (sv.as_i64() ?? 0).to_i32(),
+                                    .Ok(sv) => clamp_i64_to_i32_bounded(sv.as_i64() ?? 0, 0, 1024),
                                     .Err(_) => 0i32,
                                 }
                                 notetypes.push(RawAnkiNotetype {
@@ -1047,6 +1134,7 @@ priv fn read_anki_collection_memory(
                                 })
                                 match try mv.get("flds") {
                                     .Ok(.List { items }) => {
+                                        let m_fields: Vec<RawAnkiField> = Vec.with_capacity(items.len())
                                         let fi: u64 = 0u64
                                         while fi < items.len() {
                                             let fv = items[fi]
@@ -1066,7 +1154,7 @@ priv fn read_anki_collection_memory(
                                                 .Ok(rv) => rv.as_bool() ?? false,
                                                 .Err(_) => false,
                                             }
-                                            fields.push(RawAnkiField {
+                                            m_fields.push(RawAnkiField {
                                                 ntid: mid,
                                                 ord: ford,
                                                 name: fname,
@@ -1077,11 +1165,27 @@ priv fn read_anki_collection_memory(
                                             })
                                             fi = fi + 1u64
                                         }
+                                        // Insertion-sort legacy fields by `ord ASC` to match schema 18 query ordering.
+                                        let si: u64 = 1u64
+                                        while si < m_fields.len() {
+                                            let sj = si
+                                            while sj > 0u64 && m_fields[sj - 1u64].ord > m_fields[sj].ord {
+                                                let tmp = m_fields[sj - 1u64].clone()
+                                                m_fields[sj - 1u64] = m_fields[sj].clone()
+                                                m_fields[sj] = tmp
+                                                sj = sj - 1u64
+                                            }
+                                            si = si + 1u64
+                                        }
+                                        for mf in m_fields {
+                                            fields.push(mf.clone())
+                                        }
                                     }
                                     _ => ()
                                 }
                                 match try mv.get("tmpls") {
                                     .Ok(.List { items }) => {
+                                        let m_tmpls: Vec<RawAnkiTemplate> = Vec.with_capacity(items.len())
                                         let ti: u64 = 0u64
                                         while ti < items.len() {
                                             let tv = items[ti]
@@ -1090,8 +1194,8 @@ priv fn read_anki_collection_memory(
                                                 .Err(_) => ti.to_i64(),
                                             }
                                             let tname = match try tv.get("name") {
-                                                .Ok(nv) => nv.as_str() ?? "Card ${tord + 1}",
-                                                .Err(_) => "Card ${tord + 1}",
+                                                .Ok(nv) => nv.as_str() ?? "Card ${ti + 1u64}",
+                                                .Err(_) => "Card ${ti + 1u64}",
                                             }
                                             let tqfmt = match try tv.get("qfmt") {
                                                 .Ok(qv) => qv.as_str() ?? "",
@@ -1101,7 +1205,7 @@ priv fn read_anki_collection_memory(
                                                 .Ok(av) => av.as_str() ?? "",
                                                 .Err(_) => "",
                                             }
-                                            templates.push(RawAnkiTemplate {
+                                            m_tmpls.push(RawAnkiTemplate {
                                                 ntid: mid,
                                                 ord: tord,
                                                 name: tname,
@@ -1112,6 +1216,21 @@ priv fn read_anki_collection_memory(
                                             })
                                             ti = ti + 1u64
                                         }
+                                        // Insertion-sort legacy templates by `ord ASC` to match schema 18 query ordering.
+                                        let si: u64 = 1u64
+                                        while si < m_tmpls.len() {
+                                            let sj = si
+                                            while sj > 0u64 && m_tmpls[sj - 1u64].ord > m_tmpls[sj].ord {
+                                                let tmp = m_tmpls[sj - 1u64].clone()
+                                                m_tmpls[sj - 1u64] = m_tmpls[sj].clone()
+                                                m_tmpls[sj] = tmp
+                                                sj = sj - 1u64
+                                            }
+                                            si = si + 1u64
+                                        }
+                                        for mt in m_tmpls {
+                                            templates.push(mt.clone())
+                                        }
                                     }
                                     _ => ()
                                 }
@@ -1119,13 +1238,16 @@ priv fn read_anki_collection_memory(
                             mi = mi + 1u64
                         }
                     }
-                    _ => ()
+                    _ => fail Error.CorruptExport { msg: "Legacy Anki col.models must be a JSON object." },
                 }
             }
 
             if deck_configs.is_empty() && !dconf_raw.trim().is_empty() {
-                match try std.json.Value.parse(dconf_raw) {
-                    .Ok(.Object { keys, values }) => {
+                let parsed_dconf = try { std.json.Value.parse(dconf_raw)? } catch {
+                    std.json.Bad { .. } => fail Error.CorruptExport { msg: "Corrupt legacy Anki col.dconf JSON." },
+                }
+                match parsed_dconf {
+                    .Object { keys, values } => {
                         let ci: u64 = 0u64
                         while ci < keys.len() && ci < values.len() {
                             let cv = values[ci]
@@ -1144,10 +1266,7 @@ priv fn read_anki_collection_memory(
                                 }
                                 let new_pd: u32 = match try cv.get("new") {
                                     .Ok(new_obj) => match try new_obj.get("perDay") {
-                                        .Ok(pv) => {
-                                            let v = pv.as_i64() ?? 20
-                                            if v > 0 { v.to_u32() } else { 20u32 }
-                                        }
+                                        .Ok(pv) => clamp_i64_to_u32_bounded(pv.as_i64() ?? 20, 20u32, 999_999),
                                         .Err(_) => 20u32,
                                     },
                                     .Err(_) => 20u32,
@@ -1155,17 +1274,11 @@ priv fn read_anki_collection_memory(
                                 let (rev_pd, max_ivl): (u32, u32) = match try cv.get("rev") {
                                     .Ok(rev_obj) => {
                                         let rp = match try rev_obj.get("perDay") {
-                                            .Ok(pv) => {
-                                                let v = pv.as_i64() ?? 200
-                                                if v > 0 { v.to_u32() } else { 200u32 }
-                                            }
+                                            .Ok(pv) => clamp_i64_to_u32_bounded(pv.as_i64() ?? 200, 200u32, 999_999),
                                             .Err(_) => 200u32,
                                         }
                                         let mi_v = match try rev_obj.get("maxIvl") {
-                                            .Ok(iv) => {
-                                                let v = iv.as_i64() ?? 36500
-                                                if v > 0 { v.to_u32() } else { 36500u32 }
-                                            }
+                                            .Ok(iv) => clamp_i64_to_u32_bounded(iv.as_i64() ?? 36500, 36500u32, 36_500_000),
                                             .Err(_) => 36500u32,
                                         }
                                         (rp, mi_v)
@@ -1187,13 +1300,16 @@ priv fn read_anki_collection_memory(
                             ci = ci + 1u64
                         }
                     }
-                    _ => ()
+                    _ => fail Error.CorruptExport { msg: "Legacy Anki col.dconf must be a JSON object." },
                 }
             }
 
             if decks.is_empty() && !decks_raw.trim().is_empty() {
-                match try std.json.Value.parse(decks_raw) {
-                    .Ok(.Object { keys, values }) => {
+                let parsed_decks = try { std.json.Value.parse(decks_raw)? } catch {
+                    std.json.Bad { .. } => fail Error.CorruptExport { msg: "Corrupt legacy Anki col.decks JSON." },
+                }
+                match parsed_decks {
+                    .Object { keys, values } => {
                         let di: u64 = 0u64
                         while di < keys.len() && di < values.len() {
                             let dv = values[di]
@@ -1241,7 +1357,7 @@ priv fn read_anki_collection_memory(
                             di = di + 1u64
                         }
                     }
-                    _ => ()
+                    _ => fail Error.CorruptExport { msg: "Legacy Anki col.decks must be a JSON object." },
                 }
             }
         }
@@ -1613,6 +1729,9 @@ pub fn import_anki_package(
     }
 {
     let pkg_stat = std.sys.Fs.stat(package_path)?
+    if !(pkg_stat.kind is .File) {
+        fail Error.InvalidPath { path: package_path.clone() }
+    }
     if pkg_stat.len > recolo.domain.ANKI_MAX_PACKAGE_BYTES {
         fail recolo.domain.AnkiCodecError.SizeLimitExceeded
     }
@@ -1638,6 +1757,29 @@ pub fn import_anki_package(
             validated_media.push((safe_name, media_idx))
         }
         media_idx = media_idx + 1u64
+    }
+
+    // Track media files that will actually exist in `<vault_dir>/media/` after import
+    // (existing regular files + non-colliding entries from `validated_media`), so
+    // `notes.media_refs_json` only records files the vault actually has and never
+    // permanently blocks full backups for media that the source `.apkg` never contained.
+    let available_media_nfc: Map<str, bool> = Map.new()
+    let existing_folded_pre: Map<str, bool> = Map.new()
+    let pre_media_dir = std.path.join(vault_dir, "media")
+    if std.sys.Fs.exists(pre_media_dir)? {
+        for ent in std.sys.Fs.list(pre_media_dir)? {
+            existing_folded_pre.insert(fold_media_key(ent.name), true)
+            if ent.kind is .File {
+                available_media_nfc.insert(recolo.domain.normalize_nfc(ent.name), true)
+            }
+        }
+    }
+    for (safe_name, _mf_idx) in validated_media {
+        let folded = fold_media_key(safe_name)
+        if !existing_folded_pre.contains(folded) {
+            existing_folded_pre.insert(folded, true)
+            available_media_nfc.insert(recolo.domain.normalize_nfc(safe_name), true)
+        }
     }
 
     let parsed = read_anki_collection_memory(mut unpacked.db_sqlite_bytes)?
@@ -1711,7 +1853,7 @@ pub fn import_anki_package(
                 }
                 .None => {
                     let p_uid = uuid_gen.next_v7(now_ms, 1u64, dc.id)
-                    let upd_ms = if dc.mtime_secs > 0 { dc.mtime_secs * 1000 } else { now_ms }
+                    let upd_ms = clamp_anki_ts_secs_to_ms(dc.mtime_secs, now_ms)
                     let p_params: Vec<bsqlite.OwnedVal> = [
                         bsqlite.OwnedVal.text(p_uid),
                         bsqlite.OwnedVal.text(p_name),
@@ -1773,8 +1915,11 @@ pub fn import_anki_package(
         }
 
         // 2. Note types (`notetypes`, `fields`, `templates`): pre-group fields & templates by `ntid`.
+        // Index both `anki_guid` and local `uid` so re-importing a Native-exported `.apkg`
+        // (where `export_anki_package` writes `notes.guid = n.uid` when `anki_guid IS NULL`)
+        // deduplicates locally created notes cleanly.
         let existing_guid_rows = tx.query(
-            "SELECT anki_guid, uid, note_kind FROM notes WHERE anki_guid IS NOT NULL AND deleted_at_ms IS NULL",
+            "SELECT anki_guid, uid, note_kind FROM notes WHERE deleted_at_ms IS NULL",
         )?
         let existing_guids: Map<str, (str, str)> = Map.new()
         let egi: u64 = 0u64
@@ -1784,7 +1929,10 @@ pub fn import_anki_package(
             let k_raw = cell_str(existing_guid_rows, egi, 2u64)
             let nt_k = if k_raw == "cloze" { "cloze" } else { "normal" }
             if !g_val.is_empty() && !existing_guids.contains(g_val) {
-                existing_guids.insert(g_val, (u_val, nt_k))
+                existing_guids.insert(g_val, (u_val.clone(), nt_k.clone()))
+            }
+            if !u_val.is_empty() && !existing_guids.contains(u_val) {
+                existing_guids.insert(u_val.clone(), (u_val, nt_k))
             }
             egi = egi + 1u64
         }
@@ -1870,7 +2018,7 @@ pub fn import_anki_package(
                 "normal"
             }
             let nt_name = if nt.name.trim().is_empty() { "Anki Note Type" } else { nt.name.trim() }
-            let nt_upd = if nt.mtime_secs > 0 { nt.mtime_secs * 1000 } else { now_ms }
+            let nt_upd = clamp_anki_ts_secs_to_ms(nt.mtime_secs, now_ms)
             let sort_ord = if nt.config.sort_field_idx < 0i32 { 0 } else { nt.config.sort_field_idx.to_i64() }
 
             let nt_fields: Vec<NoteTypeFieldRecord> = Vec.new()
@@ -2040,7 +2188,7 @@ pub fn import_anki_package(
                 .Some(u) => u,
                 .None => default_preset_uid.clone(),
             }
-            let d_upd = if d.mtime_secs > 0 { d.mtime_secs * 1000 } else { now_ms }
+            let d_upd = clamp_anki_ts_secs_to_ms(d.mtime_secs, now_ms)
             let deck_rec = ensure_deck_path_in_tx(mut tx, full_path, p_uid, d_upd)?
             let (new_lim, rev_lim): (i64, i64) = match dc_limits.lookup(d.kind.config_id) {
                 .Some(pair) => pair,
@@ -2105,15 +2253,11 @@ pub fn import_anki_package(
             let note_storage_err: Option<Error> = .None
             let note_res: Result<(), bsqlite.Error> = try {
                 for n in parsed.notes {
-                    if !n.guid.is_empty() {
-                        match existing_guids.lookup(n.guid) {
-                            .Some(existing_pair) => {
-                                nid_to_note.insert(n.id, existing_pair)
-                                notes_skipped_duplicate = notes_skipped_duplicate + 1u64
-                                continue
-                            }
-                            .None => ()
-                        }
+                    if !n.guid.is_empty() && existing_guids.contains(n.guid) {
+                        // Do NOT populate `nid_to_note`: skipped duplicate notes must not have
+                        // incoming cards or revlogs grafted onto existing vault notes.
+                        notes_skipped_duplicate = notes_skipped_duplicate + 1u64
+                        continue
                     }
                     let note_uid = uuid_gen.next_v7(now_ms, 3u64, n.id)
                     let (nt_uid, nt_kind) = match mid_to_nt.lookup(n.mid) {
@@ -2149,7 +2293,11 @@ pub fn import_anki_package(
                             let bad_media = for mn in media_names {
                                 let rel = "media/${mn}"
                                 match try validate_media_rel_path(rel) {
-                                    .Ok(clean_rel) => media_refs.push(clean_rel),
+                                    .Ok(clean_rel) => {
+                                        if available_media_nfc.contains(recolo.domain.normalize_nfc(mn)) {
+                                            media_refs.push(clean_rel)
+                                        }
+                                    }
                                     .Err(e) => {
                                         note_storage_err = .Some(e)
                                         break true
@@ -2161,7 +2309,9 @@ pub fn import_anki_package(
                             if bad_media {
                                 break
                             }
-                            media_refs_json = encode_str_list_json(media_refs.view_of())
+                            if !media_refs.is_empty() {
+                                media_refs_json = encode_str_list_json(media_refs.view_of())
+                            }
                         }
                     } else {
                         for fv in field_vals {
@@ -2172,8 +2322,8 @@ pub fn import_anki_package(
                     let fields_json = encode_str_list_json(field_vals.view_of())
                     let tags_json = if tags.is_empty() { "[]" } else { encode_str_list_json(tags.view_of()) }
                     let search_norm = compute_note_fields_search_norm(plain_fields.view_of(), tags.view_of())
-                    let created_ms = if n.id > 0 { n.id } else { now_ms }
-                    let updated_ms = if n.mod_secs > 0 { n.mod_secs * 1000 } else { created_ms }
+                    let created_ms = clamp_anki_ts_ms(n.id, now_ms)
+                    let updated_ms = clamp_anki_ts_secs_to_ms(n.mod_secs, created_ms)
                     let guid_opt: Option<str> = if n.guid.is_empty() { .None } else { .Some(n.guid.clone()) }
 
                     note_st.bind(1u32, bsqlite.OwnedVal.text(note_uid))?
@@ -2202,13 +2352,23 @@ pub fn import_anki_package(
             }
         }
 
+        // Track which Anki card IDs have at least one valid, replayable revlog entry
+        // (excluding manual reschedules `type == 4` and invalid ease outside `1..=4`).
+        // Interval preservation is decided per card (`!logged_cids.contains(c.id)`), matching cloud.
+        let logged_cids: Map<i64, bool> = Map.new()
+        for r in parsed.revlogs {
+            if r.rev_type != 4 && r.ease >= 1 && r.ease <= 4 {
+                logged_cids.insert(r.cid, true)
+            }
+        }
+
         // Check whether vault has zero prior cards and review events so imported cards can be
         // projected in memory once and inserted directly in their final FSRS-7 state.
         let existing_ev_rows = tx.query("SELECT COUNT(*) FROM review_events")?
         let existing_ev_count = if existing_ev_rows.is_empty() { 0i64 } else { cell_i64(existing_ev_rows, 0, 0) }
         let existing_card_rows = tx.query("SELECT COUNT(*) FROM cards")?
         let existing_card_count = if existing_card_rows.is_empty() { 0i64 } else { cell_i64(existing_card_rows, 0, 0) }
-        let can_project_inline = existing_ev_count == 0 && existing_card_count == 0 && !parsed.revlogs.is_empty()
+        let can_project_inline = existing_ev_count == 0 && existing_card_count == 0 && !logged_cids.is_empty()
 
         // 5 & 6. Cards (`cards`) + Review history (`revlog`).
         let card_count: u64 = 0
@@ -2232,6 +2392,9 @@ pub fn import_anki_package(
                     .Some(pair) => pair,
                     .None => (default_deck_uid.clone(), default_preset_uid.clone()),
                 }
+                if c.ord < 0 || c.ord >= 1_000_000 {
+                    continue
+                }
                 let recolo_ord = if nt_kind == "cloze" { c.ord + 1 } else { c.ord }
                 let ord_key = "${note_uid}#${recolo_ord}"
                 if seen_note_ord.contains(ord_key) {
@@ -2242,31 +2405,44 @@ pub fn import_anki_package(
                 let card_uid = uuid_gen.next_v7(now_ms, 4u64, c.id)
                 let suspended = c.queue == -1
                 let buried_until_day: i64 = if c.queue == -2 || c.queue == -3 { today_offset } else { -1 }
-                let c_upd = if c.mod_secs > 0 { c.mod_secs * 1000 } else { now_ms }
+                let c_upd = clamp_anki_ts_secs_to_ms(c.mod_secs, now_ms)
+
+                let preserve_ivl = !logged_cids.contains(c.id) && c.card_type == 2 && c.ivl > 0 && c.reps > 0
+                let init_state: i64 = if preserve_ivl { 2 } else { 0 }
+                let clamped_ivl = if c.ivl > 36500 { 36500 } else { c.ivl }
+                let init_due_ms: i64 = if preserve_ivl { now_ms + clamped_ivl * 86_400_000 } else { 0 }
+                let init_due_day: i64 = if preserve_ivl { today_offset + clamped_ivl } else { 0 }
+                let init_last_ms: Option<i64> = if preserve_ivl { .Some(now_ms) } else { .None }
+                let init_last_day: Option<i64> = if preserve_ivl { .Some(today_offset) } else { .None }
+                let init_reps: i64 = if preserve_ivl { c.reps } else { 0 }
+                let init_lapses: i64 = if preserve_ivl && c.lapses > 0 { c.lapses } else { 0 }
+                let init_s: Option<f64> = if preserve_ivl { .Some(clamped_ivl.to_f64()) } else { .None }
+                let init_d: Option<f64> = if preserve_ivl { .Some(5.0) } else { .None }
+
                 let idx = staged_cards.len()
                 staged_cards.push(CardRecord {
                     uid: card_uid,
                     note_uid,
                     deck_uid,
                     ordinal: recolo_ord,
-                    state: 0,
-                    due_at_ms: 0,
-                    due_day: 0,
+                    state: init_state,
+                    due_at_ms: init_due_ms,
+                    due_day: init_due_day,
                     first_review_day: .None,
-                    last_review_ms: .None,
-                    last_review_day: .None,
+                    last_review_ms: init_last_ms,
+                    last_review_day: init_last_day,
                     cum_elapsed_days: 0.0,
                     cum_elapsed_seconds: 0.0,
                     last_global_new_seen: 0,
                     last_global_rev_seen: 0,
-                    review_count: 0,
-                    lapses: 0,
+                    review_count: init_reps,
+                    lapses: init_lapses,
                     suspended,
                     buried_until_day,
-                    fsrs_s: .None,
-                    fsrs_s_fast: .None,
-                    fsrs_d: .None,
-                    fsrs_due_at_ms: 0,
+                    fsrs_s: init_s,
+                    fsrs_s_fast: init_s,
+                    fsrs_d: init_d,
+                    fsrs_due_at_ms: init_due_ms,
                     rwkv_due_at_ms: .None,
                     updated_at_ms: c_upd,
                     deleted_at_ms: .None,
@@ -2305,7 +2481,7 @@ pub fn import_anki_package(
                     .Some(pu) => pu,
                     .None => default_preset_uid.clone(),
                 }
-                let rev_ms = if r.id > 0 { r.id } else { now_ms }
+                let rev_ms = clamp_anki_ts_ms(r.id, now_ms)
                 let hlc_ms = rev_ms
                 let hlc_counter: i64 = 0
                 if hlc_ms < prev_hlc_ms {
@@ -2524,7 +2700,6 @@ pub fn import_anki_package(
                     eci = eci + 1u64
                 }
             }
-            let has_revlogs = !parsed.revlogs.is_empty()
             if !parsed.cards.is_empty() {
                 let card_st = tx.prepare(
                     r#"INSERT INTO cards (
@@ -2547,6 +2722,9 @@ pub fn import_anki_package(
                             .Some(pair) => pair,
                             .None => (default_deck_uid.clone(), default_preset_uid.clone()),
                         }
+                        if c.ord < 0 || c.ord >= 1_000_000 {
+                            continue
+                        }
                         let recolo_ord = if nt_kind == "cloze" { c.ord + 1 } else { c.ord }
                         let ord_key = "${note_uid}#${recolo_ord}"
                         if seen_note_ord.contains(ord_key) {
@@ -2557,9 +2735,9 @@ pub fn import_anki_package(
                         let card_uid = uuid_gen.next_v7(now_ms, 4u64, c.id)
                         let suspended = c.queue == -1
                         let buried_until_day: i64 = if c.queue == -2 || c.queue == -3 { today_offset } else { -1 }
-                        let c_upd = if c.mod_secs > 0 { c.mod_secs * 1000 } else { now_ms }
+                        let c_upd = clamp_anki_ts_secs_to_ms(c.mod_secs, now_ms)
 
-                        let preserve_ivl = !has_revlogs && c.card_type == 2 && c.ivl > 0 && c.reps > 0
+                        let preserve_ivl = !logged_cids.contains(c.id) && c.card_type == 2 && c.ivl > 0 && c.reps > 0
                         let init_state: i64 = if preserve_ivl { 2 } else { 0 }
                         let clamped_ivl = if c.ivl > 36500 { 36500 } else { c.ivl }
                         let init_due_ms: i64 = if preserve_ivl { now_ms + clamped_ivl * 86_400_000 } else { 0 }
@@ -2619,7 +2797,7 @@ pub fn import_anki_package(
                             .Some(info) => info,
                             .None => continue,
                         }
-                        let rev_ms = if r.id > 0 { r.id } else { now_ms }
+                        let rev_ms = clamp_anki_ts_ms(r.id, now_ms)
                         let hlc_ms = rev_ms
                         let hlc_counter: i64 = 0
                         if hlc_ms < prev_hlc_ms {
@@ -2726,12 +2904,12 @@ pub fn import_anki_package(
         std.sys.Fs.make_dir_all(media_dir)?
         let existing_entries = std.sys.Fs.list(media_dir)?
         let existing_exact: Map<str, bool> = Map.new()
-        let existing_is_dir: Map<str, bool> = Map.new()
+        let existing_not_file: Map<str, bool> = Map.new()
         let existing_folded: Map<str, str> = Map.new()
         for ent in existing_entries {
             existing_exact.insert(ent.name.clone(), true)
-            if ent.kind is .Dir {
-                existing_is_dir.insert(ent.name.clone(), true)
+            if !(ent.kind is .File) {
+                existing_not_file.insert(ent.name.clone(), true)
             }
             let ek = fold_media_key(ent.name)
             if !existing_folded.contains(ek) {
@@ -2743,22 +2921,14 @@ pub fn import_anki_package(
             let dest = std.path.join(media_dir, safe_name)
             let folded = fold_media_key(safe_name)
             if existing_exact.contains(safe_name) {
-                if existing_is_dir.contains(safe_name) {
+                if existing_not_file.contains(safe_name) {
                     media_files_skipped = media_files_skipped + 1u64
+                } else if existing_regular_file_matches_bytes_nofollow(dest, incoming.view_of())? {
+                    // Identical content already present on disk: skip redundant write.
+                    media_files_imported = media_files_imported + 1u64
                 } else {
-                    let cur_stat = std.sys.Fs.stat(dest)?
-                    if cur_stat.len != incoming.len() {
-                        media_files_skipped = media_files_skipped + 1u64
-                    } else {
-                        let cur_bytes = std.sys.Fs.read(dest)?
-                        if bytes_equal(cur_bytes.view_of(), incoming.view_of()) {
-                            // Identical content already present on disk: skip redundant write.
-                            media_files_imported = media_files_imported + 1u64
-                        } else {
-                            // Preserve differing existing media file untouched (never overwrite).
-                            media_files_skipped = media_files_skipped + 1u64
-                        }
-                    }
+                    // Preserve differing (or oversized/non-regular) existing media untouched.
+                    media_files_skipped = media_files_skipped + 1u64
                 }
             } else if existing_folded.contains(folded) {
                 // Case-insensitive or NFC/NFD collision with an existing file in `<vault_dir>/media/`:
@@ -3334,7 +3504,7 @@ priv fn collect_export_media_files(
     note_types: [NoteTypeBundle],
 ) -> Vec<recolo.domain.AnkiMediaFile>
     needs { std.sys.Fs }
-    fails { std.sys.IoError }
+    fails { std.sys.IoError, recolo.domain.AnkiCodecError }
 {
     // Fast-path: check if `<vault_dir>/media` exists and contains at least one file before scanning notes.
     let media_dir = std.path.join(vault_dir, "media")
@@ -3345,11 +3515,15 @@ priv fn collect_export_media_files(
     if dir_entries.is_empty() {
         return Vec.new()
     }
-    let existing_files: Map<str, bool> = Map.new()
+    let existing_files: Map<str, str> = Map.new()
     let existing_count: u64 = 0u64
     for ent in dir_entries {
-        if !(ent.kind is .Dir) && !existing_files.contains(ent.name) {
-            existing_files.insert(ent.name.clone(), true)
+        if ent.kind is .File {
+            let key = recolo.domain.normalize_nfc(ent.name)
+            if existing_files.contains(key) {
+                fail recolo.domain.AnkiCodecError.InvalidMediaEntry
+            }
+            existing_files.insert(key, ent.name.clone())
             existing_count = existing_count + 1u64
         }
     }
@@ -3363,9 +3537,9 @@ priv fn collect_export_media_files(
     let tmp_names: Vec<str> = Vec.new()
     collect_template_media(note_types, mut seen, mut tmp_names)
     for name in tmp_names {
-        if existing_files.contains(name) {
-            matched.insert(name.clone(), true)
-            names.push(name.clone())
+        if existing_files.lookup(recolo.domain.normalize_nfc(name)) is .Some(actual) && !matched.contains(actual) {
+            matched.insert(actual.clone(), true)
+            names.push(actual)
         }
     }
     for n in notes {
@@ -3382,9 +3556,9 @@ priv fn collect_export_media_files(
                 }
                 match recolo.domain.sanitize_anki_media_filename(stripped) {
                     .Some(clean) => {
-                        if existing_files.contains(clean) && !matched.contains(clean) {
-                            matched.insert(clean.clone(), true)
-                            names.push(clean)
+                        if existing_files.lookup(recolo.domain.normalize_nfc(clean)) is .Some(actual) && !matched.contains(actual) {
+                            matched.insert(actual.clone(), true)
+                            names.push(actual)
                         }
                     }
                     .None => ()
@@ -3396,13 +3570,18 @@ priv fn collect_export_media_files(
         }
         let fields = note_field_values(n)
         for fv in fields {
-            if str_may_contain_media_ref(fv) {
+            if str_may_contain_media_ref(fv) || fv.contains("![") {
                 tmp_names = Vec.new()
-                collect_field_media_names(fv, mut seen, mut tmp_names)
+                if str_may_contain_media_ref(fv) {
+                    collect_field_media_names(fv, mut seen, mut tmp_names)
+                }
+                if fv.contains("![") {
+                    collect_markdown_media_names(fv, mut seen, mut tmp_names)
+                }
                 for cand in tmp_names {
-                    if existing_files.contains(cand) && !matched.contains(cand) {
-                        matched.insert(cand.clone(), true)
-                        names.push(cand.clone())
+                    if existing_files.lookup(recolo.domain.normalize_nfc(cand)) is .Some(actual) && !matched.contains(actual) {
+                        matched.insert(actual.clone(), true)
+                        names.push(actual)
                     }
                 }
             }
@@ -3419,8 +3598,9 @@ priv fn collect_export_media_files(
     let out: Vec<recolo.domain.AnkiMediaFile> = Vec.with_capacity(names.len())
     for name in names {
         let full = std.path.join(media_dir, name)
-        let bytes = std.sys.Fs.read(full)?
-        out.push(recolo.domain.AnkiMediaFile { name: name.clone(), bytes })
+        if read_regular_file_nofollow_bounded(full, recolo.domain.ANKI_MAX_MEDIA_FILE_BYTES)? is .Some(bytes) {
+            out.push(recolo.domain.AnkiMediaFile { name: name.clone(), bytes })
+        }
     }
     out
 }

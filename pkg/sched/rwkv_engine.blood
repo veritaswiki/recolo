@@ -1119,8 +1119,9 @@ priv fn group_norm_4x32_f32_at(
     }
 }
 
-priv fn softmax_f32(logits: [f32], mut probs: [f32]) {
+priv fn softmax_f32(logits: [f32], mut probs: [f32]) fails { RwkvError } {
     let n = logits.len()
+    check_all_finite_f32(logits, 0, n)?
     let max_v = logits[0]
     for i in 1u64..n {
         if logits[i] > max_v {
@@ -1805,7 +1806,7 @@ priv fn eval_head_p_simd(weights: [f32], pre: [f32; 128]) -> [f32; 4] fails { Rw
     check_all_finite_f32(p0, 0, 512)?
     relu_inplace_f32x8(mut p0, 0, 512)
     simd_linear_bias(4, 512, tensor_at(weights, 502), p0, tensor_at(weights, 503), mut p_logits)
-    softmax_f32(p_logits, mut out_p)
+    softmax_f32(p_logits, mut out_p)?
     out_p
 }
 
@@ -1853,7 +1854,7 @@ pub fn rwkv_step_weights_simd(
         layer_norm_f32(w0, tensor_at(weights, 494), tensor_at(weights, 495), RWKV_LN_EPS, mut w0_ln)
         simd_linear_bias(512, 128, tensor_at(weights, 496), w0_ln, tensor_at(weights, 497), mut w1)
         simd_linear_bias(128, 512, tensor_at(weights, 498), w1, tensor_at(weights, 499), mut w_logits)
-        softmax_f32(w_logits, mut out_w)
+        softmax_f32(w_logits, mut out_w)?
 
         let out_p = eval_head_p_simd(weights, pre)?
         return finalize_step_output(out_ahead_logits, out_w, out_p)?
@@ -1894,7 +1895,7 @@ pub fn rwkv_step_weights_simd(
     layer_norm_f32(w0, tensor_at(weights, 494), tensor_at(weights, 495), RWKV_LN_EPS, mut w0_ln)
     simd_linear_bias(512, 128, tensor_at(weights, 496), w0_ln, tensor_at(weights, 497), mut w1)
     simd_linear_bias(128, 512, tensor_at(weights, 498), w1, tensor_at(weights, 499), mut w_logits)
-    softmax_f32(w_logits, mut out_w)
+    softmax_f32(w_logits, mut out_w)?
 
     let out_p = eval_head_p_simd(weights, pre)?
     let out = finalize_step_output(out_ahead_logits, out_w, out_p)?
@@ -2143,7 +2144,7 @@ pub fn rwkv_step_blas(
         layer_norm_f32(w0, tensor_at(weights, 494), tensor_at(weights, 495), RWKV_LN_EPS, mut w0_ln)
         blas_linear_bias(512, 128, tensor_at(weights, 496), w0_ln, tensor_at(weights, 497), mut w1)?
         blas_linear_bias(128, 512, tensor_at(weights, 498), w1, tensor_at(weights, 499), mut w_logits)?
-        softmax_f32(w_logits, mut out_w)
+        softmax_f32(w_logits, mut out_w)?
 
         let p0: [f32; 512] = [0.0f32; 512]
         let p_logits: [f32; 4] = [0.0f32; 4]
@@ -2152,7 +2153,7 @@ pub fn rwkv_step_blas(
         check_all_finite_f32(p0, 0, 512)?
         relu_inplace_f32x8(mut p0, 0, 512)
         blas_linear_bias(4, 512, tensor_at(weights, 502), p0, tensor_at(weights, 503), mut p_logits)?
-        softmax_f32(p_logits, mut out_p)
+        softmax_f32(p_logits, mut out_p)?
 
         return finalize_step_output(out_ahead_logits, out_w, out_p)?
     }
@@ -2190,7 +2191,7 @@ pub fn rwkv_step_blas(
     layer_norm_f32(w0, tensor_at(weights, 494), tensor_at(weights, 495), RWKV_LN_EPS, mut w0_ln)
     blas_linear_bias(512, 128, tensor_at(weights, 496), w0_ln, tensor_at(weights, 497), mut w1)?
     blas_linear_bias(128, 512, tensor_at(weights, 498), w1, tensor_at(weights, 499), mut w_logits)?
-    softmax_f32(w_logits, mut out_w)
+    softmax_f32(w_logits, mut out_w)?
 
     let p0: [f32; 512] = [0.0f32; 512]
     let p_logits: [f32; 4] = [0.0f32; 4]
@@ -2199,7 +2200,7 @@ pub fn rwkv_step_blas(
     check_all_finite_f32(p0, 0, 512)?
     relu_inplace_f32x8(mut p0, 0, 512)
     blas_linear_bias(4, 512, tensor_at(weights, 502), p0, tensor_at(weights, 503), mut p_logits)?
-    softmax_f32(p_logits, mut out_p)
+    softmax_f32(p_logits, mut out_p)?
 
     let out = finalize_step_output(out_ahead_logits, out_w, out_p)?
     states.card = move staged.card
@@ -2657,7 +2658,7 @@ priv fn batch_finalize_head_p(p_logits: [f32], batch: u64) -> Vec<RwkvQueryOutpu
     let out_p: [f32; 4] = [0.0f32; 4]
     for b in 0u64..batch {
         let off = b * 4u64
-        softmax_f32(p_logits[off..off + 4u64], mut out_p)
+        softmax_f32(p_logits[off..off + 4u64], mut out_p)?
         out.push(finalize_query_output(out_p)?)
     }
     out
@@ -2678,9 +2679,9 @@ priv fn batch_finalize_all_heads(
             out_ahead[j] = ahead_logits[off128 + j]
         }
         let out_w: [f32; 128] = [0.0f32; 128]
-        softmax_f32(w_logits[off128..off128 + 128u64], mut out_w)
+        softmax_f32(w_logits[off128..off128 + 128u64], mut out_w)?
         let out_p: [f32; 4] = [0.0f32; 4]
-        softmax_f32(p_logits[off4..off4 + 4u64], mut out_p)
+        softmax_f32(p_logits[off4..off4 + 4u64], mut out_p)?
         out.push(finalize_step_output(out_ahead, out_w, out_p)?)
     }
     out

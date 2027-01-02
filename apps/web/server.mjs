@@ -780,35 +780,52 @@ export function createGatewayServer(options) {
       );
     }
 
-    const stemRaw = baseClean.slice(0, baseClean.length - ext.length) || 'media';
-    const stem = stemRaw.slice(0, 80);
+    const stemRaw = baseClean
+      .slice(0, baseClean.length - ext.length)
+      .replace(/\.{2,}/g, '_')
+      .replace(/^\.+|\.+$/g, '') || 'media';
+    const stem = stemRaw.slice(0, 80).replace(/\.+$/, '') || 'media';
     const shaHex = crypto.createHash('sha256').update(dataBuf).digest('hex');
 
     const mediaDir = path.join(vaultDir, 'media');
     await fsp.mkdir(mediaDir, { recursive: true });
 
-    let finalName = `${stem}${ext}`;
-    const candidatePath = path.join(mediaDir, finalName);
-    try {
-      const existingBuf = await fsp.readFile(candidatePath);
-      const existingSha = crypto.createHash('sha256').update(existingBuf).digest('hex');
-      if (existingSha === shaHex) {
-        sendJson(res, 200, {
-          ok: true,
-          result: {
-            filename: finalName,
-            rel_path: `media/${finalName}`,
-            url: `/media/${encodeURIComponent(finalName)}`,
-            bytes: dataBuf.length,
-            mime: getMimeType(finalName),
-            deduplicated: true,
-          },
-        });
-        return;
+    const existingByKey = new Map();
+    for (const entry of await fsp.readdir(mediaDir)) {
+      const key = entry.normalize('NFC').toLowerCase();
+      if (!existingByKey.has(key)) existingByKey.set(key, entry);
+    }
+
+    let finalName = null;
+    for (const candidate of [`${stem}${ext}`, `${stem}-${shaHex.slice(0, 8)}${ext}`]) {
+      const existingName = existingByKey.get(candidate.normalize('NFC').toLowerCase());
+      if (!existingName) {
+        finalName = candidate;
+        break;
       }
-      finalName = `${stem}-${shaHex.slice(0, 8)}${ext}`;
-    } catch {
-      // File does not exist yet; keep `finalName`.
+      try {
+        const existingBuf = await fsp.readFile(path.join(mediaDir, existingName));
+        const existingSha = crypto.createHash('sha256').update(existingBuf).digest('hex');
+        if (existingSha === shaHex) {
+          sendJson(res, 200, {
+            ok: true,
+            result: {
+              filename: existingName,
+              rel_path: `media/${existingName}`,
+              url: `/media/${encodeURIComponent(existingName)}`,
+              bytes: dataBuf.length,
+              mime: getMimeType(existingName),
+              deduplicated: true,
+            },
+          });
+          return;
+        }
+      } catch {
+        // Entry disappeared or is unreadable; try the hashed candidate instead.
+      }
+    }
+    if (!finalName) {
+      throw new HttpError(409, 'MEDIA_CONFLICT', 'Media filename conflict');
     }
 
     const finalPath = path.join(mediaDir, finalName);
@@ -1105,7 +1122,9 @@ export function createGatewayServer(options) {
       const ext = path.extname(resolved.filePath).toLowerCase();
       const mediaHeaders = { 'Content-Security-Policy': MEDIA_CSP };
       if (DANGEROUS_MEDIA_SERVE_EXTS.has(ext) || !/^(image|audio|video)\//.test(getMimeType(resolved.filePath))) {
-        mediaHeaders['Content-Disposition'] = `attachment; filename="${path.basename(resolved.filePath).replace(/"/g, '_')}"`;
+        const baseName = path.basename(resolved.filePath);
+        const asciiName = baseName.replace(/[^\x20-\x7e]|["\\]/g, '_') || 'attachment';
+        mediaHeaders['Content-Disposition'] = `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(baseName)}`;
         mediaHeaders['Content-Type'] = 'application/octet-stream';
       }
       await serveFile(req, res, resolved.filePath, resolved.stat, {

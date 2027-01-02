@@ -386,6 +386,9 @@ pub fn decode_anki_media_entries(bytes: [u8]) -> AnkiMediaEntries fails { AnkiCo
             .Some(f) => {
                 match f.number() {
                     1u32 => {
+                        if out.len() >= ANKI_MAX_ZIP_ENTRIES {
+                            fail AnkiCodecError.SizeLimitExceeded
+                        }
                         let child = try { r.child(bytes, f)? } catch { e => fail map_proto_error(e) }
                         let entry = decode_anki_media_entry_reader(mut child, bytes)?
                         out.push(entry)

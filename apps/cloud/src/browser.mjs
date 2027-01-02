@@ -42,14 +42,18 @@ function matches(ctx,c,token) {
       case 'cid': return value.split(',').includes(c.card_uid);
       case 'added': case 'edited': return ctx.day - ctx.getDay(field === 'added' ? c.created_at_ms : c.updated_at_ms) < Number(value);
       case 'rated': {
-        const [days,rating] = value.split(':').map(Number);
-        return ctx.events.some(e => e.card_uid === c.card_uid && ctx.day - e.day_offset < days && (!rating || e.rating === rating));
+        const parts = value.split(':');
+        const days = Number(parts[0]);
+        if (!(days > 0)) return false;
+        const rating = parts.length > 1 ? Number(parts[1]) : null;
+        if (parts.length > 1 && (!Number.isInteger(rating) || rating < 1 || rating > 4)) return false;
+        return ctx.events.some(e => e.card_uid === c.card_uid && ctx.day - e.day_offset < days && (rating == null || e.rating === rating));
       }
       case 'prop': {
         const m = /^(ivl|interval|reps|lapses|due|s|d|stability|difficulty|retrievability|r)(<=|>=|!=|=|<|>)(-?\d+(?:\.\d+)?)$/.exec(value);
         if (!m) return false;
         const x = ({ivl:c.interval_days,interval:c.interval_days,reps:c.reps,lapses:c.lapses,
-          due:ctx.getDay(c.due_at_ms)-ctx.day, s:c.fsrs_s,stability:c.fsrs_s,d:c.fsrs_d,difficulty:c.fsrs_d,
+          due:c.state === 'new' ? null : ctx.getDay(c.due_at_ms)-ctx.day, s:c.fsrs_s,stability:c.fsrs_s,d:c.fsrs_d,difficulty:c.fsrs_d,
           retrievability:c.retrievability,r:c.retrievability})[m[1]];
         const y = Number(m[3]);
         return x != null && ({'<':x<y,'<=':x<=y,'=':x===y,'!=':x!==y,'>=':x>=y,'>':x>y})[m[2]];
@@ -78,7 +82,8 @@ function compile(ctx,query) {
       const predicate = word === '(' ? group() : c => matches(ctx,c,word);
       groups.at(-1).push(negative ? c => !predicate(c) : predicate);
     }
-    return c => groups.some(tests => tests.every(test => test(c)));
+    const active = groups.filter(tests => tests.length);
+    return active.length ? c => active.some(tests => tests.every(test => test(c))) : () => true;
   }
   return group();
 }

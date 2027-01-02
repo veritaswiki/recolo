@@ -183,12 +183,7 @@ priv fn run_one_hybrid_work(move work: HybridWork) -> Option<HybridReply>
     defer HybridWork.release(move work)
     if work.job.is_cancelled() { return .None }
     let reply = std.sync.Shared.with(work.model) { model =>
-        if work.backend == .Blas {
-            let local_cancel = std.sync.Atomic.new(false)
-            try recolo.sched.run_instant_rerank(model, .Blas, work.job.snapshot, local_cancel)
-        } else {
-            try recolo.sched.run_instant_rerank_simd_shared(model, work.job.snapshot, work.job.cancel)
-        }
+        try recolo.sched.run_instant_rerank_shared(model, work.backend, work.job.snapshot, work.job.cancel)
     }
     if work.job.is_cancelled() { return .None }
     match move reply {

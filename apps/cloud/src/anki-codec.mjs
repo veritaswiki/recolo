@@ -107,10 +107,12 @@ export function readPackage(data) {
   const names = new Set();
   let remaining = limits.archive;
   const parts = unzipSync(data,{filter:file => {
-    if (file.originalSize > remaining || names.size > limits.files + 6) throw tooLarge();
-    check(/^(collection\.anki(?:2|21|21b)|media|meta|\d+)$/.test(file.name) && !names.has(file.name));
+    const entrySize = Math.max(file.originalSize, file.size);
+    if (entrySize > remaining || names.size > limits.files + 6) throw tooLarge();
+    check((file.compression !== 0 || file.size === file.originalSize) &&
+      /^(collection\.anki(?:2|21|21b)|media|meta|\d+)$/.test(file.name) && !names.has(file.name));
     names.add(file.name);
-    remaining -= file.originalSize;
+    remaining -= entrySize;
     return true;
   }});
   const modern = !!parts['collection.anki21b'];
@@ -123,7 +125,7 @@ export function readPackage(data) {
   check(db && text(db.subarray(0,16)) === 'SQLite format 3\0');
   if (db.length > limits.json) throw tooLarge();
   const media = [];
-  if (parts.media) {
+  if (parts.media?.length) {
     const manifest = read('media',limits.json);
     if (modern) {
       for (const [key,entry] of fields(manifest)) {

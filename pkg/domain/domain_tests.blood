@@ -318,3 +318,35 @@ Outside $z$ and {{c2::ok}}"#
     let triple_bs = render_safe_html(r#"\\\$x$"#)
     assert !triple_bs.contains("recolo-math-inline")
 }
+
+test "render_card_html renders nested clozes consistently with extract_cloze_ordinals" {
+    let src = "{{c1::outer {{c2::inner}}}}"
+    let ords = extract_cloze_ordinals(src)
+    assert ords.len() == 2u64
+    assert ords[0] == 1u32
+    assert ords[1] == 2u32
+
+    let q2 = render_card_html(src, .Question { active_ordinal: 2u32 })
+    assert !q2.contains("{{c2::")
+    assert !q2.contains("inner")
+    assert q2.contains("outer ")
+    assert q2.contains(r#"data-cloze="2">[...]</span>"#)
+
+    let a2 = render_card_html(src, .Answer { active_ordinal: 2u32 })
+    assert !a2.contains("{{c2::")
+    assert a2.contains(r#"data-cloze="2">inner</span>"#)
+
+    let q1 = render_card_html(src, .Question { active_ordinal: 1u32 })
+    assert !q1.contains("outer")
+    assert !q1.contains("inner")
+    assert q1.contains(r#"data-cloze="1">[...]</span>"#)
+
+    let a1 = render_card_html(src, .Answer { active_ordinal: 1u32 })
+    assert !a1.contains("{{c2::")
+    assert a1.contains(r#"data-cloze="1">outer inner</span>"#)
+
+    let prev = render_card_html(src, .PreviewAll)
+    assert !prev.contains("{{c2::")
+    assert prev.contains(r#"data-cloze="1">"#)
+    assert prev.contains(r#"data-cloze="2">inner</span>"#)
+}

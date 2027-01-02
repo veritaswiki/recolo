@@ -64,13 +64,17 @@ priv fn execute_bg_gguf(path: str) -> BgGgufOutcome
     if !exists {
         return .Missing
     }
-    let raw_res: Result<Vec<u8>, str> = try {
-        .Ok(std.sys.Fs.read(path)?)
+    let raw_res: Result<GgufFileRead, str> = try {
+        .Ok(read_gguf_file_bounded(path)?)
     } catch {
         e => .Err("$e"),
     }
     let raw = match move raw_res {
-        .Ok(bytes) => bytes,
+        .Ok(.Bytes { raw }) => raw,
+        .Ok(.TooLarge { size, limit }) => return .Invalid {
+            reason: rwkv_load_error_reason(.FileTooLarge { size, limit }),
+        },
+        .Ok(.NotRegularFile) => return .IoFailed { detail: "path is not a regular file" },
         .Err(detail) => return .IoFailed { detail },
     }
     try {

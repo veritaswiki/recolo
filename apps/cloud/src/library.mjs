@@ -159,10 +159,19 @@ export function saveNote(ctx, p) {
   if (p.note_uid) checkRevision(p.expected_revision, ctx.noteRev(n), 'NOTE');
   const previous = n.note_type_uid === typeId ? cardOrdinals(type, JSON.parse(n.fields_json)) : [];
   const oldDeck = n.deck_uid;
+  const existingRefs = n.anki_guid
+    ? new Set([
+        ...ctx.v.files.map(f => f.path.normalize('NFC')),
+        ...JSON.parse(n.media_refs_json || '[]').map(r => (r.startsWith('media/') ? r : 'media/' + r).normalize('NFC')),
+      ])
+    : null;
+  const fieldMedia = existingRefs
+    ? mediaRefs(fields).filter(r => existingRefs.has(r.normalize('NFC')))
+    : mediaRefs(fields);
   Object.assign(n, {deck_uid: deck.uid, note_kind: type.note_type.kind === 'cloze' ? 'cloze' : 'basic',
     front_md: fields[0] || '', back_md: fields[1] || '', extra_md: fields[2] || '',
     note_type_uid: type.note_type.uid, fields_json: JSON.stringify(fields),
-    media_refs_json: JSON.stringify([...new Set([...strings(p.media_refs || []), ...mediaRefs(fields)])])});
+    media_refs_json: JSON.stringify([...new Set([...strings(p.media_refs || []), ...fieldMedia])])});
   setTags(n, p.tags || [], ctx.stamp);
   const active = syncCards(ctx, n, type, previous, oldDeck);
   requireValue(active.size, '没有生成卡片，请检查正面或填空标记。Check the question or cloze markers.');

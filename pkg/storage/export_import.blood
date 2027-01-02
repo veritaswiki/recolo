@@ -425,17 +425,27 @@ priv fn decode_retractions_jsonl(raw: str) -> Vec<EventRetractionRecord> fails {
     out
 }
 
-priv fn build_media_manifest(notes: [NoteRecord]) -> MediaManifest
+priv fn build_media_manifest(notes: [NoteRecord], decks: [DeckRecord]) -> MediaManifest
     fails { Error, std.json.Bad }
 {
+    let live_decks: Map<str, bool> = Map.new()
+    for d in decks {
+        if d.deleted_at_ms is .None {
+            live_decks.insert(d.uid.clone(), true)
+        }
+    }
     // Each note occurs once. The last contributor to a path is sufficient
     // to deduplicate its repeated references, with no growing vector copies.
     let by_path: Map<str, u64> = Map.new()
     let grouped: Vec<Vec<str>> = Vec.new()
     let paths: Vec<str> = Vec.new()
     for n in notes {
+        let is_live = n.deleted_at_ms is .None && live_decks.contains(n.deck_uid)
         for r in decode_str_list_json(n.media_refs_json)? {
             let clean = validate_media_rel_path(r)?
+            if !is_live {
+                continue
+            }
             let slot = match by_path.lookup(clean) {
                 .Some(i) => i,
                 .None => {
@@ -668,7 +678,7 @@ priv fn write_export(move data: ExportReadData, export_dir: str, rwkv_ref: Optio
         deck_files.push(rel)
     }
 
-    let media_manifest = build_media_manifest(notes.view_of())?
+    let media_manifest = build_media_manifest(notes.view_of(), decks.view_of())?
     let media_ref_count = media_manifest.entries.len()
     let media_manifest_path = std.path.join(media_dir, "manifest.json")
     std.sys.write_text(media_manifest_path, std.json.encode<MediaManifest>(media_manifest))?

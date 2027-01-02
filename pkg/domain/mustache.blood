@@ -1223,15 +1223,18 @@ priv fn must_tokenize_math_html(html: str) -> str {
     out
 }
 
-/// Scans a template for `{{type:Field}}` or `{{type:cloze:Field}}` and returns
-/// `(found, expected_answer)` for the first type-answer tag.
+/// Scans a template for active `{{type:Field}}` or `{{type:cloze:Field}}` tags (honoring
+/// `{{#Field}}`/`{{^Field}}` conditional section truthiness and skipping `{{!...}}` comments)
+/// and returns `(found, expected_answer)` for the first active type-answer tag.
 priv fn must_find_type_answer_info(
     template: str,
     fields: [TemplateField],
-    cloze_ordinal: u32,
+    tags: [str],
+    meta: MustacheMeta,
+    depth: u32,
 ) -> (bool, Option<str>) {
     let n = template.len()
-    if std.text.find_byte_in(template, 0, n, 58) == n {
+    if std.text.find_byte_in(template, 0, n, 123) == n {
         return (false, .None)
     }
     let no_triple_close = false
@@ -1240,31 +1243,66 @@ priv fn must_find_type_answer_info(
         if i + 1 < n && std.text.byte(template, i + 1) == 123 {
             match must_parse_tag_bounds(template, i, no_triple_close) {
                 .Found { t0, t1, next_i } => {
-                    if std.text.find_byte_in(template, t0, t1, 58) != t1 {
-                        let inner: view str = template[t0..t1]
-                        match must_strip_prefix_ci(inner, "type:cloze:") {
-                            .Some(fname) => {
-                                let exp = match must_lookup_field_index(fields, fname) {
-                                    .Some(idx) => must_extract_cloze_expected(fields[idx].value, cloze_ordinal),
-                                    .None => "",
-                                }
-                                return (true, .Some(exp))
+                    if t1 > t0 {
+                        let b0 = std.text.byte(template, t0)
+                        if b0 == 33 || b0 == 47 {
+                            // Comment `{{!...}}` or stray close `{{/...}}`: skip.
+                            if next_i >= n {
+                                return (false, .None)
                             }
-                            .None => ()
+                            i = std.text.find_byte_in(template, next_i, n, 123)
+                            continue
                         }
-                        match must_strip_prefix_ci(inner, "type:") {
-                            .Some(rest) => {
-                                let fname = match must_strip_prefix_ci(rest, "text:") {
-                                    .Some(inner_f) => inner_f,
-                                    .None => rest,
+                        if b0 == 35 || b0 == 94 {
+                            let is_inverted = b0 == 94
+                            let (k0, k1) = san_trim_ws_bounds(template, t0 + 1, t1)
+                            let key_view: view str = template[k0..k1]
+                            let (body_end, after_close) = must_find_section_close(template, next_i, key_view)
+                            if depth < MUST_MAX_SECTION_DEPTH {
+                                let truthy = must_key_is_truthy_slices(fields, tags, meta, key_view)
+                                let show = if is_inverted { !truthy } else { truthy }
+                                if show {
+                                    let body_view: view str = template[next_i..body_end]
+                                    let (sub_found, sub_exp) = must_find_type_answer_info(
+                                        body_view, fields, tags, meta, depth + 1u32,
+                                    )
+                                    if sub_found {
+                                        return (true, sub_exp)
+                                    }
                                 }
-                                let exp = match must_lookup_field_index(fields, fname) {
-                                    .Some(idx) => strip_html_to_plain_text(extract_sound_tags(fields[idx].value).text_without_sounds),
-                                    .None => "",
-                                }
-                                return (true, .Some(exp))
                             }
-                            .None => ()
+                            if after_close >= n {
+                                return (false, .None)
+                            }
+                            i = std.text.find_byte_in(template, after_close, n, 123)
+                            continue
+                        }
+                        if std.text.find_byte_in(template, t0, t1, 58) != t1 {
+                            let inner: view str = template[t0..t1]
+                            match must_strip_prefix_ci(inner, "type:cloze:") {
+                                .Some(fname) => {
+                                    let exp = match must_lookup_field_index(fields, fname) {
+                                        .Some(idx) => must_extract_cloze_expected(fields[idx].value, meta.cloze_ordinal),
+                                        .None => "",
+                                    }
+                                    return (true, .Some(exp))
+                                }
+                                .None => ()
+                            }
+                            match must_strip_prefix_ci(inner, "type:") {
+                                .Some(rest) => {
+                                    let fname = match must_strip_prefix_ci(rest, "text:") {
+                                        .Some(inner_f) => inner_f,
+                                        .None => rest,
+                                    }
+                                    let exp = match must_lookup_field_index(fields, fname) {
+                                        .Some(idx) => strip_html_to_plain_text(extract_sound_tags(fields[idx].value).text_without_sounds),
+                                        .None => "",
+                                    }
+                                    return (true, .Some(exp))
+                                }
+                                .None => ()
+                            }
                         }
                     }
                     if next_i >= n {
@@ -1409,11 +1447,14 @@ priv fn must_pick_frontside_marker(afmt: str, fields: [TemplateField], front_san
 }
 
 /// Splices already-sanitized `front_sanitized` HTML in place of `marker` inside `sanitized` back HTML.
-/// Tracks `<...>` tag boundaries so a marker inside an attribute value is HTML-escaped rather than
-/// injected as raw HTML, preserving strict XSS invariants while avoiding double sanitization.
-priv fn must_splice_frontside(move sanitized: str, marker: str, front_sanitized: str) -> str {
+/// Tracks `<...>` tag boundaries so a marker inside an attribute value (or mirrored inside a
+/// `.recolo-math-*` element whose `data-latex` contained the marker) is HTML-escaped rather than
+/// injected as raw HTML. Returns `(spliced, saw_in_tag)` so the caller re-runs `sanitize_anki_html`
+/// whenever `marker` appeared inside any HTML tag attribute (closing `img[src]`/`style`/`href`/`class`
+/// placeholder bypasses while preserving the zero-double-sanitize fast path for normal text-node usage).
+priv fn must_splice_frontside(move sanitized: str, marker: str, front_sanitized: str) -> (str, bool) {
     if !sanitized.contains(marker) {
-        return sanitized
+        return (sanitized, false)
     }
     let n = sanitized.len()
     let ml = marker.len()
@@ -1421,16 +1462,32 @@ priv fn must_splice_frontside(move sanitized: str, marker: str, front_sanitized:
     let out = std.text.with_capacity(n + front_sanitized.len())
     let seg_start: u64 = 0
     let in_tag = false
+    let saw_in_tag = false
+    let tag_start: u64 = 0
+    let tag_had_marker = false
+    let escape_math_text = false
     let i: u64 = 0
     while i < n {
         let b = std.text.byte(sanitized, i)
         if b == 60 {
             in_tag = true
+            tag_start = i
+            tag_had_marker = false
+            if i + 1 < n && std.text.byte(sanitized, i + 1) == 47 {
+                escape_math_text = false
+            }
             i = i + 1
             continue
         }
         if b == 62 {
+            if tag_had_marker {
+                let tag_slice: view str = sanitized[tag_start..i]
+                if tag_slice.contains("data-latex=") {
+                    escape_math_text = true
+                }
+            }
             in_tag = false
+            tag_had_marker = false
             i = i + 1
             continue
         }
@@ -1439,6 +1496,10 @@ priv fn must_splice_frontside(move sanitized: str, marker: str, front_sanitized:
                 out.push(sanitized[seg_start..i])
             }
             if in_tag {
+                saw_in_tag = true
+                tag_had_marker = true
+                san_push_html_escaped(mut out, front_sanitized)
+            } else if escape_math_text {
                 san_push_html_escaped(mut out, front_sanitized)
             } else {
                 out.push(front_sanitized)
@@ -1459,7 +1520,7 @@ priv fn must_splice_frontside(move sanitized: str, marker: str, front_sanitized:
     if seg_start < n {
         out.push(sanitized[seg_start..n])
     }
-    out
+    (out, saw_in_tag)
 }
 
 /// Full v0.5 typed-note card rendering pipeline:
@@ -1490,12 +1551,6 @@ pub fn render_note_card(
         return render_note_card(qfmt, afmt, css, parsed.view_of(), tags, deck_full_path,
             note_type_name, card_template_name, cloze_ordinal, typed_answer, false)
     }
-    let (front_has_type, front_expected) = must_find_type_answer_info(qfmt, fields, cloze_ordinal)
-    let (has_type_answer, type_answer_expected) = if front_has_type {
-        (true, front_expected)
-    } else {
-        must_find_type_answer_info(afmt, fields, cloze_ordinal)
-    }
 
     let meta = MustacheMeta {
         deck_full_path: deck_full_path.clone(),
@@ -1509,6 +1564,7 @@ pub fn render_note_card(
             .None => .None,
         },
     }
+    let (front_has_type, front_expected) = must_find_type_answer_info(qfmt, fields, tags, meta, 0u32)
     let front_expanded = must_render_slices(qfmt, fields, tags, meta, 0u32)
     let front_extracted = extract_sound_tags(front_expanded)
     let front_math = must_tokenize_math_html(front_extracted.text_without_sounds)
@@ -1525,16 +1581,39 @@ pub fn render_note_card(
     } else {
         ""
     }
-    meta.front_side_html = if use_fs_marker { fs_marker.clone() } else { front_sanitized.clone() }
     meta.is_answer = true
-    let back_expanded = must_render_slices(afmt, fields, tags, meta, 0u32)
-    let back_extracted = extract_sound_tags(back_expanded)
-    let back_math = must_tokenize_math_html(back_extracted.text_without_sounds)
-    let back_sanitized_raw = sanitize_anki_html(back_math)
-    let back_sanitized = if use_fs_marker {
-        must_splice_frontside(move back_sanitized_raw, fs_marker, front_sanitized)
+    meta.front_side_html = front_sanitized.clone()
+    let (has_type_answer, type_answer_expected) = if front_has_type {
+        (true, front_expected)
     } else {
-        back_sanitized_raw
+        must_find_type_answer_info(afmt, fields, tags, meta, 0u32)
+    }
+
+    let (back_sanitized, back_sounds) = if use_fs_marker {
+        meta.front_side_html = fs_marker.clone()
+        let back_expanded = must_render_slices(afmt, fields, tags, meta, 0u32)
+        let back_extracted = extract_sound_tags(back_expanded)
+        let sound_has_marker = for sf in back_extracted.sound_files {
+            if sf.contains(fs_marker) { break true }
+        } else { false }
+        let back_math = must_tokenize_math_html(back_extracted.text_without_sounds)
+        let back_sanitized_raw = sanitize_anki_html(back_math)
+        if !sound_has_marker {
+            let (spliced, saw_in_tag) = must_splice_frontside(move back_sanitized_raw, fs_marker, front_sanitized)
+            let final_back = if saw_in_tag { sanitize_anki_html(spliced) } else { spliced }
+            (final_back, back_extracted.sound_files)
+        } else {
+            meta.front_side_html = front_sanitized.clone()
+            let full_expanded = must_render_slices(afmt, fields, tags, meta, 0u32)
+            let full_extracted = extract_sound_tags(full_expanded)
+            let full_math = must_tokenize_math_html(full_extracted.text_without_sounds)
+            (sanitize_anki_html(full_math), full_extracted.sound_files)
+        }
+    } else {
+        let back_expanded = must_render_slices(afmt, fields, tags, meta, 0u32)
+        let back_extracted = extract_sound_tags(back_expanded)
+        let back_math = must_tokenize_math_html(back_extracted.text_without_sounds)
+        (sanitize_anki_html(back_math), back_extracted.sound_files)
     }
 
     let back_html = must_wrap_scoped_card(scoped_css, back_sanitized)
@@ -1543,7 +1622,7 @@ pub fn render_note_card(
         front_html,
         back_html,
         front_sounds: front_extracted.sound_files,
-        back_sounds: back_extracted.sound_files,
+        back_sounds,
         has_type_answer,
         type_answer_expected,
     }

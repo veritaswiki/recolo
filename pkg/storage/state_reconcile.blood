@@ -2041,7 +2041,7 @@ priv fn sync_card_rwkv_curves_after_reconcile(
                 st_del.bind(1u32, bsqlite.OwnedVal.text(uid.clone()))?
                 step_and_reset_stmt(mut st_del, mut tx)?
                 if card_map.lookup(uid) is .Some(card) {
-                    if update_visible_due {
+                    if update_visible_due || card.rwkv_due_at_ms == .Some(card.due_at_ms) {
                         let day = recolo.domain.day_offset_since_epoch(
                             card.fsrs_due_at_ms, meta.epoch_day_utc, tz_offset_s, meta.day_rollover_hour,
                         )
@@ -2264,12 +2264,31 @@ pub fn reconcile_state_store_with_db_tz(
     needs { std.sys.Fs, blas.Blas }
     fails { bsqlite.Error, StateStoreError }
 {
+    reconcile_state_store_with_db_tz_mode(mut db, mut store, model, backend, tz_offset_s, false)?
+}
+
+priv fn reconcile_state_store_with_db_tz_mode(
+    mut db: bsqlite.Database,
+    mut store: StateStore,
+    model: recolo.sched.RwkvModel,
+    backend: recolo.sched.RwkvBackend,
+    tz_offset_s: i64,
+    allow_visible_when_fsrs7: bool,
+) -> ReconcileAction
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error, StateStoreError }
+{
     if model.identity != store.identity {
         fail StateStoreError.IdentityMismatch
     }
     let meta = read_vault_meta(mut db)?
     let active_sched = decode_active_scheduler_json(meta.active_scheduler_json)
-    let update_visible_due = !(active_sched is recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { .. })
+    let update_visible_due = if allow_visible_when_fsrs7 {
+        !(active_sched is recolo.sched.ActiveScheduler.RwkvRebuildingFallbackFsrs7 { .. })
+    } else {
+        active_sched is recolo.sched.ActiveScheduler.RwkvCurve { .. }
+            || active_sched is recolo.sched.ActiveScheduler.RwkvHybrid { .. }
+    }
 
     let events = list_effective_events(mut db)?
     let prefixes = compute_effective_prefix_chain(events.view_of())
@@ -2647,7 +2666,7 @@ pub fn undo_review_rwkv(
                 tz_offset_s,
                 retraction_uid,
             )?
-            let rec = reconcile_state_store_with_db_tz(mut db, mut store, model, backend, tz_offset_s)?
+            let rec = reconcile_state_store_with_db_tz_mode(mut db, mut store, model, backend, tz_offset_s, true)?
             UndoRwkvOutcome.CheckpointReplay {
                 retraction,
                 reconcile: rec,

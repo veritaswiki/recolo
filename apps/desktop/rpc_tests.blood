@@ -817,3 +817,275 @@ test "RPC demo seed preserves user media and does not partially populate a confl
         assert state.get("totals")?.get("decks")?.as_u64() == .Some(0u64)
     }
 }
+
+test "RPC browser.bulk reset clears stale undo target and reconciles RWKV store" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/rpc-bulk-reset-undo", 0, false)?
+        defer srv.close()
+        let deck = rpc_test_ok_result(mut srv, r#"{"id":1,"method":"deck.create","params":{"name":"ResetDeck"}}"#)?
+        let did = deck.get("deck_uid")?.as_str() ?? ""
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":2,\"method\":\"editor.save_note\",\"params\":{\"deck_uid\":\"${did}\",\"field_values\":[\"Q1\",\"A1\"]}}")?
+        let st1 = rpc_test_ok_result(mut srv, r#"{"id":3,"method":"vault.state","params":{"include_review":true}}"#)?
+        let cid = st1.get("active_card")?.get("card_uid")?.as_str() ?? ""
+        assert !cid.is_empty()
+
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":4,\"method\":\"review.commit\",\"params\":{\"card_uid\":\"${cid}\",\"rating\":3,\"duration_ms\":1000}}")?
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":5,\"method\":\"browser.bulk\",\"params\":{\"action\":\"reset\",\"card_uids\":[\"${cid}\"]}}")?
+
+        let st2 = rpc_test_ok_result(mut srv, r#"{"id":6,"method":"vault.state"}"#)?
+        assert st2.get("can_undo")?.as_bool() == .Some(false)
+        assert st2.get("undo_event_uid")?.is_null()
+
+        // Must return INVALID_STATE (no effective event), never DB_ERROR (UNIQUE constraint on duplicate retraction).
+        let undo_resp = rpc_test_call(mut srv, r#"{"id":7,"method":"review.undo","params":{}}"#)?
+        assert undo_resp.get("ok")?.as_bool() == .Some(false)
+        assert undo_resp.get("error")?.get("code")?.as_str() == .Some("INVALID_STATE")
+    }
+}
+
+test "RPC deck.rename and deck.move do not leak newly created parent decks on path collision" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/rpc-deck-atomic", 0, false)?
+        defer srv.close()
+        let d_a = rpc_test_ok_result(mut srv, r#"{"id":1,"method":"deck.create","params":{"name":"A"}}"#)?
+        let uid_a = d_a.get("deck_uid")?.as_str() ?? ""
+        let d_target = rpc_test_ok_result(mut srv, r#"{"id":2,"method":"deck.create","params":{"name":"Existing::A"}}"#)?
+        let _ = d_target
+        // Soft-delete Existing so recreating Existing::A collides with Existing::A's unique full_path.
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":3,\"method\":\"deck.delete\",\"params\":{\"deck_uid\":\"${d_target.get("deck_uid")?.as_str() ?? ""}\"}}")?
+
+        // Rename A -> BrandNew::Sub::Existing::A? No: rename A -> Existing::A when Existing is soft-deleted!
+        // First soft-delete Existing too so neither Existing nor Existing::A is live.
+        let st0 = rpc_test_ok_result(mut srv, r#"{"id":4,"method":"vault.state"}"#)?
+        let decks0 = st0.get("decks")?
+        let existing_uid = ""
+        for i in 0u64..decks0.len() {
+            if decks0.at(i)?.get("full_path")?.as_str() == .Some("Existing") {
+                existing_uid = decks0.at(i)?.get("uid")?.as_str() ?? ""
+            }
+        }
+        assert !existing_uid.is_empty()
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":5,\"method\":\"deck.delete\",\"params\":{\"deck_uid\":\"${existing_uid}\"}}")?
+
+        // Attempting to move A under Existing (which has soft-deleted Existing::A) fails on UNIQUE(full_path)
+        // and MUST NOT resurrect Existing as a live deck!
+        let bad_move = rpc_test_call(mut srv, "{\"id\":6,\"method\":\"deck.move\",\"params\":{\"deck_uid\":\"${uid_a}\",\"target_parent_path\":\"Existing\"}}")?
+        assert bad_move.get("ok")?.as_bool() == .Some(false)
+
+        let st1 = rpc_test_ok_result(mut srv, r#"{"id":7,"method":"vault.state"}"#)?
+        assert st1.get("totals")?.get("decks")?.as_u64() == .Some(1u64)
+
+        // Attempting to rename A to "Existing::A" also fails and MUST NOT resurrect Existing!
+        let bad_ren = rpc_test_call(mut srv, "{\"id\":8,\"method\":\"deck.rename\",\"params\":{\"deck_uid\":\"${uid_a}\",\"name\":\"Existing::A\"}}")?
+        assert bad_ren.get("ok")?.as_bool() == .Some(false)
+
+        let st2 = rpc_test_ok_result(mut srv, r#"{"id":9,"method":"vault.state"}"#)?
+        assert st2.get("totals")?.get("decks")?.as_u64() == .Some(1u64)
+    }
+}
+
+test "RPC review.custom_study increase_limits preserves limits above 9999 up to 999999" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/rpc-custom-limits", 0, false)?
+        defer srv.close()
+        let deck = rpc_test_ok_result(mut srv, r#"{"id":1,"method":"deck.create","params":{"name":"BigDeck"}}"#)?
+        let did = deck.get("deck_uid")?.as_str() ?? ""
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":2,\"method\":\"deck.set_limits\",\"params\":{\"deck_uid\":\"${did}\",\"new_limit\":50000,\"review_limit\":60000}}")?
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":3,\"method\":\"review.custom_study\",\"params\":{\"mode\":\"increase_limits\",\"deck_uid\":\"${did}\",\"extra_new\":10,\"extra_review\":50}}")?
+
+        let st = rpc_test_ok_result(mut srv, r#"{"id":4,"method":"vault.state"}"#)?
+        let d0 = st.get("decks")?.at(0u64)?
+        assert d0.get("new_limit")?.as_i64() == .Some(50010)
+        assert d0.get("review_limit")?.as_i64() == .Some(60050)
+    }
+}
+
+test "RPC rpc_param_opt_i64 rejects out-of-range finite floats instead of wrapping to i64::MIN" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/rpc-float-i64", 0, false)?
+        defer srv.close()
+        let r1 = rpc_test_call(mut srv, r#"{"id":1,"method":"stats.report","params":{"period_days":1e30}}"#)?
+        assert r1.get("ok")?.as_bool() == .Some(false)
+        assert r1.get("error")?.get("code")?.as_str() == .Some("INVALID_PARAMS")
+
+        let r2 = rpc_test_call(mut srv, r#"{"id":2,"method":"stats.report","params":{"period_days":-1e30}}"#)?
+        assert r2.get("ok")?.as_bool() == .Some(false)
+        assert r2.get("error")?.get("code")?.as_str() == .Some("INVALID_PARAMS")
+    }
+}
+
+test "RPC counterfactual preview clamps FSRS-7 to preset max_interval_days and treats unreviewed set_due card as FirstReview" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/rpc-preview-parity", 0, false)?
+        defer srv.close()
+        let deck = rpc_test_ok_result(mut srv, r#"{"id":1,"method":"deck.create","params":{"name":"PreviewDeck"}}"#)?
+        let did = deck.get("deck_uid")?.as_str() ?? ""
+        let st0 = rpc_test_ok_result(mut srv, r#"{"id":2,"method":"vault.state"}"#)?
+        let pid = st0.get("presets")?.at(0u64)?.get("uid")?.as_str() ?? ""
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":3,\"method\":\"editor.save_note\",\"params\":{\"deck_uid\":\"${did}\",\"field_values\":[\"PQ\",\"PA\"]}}")?
+
+        // 1. Capture baseline FirstReview preview intervals on untouched New card.
+        let st_new = rpc_test_ok_result(mut srv, r#"{"id":4,"method":"vault.state","params":{"include_review":true}}"#)?
+        let ac_new = st_new.get("active_card")?
+        let cid = ac_new.get("card_uid")?.as_str() ?? ""
+        assert !cid.is_empty()
+        let ivls_new = ac_new.get("intervals")?
+        let good_first_secs = ivls_new.at(2u64)?.get("secs")?.as_f64() ?? -1.0
+        let easy_first_secs = ivls_new.at(3u64)?.get("secs")?.as_f64() ?? -1.0
+        assert good_first_secs > 86_400.0 && easy_first_secs > 3.0 * 86_400.0
+
+        // 2. Call `browser.bulk` `set_due` (days: 0) on the unreviewed card: sets state=Review,
+        //    last_review_ms=now, fsrs_s=1.0, fsrs_d=5.0 while keeping review_count=0.
+        //    Preview MUST still treat review_count == 0 as FirstReview (matching commit_review)!
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":5,\"method\":\"browser.bulk\",\"params\":{\"action\":\"set_due\",\"days\":0,\"card_uids\":[\"${cid}\"]}}")?
+        let st_due = rpc_test_ok_result(mut srv, r#"{"id":6,"method":"vault.state","params":{"include_review":true}}"#)?
+        let ac_due = st_due.get("active_card")?
+        assert ac_due.get("card_uid")?.as_str() == .Some(cid.clone())
+        assert ac_due.get("state")?.as_str() == .Some("review")
+        assert ac_due.get("reps")?.as_i64() == .Some(0)
+        let ivls_due = ac_due.get("intervals")?
+        let good_due_secs = ivls_due.at(2u64)?.get("secs")?.as_f64() ?? -1.0
+        let easy_due_secs = ivls_due.at(3u64)?.get("secs")?.as_f64() ?? -1.0
+        assert std.f64.abs(good_due_secs - good_first_secs) < 1.0
+        assert std.f64.abs(easy_due_secs - easy_first_secs) < 1.0
+
+        // 3. Lower preset max_interval_days to 3 days -> Easy preview MUST clamp to 3d,
+        //    and committing Easy MUST persist the exact clamped 3d interval!
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":7,\"method\":\"preset.update\",\"params\":{\"preset_uid\":\"${pid}\",\"max_interval_days\":3}}")?
+        let st_clamped = rpc_test_ok_result(mut srv, r#"{"id":8,"method":"vault.state","params":{"include_review":true}}"#)?
+        let easy_clamped_secs = st_clamped.get("active_card")?.get("intervals")?.at(3u64)?.get("secs")?.as_f64() ?? 999_999_999.0
+        assert easy_clamped_secs <= 3.0 * 86_400.0 + 1.0 && easy_clamped_secs >= 3.0 * 86_400.0 - 1.0
+
+        let _ = rpc_test_ok_result(mut srv, "{\"id\":9,\"method\":\"review.commit\",\"params\":{\"card_uid\":\"${cid}\",\"rating\":4,\"duration_ms\":1500}}")?
+        let detail = rpc_test_ok_result(mut srv, "{\"id\":10,\"method\":\"browser.card_detail\",\"params\":{\"card_uid\":\"${cid}\"}}")?
+        let committed_ivl_days = detail.get("interval_days")?.as_f64() ?? -1.0
+        assert std.f64.abs(committed_ivl_days - 3.0) < 0.01
+    }
+}
+
+test "fallback_to_fsrs7_if_rwkv updates in-memory active_scheduler to Fsrs7" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/rpc-fallback-sched", 0, false)?
+        defer srv.close()
+        let taken = std.mem.replace(mut srv.session, .None)
+        let .Some(s) = move taken else { assert false; return }
+        defer rpc_restore_session(mut srv, move s)
+        let dummy_id = recolo.sched.ModelIdentity {
+            model_sha256: [1u8; 32],
+            feature_schema_sha256: recolo.domain.FEATURE_SCHEMA_SHA256,
+            state_format_version: recolo.sched.RWKV_STATE_FORMAT_VERSION,
+        }
+        s.active_scheduler = recolo.sched.ActiveScheduler.RwkvCurve { id: dummy_id }
+        fallback_to_fsrs7_if_rwkv(mut s, recolo.ui.notice("回退", "Fallback"))?
+        assert s.active_scheduler is recolo.sched.ActiveScheduler.Fsrs7
+    }
+}
+
+test "RpcLineFramer enforces max_line_bytes before dispatch and discards oversized tails until LF" {
+    let framer = RpcLineFramer.new(16u64)
+
+    // 1. Single chunk containing an oversized line + a subsequent valid line.
+    let c1: Vec<u8> = Vec.new()
+    for _ in 0u64..25u64 { c1.push(97u8) } // 25 'a' (> 16)
+    c1.push(10u8)
+    for bi in 0u64..8u64 { c1.push(std.text.byte("{\"id\":1}", bi)) }
+    c1.push(10u8)
+    let ev1 = framer.push_chunk(c1.view_of())
+    assert ev1.len() == 2u64
+    assert ev1[0u64] is RpcFrameEvent.Oversized
+    assert match ev1[1u64] {
+        .Line { raw } => std.text.from_utf8_slice(raw.view_of())? == "{\"id\":1}",
+        .Oversized => false,
+    }
+
+    // 2. Oversized line split across 3 chunks without LF until chunk 3 -> MUST emit exactly ONE Oversized
+    //    and cleanly parse the following line after LF!
+    let part_a: Vec<u8> = Vec.filled(10u64, 120u8) // 10 'x'
+    let part_b: Vec<u8> = Vec.filled(10u64, 121u8) // 10 'y' -> total 20 > 16 -> Oversized + discarding
+    let part_c: Vec<u8> = Vec.new()
+    for _ in 0u64..12u64 { part_c.push(122u8) } // tail of oversized line -> discarded!
+    part_c.push(10u8)
+    for bi in 0u64..8u64 { part_c.push(std.text.byte("{\"id\":2}", bi)) }
+    part_c.push(10u8)
+
+    assert framer.push_chunk(part_a.view_of()).is_empty()
+    let ev_b = framer.push_chunk(part_b.view_of())
+    assert ev_b.len() == 1u64 && ev_b[0u64] is RpcFrameEvent.Oversized
+    let ev_c = framer.push_chunk(part_c.view_of())
+    assert ev_c.len() == 1u64
+    assert match ev_c[0u64] {
+        .Line { raw } => std.text.from_utf8_slice(raw.view_of())? == "{\"id\":2}",
+        .Oversized => false,
+    }
+
+    // 3. Oversized unterminated line at EOF emits one Oversized and nothing on finish_eof.
+    let eof_over: Vec<u8> = Vec.filled(20u64, 113u8)
+    let ev_eof1 = framer.push_chunk(eof_over.view_of())
+    assert ev_eof1.len() == 1u64 && ev_eof1[0u64] is RpcFrameEvent.Oversized
+    assert framer.finish_eof() is .None
+}
+
+test "scheduler.import_gguf rejects non-regular directory path before reading" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/rpc-gguf-dir", 0, false)?
+        defer srv.close()
+        std.sys.Fs.make_dir_all("/rpc-gguf-dir/not-a-file")?
+        let resp = rpc_test_call(mut srv, r#"{"id":1,"method":"scheduler.import_gguf","params":{"path":"/rpc-gguf-dir/not-a-file"}}"#)?
+        assert resp.get("ok")?.as_bool() == .Some(false)
+        assert resp.get("error")?.get("code")?.as_str() == .Some("INVALID_PARAMS")
+    }
+}
+
+test "editor.save_template restores cards hidden then re-enabled by template edit" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+        blas.Ref, RpcSurfaceHost, RpcAudioPlayer, RpcFileDialog,
+    } {
+        let srv = RpcServer.open("/rpc-tmpl-sync", 0, false)?
+        defer srv.close()
+        let deck = rpc_test_ok_result(mut srv, r#"{"id":1,"method":"deck.create","params":{"name":"TmplDeck"}}"#)?
+        let did = deck.get("deck_uid")?.as_str() ?? ""
+        let saved = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":2,\"method\":\"editor.save_note\",\"params\":{\"deck_uid\":\"${did}\",\"note_type_uid\":\"${recolo.storage.BUILTIN_NOTETYPE_BASIC_REVERSED_UID}\",\"field_values\":[\"FrontVal\",\"BackVal\",\"\"]}}",
+        )?
+        assert saved.get("card_count")?.as_u64() == .Some(2u64)
+
+        // Hide Card 2 (template_ord 1) by requiring empty Extra field.
+        let _ = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":3,\"method\":\"editor.save_template\",\"params\":{\"note_type_uid\":\"${recolo.storage.BUILTIN_NOTETYPE_BASIC_REVERSED_UID}\",\"template_ord\":1,\"qfmt\":\"{{#Extra}}{{Back}}{{/Extra}}\",\"afmt\":\"{{Front}}\",\"css\":\"\"}}",
+        )?
+        let st_hidden = rpc_test_ok_result(mut srv, r#"{"id":4,"method":"vault.state"}"#)?
+        assert st_hidden.get("totals")?.get("cards")?.as_u64() == .Some(1u64)
+
+        // Re-enable Card 2 by restoring `{{Back}}` -> card count MUST return to 2!
+        let _ = rpc_test_ok_result(
+            mut srv,
+            "{\"id\":5,\"method\":\"editor.save_template\",\"params\":{\"note_type_uid\":\"${recolo.storage.BUILTIN_NOTETYPE_BASIC_REVERSED_UID}\",\"template_ord\":1,\"qfmt\":\"{{Back}}\",\"afmt\":\"{{Front}}\",\"css\":\"\"}}",
+        )?
+        let st_restored = rpc_test_ok_result(mut srv, r#"{"id":6,"method":"vault.state"}"#)?
+        assert st_restored.get("totals")?.get("cards")?.as_u64() == .Some(2u64)
+    }
+}

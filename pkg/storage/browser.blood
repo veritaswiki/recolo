@@ -1102,7 +1102,7 @@ priv fn parse_deck_path_segments(full_path: str) -> Vec<str> fails { Error } {
 
 /// Ensures every deck along `full_path` (`Parent`, `Parent::Child`, `Parent::Child::Leaf`)
 /// exists and is active inside an open transaction, returning the leaf `DeckRecord`.
-priv fn ensure_deck_path_in_tx(
+fn ensure_deck_path_in_tx(
     mut tx: bsqlite.Database,
     full_path: str,
     preset_uid: str,
@@ -1934,15 +1934,21 @@ pub fn check_vault_media_health(
         i = i + 1u64
     }
 
+    // Match full backup validation even when a filesystem decomposes Unicode names.
+    let disk_nfc: Map<str, bool> = Map.new()
+    for dname in disk_files { disk_nfc.insert(recolo.domain.normalize_nfc(dname), true) }
+    let referenced_nfc: Map<str, bool> = Map.new()
     let missing_files: Vec<str> = Vec.new()
     for rname in ref_list {
-        if !disk_set.contains(rname) {
+        let key = recolo.domain.normalize_nfc(rname)
+        if !disk_nfc.contains(key) {
             missing_files.push(rname.clone())
         }
+        referenced_nfc.insert(key, true)
     }
     let unused_files: Vec<str> = Vec.new()
     for dname in disk_files {
-        if !ref_set.contains(dname) {
+        if !referenced_nfc.contains(recolo.domain.normalize_nfc(dname)) {
             unused_files.push(dname.clone())
         }
     }

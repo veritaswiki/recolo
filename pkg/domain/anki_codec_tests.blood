@@ -725,3 +725,17 @@ test "anki_codec deck config rejects invalid packed floats, wire types, and mixe
     assert expect_deck_config_proto_error(mixed_std_legacy)?
 }
 
+test "anki_codec decode_anki_media_entries enforces ANKI_MAX_ZIP_ENTRIES cap during decode" {
+    let n_entries = ANKI_MAX_ZIP_ENTRIES + 1u64
+    let raw: Vec<u8> = Vec.with_capacity(n_entries * 2u64)
+    for _ in 0u64..n_entries {
+        raw.push(0x0Au8)
+        raw.push(0x00u8)
+    }
+    let failed_size_limit = match try decode_anki_media_entries(raw.view_of()) {
+        .Err(AnkiCodecError.SizeLimitExceeded) => true,
+        _ => false,
+    }
+    assert failed_size_limit
+}
+

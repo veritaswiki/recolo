@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { gunzipSync } from 'node:zlib';
 import { unzipSync, zipSync } from 'fflate';
 import { unpack } from '../src/tar.mjs';
+import { pack } from '../src/tar.mjs';
+import { hash } from '../src/storage.mjs';
 import { mediaRefs, noteMedia, noteTypeMedia, render } from '../src/render.mjs';
 import { client } from './support.mjs';
 
@@ -626,4 +628,231 @@ test('noteTypeMedia extracts local CSS url() attachments and ignores comments, s
     'media/font.woff2',
     'media/font.ttf',
   ]);
+});
+
+test('browser search handles dangling OR, excludes new cards from prop:due, and rejects invalid rated filters', async () => {
+  const { rpc } = client('browser-dsl-edges');
+  const { deck_uid } = await rpc('deck.create', { name: 'Search' });
+  await rpc('editor.save_note', { deck_uid, field_values: ['Alpha', 'One'] });
+  await rpc('editor.save_note', { deck_uid, field_values: ['Gamma', 'Two'] });
+  assert.equal((await rpc('browser.query', { query: 'Alpha or' })).total, 1);
+  assert.equal((await rpc('browser.query', { query: 'or Alpha' })).total, 1);
+  assert.equal((await rpc('browser.query', { query: 'prop:due<=0' })).total, 0);
+  const first = (await rpc('vault.state')).active_card;
+  await rpc('review.commit', { card_uid: first.card_uid, rating: 3 });
+  await rpc('browser.bulk', { action: 'set_due', days: 0, card_uids: [first.card_uid] });
+  assert.equal((await rpc('browser.query', { query: 'prop:due<=0' })).total, 1);
+  assert.equal((await rpc('browser.query', { query: 'rated:1' })).total, 1);
+  assert.equal((await rpc('browser.query', { query: 'rated:1:3' })).total, 1);
+  assert.equal((await rpc('browser.query', { query: 'rated:1:1' })).total, 0);
+  assert.equal((await rpc('browser.query', { query: 'rated:1:bad' })).total, 0);
+  assert.equal((await rpc('browser.query', { query: 'rated:1:0' })).total, 0);
+});
+
+test('stats validates period_days and computes calendar dates accurately for years below 100', async () => {
+  const { rpc } = client('stats-edges');
+  await rpc('stats.report', { period_days: 'abc' }, 400);
+  const okZero = await rpc('stats.report', { period_days: 0 });
+  assert.ok(okZero.daily.length >= 1);
+  const cal = (await rpc('stats.report', { cal_year: 50, cal_month: 1 })).calendar_month;
+  assert.equal(cal.year, 50);
+  assert.equal(cal.month, 1);
+  assert.ok(cal.cells.some(c => c.in_month && c.day_iso === '0050-01-01'));
+});
+
+test('Mustache conditional sections resolve field, special and cloze names case-insensitively', () => {
+  const normal = {
+    note_type: { kind: 'normal', name: 'Basic', css: '' },
+    fields: [{ name: 'Front' }, { name: 'Back' }],
+    templates: [{ ord: 0, name: 'Card 1', qfmt: '{{#back}}HAS_BACK{{/back}}{{^back}}NO_BACK{{/back}}{{#tags}}HAS_TAG{{/tags}}', afmt: '' }],
+  };
+  const withBack = render(normal, ['Q', 'Answer'], 'Deck', ['t1'], 0);
+  assert.match(withBack.front_html, /HAS_BACK/);
+  assert.doesNotMatch(withBack.front_html, /NO_BACK/);
+  assert.match(withBack.front_html, /HAS_TAG/);
+  const noBack = render(normal, ['Q', ''], 'Deck', [], 0);
+  assert.match(noBack.front_html, /NO_BACK/);
+  assert.doesNotMatch(noBack.front_html, /HAS_BACK|HAS_TAG/);
+
+  const cloze = {
+    note_type: { kind: 'cloze', name: 'Cloze', css: '' },
+    fields: [{ name: 'Text' }],
+    templates: [{ ord: 0, name: 'Cloze', qfmt: '{{#cloze:text}}ACTIVE{{/cloze:text}}{{^cloze:text}}INACTIVE{{/cloze:text}}', afmt: '' }],
+  };
+  assert.match(render(cloze, ['{{c1::One}}'], 'Deck', [], 1).front_html, /ACTIVE/);
+  assert.match(render(cloze, ['{{c1::One}}'], 'Deck', [], 2).front_html, /INACTIVE/);
+});
+
+test('cloze parsing preserves nested LaTeX braces without premature closing', () => {
+  const cloze = {
+    note_type: { kind: 'cloze', name: 'Cloze', css: '' },
+    fields: [{ name: 'Text' }],
+    templates: [{ ord: 0, name: 'Cloze', qfmt: '{{cloze:Text}}<br>{{type:cloze:Text}}', afmt: '{{cloze:Text}}' }],
+  };
+  const rendered = render(cloze, ['Value: ${{c1::\\frac{1}{\\sqrt{2}}::ratio}}$'], 'Math', [], 1);
+  assert.match(rendered.front_html, /\[ratio\]/);
+  assert.doesNotMatch(rendered.front_html, /::ratio|sqrt/);
+  assert.match(rendered.back_html, /\\frac\{1\}\{\\sqrt\{2\}\}/);
+  assert.equal(rendered.type_answer_expected, '\\frac{1}{\\sqrt{2}}');
+
+  const escapedClose = render(cloze, ['${{c1::\\text{a \\\\}}}$'], 'Math', [], 1);
+  assert.match(escapedClose.front_html, /<span class="cloze">\[…\]<\/span>/);
+  assert.doesNotMatch(escapedClose.front_html, /\{\{c1::/);
+  assert.match(escapedClose.back_html, /<span class="cloze">\\text\{a \\\\\}<\/span>/);
+
+  const escapedOpen = render(cloze, ['{{c1::a \\\\{b}}}'], 'Math', [], 1);
+  assert.match(escapedOpen.front_html, /<span class="cloze">\[…\]<\/span>/);
+  assert.doesNotMatch(escapedOpen.front_html, /<\/span>\}/);
+  assert.match(escapedOpen.back_html, /<span class="cloze">a \\\{b\}<\/span>/);
+});
+
+test('soft-deleted notes and decks do not block media cleanup, backup, or restore while live refs stay strict', async () => {
+  const { rpc, request, bytes } = client('soft-delete-backup');
+  for (const name of ['keep.png', 'deleted-note.png', 'deleted-deck.png']) {
+    assert.equal((await request('/api/upload/media', name, { 'X-Filename': name })).status, 200);
+  }
+  const keepDeck = await rpc('deck.create', { name: 'Keep' });
+  const dropDeck = await rpc('deck.create', { name: 'Drop' });
+  await rpc('editor.save_note', {
+    deck_uid: keepDeck.deck_uid,
+    field_values: ['<img src="keep.png">', 'Live'],
+  });
+  const doomed = await rpc('editor.save_note', {
+    deck_uid: keepDeck.deck_uid,
+    field_values: ['<img src="deleted-note.png">', 'Gone note'],
+  });
+  await rpc('editor.save_note', {
+    deck_uid: dropDeck.deck_uid,
+    field_values: ['<img src="deleted-deck.png">', 'Gone deck'],
+  });
+  await rpc('editor.delete_note', { note_uid: doomed.note_uid, expected_revision: doomed.revision });
+  await rpc('deck.delete', { deck_uid: dropDeck.deck_uid });
+
+  const audit = await rpc('media.check');
+  assert.deepEqual(audit.missing_files, []);
+  assert.deepEqual(audit.unused_files.sort(), ['media/deleted-deck.png', 'media/deleted-note.png']);
+  const cleaned = await rpc('media.check', { delete_unused: true });
+  assert.equal(cleaned.deleted_unused, 2);
+  assert.equal(cleaned.total_files_on_disk, 1);
+
+  const backup = await bytes('/api/download/backup');
+  const files = unpack(gunzipSync(backup));
+  const manifest = JSON.parse(new TextDecoder().decode(files.get('records/media/manifest.json')));
+  assert.deepEqual(manifest.entries.map(e => e.rel_path), ['media/keep.png']);
+  const snapshot = JSON.parse(new TextDecoder().decode(files.get('records/snapshot.json')));
+  assert.equal(snapshot.notes.length, 3);
+
+  const copy = client('soft-delete-backup-copy');
+  assert.equal((await copy.request('/api/upload/backup', backup)).status, 200);
+  assert.equal(await (await copy.request('/media/keep.png')).text(), 'keep.png');
+  assert.equal((await copy.request('/api/download/backup')).status, 200);
+
+  // Path traversal in a soft-deleted note's media_refs_json must still be rejected on restore.
+  const badFiles = unpack(gunzipSync(backup));
+  const badIdx = JSON.parse(new TextDecoder().decode(badFiles.get('backup.json')));
+  const badSnap = JSON.parse(new TextDecoder().decode(badFiles.get('records/snapshot.json')));
+  const deletedNote = badSnap.notes.find(n => n.deleted_at_ms != null);
+  deletedNote.media_refs_json = JSON.stringify(['../escape.png']);
+  const badSnapBytes = new TextEncoder().encode(JSON.stringify(badSnap));
+  badFiles.set('records/snapshot.json', badSnapBytes);
+  const snapEntry = badIdx.records.find(r => r.path === 'snapshot.json');
+  Object.assign(snapEntry, { bytes: badSnapBytes.length, sha256: await hash(badSnapBytes) });
+  badFiles.set('backup.json', new TextEncoder().encode(JSON.stringify(badIdx)));
+  const badTar = new Uint8Array(await new Response(pack(badFiles, ['media'])).arrayBuffer());
+  assert.equal((await copy.request('/api/upload/backup', badTar)).status, 400);
+
+  // Live local notes with missing media must still fail backup export.
+  const brokenLocal = client('live-local-missing');
+  const localDeck = await brokenLocal.rpc('deck.create', { name: 'Local' });
+  await brokenLocal.rpc('editor.save_note', {
+    deck_uid: localDeck.deck_uid,
+    field_values: ['Prompt [sound:missing-local.wav]', 'Answer'],
+  });
+  const localFail = await brokenLocal.request('/api/download/backup');
+  assert.equal(localFail.status, 400);
+  assert.equal((await localFail.json()).error.code, 'MISSING_MEDIA');
+});
+
+test('imported .apkg notes with missing media still back up and restore while catching real media loss', async () => {
+  const source = client('apkg-missing-src');
+  const { deck_uid } = await source.rpc('deck.create', { name: 'Shared' });
+  const fields = ['<img src="present.png"> <img src="absent.png"> [sound:missing.wav]', 'Answer', ''];
+  await source.rpc('editor.save_note', { deck_uid, field_values: fields });
+  const pkg = unzipSync(await source.bytes('/api/download/apkg'));
+  pkg.media = new TextEncoder().encode(JSON.stringify({ 0: 'present.png' }));
+  pkg[0] = new TextEncoder().encode('real-image-bytes');
+  const apkg = zipSync(pkg);
+
+  const vault = client('apkg-missing-dst');
+  const imp = await vault.request('/api/upload/apkg', apkg);
+  assert.equal(imp.status, 200);
+  assert.equal((await imp.json()).result.media_files_imported, 1);
+
+  const audit = await vault.rpc('media.check');
+  assert.deepEqual(audit.missing_files.sort(), ['media/absent.png', 'media/missing.wav']);
+  assert.deepEqual(audit.unused_files, []);
+
+  const backupRes = await vault.request('/api/download/backup');
+  assert.equal(backupRes.status, 200);
+  const backup = new Uint8Array(await backupRes.arrayBuffer());
+  const files = unpack(gunzipSync(backup));
+  const snapshot = JSON.parse(new TextDecoder().decode(files.get('records/snapshot.json')));
+  assert.deepEqual(JSON.parse(snapshot.notes[0].fields_json), fields);
+  assert.deepEqual(JSON.parse(snapshot.notes[0].media_refs_json), ['media/present.png']);
+  const manifest = JSON.parse(new TextDecoder().decode(files.get('records/media/manifest.json')));
+  assert.deepEqual(manifest.entries.map(e => e.rel_path), ['media/present.png']);
+
+  const restored = client('apkg-missing-restored');
+  assert.equal((await restored.request('/api/upload/backup', backup)).status, 200);
+  assert.equal(await (await restored.request('/media/present.png')).text(), 'real-image-bytes');
+  assert.equal((await restored.request('/api/download/backup')).status, 200);
+
+  // Editing an imported .apkg note (without adding missing files) must not break backup.
+  const active = (await restored.rpc('vault.state')).active_card;
+  const loaded = await restored.rpc('editor.load_note', { note_uid: active.note_uid });
+  await restored.rpc('editor.save_note', {
+    note_uid: loaded.note_uid,
+    expected_revision: loaded.revision,
+    deck_uid: loaded.deck_uid,
+    note_type_uid: loaded.note_type_uid,
+    field_values: [loaded.field_values[0], 'Edited Answer'],
+    tags: loaded.tags,
+  });
+  assert.equal((await restored.request('/api/download/backup')).status, 200);
+
+  // Tampering a backup to drop present.png (which DID exist in the .apkg) must fail restore.
+  const tampered = unpack(gunzipSync(backup));
+  tampered.delete('media/present.png');
+  const emptyManifest = new TextEncoder().encode(JSON.stringify({ entries: [] }));
+  tampered.set('records/media/manifest.json', emptyManifest);
+  const tIdx = JSON.parse(new TextDecoder().decode(tampered.get('backup.json')));
+  tIdx.media = [];
+  const mRec = tIdx.records.find(r => r.path === 'media/manifest.json');
+  Object.assign(mRec, { bytes: emptyManifest.length, sha256: await hash(emptyManifest) });
+  tampered.set('backup.json', new TextEncoder().encode(JSON.stringify(tIdx)));
+  const tamperedTar = new Uint8Array(await new Response(pack(tampered, ['media'])).arrayBuffer());
+  const badRestore = await restored.request('/api/upload/backup', tamperedTar);
+  assert.equal(badRestore.status, 400);
+  assert.equal((await badRestore.json()).error.code, 'MISSING_MEDIA');
+});
+
+test('equivalent Unicode media names survive cleanup, backup restore and Anki export', async () => {
+  const source = client('unicode-media-source');
+  const {deck_uid} = await source.rpc('deck.create',{name:'Unicode'});
+  const name = 'café.png', stored = name.normalize('NFD');
+  await source.rpc('editor.save_note',{deck_uid,field_values:[`<img src="${name}">`,'Answer']});
+  const pkg = unzipSync(await source.bytes('/api/download/apkg'));
+  pkg.media = new TextEncoder().encode(JSON.stringify({0:stored}));
+  pkg[0] = new TextEncoder().encode('image-data');
+  const vault = client('unicode-media-import');
+  assert.equal((await vault.request('/api/upload/apkg',zipSync(pkg))).status,200);
+  const backup = await vault.bytes('/api/download/backup');
+  const audit = await vault.rpc('media.check',{delete_unused:true});
+  assert.equal(audit.deleted_unused,0);
+  assert.deepEqual(audit.missing_files,[]);
+  const copy = client('unicode-media-restore');
+  assert.equal((await copy.request('/api/upload/backup',backup)).status,200);
+  assert.equal(await (await copy.request('/media/'+encodeURIComponent(name))).text(),'image-data');
+  const exported = unzipSync(await copy.bytes('/api/download/apkg'));
+  assert.deepEqual(exported[0],pkg[0]);
 });

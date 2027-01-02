@@ -717,3 +717,130 @@ test "render_v5 extract_css_media_filenames extracts local url() media without w
     assert !scoped.contains("mark.png")
     assert !scoped.contains("background")
 }
+
+test "render_v5 FrontSide placeholder cannot bypass img src, inline style, sound, or math sanitization" {
+    let tags: Vec<str> = []
+    // 1. img[src="{{FrontSide}}"] with traversal payload in Front
+    let f_img: Vec<TemplateField> = [TemplateField { name: "Front", value: "../../recolo.sqlite3" }]
+    let r_img = render_note_card(
+        "{{Front}}",
+        r#"<img src="{{FrontSide}}">"#,
+        "",
+        f_img.view_of(),
+        tags.view_of(),
+        "Default",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert !r_img.back_html.contains("recolo.sqlite3")
+    assert !r_img.back_html.contains("..")
+
+    // 2. style="color: {{FrontSide}}" with forbidden CSS url() and position: fixed
+    let f_css: Vec<TemplateField> = [
+        TemplateField {
+            name: "Front",
+            value: "red; background-image: url(https://tracker.invalid/px); position: fixed; inset: 0",
+        },
+    ]
+    let r_css = render_note_card(
+        "{{Front}}",
+        r#"<div style="color: {{FrontSide}}">x</div>"#,
+        "",
+        f_css.view_of(),
+        tags.view_of(),
+        "Default",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert !r_css.back_html.contains("tracker.invalid")
+    assert !r_css.back_html.contains("url(")
+    assert !r_css.back_html.contains("position")
+
+    // 3. [sound:{{FrontSide}}] must not emit placeholder token into back_sounds
+    let f_snd: Vec<TemplateField> = [TemplateField { name: "Front", value: "../secret.mp3" }]
+    let r_snd = render_note_card(
+        "{{Front}}",
+        "[sound:{{FrontSide}}]",
+        "",
+        f_snd.view_of(),
+        tags.view_of(),
+        "Default",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert r_snd.back_sounds.is_empty()
+
+    // 4. Math delimiter containing {{FrontSide}} must not inject raw HTML into .recolo-math-inline
+    let f_math: Vec<TemplateField> = [TemplateField { name: "Front", value: "<b>hi</b>" }]
+    let r_math = render_note_card(
+        "{{Front}}",
+        r#"\({{FrontSide}}\)"#,
+        "",
+        f_math.view_of(),
+        tags.view_of(),
+        "Default",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert !r_math.back_html.contains("<b>hi</b>")
+}
+
+test "render_v5 CSS selector scoping handles quotes, parens, brackets, and commas without scope escape" {
+    let s1 = sanitize_and_scope_css(r#"*:not([x=")"].card) { display: none; }"#, ".recolo-note-scope")
+    assert s1.starts_with(".recolo-note-scope ")
+    let s2 = sanitize_and_scope_css(r#"div:has([x=")"] .card) { color: red; }"#, ".recolo-note-scope")
+    assert s2.starts_with(".recolo-note-scope ")
+    let s3 = sanitize_and_scope_css(r#"div[title="a,b"] { color: blue; }"#, ".recolo-note-scope")
+    assert s3 == r#".recolo-note-scope div[title="a,b"] { color: blue; }"#
+}
+
+test "render_v5 must_find_type_answer_info ignores falsy sections and Mustache comments" {
+    let tags: Vec<str> = []
+    let fields: Vec<TemplateField> = [
+        TemplateField { name: "Front", value: "Question" },
+        TemplateField { name: "Back", value: "Answer" },
+        TemplateField { name: "Typed", value: "" },
+    ]
+    let r_falsy = render_note_card(
+        "{{Front}}{{#Typed}}{{type:Back}}{{/Typed}}{{!type:Back}}",
+        "{{FrontSide}}<hr id=answer>{{Back}}",
+        "",
+        fields.view_of(),
+        tags.view_of(),
+        "Default",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert !r_falsy.has_type_answer
+    assert r_falsy.type_answer_expected is .None
+
+    let fields_truthy: Vec<TemplateField> = [
+        TemplateField { name: "Front", value: "Question" },
+        TemplateField { name: "Back", value: "Answer" },
+        TemplateField { name: "Typed", value: "1" },
+    ]
+    let r_truthy = render_note_card(
+        "{{Front}}{{#Typed}}{{type:Back}}{{/Typed}}",
+        "{{FrontSide}}<hr id=answer>{{Back}}",
+        "",
+        fields_truthy.view_of(),
+        tags.view_of(),
+        "Default",
+        "Basic",
+        "Card 1",
+        0u32,
+        .None,
+    )
+    assert r_truthy.has_type_answer
+    assert r_truthy.type_answer_expected == .Some("Answer")
+}

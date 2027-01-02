@@ -220,11 +220,6 @@ function addHistory(ctx,byCard,history) {
 
 async function load(ctx,io,pkg,content) {
   const {models,decks,notes,cards,history} = content;
-  if (!ctx.s.notes.length && !ctx.v.events.length && history.length) {
-    const start = dayAt(history[0][0],ctx.tz,ctx.s.meta.day_rollover_hour);
-    ctx.s.meta.epoch_day_utc = Math.min(ctx.epoch,start);
-    ctx = context(ctx.v,ctx.now,ctx.tz);
-  }
   const grouped = new Map();
   const logged = new Set(history.map(([,cid])=>cid));
   for (const c of cards) {
@@ -247,6 +242,18 @@ async function load(ctx,io,pkg,content) {
     return {notes_imported:0,cards_imported:0,notes_skipped_duplicate:skipped,
       media_files_imported:0,replayed_events:0};
   }
+  if (!ctx.s.notes.length && !ctx.v.events.length && history.length) {
+    const pendingCids = new Set();
+    for (const [id] of pending) for (const [cid] of grouped.get(id)) pendingCids.add(cid);
+    const earliest = history.find(([,cid]) => pendingCids.has(cid));
+    if (earliest) {
+      const ms = earliest[0];
+      check(Number.isSafeInteger(ms) && ms >= 0 && ms < 8640000000000000);
+      const start = dayAt(ms,ctx.tz,ctx.s.meta.day_rollover_hour);
+      ctx.s.meta.epoch_day_utc = Math.min(ctx.epoch,start);
+      ctx = context(ctx.v,ctx.now,ctx.tz);
+    }
+  }
   if (hasExistingVaultState(ctx)) materializeModelIds(ctx.s.note_types);
   const claimedMids = new Set(), reservedMids = new Set(incomingMids);
   for (const t of ctx.types.values()) {
@@ -256,6 +263,10 @@ async function load(ctx,io,pkg,content) {
     if (validModelId(t.note_type.anki_mid)) reservedMids.add(t.note_type.anki_mid);
   }
   const resolved = new Map(), deckIds = new Map(), byCard = new Map();
+  const availableMedia = new Set([
+    ...ctx.v.files.map(f => f.path.normalize('NFC')),
+    ...pkg.media.map(([name]) => ('media/' + name).normalize('NFC')),
+  ]);
   function deck(id) {
     if (!deckIds.has(id)) deckIds.set(id,ensureDeck(ctx,decks.get(id) || 'Anki').uid);
     return deckIds.get(id);
@@ -268,6 +279,9 @@ async function load(ctx,io,pkg,content) {
       field_values:raw.split('\x1f'),tags:tags.split(/\s+/).filter(Boolean)});
     const note = ctx.notes.get(note_uid);
     note.anki_guid = guid || null;
+    note.media_refs_json = JSON.stringify(
+      JSON.parse(note.media_refs_json).filter(p => availableMedia.has((p.startsWith('media/') ? p : 'media/' + p).normalize('NFC'))),
+    );
     if (Number.isSafeInteger(id) && id > 0 && id <= ctx.now) note.created_at_ms = id;
     const siblings = ctx.s.cards.filter(c=>c.note_uid===note_uid);
     const used = new Set();

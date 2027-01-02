@@ -966,6 +966,7 @@ priv fn sync_note_cards_in_tx(
     note_uid: str,
     now_ms: i64,
     previous: Option<NoteRecord>,
+    previous_bundle: Option<NoteTypeBundle> = .None,
 ) -> Vec<CardRecord>
     needs { std.sys.Fs, std.sys.Random }
     fails { bsqlite.Error, std.os.Errno, Error }
@@ -1004,8 +1005,12 @@ priv fn sync_note_cards_in_tx(
     // Removing and then reintroducing an ordinal still restores its original UID.
     let previous_ordinals: Map<i64, bool> = Map.new()
     if has_deleted && previous is .Some(old) {
-        if sync_note_type_uid(old) == bundle.note_type.uid {
-            for ord in desired_card_ordinals(old, bundle) {
+        let prev_b = match previous_bundle {
+            .Some(b) => b,
+            .None => bundle.clone(),
+        }
+        if sync_note_type_uid(old) == prev_b.note_type.uid {
+            for ord in desired_card_ordinals(old, prev_b) {
                 previous_ordinals.insert(ord.to_i64(), true)
             }
         }
@@ -1082,6 +1087,7 @@ pub fn sync_cards_for_note_type(
     mut db: bsqlite.Database,
     note_type_uid: str,
     now_ms: i64,
+    previous_bundle: Option<NoteTypeBundle> = .None,
 ) -> u64
     needs { std.sys.Fs, std.sys.Random }
     fails { bsqlite.Error, std.os.Errno, Error }
@@ -1096,8 +1102,11 @@ pub fn sync_cards_for_note_type(
         let i: u64 = 0u64
         while i < rows.len() {
             let n_uid = cell_str(rows, i, 0u64)
-            let prev = get_note(mut tx, n_uid)?
-            let _ = sync_note_cards_in_tx(mut tx, n_uid, now_ms, prev)?
+            let prev: Option<NoteRecord> = match previous_bundle {
+                .Some(_) => get_note(mut tx, n_uid)?,
+                .None => .None,
+            }
+            let _ = sync_note_cards_in_tx(mut tx, n_uid, now_ms, prev, previous_bundle.clone())?
             count = count + 1u64
             i = i + 1u64
         }
@@ -1105,7 +1114,7 @@ pub fn sync_cards_for_note_type(
     })?
 }
 
-priv fn collect_markdown_media_names(field_md: str, mut seen: Map<str, bool>, mut out: Vec<str>) {
+fn collect_markdown_media_names(field_md: str, mut seen: Map<str, bool>, mut out: Vec<str>) {
     let n = field_md.len()
     let i: u64 = 0u64
     while i + 4u64 < n {

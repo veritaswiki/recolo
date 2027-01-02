@@ -717,90 +717,127 @@ pub fn list_decks_under_prefix(mut db: bsqlite.Database, prefix: str) -> Vec<Dec
     out
 }
 
+priv fn update_deck_in_tx(mut tx: bsqlite.Database, uid: str, upd: UpdateDeck) -> DeckRecord
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, Error }
+{
+    let clean_name = upd.name.trim()
+    let cur = match get_deck(mut tx, uid)? {
+        .Some(d) => {
+            if d.deleted_at_ms is .Some(_) {
+                fail Error.NotFound { entity: "deck", uid: uid.clone() }
+            }
+            d
+        }
+        .None => fail Error.NotFound { entity: "deck", uid: uid.clone() },
+    }
+    let new_full_path = clean_name.clone()
+    let new_depth: i64 = 0
+    match upd.parent_uid {
+        .Some(p_uid) => {
+            if p_uid == uid {
+                fail Error.InvalidArgument { msg: "deck cannot be its own parent" }
+            }
+            match get_deck(mut tx, p_uid)? {
+                .Some(parent) => {
+                    if parent.deleted_at_ms is .Some(_) {
+                        fail Error.NotFound { entity: "deck", uid: p_uid.clone() }
+                    }
+                    if deck_matches_prefix(parent.full_path, cur.full_path) {
+                        fail Error.InvalidArgument { msg: "cannot reparent deck into its own subtree" }
+                    }
+                    new_full_path = "${parent.full_path}::${clean_name}"
+                    new_depth = parent.depth + 1
+                }
+                .None => fail Error.NotFound { entity: "deck", uid: p_uid.clone() },
+            }
+        }
+        .None => ()
+    }
+    let depth_delta = new_depth - cur.depth
+    let p_upd: Vec<bsqlite.OwnedVal> = [
+        opt_str_param(upd.parent_uid),
+        bsqlite.OwnedVal.text(new_full_path),
+        bsqlite.OwnedVal.text(clean_name),
+        bsqlite.OwnedVal.Int(new_depth),
+        bsqlite.OwnedVal.text(upd.preset_uid),
+        bsqlite.OwnedVal.Int(upd.daily_new_limit),
+        bsqlite.OwnedVal.Int(upd.daily_review_limit),
+        bsqlite.OwnedVal.Int(upd.updated_at_ms),
+        bsqlite.OwnedVal.text(uid),
+    ]
+    let _ = tx.exec_params(
+        r#"UPDATE decks
+           SET parent_uid = ?, full_path = ?, name = ?, depth = ?, preset_uid = ?,
+               daily_new_limit = ?, daily_review_limit = ?, updated_at_ms = ?
+           WHERE uid = ?"#,
+        p_upd.view_of(),
+    )?
+
+    if cur.full_path != new_full_path || depth_delta != 0 {
+        let old_prefix = "${cur.full_path}::"
+        let all = list_decks(mut tx, true)?
+        for desc in all {
+            if desc.uid != uid && desc.full_path.starts_with(old_prefix) {
+                let tail: view str = desc.full_path[old_prefix.len()..desc.full_path.len()]
+                let updated_path = "${new_full_path}::${tail}"
+                let p_desc: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(updated_path),
+                    bsqlite.OwnedVal.Int(desc.depth + depth_delta),
+                    bsqlite.OwnedVal.Int(upd.updated_at_ms),
+                    bsqlite.OwnedVal.text(desc.uid),
+                ]
+                let _ = tx.exec_params(
+                    "UPDATE decks SET full_path = ?, depth = ?, updated_at_ms = ? WHERE uid = ?",
+                    p_desc.view_of(),
+                )?
+            }
+        }
+    }
+    match get_deck(mut tx, uid)? {
+        .Some(d) => d,
+        .None => fail Error.NotFound { entity: "deck", uid: uid.clone() },
+    }
+}
+
 /// Updates a deck and cascades materialized `full_path` and `depth` updates to all descendants in one transaction.
 pub fn update_deck(mut db: bsqlite.Database, uid: str, upd: UpdateDeck) -> DeckRecord
     needs { std.sys.Fs }
     fails { bsqlite.Error, Error }
 {
     validate_deck_segment_name(upd.name)?
-    let clean_name = upd.name.trim()
     db.transaction_immediate(|mut tx: bsqlite.Database| -> DeckRecord {
-        let cur = match get_deck(mut tx, uid.clone())? {
-            .Some(d) => {
-                if d.deleted_at_ms is .Some(_) {
-                    fail Error.NotFound { entity: "deck", uid: uid.clone() }
-                }
-                d
-            }
-            .None => fail Error.NotFound { entity: "deck", uid: uid.clone() },
-        }
-        let new_full_path = clean_name.clone()
-        let new_depth: i64 = 0
-        match upd.parent_uid {
-            .Some(p_uid) => {
-                if p_uid == uid {
-                    fail Error.InvalidArgument { msg: "deck cannot be its own parent" }
-                }
-                match get_deck(mut tx, p_uid.clone())? {
-                    .Some(parent) => {
-                        if parent.deleted_at_ms is .Some(_) {
-                            fail Error.NotFound { entity: "deck", uid: p_uid.clone() }
-                        }
-                        if deck_matches_prefix(parent.full_path, cur.full_path) {
-                            fail Error.InvalidArgument { msg: "cannot reparent deck into its own subtree" }
-                        }
-                        new_full_path = "${parent.full_path}::${clean_name}"
-                        new_depth = parent.depth + 1
-                    }
-                    .None => fail Error.NotFound { entity: "deck", uid: p_uid.clone() },
-                }
-            }
-            .None => ()
-        }
-        let depth_delta = new_depth - cur.depth
-        let p_upd: Vec<bsqlite.OwnedVal> = [
-            opt_str_param(upd.parent_uid.clone()),
-            bsqlite.OwnedVal.text(new_full_path),
-            bsqlite.OwnedVal.text(clean_name),
-            bsqlite.OwnedVal.Int(new_depth),
-            bsqlite.OwnedVal.text(upd.preset_uid.clone()),
-            bsqlite.OwnedVal.Int(upd.daily_new_limit),
-            bsqlite.OwnedVal.Int(upd.daily_review_limit),
-            bsqlite.OwnedVal.Int(upd.updated_at_ms),
-            bsqlite.OwnedVal.text(uid.clone()),
-        ]
-        let _ = tx.exec_params(
-            r#"UPDATE decks
-               SET parent_uid = ?, full_path = ?, name = ?, depth = ?, preset_uid = ?,
-                   daily_new_limit = ?, daily_review_limit = ?, updated_at_ms = ?
-               WHERE uid = ?"#,
-            p_upd.view_of(),
-        )?
+        update_deck_in_tx(mut tx, uid.clone(), upd)?
+    })?
+}
 
-        if cur.full_path != new_full_path || depth_delta != 0 {
-            let old_prefix = "${cur.full_path}::"
-            let all = list_decks(mut tx, true)?
-            for desc in all {
-                if desc.uid != uid && desc.full_path.starts_with(old_prefix) {
-                    let tail: view str = desc.full_path[old_prefix.len()..desc.full_path.len()]
-                    let updated_path = "${new_full_path}::${tail}"
-                    let p_desc: Vec<bsqlite.OwnedVal> = [
-                        bsqlite.OwnedVal.text(updated_path),
-                        bsqlite.OwnedVal.Int(desc.depth + depth_delta),
-                        bsqlite.OwnedVal.Int(upd.updated_at_ms),
-                        bsqlite.OwnedVal.text(desc.uid),
-                    ]
-                    let _ = tx.exec_params(
-                        "UPDATE decks SET full_path = ?, depth = ?, updated_at_ms = ? WHERE uid = ?",
-                        p_desc.view_of(),
-                    )?
-                }
-            }
-        }
-        match get_deck(mut tx, uid.clone())? {
-            .Some(d) => d,
-            .None => fail Error.NotFound { entity: "deck", uid: uid.clone() },
-        }
+/// Atomically ensures `parent_path` exists and updates `uid` beneath it inside a single transaction
+/// so a path collision or invalid move rolls back any newly created or resurrected parent decks.
+pub fn update_deck_with_parent_path(
+    mut db: bsqlite.Database,
+    uid: str,
+    parent_path: str,
+    upd: UpdateDeck,
+) -> DeckRecord
+    needs { std.sys.Fs, std.sys.Random }
+    fails { bsqlite.Error, std.os.Errno, Error }
+{
+    validate_deck_segment_name(upd.name)?
+    let _ = parse_deck_path_segments(parent_path)?
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> DeckRecord {
+        let parent_deck = ensure_deck_path_in_tx(mut tx, parent_path.clone(), upd.preset_uid.clone(), upd.updated_at_ms)?
+        update_deck_in_tx(
+            mut tx,
+            uid.clone(),
+            UpdateDeck {
+                parent_uid: .Some(parent_deck.uid),
+                name: upd.name.clone(),
+                preset_uid: upd.preset_uid.clone(),
+                daily_new_limit: upd.daily_new_limit,
+                daily_review_limit: upd.daily_review_limit,
+                updated_at_ms: upd.updated_at_ms,
+            },
+        )?
     })?
 }
 

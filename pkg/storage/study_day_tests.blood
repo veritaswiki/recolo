@@ -29,3 +29,33 @@ test "Daily limits apply the offset at each instant across DST gaps and repeats"
         }
     }
 }
+
+test "study_plan nearest_parent finds ancestor across overlapping :: in child names starting with :" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        let db = open_vault_db("/study_day_colon/recolo.sqlite3")?
+        defer bsqlite.Database.close(move db)
+        let p = create_preset(mut db, NewPreset { uid: .Some("p1"), name: "Default", updated_at_ms: 1_700_000_000_000 })?
+        let _ = create_deck(mut db, NewDeck {
+            uid: .Some("d-root"),
+            parent_uid: .None,
+            name: "A",
+            preset_uid: p.uid,
+            daily_new_limit: 1,
+            daily_review_limit: 10,
+            updated_at_ms: 1_700_000_000_000,
+        })?
+        // Simulate an imported child deck whose segment begins with `:` so `full_path` is `"A:::B"`.
+        let _ = db.exec(
+            r#"INSERT INTO decks (
+                uid, parent_uid, full_path, name, depth, preset_uid,
+                daily_new_limit, daily_review_limit, collapsed, updated_at_ms
+            ) VALUES ('d-child', NULL, 'A:::B', ':B', 1, 'p1', 50, 200, 0, 1700000000000)"#,
+        )?
+        let decks = list_decks(mut db, false)?
+        let plan = study_plan(mut db, decks.view_of(), 0)?
+        let child_idx = match plan.indices.lookup("d-child") { .Some(i) => i, .None => { assert false; 0u64 } }
+        // Child inherits root "A"'s tighter daily_new_limit (1) and daily_review_limit (10).
+        assert plan.balances[child_idx].new_left == 1u64
+        assert plan.balances[child_idx].review_left == 10u64
+    }
+}

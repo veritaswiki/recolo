@@ -503,7 +503,7 @@ Review Event Log (SQLite) --> Deterministic Replay --> FSRS-7 / RWKV StateStore
 }
 
 fn rpc_handle_demo_seed(mut s: DesktopSession, params: std.json.Value) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, blas.Blas }
     fails {
         RpcErr,
         std.sys.IoError,
@@ -517,5 +517,16 @@ fn rpc_handle_demo_seed(mut s: DesktopSession, params: std.json.Value) -> str
 {
     let force = rpc_param_opt_bool(params, "force")? ?? false
     let res = seed_demo_vault(mut s, force)?
+    if res.seeded {
+        s.queue_progress = recolo.sched.QueueProgress.empty()
+        s.card_cache = ActiveCardCache {}
+        s.note_types_loaded = false
+        s.cached_note_types = Vec.new()
+        s.presets_loaded = false
+        let _ = reconcile_loaded_rwkv_store_or_fallback(
+            mut s,
+            recolo.ui.notice("载入示例数据后 RWKV 状态同步失败，已切换至 FSRS-7。", "RWKV state reconciliation failed after seeding demo data; fell back to FSRS-7."),
+        )?
+    }
     std.json.encode<RpcDemoSeedResult>(res)
 }

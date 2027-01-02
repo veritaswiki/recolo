@@ -1470,3 +1470,28 @@ test "FSRS-7 calibration and parameter optimizer reduce log-loss safely and comp
     assert ratio_low > ratio_90 && std.f32.abs(ratio_90 - 1.0f32) < 1e-4f32 && ratio_high < ratio_90
 }
 
+test "FSRS-7 direct entrypoints guard NaN state, elapsed time, and desired_retention without returning NaN" {
+    let model = Fsrs7Model.default()
+    let nan_v = 0.0f32 / 0.0f32
+    let ok_st = Fsrs7State { stability: 5.0f32, stability_fast: 4.0f32, difficulty: 5.0f32 }
+    let nan_st = Fsrs7State { stability: nan_v, stability_fast: nan_v, difficulty: nan_v }
+
+    assert std.f32.is_finite(fsrs7_forgetting_curve(model, nan_v, ok_st))
+    assert std.f32.is_finite(fsrs7_forgetting_curve(model, 1.0f32, nan_st))
+
+    let next_nan_dt = fsrs7_next_state(model, ok_st, nan_v, .Good)
+    assert std.f32.is_finite(next_nan_dt.stability)
+        && std.f32.is_finite(next_nan_dt.stability_fast)
+        && std.f32.is_finite(next_nan_dt.difficulty)
+
+    let next_nan_st = fsrs7_next_state(model, nan_st, 1.0f32, .Good)
+    assert std.f32.is_finite(next_nan_st.stability)
+        && std.f32.is_finite(next_nan_st.stability_fast)
+        && std.f32.is_finite(next_nan_st.difficulty)
+
+    let ivl_nan_dr = fsrs7_next_interval_detailed(model, ok_st, nan_v)
+    assert std.f32.is_finite(ivl_nan_dr.interval_days)
+    let ivl_nan_st = fsrs7_next_interval_detailed(model, nan_st, 0.9f32)
+    assert std.f32.is_finite(ivl_nan_st.interval_days)
+}
+

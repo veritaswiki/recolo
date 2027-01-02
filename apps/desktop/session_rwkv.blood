@@ -40,6 +40,94 @@ fn sentinel_status_text(st: recolo.sched.SentinelCheckStatus) -> str {
     }
 }
 
+enum GgufFileRead {
+    Bytes { raw: Vec<u8> },
+    NotRegularFile,
+    TooLarge { size: u64, limit: u64 },
+}
+
+/// Verifies `path` is a regular file within `RWKV_GGUF_MAX_FILE_BYTES` (64 MiB)
+/// BEFORE allocating/reading its bytes into memory.
+fn read_gguf_file_bounded(path: str) -> GgufFileRead
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let st = std.sys.Fs.stat(path)?
+    if !(st.kind is .File) {
+        return .NotRegularFile
+    }
+    if st.len > recolo.sched.RWKV_GGUF_MAX_FILE_BYTES {
+        return .TooLarge { size: st.len, limit: recolo.sched.RWKV_GGUF_MAX_FILE_BYTES }
+    }
+    let raw = std.sys.Fs.read(path)?
+    if raw.len() > recolo.sched.RWKV_GGUF_MAX_FILE_BYTES {
+        return .TooLarge { size: raw.len(), limit: recolo.sched.RWKV_GGUF_MAX_FILE_BYTES }
+    }
+    .Bytes { raw }
+}
+
+fn reset_active_rwkv_if_identity_differs(mut s: DesktopSession, next_id: recolo.sched.ModelIdentity)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let active_id: Option<recolo.sched.ModelIdentity> = match s.active_scheduler {
+        .Fsrs7 => .None,
+        .RwkvCurve { id } | .RwkvHybrid { id, .. } => .Some(id.clone()),
+        .RwkvRebuildingFallbackFsrs7 { target, .. } => .Some(target.clone()),
+    }
+    if active_id is .Some(cur_id) && cur_id != next_id {
+        recolo.storage.switch_scheduler_to_fsrs7(mut s.db, s.tz_offset_s)?
+        s.active_scheduler = .Fsrs7
+    }
+}
+
+fn reconcile_loaded_rwkv_store_or_fallback(mut s: DesktopSession, notice: recolo.ui.Notice) -> bool
+    needs { std.sys.Fs, blas.Blas }
+    fails { bsqlite.Error }
+{
+    if !(s.rwkv_model is .Some(_) && s.rwkv_store is .Some(_)) {
+        return true
+    }
+    let taken_store = std.mem.replace(mut s.rwkv_store, .None)
+    let ok_rec = true
+    if move taken_store is .Some(st) {
+        let st_mut = move st
+        if s.rwkv_model is .Some(m) {
+            ok_rec = try {
+                let _ = recolo.storage.reconcile_state_store_with_db_tz(
+                    mut s.db, mut st_mut, m, s.rwkv_backend, s.tz_offset_s,
+                )?
+                true
+            } catch {
+                recolo.storage.StateStoreError.Io { .. }
+                | recolo.storage.StateStoreError.CorruptHeader { .. }
+                | recolo.storage.StateStoreError.CorruptPayload { .. }
+                | recolo.storage.StateStoreError.UidHashMismatch { .. }
+                | recolo.storage.StateStoreError.CorruptSlotIndex { .. }
+                | recolo.storage.StateStoreError.CorruptManifest { .. }
+                | recolo.storage.StateStoreError.CorruptUndoRing { .. }
+                | recolo.storage.StateStoreError.IdentityMismatch
+                | recolo.storage.StateStoreError.CheckpointNotFound { .. }
+                | recolo.storage.StateStoreError.CorruptCheckpoint { .. }
+                | recolo.storage.StateStoreError.SlotOutOfRange { .. }
+                | recolo.storage.StateStoreError.InvalidArgument { .. }
+                | recolo.storage.StateStoreError.RwkvEngine { .. }
+                | recolo.storage.StateStoreError.Scheduler { .. } => false,
+                _ => ?
+            }
+            if ok_rec {
+                s.rwkv_store = .Some(move st_mut)
+            }
+        } else {
+            s.rwkv_store = .Some(move st_mut)
+        }
+    }
+    if !ok_rec {
+        fallback_to_fsrs7_if_rwkv(mut s, notice)?
+    }
+    ok_rec
+}
+
 fn fallback_to_fsrs7_if_rwkv(mut s: DesktopSession, notice: recolo.ui.Notice)
     needs { std.sys.Fs }
     fails { bsqlite.Error }
@@ -49,6 +137,7 @@ fn fallback_to_fsrs7_if_rwkv(mut s: DesktopSession, notice: recolo.ui.Notice)
     if !(active is .Fsrs7) {
         recolo.storage.switch_scheduler_to_fsrs7(mut s.db, s.tz_offset_s)?
     }
+    s.active_scheduler = .Fsrs7
     s.rwkv_model = .None
     s.rwkv_store = .None
     s.rwkv_diagnostics = .None
@@ -64,6 +153,7 @@ priv fn attach_validated_rwkv_store(
     fails { bsqlite.Error }
 {
     try {
+        reset_active_rwkv_if_identity_differs(mut s, loaded.model.identity)?
         let (store, _action) = recolo.storage.open_and_reconcile_state_store(
             mut s.db,
             s.vault_dir,
@@ -217,8 +307,13 @@ pub fn DesktopSession.import_gguf_from_path(mut s: DesktopSession, path: str)
 {
     s.rwkv_startup_loading = false
     s.bg_generation = s.bg_generation + 1u64
-    let raw = std.sys.Fs.read(path)?
+    let raw = match read_gguf_file_bounded(path)? {
+        .Bytes { raw } => raw,
+        .TooLarge { size, limit } => fail recolo.sched.RwkvLoadError.FileTooLarge { size, limit },
+        .NotRegularFile => fail recolo.sched.RwkvLoadError.ContainerInvalid { status: .BadMagic },
+    }
     let loaded = recolo.sched.load_rwkv_gguf_strict(raw.view_of(), raw.len())?
+    reset_active_rwkv_if_identity_differs(mut s, loaded.model.identity)?
     let (store, _action) = recolo.storage.open_and_reconcile_state_store(
         mut s.db,
         s.vault_dir,
@@ -346,7 +441,20 @@ fn handle_import_gguf_model(mut s: DesktopSession)
         })
         return
     }
-    let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch {
+    let raw_opt: Option<Vec<u8>> = try {
+        match read_gguf_file_bounded(path)? {
+            .Bytes { raw } => .Some(raw),
+            .TooLarge { size, limit } => {
+                let reason = rwkv_load_error_reason(.FileTooLarge { size, limit })
+                s.ui.status_notice = recolo.ui.notice("GGUF 校验失败，${reason.zh}", "GGUF import rejected: ${reason.en}")
+                .None
+            }
+            .NotRegularFile => {
+                s.ui.status_notice = recolo.ui.notice("GGUF 路径必须是常规文件。", "GGUF path must be a regular file.")
+                .None
+            }
+        }
+    } catch {
         e => {
             s.ui.status_notice = recolo.ui.notice("读取 GGUF 失败（$e）", "GGUF import IO error: $e")
             .None
@@ -363,6 +471,7 @@ fn handle_import_gguf_model(mut s: DesktopSession)
             }
         }
         if move loaded_opt is .Some(loaded) {
+            reset_active_rwkv_if_identity_differs(mut s, loaded.model.identity)?
             let (store, _action) = recolo.storage.open_and_reconcile_state_store(
                 mut s.db,
                 s.vault_dir,

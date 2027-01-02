@@ -152,8 +152,19 @@ priv fn rpc_handle_scheduler_import_gguf(mut s: DesktopSession, params: std.json
     if path.trim().is_empty() {
         fail RpcErr { code: "INVALID_PARAMS", message: "GGUF path cannot be empty." }
     }
-    let raw = std.sys.Fs.read(path)?
+    let raw = match read_gguf_file_bounded(path)? {
+        .Bytes { raw } => raw,
+        .TooLarge { size, limit } => fail RpcErr {
+            code: "MODEL_ERROR",
+            message: rwkv_load_error_reason(.FileTooLarge { size, limit }).en,
+        },
+        .NotRegularFile => fail RpcErr {
+            code: "INVALID_PARAMS",
+            message: "GGUF path must be a regular file.",
+        },
+    }
     let loaded = rpc_load_gguf_strict_rpc(raw.view_of())?
+    reset_active_rwkv_if_identity_differs(mut s, loaded.model.identity)?
     let (store, _action) = recolo.storage.open_and_reconcile_state_store(
         mut s.db,
         s.vault_dir,
@@ -634,6 +645,105 @@ priv fn rpc_write_line(line: str) -> bool
 
 priv const RPC_MAX_LINE_BYTES: u64 = 16_777_216u64
 
+enum RpcFrameEvent {
+    Line { raw: Vec<u8> },
+    Oversized,
+}
+
+/// Stateful newline-delimited framer that strictly enforces `max_line_bytes` BEFORE dispatching
+/// any line and discards remaining bytes of an oversized line up to the next LF (`\n`) so
+/// truncated tails can never be parsed as bogus follow-up JSON-RPC requests.
+struct RpcLineFramer {
+    max_line_bytes: u64 = RPC_MAX_LINE_BYTES,
+    pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64),
+    discarding_oversized: bool = false,
+}
+
+fn RpcLineFramer.new(max_line_bytes: u64) -> RpcLineFramer {
+    RpcLineFramer {
+        max_line_bytes,
+        pending: std.bytes.Bytes.with_capacity(4096u64),
+        discarding_oversized: false,
+    }
+}
+
+fn RpcLineFramer.push_chunk(mut f: RpcLineFramer, data: [u8]) -> Vec<RpcFrameEvent> {
+    let events: Vec<RpcFrameEvent> = Vec.new()
+    let n = data.len()
+    let pos = 0u64
+    while pos < n {
+        if f.discarding_oversized {
+            let nl = pos
+            while nl < n && data[nl] != 10u8 {
+                nl = nl + 1u64
+            }
+            if nl < n {
+                f.discarding_oversized = false
+                pos = nl + 1u64
+            } else {
+                pos = n
+            }
+            continue
+        }
+        let nl = pos
+        while nl < n && data[nl] != 10u8 {
+            nl = nl + 1u64
+        }
+        let seg_len = nl - pos
+        let total_len = f.pending.len() + seg_len
+        if total_len > f.max_line_bytes {
+            f.pending.clear()
+            events.push(RpcFrameEvent.Oversized)
+            if nl < n {
+                pos = nl + 1u64
+            } else {
+                f.discarding_oversized = true
+                pos = n
+            }
+            continue
+        }
+        if nl < n {
+            let line: Vec<u8> = Vec.with_capacity(total_len)
+            let pv = f.pending.view_of()
+            for bi in 0u64..pv.len() {
+                line.push(pv[bi])
+            }
+            for bi in pos..nl {
+                line.push(data[bi])
+            }
+            f.pending.clear()
+            events.push(RpcFrameEvent.Line { raw: line })
+            pos = nl + 1u64
+        } else {
+            f.pending.push_bytes(data[pos..n])
+            pos = n
+        }
+    }
+    events
+}
+
+fn RpcLineFramer.finish_eof(mut f: RpcLineFramer) -> Option<RpcFrameEvent> {
+    if f.discarding_oversized {
+        f.discarding_oversized = false
+        f.pending.clear()
+        return .None
+    }
+    if f.pending.is_empty() {
+        return .None
+    }
+    if f.pending.len() > f.max_line_bytes {
+        f.pending.clear()
+        return .Some(RpcFrameEvent.Oversized)
+    }
+    let pv = f.pending.view_of()
+    let line: Vec<u8> = Vec.with_capacity(pv.len())
+    for bi in 0u64..pv.len() {
+        line.push(pv[bi])
+    }
+    f.pending.clear()
+    .Some(RpcFrameEvent.Line { raw: line })
+}
+
 priv fn rpc_process_raw_line(mut srv: RpcServer, raw: [u8]) -> bool
     needs {
         std.sys.Stdio,
@@ -673,49 +783,44 @@ pub fn run_rpc_stdio_loop(mut srv: RpcServer) -> u8
         recolo.ui.AudioPlayer,
     }
 {
-    let pending = std.bytes.Bytes.with_capacity(4096u64)
-    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    let framer = RpcLineFramer.new(RPC_MAX_LINE_BYTES)
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
 
     let ok = try {
         while true {
-            let start = 0u64
-            let n_pending = pending.len()
-            let i = 0u64
-            while i < n_pending {
-                if pending.view_of()[i] == 10u8 {
-                    if !rpc_process_raw_line(mut srv, pending.view_of()[start..i])? {
-                        return 0u8
-                    }
-                    start = i + 1u64
-                }
-                i = i + 1u64
-            }
-            if start > 0u64 {
-                scratch.clear()
-                if start < n_pending {
-                    scratch.push_bytes(pending.view_of()[start..n_pending])
-                }
-                let tmp = std.mem.replace(mut pending, move scratch)
-                scratch = move tmp
-            }
-
-            if pending.len() > RPC_MAX_LINE_BYTES {
-                pending.clear()
-                if !rpc_write_line(rpc_err_line("null", "INVALID_REQUEST", "Request line exceeds 16 MiB limit."))? {
-                    return 0u8
-                }
-            }
-
             chunk.clear()
             let n_read = std.sys.Stdio.read_in(mut chunk)?
             if n_read == 0u64 {
-                if !pending.is_empty() {
-                    let _ = rpc_process_raw_line(mut srv, pending.view_of())?
+                if framer.finish_eof() is .Some(ev) {
+                    match ev {
+                        .Line { raw } => {
+                            let _ = rpc_process_raw_line(mut srv, raw.view_of())?
+                        }
+                        .Oversized => {
+                            let _ = rpc_write_line(rpc_err_line("null", "INVALID_REQUEST", "Request line exceeds 16 MiB limit."))?
+                        }
+                    }
+                    if srv.session is .None {
+                        std.sys.Stdio.eprintln("recolo.rpc: vault session lost; exiting for supervisor recovery")
+                        return 1u8
+                    }
                 }
                 break
             }
-            pending.push_bytes(chunk.view_of())
+            let events = framer.push_chunk(chunk.view_of())
+            for ev in events {
+                let keep_going = match ev {
+                    .Line { raw } => rpc_process_raw_line(mut srv, raw.view_of())?,
+                    .Oversized => rpc_write_line(rpc_err_line("null", "INVALID_REQUEST", "Request line exceeds 16 MiB limit."))?,
+                }
+                if !keep_going {
+                    return 0u8
+                }
+                if srv.session is .None {
+                    std.sys.Stdio.eprintln("recolo.rpc: vault session lost; exiting for supervisor recovery")
+                    return 1u8
+                }
+            }
         }
         true
     } catch {

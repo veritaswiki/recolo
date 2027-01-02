@@ -30,7 +30,7 @@ function collection(db,ctx,prefix) {
   for (const type of ctx.types.values()) {
     const {note_type:t,fields,templates} = type;
     if (prefix && !usedTypes.has(t.uid)) continue;
-    for (const path of noteTypeMedia(type)) refs.add(path);
+    for (const path of noteTypeMedia(type)) refs.add(path.normalize('NFC'));
     const id = typeIds.get(t.uid);
     models[id] = {id,name:t.name,type:Number(t.kind==='cloze'),mod:seconds,usn:0,sortf:t.sort_field_ord,did:1,css:t.css,
       flds:fields.map(f => ({name:f.name,ord:f.ord,sticky:f.sticky,rtl:f.rtl,font:'Arial',size:20,media:[]})),
@@ -46,7 +46,7 @@ function collection(db,ctx,prefix) {
     const nid = ctx.now+noteIds.size;
     const fields = JSON.parse(n.fields_json);
     noteIds.set(id,nid);
-    for (const path of noteMedia(n)) refs.add(path);
+    for (const path of noteMedia(n)) refs.add(path.normalize('NFC'));
     db.run('INSERT INTO notes VALUES (?,?,?,?,0,?,?,?,0,0,?)',[nid,n.anki_guid || id,
       typeIds.get(n.note_type_uid),Math.floor(n.updated_at_ms/1000),' '+JSON.parse(n.tags_json).join(' ')+' ',
       fields.join('\x1f'),plain(fields[0]),'']);
@@ -82,7 +82,7 @@ export async function exportPackage(SQL,ctx,io,prefix) {
   const files = {'collection.anki2':collectionData.bytes}, media = {};
   let i = 0;
   for (const file of ctx.v.files) {
-    if (!collectionData.refs.has(file.path)) continue;
+    if (!collectionData.refs.has(file.path.normalize('NFC'))) continue;
     media[i] = file.path.slice(6);
     files[i++] = await io.read(file);
   }

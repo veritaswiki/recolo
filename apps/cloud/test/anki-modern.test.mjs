@@ -486,3 +486,78 @@ test('scoped COLLATE unicase normalization preserves default literals, ignores n
   assert.equal((await badRes.json()).error.code, 'INVALID_APKG');
   assert.equal(await legacyClient.revision(), beforeRev);
 });
+
+test('Anki import ignores corrupt orphan revlog timestamps and rejects corrupt imported revlog timestamps without bricking epoch_day_utc', async () => {
+  const SQL = await initSqlJs();
+  function buildDbWithRevlog(revlogCid, revlogId) {
+    const db = new SQL.Database();
+    try {
+      db.run(`
+        CREATE TABLE col(id INTEGER PRIMARY KEY, models TEXT, decks TEXT);
+        CREATE TABLE notes(id INTEGER PRIMARY KEY, guid TEXT, mid INTEGER, tags TEXT, flds TEXT);
+        CREATE TABLE cards(id INTEGER PRIMARY KEY, nid INTEGER, did INTEGER, ord INTEGER, type INTEGER, queue INTEGER, ivl INTEGER, reps INTEGER, lapses INTEGER);
+        CREATE TABLE revlog(id, cid INTEGER, ease INTEGER, time INTEGER, type INTEGER);
+      `);
+      const models = JSON.stringify({
+        1001: {
+          id: 1001, name: 'Basic', type: 0, css: '',
+          flds: [{ ord: 0, name: 'Front' }, { ord: 1, name: 'Back' }],
+          tmpls: [{ ord: 0, name: 'Card 1', qfmt: '{{Front}}', afmt: '{{Back}}' }],
+        },
+      });
+      const decks = JSON.stringify({ 1: { id: 1, name: 'Deck' } });
+      db.run('INSERT INTO col VALUES (1,?,?)', [models, decks]);
+      db.run('INSERT INTO notes VALUES (10,?,?,?,?)', ['guid-rev-1', 1001, '', 'Question\x1fAnswer']);
+      db.run('INSERT INTO cards VALUES (20,10,1,0,0,0,0,0,0)');
+      db.run('INSERT INTO revlog VALUES (?,?,?,?,?)', [revlogId, revlogCid, 3, 1000, 1]);
+      return db.export();
+    } finally {
+      db.close();
+    }
+  }
+
+  // Orphan revlog row with non-numeric timestamp must not corrupt epoch_day_utc.
+  const orphanClient = client('anki-orphan-revlog');
+  const orphanPkg = zipSync({ 'collection.anki2': buildDbWithRevlog(999, 'corrupt-ts'), media: utf8.encode('{}') });
+  const okRes = await orphanClient.request('/api/upload/apkg', orphanPkg);
+  assert.equal(okRes.status, 200);
+  const backup = await orphanClient.bytes('/api/download/backup');
+  const restored = client('anki-orphan-revlog-restored');
+  assert.equal((await restored.request('/api/upload/backup', backup)).status, 200);
+
+  // Matching card revlog row with non-numeric or negative timestamp must fail cleanly with 400.
+  const badClient = client('anki-corrupt-revlog');
+  const before = await badClient.revision();
+  for (const badId of ['corrupt-ts', -1000000000000000]) {
+    const pkg = zipSync({ 'collection.anki2': buildDbWithRevlog(20, badId), media: utf8.encode('{}') });
+    const res = await badClient.request('/api/upload/apkg', pkg);
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'INVALID_APKG');
+    assert.equal(await badClient.revision(), before);
+  }
+});
+
+test('modern .apkg accepts 0-byte media entry and rejects Stored ZIP entries with mismatched originalSize', async () => {
+  const SQL = await initSqlJs();
+  const dbBytes = await buildModernDb(SQL, { front: 'EmptyMedia', back: 'OK', dangling: false });
+  const emptyMediaPkg = zipSync({
+    meta: new Uint8Array([0x08, 0x03]),
+    'collection.anki21b': zstdRawFrame(dbBytes, { windowDescriptor: 0x58, single: false, includeSize: false }),
+    media: new Uint8Array(0),
+  });
+  const okClient = client('anki-modern-zero-media');
+  const okRes = await okClient.request('/api/upload/apkg', emptyMediaPkg);
+  assert.equal(okRes.status, 200);
+  assert.equal((await okRes.json()).result.notes_imported, 1);
+
+  // Forge a Stored ZIP entry claiming originalSize=0 while compressed size > 0.
+  const stored = new Uint8Array(zipSync({ 'collection.anki2': [dbBytes, { level: 0 }] }));
+  const dv = new DataView(stored.buffer);
+  dv.setUint32(22, 0, true);
+  for (let i = 0; i < stored.length - 28; i++) {
+    if (stored[i] === 0x50 && stored[i + 1] === 0x4b && stored[i + 2] === 0x01 && stored[i + 3] === 0x02) {
+      dv.setUint32(i + 24, 0, true);
+    }
+  }
+  assert.throws(() => readPackage(stored), err => err.code === 'INVALID_APKG' && err.status === 400);
+});

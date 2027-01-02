@@ -970,6 +970,9 @@ fn rpc_param_opt_i64(params: std.json.Value, key: str) -> Option<i64> fails { Rp
     if v.is_null() { return .None }
     if v.as_i64() is .Some(n) { return .Some(n) }
     if v.as_f64() is .Some(f) && std.f64.is_finite(f) {
+        if f < -9_223_372_036_854_774_784.0 || f > 9_223_372_036_854_774_784.0 {
+            fail RpcErr { code: "INVALID_PARAMS", message: "Parameter '${key}' is out of 64-bit integer range." }
+        }
         let rounded = if f >= 0.0 { f + 0.5 } else { f - 0.5 }
         return .Some(rounded.to_i64())
     }

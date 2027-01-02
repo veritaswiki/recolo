@@ -64,7 +64,8 @@ function calendar(ctx,p,days) {
   const current = new Date((ctx.epoch+ctx.day)*DAY);
   const year = integer(p.cal_year || current.getUTCFullYear(), 1, 9999);
   const month = integer(p.cal_month || current.getUTCMonth()+1, 1, 12);
-  const start = new Date(Date.UTC(year,month-1,1));
+  const start = new Date(0);
+  start.setUTCFullYear(year,month-1,1);
   const monday = start.getTime()/DAY - (start.getUTCDay()+6)%7;
   const result = {year,month,active_days:0,total_reviews:0,total_ms:0,cells:[]};
   for (let i=0;i<42;i++) {
@@ -105,7 +106,8 @@ export function stats(ctx,p) {
     if (!ids.has(e.card_uid) && e.state_before === 2 && !e.is_first_review) first.push(e);
     ids.add(e.card_uid);
   }
-  const count = clamp(p.period_days <= 0 ? day-oldest+1 : (p.period_days || 30),1,3650);
+  const period = p.period_days == null ? 30 : integer(p.period_days,-1000000,1000000);
+  const count = clamp(period <= 0 ? day-oldest+1 : period,1,3650);
   for (const e of ctx.events) {
     if (!matches(e.deck_uid) || e.day_offset <= day-count || e.day_offset > day) continue;
     const h = hours[new Date(e.reviewed_at_ms+ctx.tz*1000).getUTCHours()];

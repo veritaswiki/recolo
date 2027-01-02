@@ -13,16 +13,26 @@ const parseLines = bytes => text(bytes).split('\n').filter(Boolean).map(s => JSO
 
 function references(s,files) {
   const available = new Set(files.map(f => f.path.normalize('NFC')));
+  const liveDecks = new Set(s.decks.filter(live).map(d => d.uid));
   const refs = new Map();
   for (const n of s.notes) {
-    const {paths,media_refs_json} = resolveNoteMedia(n,available);
+    if (!live(n) || !liveDecks.has(n.deck_uid)) continue;
+    const {stored,fields,media_refs_json} = resolveNoteMedia(n,available);
     // Native restore also verifies the explicit list in the snapshot. Repair
     // obsolete aliases in the archive without changing the source vault.
     n.media_refs_json = media_refs_json;
-    for (const path of paths) {
-      requireValue(available.has(path.normalize('NFC')),'Missing media file ' + path,'MISSING_MEDIA');
+    const addRef = path => {
       if (!refs.has(path)) refs.set(path,[]);
-      refs.get(path).push(n.uid);
+      const list = refs.get(path);
+      if (list.at(-1) !== n.uid) list.push(n.uid);
+    };
+    for (const path of stored) {
+      requireValue(available.has(path.normalize('NFC')),'Missing media file ' + path,'MISSING_MEDIA');
+      addRef(path);
+    }
+    for (const path of fields) {
+      if (available.has(path.normalize('NFC'))) addRef(path);
+      else if (!n.anki_guid) requireValue(false,'Missing media file ' + path,'MISSING_MEDIA');
     }
   }
   return {entries:[...refs].map(([rel_path,note_uids]) => ({rel_path,note_uids}))};
@@ -78,7 +88,7 @@ function validate(s,events,retractions,files) {
   for (const p of s.presets) {
     const w = JSON.parse(p.fsrs7_params_json);
     check(Array.isArray(w) && w.length === 34 && w.every(Number.isFinite) && w[25] > 0 && w[26] > 0);
-    check(p.desired_retention > 0 && p.desired_retention < 1 && p.max_interval_days > 0);
+    check(p.desired_retention > 0 && p.desired_retention < 1 && Number.isFinite(p.max_interval_days) && p.max_interval_days > 0);
   }
   // Native SQLite enforces both keys across live and deleted rows. Reject
   // collisions before a restore can replace the current vault.
@@ -104,7 +114,8 @@ function validate(s,events,retractions,files) {
     check(decks.has(n.deck_uid) && types.has(n.note_type_uid));
     strings([n.front_md,n.back_md,n.extra_md]);
     strings(JSON.parse(n.tags_json),200,256);
-    strings(JSON.parse(n.media_refs_json),1024,240);
+    const mrefs = strings(JSON.parse(n.media_refs_json),1024,240);
+    for (const r of mrefs) check(validPath(r));
     strings(JSON.parse(n.fields_json));
   }
   for (const c of s.cards) {
@@ -115,7 +126,7 @@ function validate(s,events,retractions,files) {
     slots.add(slot);
     integer(c.state,0,3);
     integer(c.due_at_ms,0,8640000000000000);
-    if (c.fsrs_s) check(c.fsrs_s > 0 && c.fsrs_s_fast > 0 && c.fsrs_d >= 1 && c.fsrs_d <= 10);
+    if (c.fsrs_s) check(Number.isFinite(c.fsrs_s) && c.fsrs_s > 0 && Number.isFinite(c.fsrs_s_fast) && c.fsrs_s_fast > 0 && Number.isFinite(c.fsrs_d) && c.fsrs_d >= 1 && c.fsrs_d <= 10);
   }
   references(s,files);
   const ids = unique(events,'event_uid');
@@ -160,7 +171,8 @@ async function readArchive(data) {
   const events = parseLines(files.get('records/' + records[1]));
   const retractions = parseLines(files.get('records/' + records[2]));
   check(read('records/' + records[3]).active_scheduler_kind === 'fsrs7');
-  for (const f of read('records/' + records[4]).entries) check(files.has(pathOf(f.rel_path)));
+  const mediaPaths = new Set(index.media.map(m => m.path.normalize('NFC')));
+  for (const f of read('records/' + records[4]).entries) check(mediaPaths.has(pathOf(f.rel_path).normalize('NFC')));
   validate(snapshot,events,retractions,index.media);
   return {snapshot,events,retractions,media:index.media.map(m => ({...m,data:files.get(m.path)}))};
 }

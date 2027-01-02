@@ -75,7 +75,7 @@ fn rpc_handle_deck_rename(mut s: DesktopSession, params: std.json.Value) -> str
     }
 
     let ts = now_unix_ms()
-    let (target_parent_uid, leaf_name): (Option<str>, str) = if raw_name.contains("::") {
+    let updated = if raw_name.contains("::") {
         let parts = raw_name.split("::")
         let clean_parts: Vec<str> = Vec.with_capacity(parts.len())
         for p in parts {
@@ -94,24 +94,33 @@ fn rpc_handle_deck_rename(mut s: DesktopSession, params: std.json.Value) -> str
         if parent_path == cur.full_path || parent_path.starts_with("${cur.full_path}::") {
             fail RpcErr { code: "INVALID_PARAMS", message: "Cannot move deck inside its own subtree." }
         }
-        let parent_deck = recolo.storage.ensure_deck_path(mut s.db, parent_path, cur.preset_uid, ts)?
-        (.Some(parent_deck.uid), leaf)
+        recolo.storage.update_deck_with_parent_path(
+            mut s.db,
+            deck_uid,
+            parent_path,
+            recolo.storage.UpdateDeck {
+                parent_uid: .None,
+                name: leaf,
+                preset_uid: cur.preset_uid,
+                daily_new_limit: cur.daily_new_limit,
+                daily_review_limit: cur.daily_review_limit,
+                updated_at_ms: ts,
+            },
+        )?
     } else {
-        (cur.parent_uid, raw_name)
+        recolo.storage.update_deck(
+            mut s.db,
+            deck_uid,
+            recolo.storage.UpdateDeck {
+                parent_uid: cur.parent_uid,
+                name: raw_name,
+                preset_uid: cur.preset_uid,
+                daily_new_limit: cur.daily_new_limit,
+                daily_review_limit: cur.daily_review_limit,
+                updated_at_ms: ts,
+            },
+        )?
     }
-
-    let updated = recolo.storage.update_deck(
-        mut s.db,
-        deck_uid,
-        recolo.storage.UpdateDeck {
-            parent_uid: target_parent_uid,
-            name: leaf_name,
-            preset_uid: cur.preset_uid,
-            daily_new_limit: cur.daily_new_limit,
-            daily_review_limit: cur.daily_review_limit,
-            updated_at_ms: ts,
-        },
-    )?
     s.record_write_commit()?
     std.json.encode<RpcDeckRenameResult>(RpcDeckRenameResult {
         ok: true,
@@ -135,32 +144,52 @@ fn rpc_handle_deck_move(mut s: DesktopSession, params: std.json.Value) -> str
     let ts = now_unix_ms()
     let parent_uid_param = rpc_param_opt_nonempty_str(params, "target_parent_uid")?
     let parent_path_param = rpc_param_opt_nonempty_str(params, "target_parent_path")?
-    let next_parent_uid: Option<str> = match parent_uid_param {
-        .Some(puid) => .Some(puid),
+    let updated = match parent_uid_param {
+        .Some(puid) => recolo.storage.update_deck(
+            mut s.db,
+            deck_uid,
+            recolo.storage.UpdateDeck {
+                parent_uid: .Some(puid),
+                name: cur.name,
+                preset_uid: cur.preset_uid,
+                daily_new_limit: cur.daily_new_limit,
+                daily_review_limit: cur.daily_review_limit,
+                updated_at_ms: ts,
+            },
+        )?,
         .None => match parent_path_param {
             .Some(ppath) => {
                 if ppath == cur.full_path || ppath.starts_with("${cur.full_path}::") {
                     fail RpcErr { code: "INVALID_PARAMS", message: "Cannot move deck inside its own subtree." }
                 }
-                let pdeck = recolo.storage.ensure_deck_path(mut s.db, ppath, cur.preset_uid, ts)?
-                .Some(pdeck.uid)
+                recolo.storage.update_deck_with_parent_path(
+                    mut s.db,
+                    deck_uid,
+                    ppath,
+                    recolo.storage.UpdateDeck {
+                        parent_uid: .None,
+                        name: cur.name,
+                        preset_uid: cur.preset_uid,
+                        daily_new_limit: cur.daily_new_limit,
+                        daily_review_limit: cur.daily_review_limit,
+                        updated_at_ms: ts,
+                    },
+                )?
             }
-            .None => .None,
+            .None => recolo.storage.update_deck(
+                mut s.db,
+                deck_uid,
+                recolo.storage.UpdateDeck {
+                    parent_uid: .None,
+                    name: cur.name,
+                    preset_uid: cur.preset_uid,
+                    daily_new_limit: cur.daily_new_limit,
+                    daily_review_limit: cur.daily_review_limit,
+                    updated_at_ms: ts,
+                },
+            )?,
         },
     }
-
-    let updated = recolo.storage.update_deck(
-        mut s.db,
-        deck_uid,
-        recolo.storage.UpdateDeck {
-            parent_uid: next_parent_uid,
-            name: cur.name,
-            preset_uid: cur.preset_uid,
-            daily_new_limit: cur.daily_new_limit,
-            daily_review_limit: cur.daily_review_limit,
-            updated_at_ms: ts,
-        },
-    )?
     s.record_write_commit()?
     std.json.encode<RpcDeckRenameResult>(RpcDeckRenameResult {
         ok: true,
@@ -342,12 +371,32 @@ priv fn rpc_latest_effective_event(mut db: bsqlite.Database) -> Option<(str, str
     if ev_uid.is_empty() { .None } else { .Some((ev_uid, card_uid)) }
 }
 
+fn rpc_effective_event_card_uid(mut db: bsqlite.Database, event_uid: str) -> Option<str>
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(event_uid)]
+    let rows = db.query_params(
+        r#"SELECT e.card_uid
+           FROM review_events e
+           WHERE e.event_uid = ?
+             AND NOT EXISTS (
+                 SELECT 1 FROM event_retractions r WHERE r.target_event_uid = e.event_uid
+             )
+           LIMIT 1"#,
+        params.view_of(),
+    )?
+    if rows.is_empty() { return .None }
+    let card_uid = match rows.cell(0u64, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+    if card_uid.is_empty() { .None } else { .Some(card_uid) }
+}
+
 fn rpc_undo_target(mut s: DesktopSession) -> Option<(str, str)>
     needs { std.sys.Fs } fails { bsqlite.Error }
 {
     match s.queue_progress.latest_event_uid() {
-        .Some(ev_uid) => match recolo.storage.read_review_event_by_uid(mut s.db, ev_uid)? {
-            .Some(ev) => .Some((ev.event_uid, ev.card_uid)),
+        .Some(ev_uid) => match rpc_effective_event_card_uid(mut s.db, ev_uid)? {
+            .Some(card_uid) => .Some((ev_uid, card_uid)),
             .None => rpc_latest_effective_event(mut s.db)?,
         },
         .None => rpc_latest_effective_event(mut s.db)?,
@@ -505,8 +554,8 @@ fn rpc_handle_review_custom_study(mut s: DesktopSession, params: std.json.Value)
         let extra_rev = if extra_rev_raw < 0 { 0 } else if extra_rev_raw > 2000 { 2000 } else { extra_rev_raw }
         match resolved_deck {
             .Some(d) => {
-                let next_n = if d.daily_new_limit + extra_new > 9999 { 9999 } else { d.daily_new_limit + extra_new }
-                let next_r = if d.daily_review_limit + extra_rev > 9999 { 9999 } else { d.daily_review_limit + extra_rev }
+                let next_n = if d.daily_new_limit + extra_new > 999_999 { 999_999 } else { d.daily_new_limit + extra_new }
+                let next_r = if d.daily_review_limit + extra_rev > 999_999 { 999_999 } else { d.daily_review_limit + extra_rev }
                 recolo.storage.set_deck_limits(mut s.db, d.uid, next_n, next_r, ts)?
                 1u64
             }
@@ -515,8 +564,8 @@ fn rpc_handle_review_custom_study(mut s: DesktopSession, params: std.json.Value)
                 let cnt = 0u64
                 for d in all_decks {
                     if d.parent_uid is .None {
-                        let next_n = if d.daily_new_limit + extra_new > 9999 { 9999 } else { d.daily_new_limit + extra_new }
-                        let next_r = if d.daily_review_limit + extra_rev > 9999 { 9999 } else { d.daily_review_limit + extra_rev }
+                        let next_n = if d.daily_new_limit + extra_new > 999_999 { 999_999 } else { d.daily_new_limit + extra_new }
+                        let next_r = if d.daily_review_limit + extra_rev > 999_999 { 999_999 } else { d.daily_review_limit + extra_rev }
                         recolo.storage.set_deck_limits(mut s.db, d.uid, next_n, next_r, ts)?
                         cnt = cnt + 1u64
                     }

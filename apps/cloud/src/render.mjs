@@ -279,35 +279,68 @@ export function noteTypeMedia(type) {
   return [...refs];
 }
 
+const clozeOpen = /\{\{c([1-9]\d{0,3})::/iy;
+
 // Parse whole deletions before splitting off their hints. Nested answers are
 // unwrapped for an active parent and retained when studying a child instead.
 function clozeField(value, active, back = false) {
   const ids = [], answers = [];
   function visit(source, depth, masked) {
     if (depth >= 8 || !source.includes('{{')) return source;
-    let result = '', cursor = 0, level = 0, start, body, hint, ordinal;
-    for (const m of source.matchAll(/\{\{c([1-9]\d{0,3})::|::|\}\}/gi)) {
-      if (m[1]) {
-        if (level++ === 0) {
-          start = m.index;
-          body = start + m[0].length;
-          ordinal = +m[1];
-          hint = null;
+    let result = '', cursor = 0, start, body, hint, ordinal;
+    const braceStack = [];
+    for (let i = 0; i < source.length; ) {
+      const ch = source[i];
+      if (braceStack.length && ch === '\\' && i + 1 < source.length && (source[i + 1] === '\\' || source[i + 1] === '{' || source[i + 1] === '}')) {
+        i += 2;
+        continue;
+      }
+      if (ch === '{' && source[i + 1] === '{') {
+        clozeOpen.lastIndex = i;
+        const m = clozeOpen.exec(source);
+        if (m) {
+          if (braceStack.length === 0) {
+            start = i;
+            body = i + m[0].length;
+            ordinal = +m[1];
+            hint = null;
+          }
+          braceStack.push(0);
+          i += m[0].length;
+          continue;
         }
-      } else if (m[0] === '::') {
-        if (level === 1) hint ??= m.index;
-      } else if (level && --level === 0) {
-        ids.push(ordinal);
-        if (active === 0) active = ordinal;
-        const selected = !masked && ordinal === active;
-        const answer = visit(source.slice(body,hint ?? m.index),depth+1,masked || selected);
-        result += source.slice(cursor,start);
-        if (selected) {
-          answers.push(answer);
-          const label = hint == null ? '' : source.slice(hint+2,m.index);
-          result += '\uE002' + (back ? answer : '[' + (label || '…') + ']') + '\uE003';
-        } else result += answer;
-        cursor = m.index + 2;
+      }
+      if (!braceStack.length) { i++; continue; }
+      const top = braceStack.length - 1;
+      if (ch === '{') {
+        braceStack[top]++;
+        i++;
+      } else if (ch === '}') {
+        if (braceStack[top] === 0 && source[i + 1] === '}') {
+          braceStack.pop();
+          if (braceStack.length === 0) {
+            ids.push(ordinal);
+            if (active === 0) active = ordinal;
+            const selected = !masked && ordinal === active;
+            const answer = visit(source.slice(body, hint ?? i), depth + 1, masked || selected);
+            result += source.slice(cursor, start);
+            if (selected) {
+              answers.push(answer);
+              const label = hint == null ? '' : source.slice(hint + 2, i);
+              result += '\uE002' + (back ? answer : '[' + (label || '…') + ']') + '\uE003';
+            } else result += answer;
+            cursor = i + 2;
+          }
+          i += 2;
+        } else {
+          if (braceStack[top] > 0) braceStack[top]--;
+          i++;
+        }
+      } else if (braceStack.length === 1 && braceStack[0] === 0 && ch === ':' && source[i + 1] === ':') {
+        hint ??= i;
+        i += 2;
+      } else {
+        i++;
       }
     }
     return result + source.slice(cursor);
@@ -398,8 +431,8 @@ export function mediaRefs(fields, aliases) {
   return [...found];
 }
 
-// Native full backups validate both the explicit manifest and references
-// embedded in the fields, including notes retained for review history.
+// Resolve a note's explicit media_refs_json (repairing obsolete aliases when
+// the real file exists) alongside inline field references.
 export function resolveNoteMedia(note, available) {
   const aliases = available && (note.media_refs_json.includes('&') || note.fields_json.includes('%')) ? new Map() : null;
   const fields = mediaRefs(JSON.parse(note.fields_json),aliases);
@@ -410,14 +443,14 @@ export function resolveNoteMedia(note, available) {
   if (aliases?.size) {
     for (const [i,path] of stored.entries()) {
       const actual = aliases.get(path);
-      if (actual && !available.has(path) && available.has(actual)) {
+      if (actual && !available.has(path.normalize('NFC')) && available.has(actual.normalize('NFC'))) {
         stored[i] = actual;
         changed = true;
       }
     }
   }
-  const paths = stored.map(p => p.startsWith('media/') ? p : 'media/' + p);
-  return {paths:new Set([...paths,...fields]),
+  const storedPaths = [...new Set(stored.map(p => p.startsWith('media/') ? p : 'media/' + p))];
+  return {paths:new Set([...storedPaths,...fields]), stored:storedPaths, fields,
     media_refs_json:changed ? JSON.stringify([...new Set(stored)]) : note.media_refs_json};
 }
 
@@ -503,7 +536,13 @@ export function render(type, fields, deck, tags, ordinal, options = {}) {
       }
       const key = token.slice(2,-2).trim();
       if (key[0] === '#' || key[0] === '^') {
-        const filled = !!data.get(key.slice(1).trim())?.trim();
+        const rawKey = key.slice(1).trim();
+        const {name: secName, filters: secFilters} = fieldTag(rawKey, type);
+        const special = ['Deck','Subdeck','Type','Card','Tags','FrontSide'].find(k => k.toLowerCase() === rawKey.toLowerCase());
+        const secVal = special ? data.get(special) : data.get(secName);
+        const filled = secFilters.includes('cloze')
+          ? clozeField(secVal || '', ordinal).ids.includes(ordinal)
+          : !!secVal?.trim();
         visible.push(visible.at(-1) && (key[0] === '#' ? filled : !filled));
         continue;
       }

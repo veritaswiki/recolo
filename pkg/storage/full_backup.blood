@@ -224,7 +224,11 @@ priv fn require_media(files: Map<str, bool>, reference: str) fails { Error } {
 }
 
 // Check the exported snapshot, not a second read of the live database.
-// Markdown notes can refer to sound or src files not listed in media_refs.
+// Soft-deleted notes (or notes in soft-deleted decks) never block export or
+// restore after unused-media cleanup, while their path syntax is still checked.
+// Live notes always require every path in media_refs_json; live local notes
+// also require inline field references, whereas .apkg-imported notes allow
+// inline-only references that the source package never contained.
 priv fn verify_references(records: str, media: [BackupFile])
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, Error }
 {
@@ -232,12 +236,29 @@ priv fn verify_references(records: str, media: [BackupFile])
     for item in media { files.insert(recolo.domain.normalize_nfc(item.path), true) }
     let raw = std.sys.Fs.read_text(std.path.join(records, "snapshot.json"))?
     let snap = std.json.decode<VaultSnapshot>(raw)?
+    let live_decks: Map<str, bool> = Map.new()
+    for deck in snap.decks {
+        if deck.deleted_at_ms is .None {
+            live_decks.insert(deck.uid.clone(), true)
+        }
+    }
     let names: Vec<str> = Vec.new()
     let seen: Map<str, bool> = Map.new()
     for note in snap.notes {
-        for path in decode_str_list_json(note.media_refs_json)? { require_media(files, path)? }
-        for field in note_field_values(note) {
-            collect_field_media_names(field, mut seen, mut names)
+        let note_refs = decode_str_list_json(note.media_refs_json)?
+        if note.deleted_at_ms is .Some(_) || !live_decks.contains(note.deck_uid) {
+            for path in note_refs { let _ = media_ref_path(path)? }
+            continue
+        }
+        for path in note_refs { require_media(files, path)? }
+        let is_local = match note.anki_guid {
+            .Some(g) => g.is_empty(),
+            .None => true,
+        }
+        if is_local {
+            for field in note_field_values(note) {
+                collect_field_media_names(field, mut seen, mut names)
+            }
         }
     }
     for name in names { require_media(files, "media/${name}")? }

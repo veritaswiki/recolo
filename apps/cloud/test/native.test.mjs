@@ -1710,3 +1710,96 @@ test('Case B4: freshVault clears demo anki_mid only for empty vaults',() => {
   for (const mid of mids) assert.ok(Number.isSafeInteger(mid) && mid > 0,String(mid));
   assert.equal(new Set(mids).size,mids.length);
 });
+
+test('soft-deleted notes/decks and .apkg missing media back up and cross-restore between Blood and Worker',{skip:!bin},async t => {
+  const root = await mkdtemp(join(tmpdir(),'recolo-defect1-compat-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+
+  // 1. Native soft-delete + media.check delete_unused -> Native backup -> Cloud restore -> Cloud backup -> Native restore.
+  const nSdDir = join(root,'native-sd');
+  await mkdir(join(nSdDir,'media'),{recursive:true});
+  await writeFile(join(nSdDir,'media/keep.png'),'keep-bytes');
+  await writeFile(join(nSdDir,'media/gone-note.png'),'gone-note-bytes');
+  await writeFile(join(nSdDir,'media/gone-deck.png'),'gone-deck-bytes');
+  const [keepD,dropD] = native(nSdDir,[
+    ['deck.create',{name:'Keep'}],
+    ['deck.create',{name:'Drop'}],
+  ]);
+  const [,doomedNote] = native(nSdDir,[
+    ['editor.save_note',{deck_uid:keepD.deck_uid,field_values:['<img src="keep.png">','Live']}],
+    ['editor.save_note',{deck_uid:keepD.deck_uid,field_values:['<img src="gone-note.png"> [sound:gone-note.png]','Gone']}],
+    ['editor.save_note',{deck_uid:dropD.deck_uid,field_values:['<img src="gone-deck.png">','Gone deck']}],
+  ]);
+  const nSdBackup = join(root,'native-sd-backup');
+  const [,,cleaned,nSdReport] = native(nSdDir,[
+    ['editor.delete_note',{note_uid:doomedNote.note_uid,expected_revision:doomedNote.revision}],
+    ['deck.delete',{deck_uid:dropD.deck_uid}],
+    ['media.check',{delete_unused:true}],
+    ['backup.export',{path:nSdBackup}],
+  ]);
+  assert.equal(cleaned.deleted_unused,2);
+  assert.equal(nSdReport.files,1);
+
+  const nSdTgz = join(root,'native-sd.tar.gz');
+  await packDirectoryToTarGz(nSdBackup,nSdTgz);
+  const cFromNativeSd = client('compat-sd-from-native');
+  assert.equal((await cFromNativeSd.request('/api/upload/backup',await readFile(nSdTgz))).status,200);
+  assert.equal(await (await cFromNativeSd.request('/media/keep.png')).text(),'keep-bytes');
+  assert.deepEqual((await cFromNativeSd.rpc('media.check')).missing_files,[]);
+
+  const cSdBack = await extractBackup(cFromNativeSd.bytes,join(root,'cloud-sd-back'));
+  const [nSdRestored,nSdAudit] = native(join(root,'native-sd-restored'),[
+    ['backup.restore',{path:cSdBack}],
+    ['media.check'],
+  ]);
+  assert.equal(nSdRestored.files,1);
+  assert.deepEqual(nSdAudit.missing_files,[]);
+  assert.equal(await readFile(join(root,'native-sd-restored/media/keep.png'),'utf8'),'keep-bytes');
+
+  // 2. Build an .apkg with present.png + missing absent.png / missing.wav.
+  const apkgSrc = client('compat-apkg-src');
+  const {deck_uid:srcDeck} = await apkgSrc.rpc('deck.create',{name:'Shared'});
+  const fields = ['<img src="present.png"> <img src="absent.png"> [sound:missing.wav]','Answer',''];
+  await apkgSrc.rpc('editor.save_note',{deck_uid:srcDeck,field_values:fields});
+  const pkg = unzipSync(await apkgSrc.bytes('/api/download/apkg'));
+  pkg.media = new TextEncoder().encode(JSON.stringify({0:'present.png'}));
+  pkg[0] = new TextEncoder().encode('present-bytes');
+  const apkgBytes = zipSync(pkg);
+  const apkgPath = join(root,'missing-media.apkg');
+  await writeFile(apkgPath,apkgBytes);
+
+  // 2a. Native import -> Native backup -> Cloud restore -> Cloud backup -> Native restore.
+  const nApkgBackup = join(root,'native-apkg-backup');
+  const [nImp,nApkgReport] = native(join(root,'native-apkg'),[
+    ['anki.import',{path:apkgPath}],
+    ['backup.export',{path:nApkgBackup}],
+  ]);
+  assert.equal(nImp.media_files_imported,1);
+  assert.equal(nApkgReport.files,1);
+
+  const nApkgTgz = join(root,'native-apkg.tar.gz');
+  await packDirectoryToTarGz(nApkgBackup,nApkgTgz);
+  const cFromNativeApkg = client('compat-apkg-from-native');
+  assert.equal((await cFromNativeApkg.request('/api/upload/backup',await readFile(nApkgTgz))).status,200);
+  assert.equal(await (await cFromNativeApkg.request('/media/present.png')).text(),'present-bytes');
+
+  const cApkgBack = await extractBackup(cFromNativeApkg.bytes,join(root,'cloud-apkg-back'));
+  const [nApkgRestored] = native(join(root,'native-apkg-restored'),[
+    ['backup.restore',{path:cApkgBack}],
+  ]);
+  assert.equal(nApkgRestored.files,1);
+  assert.equal(await readFile(join(root,'native-apkg-restored/media/present.png'),'utf8'),'present-bytes');
+
+  // 2b. Cloud import -> Cloud backup -> Native restore -> Native re-export.
+  const cApkg = client('compat-apkg-cloud');
+  assert.equal((await cApkg.request('/api/upload/apkg',apkgBytes)).status,200);
+  const cApkgDirect = await extractBackup(cApkg.bytes,join(root,'cloud-apkg-direct'));
+  const nReexport = join(root,'native-apkg-reexport');
+  const [nDirectRestored,nReexportReport] = native(join(root,'native-apkg-direct-restored'),[
+    ['backup.restore',{path:cApkgDirect}],
+    ['backup.export',{path:nReexport}],
+  ]);
+  assert.equal(nDirectRestored.files,1);
+  assert.equal(nReexportReport.files,1);
+  assert.equal(await readFile(join(root,'native-apkg-direct-restored/media/present.png'),'utf8'),'present-bytes');
+});
