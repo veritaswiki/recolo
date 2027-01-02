@@ -126,6 +126,13 @@ if ! compgen -G "$KATEX_SRC/fonts/*.woff2" >/dev/null; then
   exit 1
 fi
 
+# The app must carry the licences of the code compiled into it.
+if ! grep -Fq 'Copyright (c) 2023, Open Spaced Repetition' "$REPO_ROOT/THIRD-PARTY-NOTICES.md" ||
+  [ ! -s "$REPO_ROOT/licenses/blood/THIRD-PARTY-NOTICES.md" ]; then
+  echo "error: missing third-party notices" >&2
+  exit 1
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "=== Recolo macOS DMG Packaging (DRY RUN) ==="
   echo "Repo root     : $REPO_ROOT"
@@ -215,6 +222,9 @@ FRAMEWORK="$APP_DIR/Contents/Frameworks/Sparkle.framework"
 rm -rf "$FRAMEWORK"
 ditto "$SDK/Sparkle.framework" "$FRAMEWORK"
 cp "$SDK/LICENSE" "$APP_DIR/Contents/Resources/Sparkle-LICENSE.txt"
+rm -rf "$APP_DIR/Contents/Resources/licenses"
+cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/THIRD-PARTY-NOTICES.md" "$APP_DIR/Contents/Resources/"
+cp -R "$REPO_ROOT/licenses" "$APP_DIR/Contents/Resources/licenses"
 plutil -lint "$APP_DIR/Contents/Info.plist"
 cmp "$ICON_SRC" "$APP_DIR/Contents/Resources/Recolo.icns"
 diff -qr "$KATEX_SRC" "$APP_DIR/Contents/Resources/katex"

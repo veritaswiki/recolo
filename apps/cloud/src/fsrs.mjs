@@ -1,4 +1,5 @@
-// Worker implementation of pkg/sched/fsrs7.blood. Use the native preset's
+// Worker version of pkg/sched/fsrs7.blood, a port of open-spaced-repetition/fsrs-rs
+// (BSD-3-Clause, see ../THIRD-PARTY-NOTICES.txt). Use the native preset's
 // 34 weights and both stability traces. All elapsed times here are in days.
 export const DAY = 86400000;
 export const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));

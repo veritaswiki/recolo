@@ -1,7 +1,8 @@
 namespace recolo.sched
 
-// Clean-room Blood implementation of FSRS-7 matching `open-spaced-repetition/fsrs-rs` (BSD-3-Clause)
+// Blood port of the FSRS-7 scheduler in `open-spaced-repetition/fsrs-rs`, following
 // `src/model_v7.rs`, `src/inference_v7.rs`, `src/parameter_clipper_v7.rs`, and `src/simulation.rs`.
+// Copyright (c) 2023, Open Spaced Repetition. BSD-3-Clause, full text in THIRD-PARTY-NOTICES.md.
 
 pub const FSRS7_PARAM_LEN: u64 = 34
 pub const FSRS7_S_MIN: f32 = 0.0001

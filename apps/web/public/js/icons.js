@@ -1,6 +1,7 @@
 /**
  * Recolo Crisp Vector Icon Set
  * Uniform 24x24 optical grid, 1.65px stroke, rounded caps & joins.
+ * Some icons are adapted from Feather (MIT) and Lucide (ISC). See ./LICENSE.
  */
 
 const PATHS = {

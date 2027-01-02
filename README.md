@@ -47,4 +47,25 @@ Recolo's existing desktop workspace handles decks, notes, review and browsing. T
 
 [See project status, actual verification and technical documentation](https://recolo.wiki/developers/) · [Source development and build instructions](docs/DEVELOPMENT.md) · [Project status](docs/PROJECT-STATUS.md)
 
+## Thanks
+
+Recolo stands on work that other people chose to share. Thank you to everyone who makes and looks after these projects.
+
+**Built with**
+
+- [Blood](https://github.com/anomalyco/blood) by Anomaly: the language, compiler and interface toolkit behind Recolo.
+- [FSRS](https://github.com/open-spaced-repetition/fsrs-rs) by Open Spaced Repetition: Recolo's FSRS-7 scheduler is a port of their Rust version, fsrs-rs.
+- [KaTeX](https://github.com/KaTeX/KaTeX) by Khan Academy and contributors: math on cards, offline.
+- [Sparkle](https://github.com/sparkle-project/Sparkle): updates in the Mac app.
+- [Hanken Grotesk](https://github.com/marcologous/hanken-grotesk) and Adobe's [Source Serif 4](https://github.com/adobe-fonts/source-serif): the typefaces in the Web app and on the website.
+- [Feather](https://github.com/feathericons/feather) and [Lucide](https://github.com/lucide-icons/lucide): the starting point for some Web icons.
+
+**Inspired by**
+
+- [Anki](https://apps.ankiweb.net/): notes, cards and decks as many learners know them, and the `.apkg` format that Recolo reads and writes.
+- [RWKV](https://github.com/BlinkDL/RWKV-LM) by Bo Peng and contributors, and [SRS Benchmark](https://github.com/open-spaced-repetition/srs-benchmark) by Open Spaced Repetition: the model design that the optional Hybrid scheduler follows.
+- [Claude Duet](https://claude.com/product/claude-duet) by Anthropic: the visual direction and parts of the desktop interaction.
+
+Being listed here does not mean that a project endorses Recolo or is affiliated with it. Names and trademarks belong to their owners. Licences and copyright notices are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
 The project is licensed under the [MIT License](LICENSE).
