@@ -1,12 +1,16 @@
 # Recolo
 
-**Make what you learn stick.** A local-first spaced repetition app for organizing flashcards, reviewing a little each day, and keeping your own study library.
+**Learned by heart. Written in Blood.**
+
+Recolo is an Anki-style flashcard app written in the [Blood](https://github.com/anomalyco/blood) programming language. It schedules reviews with FSRS-7, imports and exports Anki decks, and keeps your study library on your own device.
 
 [Website](https://recolo.wiki/) · [Getting started](https://recolo.wiki/guide/) · [Download for Mac](https://github.com/veritaswiki/recolo/releases/tag/v0.5.3) · [Developer documentation](https://recolo.wiki/developers/) · [简体中文](README.zh-CN.md)
 
-![Recolo desktop deck overview with a synthetic library, shown in Chinese](docs/images/recolo-zh.png)
+![Recolo deck overview in English, with a synthetic study library](site/public/assets/decks-en.webp)
 
-*Actual desktop screen with synthetic study data. The app supports English and Simplified Chinese.*
+*Local Web source preview with synthetic study data. The published v0.5.3 Mac app looks different. The app supports English and Simplified Chinese.*
+
+Recolo is an independent project, not affiliated with or endorsed by Anki. Anki is a trademark of its respective owner.
 
 ## Get Recolo
 

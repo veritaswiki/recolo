@@ -1,12 +1,16 @@
 # Recolo
 
-**让学过的知识真正留下来。** 本地优先的间隔复习应用，整理卡片、每天复习一点，把学习库掌握在自己手中。
+**用 Blood 写，往心里记。**
+
+Recolo 是用 [Blood](https://github.com/anomalyco/blood) 语言编写的 Anki 式记忆卡片应用：由 FSRS-7 安排复习，可导入和导出 Anki 卡组，学习库就存在你自己的设备上。
 
 [官网](https://recolo.wiki/zh/) · [使用指南](https://recolo.wiki/zh/guide/) · [下载 Mac 版](https://github.com/veritaswiki/recolo/releases/tag/v0.5.3) · [开发文档](https://recolo.wiki/zh/developers/) · [English](README.md)
 
 ![Recolo 中文卡组界面，使用合成学习库](docs/images/recolo-zh.png)
 
-*真实桌面界面，使用合成学习数据。应用支持英文和简体中文。*
+*当前源码版的桌面界面，使用合成学习数据。已发布的 v0.5.3 Mac 版界面与此不同。应用支持英文和简体中文。*
+
+Recolo 是独立项目，与 Anki 官方没有关联，也未获其认可或背书。Anki 是其权利人的商标。
 
 ## 获取 Recolo
 
