@@ -43,7 +43,7 @@ def run(browser, out):
               r'<span class="recolo-math-display" data-latex="v=\sqrt{\frac{2GM}{R}}"></span>')
     flip = '({previous,identity,markup})=>{' + extract('flip_script') + '}'
     total = 0
-    for theme, bg in [('light', 'rgb(255, 255, 255)'), ('dark', 'rgb(39, 39, 37)')]:
+    for theme, bg in [('light', 'rgb(255, 255, 255)'), ('dark', 'rgb(38, 38, 36)')]:
         page.set_content(
             f"<!DOCTYPE html><html lang='zh-Hans' data-theme='{theme}' data-card-document='1'>"
             "<meta charset='utf-8'><meta http-equiv='Content-Security-Policy' "
