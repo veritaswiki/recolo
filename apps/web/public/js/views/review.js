@@ -10,6 +10,7 @@ import { t, pick, formatDeckPath, formatIntervalSecs } from '../i18n.js';
 import { icon } from '../icons.js';
 import { renderCardInto, replayCardAudio, stopCardAudio, renderTypeDiffHtml } from '../card_renderer.js';
 import { escapeHtml, escapeAttr, deckColorVar, modKeyLabel, openCustomStudyModal } from './shell.js';
+import { renderSheet } from '../sheet.js';
 
 let wiredContainer = null;
 let currentActions = null;
@@ -205,7 +206,7 @@ function renderSessionComplete(containerEl, state) {
     <div class="review-shell" data-review-mode="complete">
       ${focusHeader}
       <div class="session-complete">
-        <div class="empty-state-icon" style="background:var(--ok-soft);border-color:var(--ok-border);color:var(--ok);">
+        <div class="empty-state-icon">
           ${icon('checkCircle', 26)}
         </div>
         <h1 class="empty-state-title">${escapeHtml(t(lang, 'review.completeTitle'))}</h1>
@@ -322,8 +323,10 @@ export function renderReviewView(containerEl, state, actions) {
         <div class="review-stage">
           <div class="review-stage-inner">
             <div class="review-telemetry-slot" data-review-telemetry-slot></div>
-            <div class="card-surface-shell" id="review-card-shell">
-              <div id="review-card-surface" style="width:100%;"></div>
+            <div class="card-stack" data-card-stack data-rest="0">
+              <div class="card-surface-shell" id="review-card-shell">
+                <div id="review-card-surface" style="width:100%;"></div>
+              </div>
             </div>
             <div class="review-type-slot" data-type-answer-slot></div>
             <div class="review-type-slot" data-type-feedback-slot></div>
@@ -341,9 +344,7 @@ export function renderReviewView(containerEl, state, actions) {
   const rem = card.queue_remaining || { due: 0, new: 0, learning: 0 };
   const dueCount = Number(rem.due || 0) + Number(rem.learning || 0);
   const newCount = Number(rem.new || 0);
-  const totalRem = dueCount + newCount;
   const doneCount = Number(rev.sessionDone || 0);
-  const progressPct = Math.min(100, Math.round((doneCount / Math.max(1, doneCount + totalRem)) * 100));
 
   // 1. Header
   const headerSig = `${state.focusMode}|${lang}|${card.deck_path}|${card.template_name}|${doneCount}|${dueCount}|${newCount}`;
@@ -371,19 +372,17 @@ export function renderReviewView(containerEl, state, actions) {
       } else {
         headerSlot.innerHTML = `
           <div class="review-header">
-            <div class="review-progress-track">
-              <div class="review-progress-fill" style="width:${progressPct}%"></div>
-            </div>
+            <div class="sheet" aria-hidden="true">${renderSheet({ done: doneCount, due: dueCount, fresh: newCount }).html}</div>
             <div class="review-meta">
               <div class="review-deck-crumb">
                 <span class="deck-tree-dot" style="--deck-color:${deckColorVar(card.deck_path)}"></span>
                 <span class="review-deck-path" title="${escapeAttr(deckPathDisplay)}">${escapeHtml(deckPathDisplay)}</span>
-                ${card.template_name ? `<span class="pill pill-sm pill-neutral review-template-pill" title="${escapeAttr(card.template_name)}">${escapeHtml(card.template_name)}</span>` : ''}
+                ${card.template_name ? `<span class="review-template-pill" title="${escapeAttr(card.template_name)}">${escapeHtml(card.template_name)}</span>` : ''}
               </div>
               <div class="review-counters">
-                <span class="pill pill-sm pill-done">${escapeHtml(t(lang, 'review.answered', { count: doneCount }))}</span>
-                <span class="pill pill-sm pill-due">${escapeHtml(t(lang, 'review.remainingDue', { count: dueCount }))}</span>
-                <span class="pill pill-sm pill-new">${escapeHtml(t(lang, 'review.remainingNew', { count: newCount }))}</span>
+                <span class="sheet-key"><i class="cell is-done"></i>${escapeHtml(t(lang, 'review.answered', { count: doneCount }))}</span>
+                <span class="sheet-key"><i class="cell is-due"></i>${escapeHtml(t(lang, 'review.remainingDue', { count: dueCount }))}</span>
+                <span class="sheet-key"><i class="cell is-new"></i>${escapeHtml(t(lang, 'review.remainingNew', { count: newCount }))}</span>
                 <button type="button" id="btn-focus" class="btn btn-ghost btn-sm" title="${escapeAttr(`${t(lang, 'review.focus')} (F)`)}">
                   ${icon('focus', 14)}
                   <span>${escapeHtml(t(lang, 'review.focus'))}</span>
@@ -409,6 +408,7 @@ export function renderReviewView(containerEl, state, actions) {
   }
 
   // 2. Card Surface
+  shellEl.querySelector('[data-card-stack]')?.setAttribute('data-rest', String(Math.min(2, Math.max(0, dueCount + newCount - 1))));
   const cardShellEl = shellEl.querySelector('#review-card-shell');
   if (cardShellEl) {
     cardShellEl.classList.toggle('is-flipping', Boolean(rev.flipping));

@@ -1,7 +1,7 @@
 namespace recolo.ui
 
 priv fn section_title(mut v: ui.View<Msg>, key: str, title: str, th: ui.tokens.Theme) {
-    fill_text(mut v, key, title, 15.5, ui.FACE_SEMIBOLD, palette(th).text, .Left)
+    fill_text(mut v, key, title, 15.5, ui.FACE_MEDIUM, palette(th).text, .Left)
     v.describe_heading()
 }
 
@@ -37,7 +37,7 @@ priv fn archive_feedback(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
     let bg = if failed { p.danger_soft } else if done { p.ok_soft } else { p.accent_soft }
     let st = v.style(ui.Style {
         bg: .Some(bg), border_w: 1.0, border: .Some(ink.with_alpha(0.28)),
-        pad: ui.Insets.all(12.0), radius: 10.0, corners: .Rounded,
+        pad: ui.Insets.all(14.0), radius: 14.0, corners: .Rounded,
     })
     v.col("result", ui.Box { style: st, gap: 6.0 }) { mut v =>
         fill_text(mut v, "summary", notice_text(state, state.archive_note), 13.5, ui.FACE_MEDIUM, ink, .Left)
@@ -59,7 +59,7 @@ priv fn draw_vault_settings(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
     let box = panel(mut v, th, 11.0, if small { 13.0 } else { 18.0 })
     v.col("backup", box) { mut v =>
         v.row("heading", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
-            symbol(mut v, "symbol", "externaldrive.badge.checkmark", 19.5, p.accent)
+            symbol(mut v, "symbol", "externaldrive.badge.checkmark", 19.5, p.muted)
             v.decorative()
             section_title(mut v, "title", tr(state, "备份与恢复", "Backup and restore"), th)
             if busy {
@@ -210,7 +210,7 @@ priv fn draw_appearance(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme) {
     let box = panel(mut v, th, 14.0, 20.0)
     v.col("appearance", box) { mut v =>
         v.row("lang-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            label_text(mut v, "language", "语言", 15.5, ui.FACE_SEMIBOLD, p.text)
+            label_text(mut v, "language", "语言", 15.5, ui.FACE_MEDIUM, p.text)
             v.describe_heading()
             label_text(mut v, "language-en", "Language", 13.0, ui.FACE_MEDIUM, p.muted)
         }

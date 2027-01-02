@@ -14,7 +14,6 @@ priv fn answer_breakdown(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, 
         figure(mut v, "recall", tr(s, "通过率", "Pass rate"), stat_pct(totals.answers - totals.ratings[0], totals.answers), th, true)
     }
     let ratings: [recolo.domain.Rating; 4] = [.Again, .Hard, .Good, .Easy]
-    let colors: [u64; 4] = [2u64, 1u64, 4u64, 3u64]
     let track_st = v.style(ui.Style { bg: .Some(p.subtle_fill), radius: 5.5, corners: .Capsule })
     for i in 0u64..4u64 {
         let count = totals.ratings[i]
@@ -23,7 +22,7 @@ priv fn answer_breakdown(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, 
             v.row("track", ui.Box { style: track_st, h: .Fixed { pt: 11.0 } }) { mut v =>
                 if totals.answers > 0u64 && count > 0u64 {
                     let fraction = count.to_f32() / totals.answers.to_f32()
-                    let fill = v.style(ui.Style { bg: .Some(graph_ink(th, colors[i])), radius: 5.5, corners: .Capsule })
+                    let fill = v.style(ui.Style { bg: .Some(rating_mark(th, ratings[i])), radius: 5.5, corners: .Capsule })
                     v.rect("value", ui.Box { w: .Fixed { pt: bounded((w - 194.0) * fraction, 4.0, w - 194.0) }, h: .Fill, style: fill })
                 }
             }
@@ -60,7 +59,7 @@ priv fn answers_by_hour(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w
     }
     let index = s.statistics.selected_hour ?? peak
     v.row("summary", ui.Box { gap: 8.0, align: .Center, h: .Fixed { pt: 28.0 } }) { mut v =>
-        graph_dot(mut v, "ink", if s.statistics.selected_hour is .Some(_) { p.accent } else { graph_ink(th, 3u64) })
+        graph_dot(mut v, "ink", p.now)
         fill_text(mut v, "selection", names[index], 13.0, ui.FACE_MEDIUM, p.text, .Left)
         v.describe_live_polite()
         if s.statistics.selected_hour is .Some(i) {
@@ -69,8 +68,8 @@ priv fn answers_by_hour(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w
             label_text(mut v, "peak", tr(s, "最常学习", "Busiest hour"), 12.0, ui.FACE_REGULAR, p.muted)
         }
     }
-    bar_graph(mut v, th, .Hours, amounts, names, .Some(index), graph_ink(th, 3u64), w, 98.0)
-    graph_axis(mut v, "00:00", "12:00", "23:00", th)
+    bar_graph(mut v, th, .Hours, amounts, names, s.statistics.selected_hour, .Some(peak), w, 112.0)
+    graph_axis(mut v, "00:00", "12:00", "23:00", th, w)
     detail(mut v, "caption", tr(s, "按本地时间分组，含重复作答。除「重来」外均算通过。", "Local time, including retries. Every grade except Again counts as a pass."), th)
 }
 
@@ -78,7 +77,7 @@ priv fn recall_cell(mut v: ui.View<Msg>, key: str, rate: recolo.domain.RecallRat
     let p = palette(th)
     let color = if rate.seen == 0u64 { p.muted } else { p.text }
     v.col(key, ui.Box { gap: 1.0 }) { mut v =>
-        fill_text(mut v, "rate", stat_pct(rate.remembered, rate.seen), 13.5, if strong { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, color, .Right)
+        fill_text(mut v, "rate", stat_pct(rate.remembered, rate.seen), 13.5, if strong { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, color, .Right)
         if samples {
             fill_text(mut v, "n", "${rate.remembered} / ${rate.seen}", 11.5, ui.FACE_REGULAR, p.muted, .Right)
         }

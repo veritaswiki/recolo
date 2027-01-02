@@ -130,7 +130,7 @@ priv fn source_button(mut v: ui.View<Msg>, key: str, label: str, th: ui.tokens.T
     let style = v.style(ui.Style {
         font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center),
         bg: .Some(ui.Color.clear()), text_align: .Some(.Center),
-        color: .Some(p.accent), hover_bg: .Some(p.accent_soft),
+        color: .Some(p.muted), hover_color: .Some(p.text), hover_bg: .Some(p.subtle_fill),
         pressed_bg: .Some(p.accent_soft), pad: ui.Insets.xy(7.0, 2.0),
         corners: .Rounded, radius: 6.0, focus_for: v.scope_id().child(key),
     })
@@ -185,7 +185,7 @@ priv fn draw_source(
         let span: view str = value[lines[i].start..lines[i].end]
         let row = i
         if row == 0u64 {
-            let spec = field_spec_font(mut v, key, th, 38.0, face, pt)
+            let spec = field_spec_font(mut v, key, th, 38.0, face, pt, value.is_empty())
             v.field(key, hint, span.to_owned(), spec, |move val| Msg.EditorLine {
                 source, action: .Update { row, value: move val },
             })

@@ -1,6 +1,6 @@
 /**
  * Recolo Bilingual i18n Engine (Simplified Chinese & English)
- * Warm, editorial, native copy across every screen, shortcut, tooltip, and status.
+ * Native copy across every screen, shortcut, tooltip, and status.
  */
 
 import { isCloud } from './rpc.js';
@@ -11,7 +11,7 @@ export const DICT = {
   'nav.decks': { zh: '卡组', en: 'Decks' },
   'nav.review': { zh: '复习', en: 'Review' },
   'nav.browser': { zh: '浏览', en: 'Browser' },
-  'nav.editor': { zh: '新建', en: 'Editor' },
+  'nav.editor': { zh: '制卡', en: 'Editor' },
   'nav.statistics': { zh: '统计', en: 'Statistics' },
   'nav.settings': { zh: '设置', en: 'Settings' },
   'nav.myDecks': { zh: '我的卡组', en: 'My Decks' },
@@ -38,6 +38,9 @@ export const DICT = {
   'decks.viewStats': { zh: '查看统计', en: 'View Stats' },
   'decks.startReview': { zh: '开始复习', en: 'Start Review' },
   'decks.studyDeck': { zh: '复习', en: 'Study' },
+  'decks.perCell': { zh: '每刻度 {count} 张', en: '{count} cards per tick' },
+  'decks.today': { zh: '今天', en: 'Today' },
+  'decks.allClear': { zh: '今日已清', en: 'Clear for today' },
   'decks.searchPlaceholder': { zh: '筛选卡组名称或路径…', en: 'Filter decks by name or path…' },
   'decks.deckCount': { zh: '{count} 个卡组', en: '{count} decks' },
   'decks.viewGrid': { zh: '网格', en: 'Grid' },
@@ -223,7 +226,7 @@ export const DICT = {
   'settings.language': { zh: '界面语言', en: 'Display Language' },
   'settings.languageDesc': { zh: '立即切换整个工作区与卡片提示语言', en: 'Switch interface and study chrome language immediately' },
   'settings.theme': { zh: '主题风格', en: 'Theme' },
-  'settings.themeDesc': { zh: '温暖纸张浅色与暖黑曜石暗色', en: 'Warm Editorial Paper (Light) and Warm Obsidian (Dark)' },
+  'settings.themeDesc': { zh: '浅色适合白天，深色适合夜间', en: 'Light for daytime, dark for night' },
   'settings.themeLight': { zh: '浅色', en: 'Light' },
   'settings.themeDark': { zh: '深色', en: 'Dark' },
   'settings.reducedMotion': { zh: '减少动态效果', en: 'Reduced Motion' },

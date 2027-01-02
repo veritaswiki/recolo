@@ -23,7 +23,7 @@ priv fn draw_browser_deck_picker(mut v: ui.View<Msg>, state: AppState, th: ui.to
     let box = panel(mut v, th, 10.0, 16.0)
     v.col("deck-picker-panel", box) { mut v =>
         v.row("picker-actions", ui.Box.row(8.0)) { mut v =>
-            fill_text(mut v, "heading", if filtering { tr(state, "按卡组筛选", "Filter by deck") } else { tr(state, "选择目标卡组", "Choose destination") }, 17.5, ui.FACE_SEMIBOLD, p.text, .Left)
+            fill_text(mut v, "heading", if filtering { tr(state, "按卡组筛选", "Filter by deck") } else { tr(state, "选择目标卡组", "Choose destination") }, 17.5, ui.FACE_MEDIUM, p.text, .Left)
             v.describe_heading()
             if filtering {
                 act_btn(mut v, "all", tr(state, "全部卡组", "All decks"), .Secondary, th, .BrowserDeckPrefixChanged { deck_prefix: .None })
@@ -31,7 +31,7 @@ priv fn draw_browser_deck_picker(mut v: ui.View<Msg>, state: AppState, th: ui.to
             act_btn(mut v, "cancel", tr(state, "取消", "Cancel"), .Ghost, th, .BrowserPickDeck { picker: .Closed })
         }
         if state.decks.len() > 6u64 {
-            let spec = field_spec(mut v, "picker-search", th, 34.0)
+            let spec = field_spec(mut v, "picker-search", th, 34.0, state.deck_picker_query.is_empty())
             v.field("picker-search", tr(state, "搜索卡组…", "Find a deck…"), state.deck_picker_query, spec, |move val| Msg.DeckPickerQueryChanged { value: move val })
         }
         divider_h(mut v, "picker-rule", th)
@@ -62,10 +62,10 @@ priv fn draw_browser_filters(mut v: ui.View<Msg>, state: AppState, th: ui.tokens
     let box = panel(mut v, th, 7.0, if small { 9.0 } else { 12.0 })
     v.col("browser-filters", box) { mut v =>
         v.row("browser-text-filters", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            let spec = field_spec(mut v, "browser-search", th, 34.0)
+            let spec = field_spec(mut v, "browser-search", th, 34.0, state.browser.search_query.is_empty())
             v.field("browser-search", tr(state, "搜索卡片", "Search cards"), state.browser.search_query, spec, |move val| Msg.BrowserSearchChanged { value: move val })
             if !small || (more && !narrow) {
-                let tag = field_spec(mut v, "browser-tag", th, 34.0)
+                let tag = field_spec(mut v, "browser-tag", th, 34.0, state.browser.tag_filter.is_empty())
                 tag.w = .Fixed { pt: if small { 128.0 } else { 184.0 } }
                 v.field("browser-tag", tr(state, "按标签筛选", "Filter by tag"), state.browser.tag_filter, tag, |move val| Msg.BrowserTagFilterChanged { value: move val })
             }
@@ -80,10 +80,10 @@ priv fn draw_browser_filters(mut v: ui.View<Msg>, state: AppState, th: ui.tokens
         if !more { return }
         v.row("browser-deck-filters", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             if narrow {
-                let tag = field_spec(mut v, "browser-tag", th, 32.0)
+                let tag = field_spec(mut v, "browser-tag", th, 32.0, state.browser.tag_filter.is_empty())
                 v.field("browser-tag", tr(state, "按标签筛选", "Filter by tag"), state.browser.tag_filter, tag, |move val| Msg.BrowserTagFilterChanged { value: move val })
             } else {
-                field_caption(mut v, "caption", tr(state, "卡组", "DECK"), th)
+                field_caption(mut v, "caption", tr(state, "卡组", "Deck"), th)
             }
             let deck_lbl = match state.browser.deck_prefix {
                 .Some(pref) => deck_title(pref),
@@ -123,7 +123,7 @@ priv fn draw_bulk_organize(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.T
         }
     }
     v.row("bulk-tags-row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-        let spec = field_spec(mut v, "browser-bulk-tag-input", th, 32.0)
+        let spec = field_spec(mut v, "browser-bulk-tag-input", th, 32.0, state.browser.bulk_tag_input.is_empty())
         v.field("browser-bulk-tag-input", tr(state, "用英文逗号分隔标签", "Tags, comma-separated"), state.browser.bulk_tag_input, spec, |move val| Msg.BrowserBulkTagInputChanged { value: move val })
         act_btn(mut v, "bulk-add-tags", tr(state, "添加标签", "Add tags"), .Secondary, th, .BrowserBulkModifyTags { remove: false })
         act_btn(mut v, "bulk-remove-tags", tr(state, "移除标签", "Remove tags"), .Secondary, th, .BrowserBulkModifyTags { remove: true })
@@ -150,10 +150,10 @@ priv fn draw_bulk_actions(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Th
             if n == 0u64 {
                 // Clean table column header bar occupying the exact 32pt slot when idle.
                 act_btn(mut v, "bulk-select-all", tr(state, "全选本页", "Select page"), .Secondary, th, .BrowserSelectAll)
-                fill_text(mut v, "col-card", tr(state, "卡片 · 按 ↑↓ 浏览详情", "CARD · USE ↑↓ TO INSPECT"), 11.5, ui.FACE_SEMIBOLD, p.muted, .Left)
-                cell_text(mut v, "col-status", tr(state, "状态", "STATUS"), 84.0, 11.5, ui.FACE_SEMIBOLD, p.muted, .Left)
+                fill_text(mut v, "col-card", tr(state, "卡片 · 按 ↑↓ 浏览详情", "Card · ↑↓ to inspect"), 12.0, ui.FACE_REGULAR, p.muted, .Left)
+                cell_text(mut v, "col-status", tr(state, "状态", "Status"), 84.0, 12.0, ui.FACE_REGULAR, p.muted, .Left)
                 if !narrow {
-                    cell_text(mut v, "col-due", tr(state, "到期", "SCHEDULE"), 84.0, 11.5, ui.FACE_SEMIBOLD, p.muted, .Left)
+                    cell_text(mut v, "col-due", tr(state, "到期", "Schedule"), 84.0, 12.0, ui.FACE_REGULAR, p.muted, .Left)
                 }
                 v.spacer("col-end", .Fixed { pt: 52.0 }, .Fixed { pt: 1.0 })
                 return
@@ -200,7 +200,7 @@ pub fn draw_card_browser(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
         else { tr(state, "第 ${first}–${last} 张 · 共 ${state.browser.total_matching} 张", "${first}–${last} of ${state.browser.total_matching} cards") }
     // Compact action/count bar (eliminates duplicate shouting title below top nav while preserving exact 32pt height).
     v.row("browser-header", ui.Box { h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center }) { mut v =>
-        let pill = v.style(ui.Style { bg: .Some(p.subtle_fill), radius: 8.0, pad: ui.Insets.xy(10.0, 4.0) })
+        let pill = v.style(ui.Style { bg: .Some(p.subtle_fill), radius: 13.0, corners: .Capsule, pad: ui.Insets.xy(12.0, 4.0) })
         v.row("count-pill", ui.Box { w: .Hug, style: pill, align: .Center }) { mut v =>
             label_text(mut v, "summary", summary, 12.5, ui.FACE_MEDIUM, p.text)
         }
@@ -254,18 +254,16 @@ priv fn draw_browser_rows(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Th
         for uid in state.browser.selected_card_uids { selected.insert(uid.clone(), true) }
         // Hoist row styles outside loop to eliminate per-row style allocations.
         let st_idle = v.style(ui.Style {
-            bg: .Some(ui.Color.clear()), hover_bg: .Some(p.subtle_fill),
-            radius: 9.0, corners: .Rounded, pad: ui.Insets.xy(6.0, 0.0),
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(p.bg),
+            radius: 12.0, corners: .Rounded, pad: ui.Insets.xy(6.0, 0.0),
         })
         let st_insp = v.style(ui.Style {
             bg: .Some(p.accent_soft), hover_bg: .Some(p.accent_soft),
-            border_w: 1.0, border: .Some(p.accent_border),
-            radius: 9.0, corners: .Rounded, pad: ui.Insets.xy(6.0, 0.0),
+            radius: 12.0, corners: .Rounded, pad: ui.Insets.xy(6.0, 0.0),
         })
         let st_bulk = v.style(ui.Style {
-            bg: .Some(p.ok_soft), hover_bg: .Some(p.ok_soft),
-            border_w: 1.0, border: .Some(p.ok.with_alpha(0.28)),
-            radius: 9.0, corners: .Rounded, pad: ui.Insets.xy(6.0, 0.0),
+            bg: .Some(p.subtle_fill), hover_bg: .Some(p.subtle_fill),
+            radius: 12.0, corners: .Rounded, pad: ui.Insets.xy(6.0, 0.0),
         })
         let info_st = v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(2.0, 7.0) })
         let text_budget = bounded(cw - (if narrow { 248.0 } else { 366.0 }), 120.0, 760.0)
@@ -288,7 +286,7 @@ priv fn draw_browser_rows(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Th
                     .BrowserToggleSelectCard { card_uid: row.card_uid.clone() })
                 v.row("info", ui.Box { h: .Fill, gap: 8.0, align: .Center, style: info_st }) { mut v =>
                     v.col("caption", ui.Box { gap: 4.0 }) { mut v =>
-                        fill_text(mut v, "title", title, 14.0, if inspecting { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, p.text, .Left)
+                        fill_text(mut v, "title", title, 14.0, ui.FACE_MEDIUM, p.text, .Left)
                         fill_text(mut v, "meta", meta, 12.0, ui.FACE_REGULAR, p.muted, .Left)
                     }
                     v.row("status", ui.Box { w: .Fixed { pt: 84.0 }, align: .Center }) { mut v =>

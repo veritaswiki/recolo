@@ -73,15 +73,15 @@ priv fn calendar_month(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, da
                 let n = answers_on_day(s.statistics.report, date_day)
                 let lvl = heatmap_level(n)
                 let id = v.scope_id().child(key)
-                let color = if future { ui.Color.clear() } else { calendar_cell_bg(th, lvl) }
+                let color = if future { ui.Color.clear() } else { heatmap_color(th, lvl) }
                 let ink = if future { p.muted } else { calendar_cell_ink(th, lvl) }
-                let border_c = if active { p.accent } else if date_day == today { p.accent.with_alpha(0.60) } else { ui.Color.clear() }
+                let border_c = if active { p.accent } else if date_day == today { p.now } else { ui.Color.clear() }
                 let style = v.style(ui.Style {
-                    bg: .Some(color), radius: 9.0, corners: .Rounded,
+                    bg: .Some(color), radius: 10.0, corners: .Rounded,
                     pad: ui.Insets.xy(if expanded { 6.0 } else { 1.0 }, 2.0),
-                    hover_bg: .Some(if future { color } else if lvl >= 3u64 { color } else { p.accent.with_alpha(0.16) }),
+                    hover_bg: .Some(if future { color } else if lvl >= 3u64 { color } else { p.hover_bg }),
                     border: .Some(border_c),
-                    border_w: if active { 2.0 } else if date_day == today { 1.2 } else { 0.0 },
+                    border_w: if active { 1.8 } else if date_day == today { 1.8 } else { 0.0 },
                     shadow_alpha: if active { p.shadow_alpha * 1.6 } else { 0.0 },
                     shadow_blur: if active { 6.0 } else { 0.0 },
                     shadow_dy: if active { 1.0 } else { 0.0 },
@@ -93,7 +93,7 @@ priv fn calendar_month(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, da
                     h: .Fixed { pt: if tight { 30.0 } else { 38.0 } },
                 }) { mut v =>
                     let d = index + 1
-                    label_text(mut v, "d", "${d}", 12.5, if active || date_day == today { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, ink)
+                    label_text(mut v, "d", "${d}", 12.5, ui.FACE_MEDIUM, ink)
                     if expanded && !tight && n > 0u64 {
                         let sub = if n > 999u64 { "999+" } else { "${n}" }
                         label_text(mut v, "count", sub, 10.0, ui.FACE_MEDIUM, ink)
@@ -119,7 +119,7 @@ priv fn day_caption(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, day: 
     let cards = pretty_number(d.distinct_cards)
     let duration = stat_duration(s, d.totals.duration_ms)
     v.row("selected", ui.Box { align: .Center, gap: 11.0 }) { mut v =>
-        label_text(mut v, "date", date, 13.5, ui.FACE_SEMIBOLD, p.text)
+        label_text(mut v, "date", date, 13.5, ui.FACE_MEDIUM, p.text)
         let info = if d.totals.answers == 0u64 { tr(s, "这一天没有作答记录", "No answers on this day") }
             else { tr(s, "作答 ${answers} 次 · ${cards} 张卡片 · ${duration}", "${answers} answers · ${cards} cards · ${duration}") }
         fill_text(mut v, "summary", info, 13.0, ui.FACE_MEDIUM, p.text, .Right)
@@ -128,10 +128,9 @@ priv fn day_caption(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, day: 
     if d.totals.answers > 0u64 {
         v.row("grades", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
             let ratings: [recolo.domain.Rating; 4] = [.Again, .Hard, .Good, .Easy]
-            let colors: [u64; 4] = [2u64, 1u64, 4u64, 3u64]
             for i in 0u64..4u64 {
                 v.row_at("rating", i, ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                    graph_dot(mut v, "dot", graph_ink(th, colors[i]))
+                    graph_dot(mut v, "dot", rating_mark(th, ratings[i]))
                     fill_text(mut v, "outcome", "${rating_copy(s, ratings[i])} ${d.totals.ratings[i]}", 12.5, ui.FACE_MEDIUM, p.muted, .Left)
                 }
             }
@@ -143,7 +142,7 @@ priv fn day_caption(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, day: 
     }
 }
 
-/// O(1) 365-day warm terracotta activity heatmap with month/weekday axes and
+/// 365-day activity heatmap with month/weekday axes and
 /// click-to-jump period strips (zero binary searches per frame).
 priv fn activity_year(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
     let p = palette(th)
@@ -152,31 +151,39 @@ priv fn activity_year(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: 
     let first = start - weekday_index(s.statistics.report.epoch_day + start)
     let show_axis = w >= 420.0
     let axis_w: f32 = if show_axis { 24.0 } else { 0.0 }
-    let grid_w = bounded(w - axis_w - 6.0, 200.0, 742.0)
+    let grid_w = bounded(w - axis_w - 6.0, 200.0, 1100.0)
     let step = grid_w / 53.0
-    let size = bounded(step * 0.74, 4.0, 11.5)
-    let grid_h = bounded(step, 6.0, 15.0)
+    let size = bounded(step * 0.74, 4.0, 15.0)
+    let grid_h = bounded(step, 6.0, 20.0)
     v.row("recap", ui.Box { gap: 6.0, align: .Center }) { mut v =>
         section_title(mut v, "heading", tr(s, "近一年", "Last 365 days"), th)
         label_text(mut v, "days", tr(s, "学习 ${s.statistics.year_active_days} 天", "${s.statistics.year_active_days} active days"), 13.0, ui.FACE_MEDIUM, p.muted)
     }
-    // Month jump labels aligned across the 53-week span (clickable to inspect that month!).
-    v.row("months-axis", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-        if show_axis { v.spacer("axis-pad", .Fixed { pt: axis_w }, .Fixed { pt: 1.0 }) }
-        let jump_st = v.style(ui.Style {
-            bg: .Some(ui.Color.clear()), hover_bg: .Some(p.subtle_fill),
-            radius: 5.0, pad: ui.Insets.xy(2.0, 1.0),
-        })
-        let slots = if w >= 560.0 { 12u64 } else { 6u64 }
-        for m in 0u64..slots {
-            let frac_day = start + ((m.to_i64() * 364 + 15) / slots.to_i64())
-            let clamped = if frac_day > today { today } else { frac_day }
-            let cal = calendar_date(clamped + s.statistics.report.epoch_day)
-            let lbl = short_month_label(s, cal.month)
-            v.row_at("m", m, ui.Box { h: .Fixed { pt: 22.0 }, style: jump_st, align: .Center, justify: .Center }) { mut v =>
-                fill_text(mut v, "name", lbl, 10.5, ui.FACE_MEDIUM, p.muted, .Left)
+    // Each month label starts above the week that holds the first of that month.
+    let jump_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(p.subtle_fill),
+        radius: 5.0, pad: ui.Insets.xy(2.0, 1.0),
+    })
+    let stride = if w >= 560.0 { 1u64 } else { 2u64 }
+    let starts: Vec<i64> = Vec.new()
+    for d in start..today + 1 {
+        if calendar_date(d + s.statistics.report.epoch_day).day == 1 { starts.push(d) }
+    }
+    v.row("months-axis", ui.Box { gap: 0.0, align: .Center }) { mut v =>
+        let lead = if starts.is_empty() { 0 } else { (starts[0] - first) / 7 }
+        v.spacer("axis-pad", .Fixed { pt: axis_w + step * lead.to_f32() }, .Fixed { pt: 1.0 })
+        for m in 0u64..starts.len() {
+            if m % stride != 0u64 { continue }
+            let begin = starts[m]
+            let col = (begin - first) / 7
+            let end = if m + stride < starts.len() { (starts[m + stride] - first) / 7 } else { 53 }
+            // A month that has only just begun has no room for its name yet.
+            if (end - col).to_f32() * step < 24.0 { continue }
+            let cal = calendar_date(begin + s.statistics.report.epoch_day)
+            v.row_at("m", m, ui.Box { w: .Fixed { pt: (end - col).to_f32() * step }, h: .Fixed { pt: 22.0 }, style: jump_st, align: .Center }) { mut v =>
+                fill_text(mut v, "name", short_month_label(s, cal.month), 10.5, ui.FACE_MEDIUM, p.muted, .Left)
             }
-            v.on_click(.Stats { action: .Day { day: clamped } })
+            v.on_click(.Stats { action: .Day { day: begin } })
             v.describe_click_label(tr(s, "跳转到 ${cal.year} 年 ${cal.month} 月", "Jump to ${cal.year}-${digits2(cal.month.to_u64())}"))
         }
     }

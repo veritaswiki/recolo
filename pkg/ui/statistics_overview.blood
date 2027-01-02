@@ -5,26 +5,28 @@ priv fn stats_today(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f3
     let day = stats_day(s.statistics.report, s.statistics.report.today)
     let date = stat_date(s.statistics.report, day.day, true)
     let tight = w < 630.0
-    let style = v.style(ui.Style {
-        bg: .Some(p.hero_bg), border_w: 1.0, border: .Some(p.hero_border),
-        radius: 16.0, corners: .Squircle,
-        pad: ui.Insets.xy(if tight { 16.0 } else { 22.0 }, if short_window(mut v) { 10.0 } else { 17.0 }),
-        shadow_alpha: p.shadow_alpha, shadow_blur: 10.0, shadow_dy: 2.0,
-    })
-    v.col("today", ui.Box { gap: if tight { 6.0 } else { 12.0 }, style }) { mut v =>
-        v.row("caption", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            label_text(mut v, "heading", tr(s, "今天", "Today"), 17.0, ui.FACE_SEMIBOLD, p.text)
-            v.describe_heading()
-            fill_text(mut v, "date", date, 12.0, ui.FACE_REGULAR, p.muted, .Left)
-            let streak = s.statistics.streak
-            let name = if streak == 0u64 { tr(s, "学习日历", "Study calendar") }
+    let streak = s.statistics.streak
+    v.col("today", ui.Box { gap: if short_window(mut v) { 8.0 } else { 14.0 } }) { mut v =>
+        v.row("caption", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            let name = if streak == 0u64 { tr(s, "今天", "Today") }
                 else { tr(s, "连续学习 ${streak} 天", "${streak}-day streak") }
-            hero_pill_btn(mut v, "calendar", "calendar", name, true, th, .Stats { action: .Tab { tab: .Calendar } })
+            label_text(mut v, "heading", name, if tight { 24.0 } else { 30.0 }, FACE_DISPLAY, p.text)
+            v.describe_heading()
+            fill_text(mut v, "date", date, 13.0, ui.FACE_REGULAR, p.muted, .Left)
+            hero_pill_btn(mut v, "calendar", "calendar", tr(s, "学习日历", "Calendar"), true, th, .Stats { action: .Tab { tab: .Calendar } })
         }
-        v.row("figures", ui.Box { gap: if tight { 4.0 } else { 12.0 }, align: .Center }) { mut v =>
-            figure(mut v, "answered", tr(s, "作答次数", "Answers"), pretty_number(day.totals.answers), th, tight)
+        let box = panel(mut v, th, 0.0, if tight { 12.0 } else { 18.0 })
+        let rule = v.style(ui.Style { bg: .Some(p.border) })
+        v.row("figures", ui.Box { gap: if tight { 8.0 } else { 18.0 }, align: .Center, style: box.style }) { mut v =>
+            figure(mut v, "answered", tr(s, "今日作答", "Answers today"), pretty_number(day.totals.answers), th, tight)
+            v.rect("rule-1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 44.0 }, style: rule })
+            v.decorative()
             figure(mut v, "distinct", tr(s, "学习卡片", "Cards studied"), pretty_number(day.distinct_cards), th, tight)
+            v.rect("rule-2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 44.0 }, style: rule })
+            v.decorative()
             figure(mut v, "time", tr(s, "学习时长", "Study time"), stat_duration(s, day.totals.duration_ms), th, tight)
+            v.rect("rule-3", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 44.0 }, style: rule })
+            v.decorative()
             figure(mut v, "speed", tr(s, "平均用时", "Per answer"), avg_time(s, day.totals), th, tight)
         }
     }
@@ -48,7 +50,6 @@ priv fn stats_trend(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, width
                 stats_segment(mut v, "metric-${i}", trend_label(s, metric), s.statistics.metric == metric, th, .Metric { metric }, true)
             }
         }
-        let color = graph_ink(th, match s.statistics.metric { .Answers => 0u64, .Time => 3u64, .Learned => 4u64, .Notes => 7u64 })
         let amounts: Vec<u64> = Vec.new()
         let labels: Vec<str> = Vec.new()
         let peak = 0u64
@@ -70,19 +71,18 @@ priv fn stats_trend(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, width
         let high = trend_value(s, peak)
         v.row("focus", ui.Box { gap: 8.0, align: .Center, h: .Fixed { pt: 28.0 } }) { mut v =>
             if s.statistics.selected_bar is .Some(i) && i < labels.len() {
-                graph_dot(mut v, "dot", p.accent)
-                fill_text(mut v, "selection", labels[i], 13.5, ui.FACE_SEMIBOLD, p.text, .Left)
+                graph_dot(mut v, "dot", p.now)
+                fill_text(mut v, "selection", labels[i], 13.5, ui.FACE_MEDIUM, p.text, .Left)
                 v.describe_live_polite()
                 icon_button(mut v, "clear", "close", tr(s, "取消选择", "Clear selection"), false, th, .Stats { action: .Bar { index: i } })
             } else {
-                graph_dot(mut v, "dot", color)
-                label_text(mut v, "sum", shown, 19.0, ui.FACE_SEMIBOLD, p.text)
+                label_text(mut v, "sum", shown, 21.0, ui.FACE_MEDIUM, p.text)
                 label_text(mut v, "description", tr(s, "合计", "total"), 12.5, ui.FACE_REGULAR, p.muted)
                 fill_text(mut v, "active", tr(s, "学习了 ${active} / ${days} 天", "Studied ${active} of ${days} days"), 12.5, ui.FACE_MEDIUM, p.muted, .Right)
             }
         }
         if peak == 0u64 {
-            let style = v.style(ui.Style { bg: .Some(p.bg), radius: 11.0, pad: ui.Insets.all(13.0) })
+            let style = v.style(ui.Style { bg: .Some(p.bg), radius: 14.0, corners: .Rounded, pad: ui.Insets.all(13.0) })
             v.col("empty", ui.Box { gap: 9.0, style, align: .Center }) { mut v =>
                 let hint = match s.statistics.metric {
                     .Answers => tr(s, "这段时间没有作答记录", "No answers in this period"),
@@ -104,10 +104,10 @@ priv fn stats_trend(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, width
         } else {
             let top_t = trend_value(s, peak)
             let mid_t = if peak >= 2u64 { trend_value(s, peak / 2u64) } else { "" }
-            bar_graph(mut v, th, .Trend, amounts, labels, s.statistics.selected_bar, color, w, if short_window(mut v) { 86.0 } else { 117.0 }, top_t, mid_t)
+            bar_graph(mut v, th, .Trend, amounts, labels, s.statistics.selected_bar, .Some(amounts.len() - 1u64), w, if short_window(mut v) { 92.0 } else { 132.0 }, top_t, mid_t, trend_value(s, amounts[amounts.len() - 1u64]))
             let full = days > 300
             graph_axis(mut v, stat_date(s.statistics.report, from, full), group_size_label(s, group),
-                stat_date(s.statistics.report, to, full), th)
+                stat_date(s.statistics.report, to, full), th, w)
             if s.statistics.metric is .Time {
                 let timed = s.statistics.window.totals.timed
                 let answers = s.statistics.window.totals.answers
@@ -162,20 +162,19 @@ priv fn stats_forecast(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, wi
         let group: i64 = if s.statistics.forecast == 90u64 { 3 } else { 1 }
         v.row("figures", ui.Box { align: .Center, gap: 9.0, h: .Fixed { pt: 30.0 } }) { mut v =>
             if s.statistics.selected_due is .Some(i) && i < labels.len() {
-                graph_dot(mut v, "dot", p.accent)
-                fill_text(mut v, "selection", labels[i], 13.5, ui.FACE_SEMIBOLD, p.text, .Left)
+                graph_dot(mut v, "dot", p.now)
+                fill_text(mut v, "selection", labels[i], 13.5, ui.FACE_MEDIUM, p.text, .Left)
                 v.describe_live_polite()
                 icon_button(mut v, "clear", "close", tr(s, "取消选择", "Clear selection"), false, th, .Stats { action: .Due { index: i } })
             } else {
-                graph_dot(mut v, "dot", graph_ink(th, 4u64))
-                label_text(mut v, "sum", pretty_number(total), 19.0, ui.FACE_SEMIBOLD, p.text)
+                label_text(mut v, "sum", pretty_number(total), 21.0, ui.FACE_MEDIUM, p.text)
                 label_text(mut v, "description", tr(s, "张卡片", "cards due"), 12.5, ui.FACE_REGULAR, p.muted)
                 fill_text(mut v, "summary", tr(s, "另有 ${overdue} 张逾期 · 明天 ${tomorrow} 张", "${overdue} overdue · ${tomorrow} tomorrow"), 12.5, ui.FACE_MEDIUM, p.muted, .Right)
             }
         }
         if total > 0u64 {
-            bar_graph(mut v, th, .Forecast, amounts, labels, s.statistics.selected_due, graph_ink(th, 4u64), w, 90.0)
-            graph_axis(mut v, tr(s, "今天", "Today"), group_size_label(s, group), stat_date(s.statistics.report, today + s.statistics.forecast.to_i64() - 1), th)
+            bar_graph(mut v, th, .Forecast, amounts, labels, s.statistics.selected_due, .Some(0u64), w, 104.0)
+            graph_axis(mut v, tr(s, "今天", "Today"), group_size_label(s, group), stat_date(s.statistics.report, today + s.statistics.forecast.to_i64() - 1), th, w)
         }
         detail(mut v, "hint", tr(s, "按当前到期日统计，含今天。未扣除每日限额，不预测后续作答。", "Includes today. Based on current due dates, before daily limits or future answers."), th)
     }

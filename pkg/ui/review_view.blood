@@ -18,7 +18,7 @@ fn review_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
 pub fn review_focus_key(state: AppState) -> ui.Id {
     if state.modal_open || !(state.route is .ReviewSession) { return ui.Id.none() }
     let page = ui.key("recolo-root").child("shell").child("body").child("content")
-    if answering_in_field(state) { return page.child("surface-card").child("type-answer-input") }
+    if answering_in_field(state) { return page.child("surface-card").child("face").child("type-answer-input") }
     page
 }
 
@@ -59,7 +59,7 @@ priv fn common_prefix_bytes(a: str, b: str) -> u64 {
 priv fn draw_answer_input(mut v: ui.View<Msg>, state: AppState, card: ReviewCardView, th: ui.tokens.Theme) {
     let p = palette(th)
     if !state.card_revealed {
-        let spec = field_spec(mut v, "type-answer-input", th, 36.0)
+        let spec = field_spec(mut v, "type-answer-input", th, 36.0, state.typed_answer.is_empty())
         v.field("type-answer-input", tr(state, "输入答案，按回车核对", "Type your answer, then press Enter"), state.typed_answer, spec, |move val| Msg.TypedAnswerChanged { value: move val })
         return
     }
@@ -71,7 +71,7 @@ priv fn draw_answer_input(mut v: ui.View<Msg>, state: AppState, card: ReviewCard
         bg: .Some(if exact { p.ok_soft } else { p.warn_soft }),
         border_w: 1.0,
         border: .Some(if exact { p.ok.with_alpha(0.28) } else { p.warn.with_alpha(0.32) }),
-        radius: 9.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0),
+        radius: 10.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0),
     })
     // Keep exact 36pt height so surface-card & card-actions rects never shift on reveal.
     v.row("type-answer-bar", ui.Box { gap: 10.0, align: .Center, h: .Fixed { pt: 36.0 }, style: bar_st }) { mut v =>
@@ -119,7 +119,7 @@ priv fn draw_empty_review(mut v: ui.View<Msg>, state: AppState, scope: StudyScop
     let limited = !empty && scope.backlog > 0u64 && scope.due + scope.fresh == 0u64
     let small = small_page(mut v, state)
     let first_run = state.decks.is_empty()
-    let headline = if first_run { tr(state, "还没有卡组", "No decks yet") }
+    let headline_copy = if first_run { tr(state, "还没有卡组", "No decks yet") }
         else if empty { tr(state, "这个卡组还没有卡片", "No cards in this selection") }
         else if limited { tr(state, "已达到今日限额", "Daily limit reached") }
         else { tr(state, "今天的复习完成了", "You’re all caught up") }
@@ -134,23 +134,14 @@ priv fn draw_empty_review(mut v: ui.View<Msg>, state: AppState, scope: StudyScop
     } else {
         tr(state, "今天已答 ${scope.done} 张。下张卡片到期后再来吧。", "${scope.done} answered today. Check back when your next card is due.")
     }
-    let box = panel(mut v, th, 12.0, if small { 14.0 } else { 28.0 })
-    box.h = .Fill
-    box.justify = .Center
-    box.align = .Center
+    let box = ui.Box { h: .Fill, gap: 12.0, justify: .Center, align: .Center }
     v.col("queue-empty", box) { mut v =>
-        let badge_st = v.style(ui.Style {
-            bg: .Some(if !empty && !limited { p.ok_soft } else { p.accent_soft }),
-            radius: 28.0, corners: .Circle,
-        })
-        v.row("icon-ring", ui.Box { w: .Fixed { pt: 56.0 }, h: .Fixed { pt: 56.0 }, align: .Center, justify: .Center, style: badge_st }) { mut v =>
-            symbol(mut v, "symbol", if limited { "clock" } else if empty { "square.stack" } else { "checkmark.circle.fill" }, 28.0,
-                if !empty && !limited { p.ok } else { p.accent })
-            v.decorative()
+        v.row("ruler-row", ui.Box { justify: .Center }) { mut v =>
+            queue_ruler(mut v, "ruler", QueueCount { done: scope.done, due: scope.due + scope.ahead, fresh: scope.fresh }, if small { 220.0 } else { 420.0 }, th)
         }
-        fill_text(mut v, "queue-empty-title", headline, 21.0, ui.FACE_SEMIBOLD, p.text, .Center)
+        headline(mut v, "queue-empty-title", headline_copy, if small { 26.0 } else { 33.0 }, p.text, .Center)
         v.describe_heading()
-        fill_text(mut v, "queue-empty-detail", detail, 13.5, ui.FACE_REGULAR, p.muted, .Center)
+        fill_text(mut v, "queue-empty-detail", detail, 14.0, ui.FACE_REGULAR, p.muted, .Center)
         v.row("queue-empty-actions", ui.Box { gap: 8.0, align: .Center, justify: .Center }) { mut v =>
             act_btn(mut v, "back-decks-btn", if first_run { tr(state, "创建卡组", "Create deck") } else if limited { tr(state, "查看限额", "View limits") } else { tr(state, "选择卡组", "Choose deck") }, .Primary, th, .Navigate { route: .DeckOverview })
             if first_run {
@@ -190,7 +181,7 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
     let focus = state.focus_mode
     let .Some(card) = state.current_card else {
         if !focus {
-            fill_text(mut v, "heading", deck_title(scope.title, width, 11.0), 20.0, ui.FACE_SEMIBOLD, p.text, .Left)
+            fill_text(mut v, "heading", deck_title(scope.title, width, 9.0), 13.5, ui.FACE_MEDIUM, p.muted, .Left)
         }
         draw_empty_review(mut v, state, scope, th)
         return
@@ -204,12 +195,12 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
             icon_button(mut v, "stack", "card", tr(state, "查看当前卡组的学习进度", "Inspect current deck progress"),
                 state.follow_review && state.inspector_open, th, .InspectReview { separate })
             let reserve: f32 = if small { 126.0 } else if has_sidebar { 336.0 } else { 423.0 }
-            fill_text(mut v, "deck", deck_title(card.deck_full_path, width - reserve, if small { 10.0 } else { 11.5 }), if small { 16.0 } else { 18.5 }, ui.FACE_SEMIBOLD, p.text, .Left)
+            fill_text(mut v, "deck", deck_title(card.deck_full_path, width - reserve, if small { 10.0 } else { 11.5 }), if small { 15.0 } else { 16.0 }, ui.FACE_MEDIUM, p.text, .Left)
             v.describe_heading()
             if !small {
                 v.row("counts", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                    label_text(mut v, "done", tr(state, "已答 ${scope.done}", "${scope.done} done"), 12.5, ui.FACE_MEDIUM, p.ok)
-                    label_text(mut v, "due", tr(state, "待复习 ${scope.due + scope.ahead}", "${scope.due + scope.ahead} due"), 12.5, ui.FACE_MEDIUM, if scope.due + scope.ahead > 0u64 { p.warn } else { p.muted })
+                    label_text(mut v, "done", tr(state, "已答 ${scope.done}", "${scope.done} done"), 12.5, ui.FACE_REGULAR, p.muted)
+                    label_text(mut v, "due", tr(state, "待复习 ${scope.due + scope.ahead}", "${scope.due + scope.ahead} due"), 12.5, ui.FACE_MEDIUM, if scope.due + scope.ahead > 0u64 { p.now_ink } else { p.muted })
                     label_text(mut v, "new", tr(state, "新卡 ${scope.fresh}", "${scope.fresh} new"), 12.5, ui.FACE_MEDIUM, if scope.fresh > 0u64 { p.info } else { p.muted })
                 }
             }
@@ -218,16 +209,25 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
             }
         }
     }
-    let card_pad: f32 = if tight { 12.0 } else { 18.0 }
-    let box = panel(mut v, th, if tight { 8.0 } else { 11.0 }, card_pad)
-    box.h = .Fill
-    v.col("surface-card", box) { mut v =>
-        if session_total > 0u64 && !tight {
-            let ratio = scope.done.to_f32() / session_total.to_f32()
-            progress_track(mut v, "session-progress", ratio, width - 2.0 * card_pad, 3.0, p.accent, th)
+    if !focus && !tight && session_total > 0u64 {
+        v.row("queue", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v =>
+            queue_ruler(mut v, "ruler", QueueCount { done: scope.done, due: scope.due + scope.ahead, fresh: scope.fresh }, width, th)
         }
+    }
+    let card_pad: f32 = if tight { 12.0 } else { 18.0 }
+    // The card holds only what is being remembered. Everything the reader can
+    // do to it sits on the paper underneath.
+    v.col("surface-card", ui.Box { h: .Fill }) { mut v =>
+      let face = panel(mut v, th, if tight { 8.0 } else { 11.0 }, card_pad)
+      face.style = v.style(ui.Style {
+          bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0,
+          radius: if tight { 18.0 } else { 24.0 }, corners: .Rounded, pad: ui.Insets.all(card_pad),
+          shadow_alpha: p.shadow_alpha * 1.4, shadow_blur: 22.0, shadow_dy: 9.0,
+      })
+      face.h = .Fill
+      v.col("face", face) { mut v =>
         v.row("side", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            label_text(mut v, "side-label", if state.card_revealed { tr(state, "答案", "ANSWER") } else { tr(state, "问题", "QUESTION") }, 11.0, ui.FACE_SEMIBOLD, p.accent)
+            label_text(mut v, "side-label", if state.card_revealed { tr(state, "答案", "Answer") } else { tr(state, "问题", "Question") }, 12.5, ui.FACE_MEDIUM, p.text)
             badge(mut v, "state-badge", card_status(state, card.state_label), card_state_tone(card.state_label), th)
             if card.suspended { badge(mut v, "suspended", tr(state, "已暂停", "Suspended"), .Danger, th) }
             if card.buried { badge(mut v, "buried", tr(state, "已搁置", "Buried"), .Neutral, th) }
@@ -240,7 +240,9 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
         // Never expose the raw fields. They can contain answers, even on the front.
         document_view(mut v, "card-surface", state, th)
         if card.has_type_answer { draw_answer_input(mut v, state, card, th) }
-        divider_h(mut v, "card-rule", th)
+      }
+      if !tight { waiting_cards(mut v, if ready_now > 0u64 { ready_now - 1u64 } else { 0u64 }, width, th) }
+      v.spacer("under-card", .Fixed { pt: 1.0 }, .Fixed { pt: if tight { 4.0 } else { 10.0 } })
         let hints = !small && review_hotkeys_enabled(state)
         v.row("tools", ui.Box { gap: if small { 2.0 } else { 5.0 }, align: .Center }) { mut v =>
             if state.card_revealed {
@@ -283,7 +285,8 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
                 act_btn(mut v, "suspend", tr(state, "暂停", "Suspend"), .Ghost, th, .SuspendCurrentCard)
             }
         }
-        v.row("card-actions", ui.Box { h: .Fixed { pt: 46.0 }, gap: if small { 6.0 } else { 10.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.spacer("over-actions", .Fixed { pt: 1.0 }, .Fixed { pt: if tight { 4.0 } else { 8.0 } })
+        v.row("card-actions", ui.Box { h: .Fixed { pt: 48.0 }, gap: if small { 6.0 } else { 10.0 }, align: .Center, justify: .Center }) { mut v =>
             if state.card_revealed {
                 rating_choices(mut v, state, th)
             } else {
@@ -294,7 +297,7 @@ priv fn draw_review_session(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.
                     w: .Fixed { pt: if small { 232.0 } else { 296.0 } }, h: .Fill,
                     style: st, gap: 10.0, justify: .Center, align: .Center,
                 }) { mut v =>
-                    label_text(mut v, "label", label, 14.0, ui.FACE_SEMIBOLD, p.primary_ink)
+                    label_text(mut v, "label", label, 14.5, ui.FACE_MEDIUM, p.primary_ink)
                     keycap(mut v, key, p.primary_ink)
                 }
                 v.on_click(.ToggleCard)

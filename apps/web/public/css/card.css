@@ -5,7 +5,6 @@
 .card-surface-shell {
   width: 100%;
   background: var(--bg-surface);
-  border: 1px solid var(--border);
   border-radius: var(--r-xl);
   box-shadow: var(--shadow-card);
   padding: clamp(24px, 4.5vw, 44px) clamp(20px, 4.5vw, 44px);
@@ -21,8 +20,8 @@
 .card-surface-shell.is-compact {
   min-height: 0;
   padding: 18px 20px;
-  border-radius: var(--r-md);
-  box-shadow: var(--shadow-xs);
+  border-radius: var(--r-lg);
+  box-shadow: 0 0 0 1px var(--border);
 }
 
 .card-surface-shell.is-flipping {
@@ -64,21 +63,19 @@
 .recolo-note-scope {
   width: 100%;
   color: var(--ink);
-  font-size: 18px;
+  font-size: clamp(18px, 1.5vw, 21px);
   line-height: 1.68;
-  letter-spacing: -0.004em;
   text-align: center;
   overflow-wrap: anywhere;
   word-break: normal;
 }
 
 .recolo-note-scope:lang(zh-Hans) {
-  letter-spacing: 0.005em;
   line-height: 1.76;
 }
 
 .card-surface-shell.is-compact .recolo-note-scope {
-  font-size: 15px;
+  font-size: 16px;
   line-height: 1.6;
 }
 
@@ -94,7 +91,7 @@
   color: var(--ink);
   margin: 1.05em 0 0.55em;
   line-height: 1.28;
-  font-weight: 660;
+  font-weight: 600;
 }
 
 .recolo-note-scope h1 { font-size: 1.56em; }
@@ -122,14 +119,14 @@
 
 .recolo-note-scope strong,
 .recolo-note-scope b {
-  font-weight: 660;
+  font-weight: 600;
 }
 
 .recolo-note-scope mark {
-  background: var(--warn-soft);
-  color: var(--warn);
-  padding: 1px 6px;
-  border-radius: 5px;
+  background: color-mix(in srgb, var(--clay) 30%, transparent);
+  color: inherit;
+  padding: 0 3px;
+  border-radius: 3px;
 }
 
 .recolo-note-scope ruby {
@@ -171,7 +168,7 @@
 }
 
 .recolo-note-scope ul > li::marker {
-  color: var(--accent);
+  color: var(--ink-subtle);
 }
 
 .recolo-note-scope dl {
@@ -180,7 +177,7 @@
 }
 
 .recolo-note-scope dt {
-  font-weight: 640;
+  font-weight: 600;
   margin-top: 8px;
 }
 
@@ -222,7 +219,7 @@
 
 .recolo-note-scope th {
   background: var(--bg-recessed);
-  font-weight: 620;
+  font-weight: 600;
   color: var(--ink);
 }
 
@@ -274,8 +271,8 @@
 .recolo-note-scope blockquote {
   margin: 14px 0;
   padding: 10px 16px;
-  border-left: 3.5px solid var(--accent);
-  border-radius: 0 9px 9px 0;
+  border-left: none;
+  border-radius: var(--r-sm);
   background: var(--bg-canvas);
   color: var(--ink-muted);
   text-align: left;
@@ -284,53 +281,22 @@
 .recolo-note-scope blockquote > :first-child { margin-top: 0; }
 .recolo-note-scope blockquote > :last-child { margin-bottom: 0; }
 
-/* Crisp Faded Horizontal Rules & #answer Divider (High Legibility in Light & Dark) */
+/* Rules & #answer divider */
 .recolo-note-scope hr,
 .recolo-note-scope hr.recolo-preview-sep {
   border: none;
   height: 1px;
-  width: 88%;
-  margin: 20px auto;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(29, 28, 26, 0.22) 14%,
-    rgba(29, 28, 26, 0.22) 86%,
-    transparent
-  );
-}
-
-:root[data-theme="dark"] .recolo-note-scope hr,
-:root[data-theme="dark"] .recolo-note-scope hr.recolo-preview-sep {
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(244, 242, 237, 0.22) 14%,
-    rgba(244, 242, 237, 0.22) 86%,
-    transparent
-  );
+  width: 100%;
+  margin: 22px auto;
+  background: var(--border);
 }
 
 .recolo-note-scope hr#answer {
-  height: 1.5px;
-  margin: 22px auto;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(166, 61, 28, 0.34) 16%,
-    rgba(166, 61, 28, 0.34) 84%,
-    transparent
-  );
-}
-
-:root[data-theme="dark"] .recolo-note-scope hr#answer {
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(230, 126, 88, 0.36) 16%,
-    rgba(230, 126, 88, 0.36) 84%,
-    transparent
-  );
+  height: 3px;
+  width: 56px;
+  margin: 26px auto;
+  border-radius: 2px;
+  background: var(--border);
 }
 
 /* Cloze Badges */
@@ -341,18 +307,16 @@
   display: inline-block;
   padding: 0 10px;
   margin: 0 2px;
-  border-radius: var(--r-pill);
-  background: var(--info-soft);
-  color: var(--info);
-  border: 1px solid var(--info-border);
-  font-weight: 620;
+  border-radius: var(--r-xs);
+  background: var(--due-soft);
+  color: var(--due);
+  font-weight: 600;
   line-height: 1.52;
 }
 
 .recolo-note-scope .recolo-cloze-reveal {
-  background: var(--ok-soft);
-  color: var(--ok);
-  border-color: var(--ok-border);
+  background: var(--due-soft);
+  color: var(--due);
 }
 
 /* Hint Accordion (<details class="recolo-hint">) */
@@ -446,7 +410,7 @@
   padding: 2px 4px;
   border-radius: 4px;
   font-family: var(--font-mono);
-  font-weight: 560;
+  font-weight: 600;
   white-space: pre-wrap;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
@@ -545,10 +509,9 @@
   align-items: center;
   gap: 10px;
   padding: 7px 10px 7px 8px;
-  border-radius: var(--r-pill);
+  border-radius: var(--r-md);
   background: var(--bg-canvas);
   border: 1px solid var(--border);
-  box-shadow: var(--shadow-xs);
   transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
 }
 
@@ -560,7 +523,7 @@
 .rc-audio-play {
   width: 30px;
   height: 30px;
-  border-radius: 50%;
+  border-radius: var(--r-sm);
   background: var(--accent);
   color: var(--accent-ink);
   display: inline-flex;
@@ -591,7 +554,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink-muted);
 }
 
@@ -599,7 +562,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 540;
+  font-weight: 500;
 }
 
 .rc-audio-time {
@@ -638,11 +601,11 @@
   height: 24px;
   min-width: 40px;
   padding: 0 7px;
-  border-radius: var(--r-pill);
+  border-radius: var(--r-xs);
   background: var(--bg-surface);
   border: 1px solid var(--border);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--ink-muted);
   flex-shrink: 0;

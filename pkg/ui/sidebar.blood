@@ -16,35 +16,30 @@ priv fn rail_route(mut v: ui.View<Msg>, key: str, route: AppRoute, s: AppState, 
     let active = s.route == route
     let label = route_name(s, route)
     let id = v.scope_id().child(key)
-    let r: f32 = if w >= 192.0 { 8.0 } else { 3.5 }
     let st = v.style(ui.Style {
         bg: .Some(if active { p.accent_soft } else { ui.Color.clear() }),
-        border_w: if active { 1.0 } else { 0.0 },
-        border: .Some(if active { p.accent_border } else { ui.Color.clear() }),
         hover_bg: .Some(if active { p.accent_soft } else { p.hover_bg }),
         pressed_bg: .Some(p.hover_bg), focus_for: id,
-        radius: r, corners: .Rounded, pad: ui.Insets.xy(9.0, 0.0),
+        radius: if w >= 192.0 { 10.0 } else { 3.5 }, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0),
     })
-    v.row(key, ui.Box { h: .Fixed { pt: 34.0 }, style: st, align: .Center, gap: 10.0 }) { mut v =>
+    v.row(key, ui.Box { h: .Fixed { pt: 35.0 }, style: st, align: .Center, gap: 10.0 }) { mut v =>
         symbol(mut v, "icon", page_icon(route), 17.5, if active { p.accent } else { p.muted })
         v.decorative()
-        fill_text(mut v, "name", label, 13.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM },
-            if active { p.text } else { p.text }, .Left)
+        fill_text(mut v, "name", label, 13.5, ui.FACE_MEDIUM, if active { p.text } else { p.muted }, .Left)
         if route is .ReviewSession {
             let scope = study_scope(s)
             let ready = scope.fresh + scope.due + scope.ahead
             if ready > 0u64 {
                 let stamp = v.style(ui.Style {
-                    bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border.with_alpha(0.8)),
-                    radius: 9.0, corners: .Capsule, pad: ui.Insets.xy(6.0, 1.0),
+                    bg: .Some(p.now), radius: 9.5, corners: .Capsule, pad: ui.Insets.xy(6.0, 1.0),
                 })
-                v.row("count", ui.Box { w: .Hug, style: stamp }) { mut v =>
-                    label_text(mut v, "due", if ready > 9999u64 { "9999+" } else { "${ready}" }, 11.0, ui.FACE_SEMIBOLD, p.text)
+                v.row("count", ui.Box { w: .Hug, min_w: 19.0, h: .Fixed { pt: 19.0 }, align: .Center, justify: .Center, style: stamp }) { mut v =>
+                    label_text(mut v, "due", if ready > 9999u64 { "9999+" } else { "${ready}" }, 11.0, ui.FACE_MEDIUM, rgb(0x141413u32))
                 }
             }
         }
         if route is .CardEditor && (s.editor.dirty || s.editor.template_dirty) {
-            let dot = v.style(ui.Style { radius: 3.5, corners: .Circle, bg: .Some(p.accent) })
+            let dot = v.style(ui.Style { radius: 3.5, corners: .Circle, bg: .Some(p.now) })
             v.rect("unsaved", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot })
         }
     }
@@ -56,14 +51,13 @@ priv fn rail_route(mut v: ui.View<Msg>, key: str, route: AppRoute, s: AppState, 
 priv fn rail_decks(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32) {
     let p = palette(th)
     let visible = cached_visible_decks(s)
-    let r: f32 = if w >= 192.0 { 7.5 } else { 3.5 }
     let row_idle = v.style(ui.Style {
         bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover_bg),
-        radius: r, corners: .Rounded, pad: ui.Insets.xy(9.0, 0.0),
+        radius: if w >= 192.0 { 10.0 } else { 3.5 }, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0),
     })
     let row_sel = v.style(ui.Style {
-        bg: .Some(p.hover_bg), hover_bg: .Some(p.hover_bg),
-        radius: r, corners: .Rounded, pad: ui.Insets.xy(9.0, 0.0),
+        bg: .Some(p.accent_soft), hover_bg: .Some(p.accent_soft),
+        radius: if w >= 192.0 { 10.0 } else { 3.5 }, corners: .Rounded, pad: ui.Insets.xy(10.0, 0.0),
     })
     for i in 0u64..visible.len() {
         let deck_idx = visible[i]
@@ -72,13 +66,12 @@ priv fn rail_decks(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32
         let indent: f32 = if d.depth == 0 { 0.0 } else if d.depth == 1 { 12.0 } else { 22.0 }
         v.row_at("deck", i, ui.Box { h: .Fixed { pt: 31.0 }, align: .Center, style: if selected { row_sel } else { row_idle }, gap: 8.0 }) { mut v =>
             if indent > 0.0 { v.spacer("depth", .Fixed { pt: indent - 8.0 }, .Fixed { pt: 1.0 }) }
-            symbol(mut v, "glyph", if d.has_children { "deck" } else { "card" }, 15.5, deck_ink(deck_idx, th))
-            v.decorative()
+            graph_dot(mut v, "glyph", deck_color(s, deck_idx, th), 7.0)
             let n = d.ready_new + d.ready_due + d.ready_ahead
             let show_due = w >= 192.0 && n > 0u64
-            let available = w - indent - (if show_due { 104.0 } else { 70.0 })
-            fill_text(mut v, "name", short_line(d.name, available, 8.2), 13.0,
-                if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, p.text, .Left)
+            let available = w - indent - (if show_due { 98.0 } else { 64.0 })
+            fill_text(mut v, "name", short_line(d.name, available, 7.3), 13.0,
+                if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, p.text, .Left)
             if show_due {
                 label_text(mut v, "due", if n > 999u64 { "999+" } else { "${n}" }, 11.5, ui.FACE_MEDIUM, p.muted)
             }
@@ -87,7 +80,10 @@ priv fn rail_decks(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32
         v.describe_click_label(d.full_path)
     }
     if visible.is_empty() {
-        detail(mut v, "empty", tr(s, "创建卡组后，可在这里快速切换。", "Your decks will appear here."), th)
+        let hint = v.style(ui.Style { pad: ui.Insets.xy(10.0, 4.0) })
+        v.col("empty-hint", ui.Box { style: hint }) { mut v =>
+            detail(mut v, "empty", tr(s, "新卡组会出现在这里。", "Your decks will appear here."), th)
+        }
     }
 }
 
@@ -96,7 +92,7 @@ fn rail_body(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32, targ
     v.row("bar", ui.Box { h: .Fixed { pt: 46.0 }, align: .Center, gap: 1.0 }) { mut v =>
         if s.linux_desktop && !sheet {
             v.spacer("start", .Fixed { pt: 7.0 }, .Fixed { pt: 1.0 })
-            label_text(mut v, "brand", "Recolo", 15.0, ui.FACE_SEMIBOLD, p.text)
+            label_text(mut v, "brand", "Recolo", 19.0, FACE_DISPLAY, p.text)
         }
         v.spacer("lead", .Fill, .Fixed { pt: 1.0 })
         if sheet {
@@ -120,8 +116,8 @@ fn rail_body(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32, targ
     rail_route(mut v, "nav-stats", .Statistics, s, th, target_w)
     v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 14.0 })
     v.row("title", ui.Box { pad: ui.Insets.xy(9.0, 2.0), gap: 6.0, align: .Center }) { mut v =>
-        fill_text(mut v, "decks", tr(s, "我的卡组", "My decks"), 11.5, ui.FACE_SEMIBOLD, p.muted, .Left)
-        label_text(mut v, "number", "${s.decks.len()}", 11.5, ui.FACE_MEDIUM, p.subtle)
+        fill_text(mut v, "decks", tr(s, "我的卡组", "My decks"), 12.0, ui.FACE_REGULAR, p.muted, .Left)
+        label_text(mut v, "number", "${s.decks.len()}", 11.5, ui.FACE_REGULAR, p.subtle)
     }
     // Key cache on target_w (not spring-animated w) so sliding sidebar does ZERO row rebuilds.
     let w_bucket = (target_w / 8.0).to_u64()
@@ -143,15 +139,14 @@ fn rail_body(mut v: ui.View<Msg>, s: AppState, th: ui.tokens.Theme, w: f32, targ
         })
         v.row("bottom", ui.Box { align: .Center, gap: 8.0, style: foot_st }) { mut v =>
             let mark = v.style(ui.Style {
-                bg: .Some(p.accent_soft), border_w: 1.0, border: .Some(p.accent_border),
-                radius: 12.0, corners: .Circle,
+                bg: .Some(p.accent_soft), radius: 12.0, corners: .Circle,
             })
             v.col("stamp", ui.Box { style: mark, w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
-                label_text(mut v, "r", "R", 12.5, ui.FACE_SEMIBOLD, p.accent)
+                label_text(mut v, "r", "R", 12.5, FACE_DISPLAY, p.text)
             }
             fill_text(mut v, "local", tr(s, "本地学习库", "Local vault"), 12.5, ui.FACE_MEDIUM, p.text, .Left)
             let lang_pill = v.style(ui.Style {
-                bg: .Some(p.subtle_fill), radius: 5.0, pad: ui.Insets.xy(5.0, 1.0),
+                bg: .Some(p.subtle_fill), radius: 9.0, corners: .Capsule, pad: ui.Insets.xy(7.0, 1.0),
             })
             v.row("lang-pill", ui.Box { w: .Hug, style: lang_pill }) { mut v =>
                 label_text(mut v, "lang", if s.chinese { "中" } else { "EN" }, 11.0, ui.FACE_MEDIUM, p.muted)
@@ -168,10 +163,10 @@ fn pane_grip(mut v: ui.View<Msg>, left: bool, th: ui.tokens.Theme) {
     let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
     v.row("handle", ui.Box { style: hit, w: .Fixed { pt: 6.0 }, h: .Fill, justify: if left { .End } else { .Start } }) { mut v =>
         let line = v.style(ui.Style {
-            bg: .Some(p.border), hover_bg: .Some(p.accent.with_alpha(0.75)),
+            bg: .Some(if left { p.border } else { ui.Color.clear() }), hover_bg: .Some(p.subtle_line),
             pressed_bg: .Some(p.accent), inherit_hover: true,
         })
-        v.rect("line", ui.Box { style: line, w: .Fixed { pt: 1.5 }, h: .Fill })
+        v.rect("line", ui.Box { style: line, w: .Fixed { pt: 1.0 }, h: .Fill })
     }
     v.on_drag(|e: ui.DragEvent| -> Option<Msg> { .Some(.ResizePane { left, kind: e.kind, distance: e.dx }) })
 }

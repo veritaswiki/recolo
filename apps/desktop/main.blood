@@ -570,6 +570,8 @@ priv fn run_gui_loop(
 {
     let runner = ui.app.Runner.open<DesktopWindow, recolo.ui.Msg>()
     defer runner.close()
+    // Headlines only. Chinese falls back to the system face where a family lacks it.
+    runner.font(recolo.ui.FACE_DISPLAY, if session.ui.linux_desktop { "serif" } else { "Georgia" })
 
     let focus_target = ui.Id.none()
     let prepared_rev = 0u64

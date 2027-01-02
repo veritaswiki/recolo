@@ -12,6 +12,7 @@ import { t, pick, formatDeckPath, formatDurationMs } from '../i18n.js';
 import { icon } from '../icons.js';
 import {
   renderBarChartSvg,
+  isCompactChart,
   renderDonutSvg,
   renderHeatmapHtml,
   renderCalendarHtml,
@@ -219,7 +220,7 @@ function renderOverviewTab(data, st, lang) {
       }
       return `${pt.day_iso}\n${t(lang, `stats.metric.${st.metric}`)}: ${Math.round(val)}`;
     },
-    accentVar: st.metric === 'new' ? '--info' : (st.metric === 'added' ? '--ok' : '--accent'),
+    highlight: 'last',
     emptyLabel: t(lang, 'stats.noData'),
   });
 
@@ -235,28 +236,14 @@ function renderOverviewTab(data, st, lang) {
     labelKey: 'shortLabel',
     formatValue: (v) => String(Math.round(v)),
     formatTooltip: (pt, val) => `${pt.day_iso || pt.shortLabel}\n${pick(lang, `${Math.round(val)} 张到期`, `${Math.round(val)} due`)}`,
-    accentVar: '--info',
+    highlight: 'first',
     emptyLabel: pick(lang, '未来暂无计划到期卡片', 'No upcoming scheduled cards'),
   });
 
   return `
     <section class="stats-hero">
-      <div class="stats-hero-left">
-        <div style="font-size:12.5px;color:var(--ink-muted);display:flex;align-items:center;gap:8px;">
-          <span>${escapeHtml(scopeLabel)}</span>
-          <span style="opacity:0.45;">·</span>
-          <span class="tabular">${escapeHtml(data.day_iso || '')}</span>
-        </div>
-        <h2 style="font-size:21px;font-weight:680;">${escapeHtml(pick(lang, `今日已完成 ${today.reviews} 次复习`, `${today.reviews} reviews completed today`))}</h2>
-      </div>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <span class="stats-streak-pill">
-          ${icon('flame', 15)}
-          <span>${escapeHtml(t(lang, 'stats.streak', { days: streak }))}</span>
-        </span>
-        <span class="pill pill-warn">${escapeHtml(t(lang, 'stats.overdueCount', { count: Number(data.overdue_count || 0) }))}</span>
-        <span class="pill pill-info">${escapeHtml(t(lang, 'stats.tomorrowCount', { count: Number(data.tomorrow_count || 0) }))}</span>
-      </div>
+      <h2 class="stats-hero-title">${escapeHtml(t(lang, 'stats.streak', { days: streak }))}</h2>
+      <span class="stats-hero-scope tabular">${escapeHtml(scopeLabel)} · ${escapeHtml(data.day_iso || '')}</span>
     </section>
 
     <div class="stats-kpi-grid">
@@ -291,14 +278,14 @@ function renderOverviewTab(data, st, lang) {
           <div class="stats-panel-controls">
             <div class="segmented">
               ${[7, 30, 90, 365, 0].map((p) => `
-                <button type="button" class="segmented-item${st.periodDays === p ? ' is-active' : ''}" data-stats-period="${p}" style="height:24px;padding:0 8px;font-size:11.5px;">
+                <button type="button" class="segmented-item${st.periodDays === p ? ' is-active' : ''}" data-stats-period="${p}">
                   ${escapeHtml(t(lang, `stats.period.${p}`))}
                 </button>
               `).join('')}
             </div>
             <div class="segmented">
               ${['reviews', 'time', 'new', 'added'].map((m) => `
-                <button type="button" class="segmented-item${st.metric === m ? ' is-active' : ''}" data-stats-metric="${m}" style="height:24px;padding:0 8px;font-size:11.5px;">
+                <button type="button" class="segmented-item${st.metric === m ? ' is-active' : ''}" data-stats-metric="${m}">
                   ${escapeHtml(t(lang, `stats.metric.${m}`))}
                 </button>
               `).join('')}
@@ -317,7 +304,7 @@ function renderOverviewTab(data, st, lang) {
           <div class="stats-panel-controls">
             <div class="segmented">
               ${[14, 30, 90].map((fd) => `
-                <button type="button" class="segmented-item${st.forecastDays === fd ? ' is-active' : ''}" data-stats-forecast="${fd}" style="height:24px;padding:0 9px;font-size:11.5px;">
+                <button type="button" class="segmented-item${st.forecastDays === fd ? ' is-active' : ''}" data-stats-forecast="${fd}">
                   ${escapeHtml(t(lang, `stats.forecast.${fd}`))}
                 </button>
               `).join('')}
@@ -495,7 +482,7 @@ function renderPerformanceTab(data, lang) {
     formatValue: (v) => (hourlyMode === 'retention' ? `${Math.round(v)}%` : String(Math.round(v))),
     formatTooltip: (pt) =>
       `${pt.label}\n${pick(lang, `${pt.reviews} 次复习 · 保持率 ${pt.retention_pct}%`, `${pt.reviews} reviews · ${pt.retention_pct}% retention`)}`,
-    accentVar: hourlyMode === 'retention' ? '--ok' : '--accent',
+    highlight: 'max',
     emptyLabel: t(lang, 'stats.noData'),
   });
 
@@ -504,10 +491,10 @@ function renderPerformanceTab(data, lang) {
   const pct = (n) => (totalBtns > 0 ? Math.round((Number(n || 0) / totalBtns) * 1000) / 10 : 0);
 
   const distRows = [
-    { key: 'again', cls: 'seg-again', color: 'var(--danger)', label: t(lang, 'review.rating.1'), val: Number(btn.again || 0) },
-    { key: 'hard', cls: 'seg-hard', color: 'var(--warn)', label: t(lang, 'review.rating.2'), val: Number(btn.hard || 0) },
-    { key: 'good', cls: 'seg-good', color: 'var(--ok)', label: t(lang, 'review.rating.3'), val: Number(btn.good || 0) },
-    { key: 'easy', cls: 'seg-easy', color: 'var(--info)', label: t(lang, 'review.rating.4'), val: Number(btn.easy || 0) },
+    { key: 'again', cls: 'seg-again', color: 'var(--rate-again)', label: t(lang, 'review.rating.1'), val: Number(btn.again || 0) },
+    { key: 'hard', cls: 'seg-hard', color: 'var(--rate-hard)', label: t(lang, 'review.rating.2'), val: Number(btn.hard || 0) },
+    { key: 'good', cls: 'seg-good', color: 'var(--rate-good)', label: t(lang, 'review.rating.3'), val: Number(btn.good || 0) },
+    { key: 'easy', cls: 'seg-easy', color: 'var(--rate-easy)', label: t(lang, 'review.rating.4'), val: Number(btn.easy || 0) },
   ];
 
   return `
@@ -517,10 +504,10 @@ function renderPerformanceTab(data, lang) {
       <div class="stats-panel-header">
         <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.hourlyPerformance'))}</div>
         <div class="segmented">
-          <button type="button" class="segmented-item${hourlyMode === 'reviews' ? ' is-active' : ''}" data-hourly-mode="reviews" style="height:24px;padding:0 10px;font-size:11.5px;">
+          <button type="button" class="segmented-item${hourlyMode === 'reviews' ? ' is-active' : ''}" data-hourly-mode="reviews">
             ${escapeHtml(t(lang, 'stats.metric.reviews'))}
           </button>
-          <button type="button" class="segmented-item${hourlyMode === 'retention' ? ' is-active' : ''}" data-hourly-mode="retention" style="height:24px;padding:0 10px;font-size:11.5px;">
+          <button type="button" class="segmented-item${hourlyMode === 'retention' ? ' is-active' : ''}" data-hourly-mode="retention">
             ${escapeHtml(pick(lang, '保持率 %', 'Retention %'))}
           </button>
         </div>
@@ -568,28 +555,28 @@ function renderFsrsHistogramsHtml(hist, lang) {
     points: toPoints(hist.intervals, ivlBins),
     valueKey: 'count',
     labelKey: 'label',
-    accentVar: '--info',
+    highlight: 'max',
     emptyLabel: t(lang, 'stats.noData'),
   });
   const stabChart = renderBarChartSvg({
     points: toPoints(hist.stability, ivlBins),
     valueKey: 'count',
     labelKey: 'label',
-    accentVar: '--ok',
+    highlight: 'max',
     emptyLabel: t(lang, 'stats.noData'),
   });
   const diffChart = renderBarChartSvg({
     points: toPoints(hist.difficulty, DIFF_BINS),
     valueKey: 'count',
     labelKey: 'label',
-    accentVar: '--warn',
+    highlight: 'max',
     emptyLabel: t(lang, 'stats.noData'),
   });
   const retChart = renderBarChartSvg({
     points: toPoints(hist.retrievability, RET_BINS),
     valueKey: 'count',
     labelKey: 'label',
-    accentVar: '--accent',
+    highlight: 'max',
     emptyLabel: t(lang, 'stats.noData'),
   });
 
@@ -598,28 +585,28 @@ function renderFsrsHistogramsHtml(hist, lang) {
       <section class="stats-panel">
         <div class="stats-panel-header">
           <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.hist.intervals'))}</div>
-          <span class="pill pill-sm pill-info">${escapeHtml(pick(lang, `均值 ${hist.mean_interval_days || 0}天`, `Mean ${hist.mean_interval_days || 0}d`))}</span>
+          <span class="pill pill-sm pill-neutral">${escapeHtml(pick(lang, `均值 ${hist.mean_interval_days || 0}天`, `Mean ${hist.mean_interval_days || 0}d`))}</span>
         </div>
         ${ivlChart}
       </section>
       <section class="stats-panel">
         <div class="stats-panel-header">
           <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.hist.stability'))}</div>
-          <span class="pill pill-sm pill-ok">${escapeHtml(pick(lang, `均值 ${hist.mean_stability_days || 0}天`, `Mean ${hist.mean_stability_days || 0}d`))}</span>
+          <span class="pill pill-sm pill-neutral">${escapeHtml(pick(lang, `均值 ${hist.mean_stability_days || 0}天`, `Mean ${hist.mean_stability_days || 0}d`))}</span>
         </div>
         ${stabChart}
       </section>
       <section class="stats-panel">
         <div class="stats-panel-header">
           <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.hist.difficulty'))}</div>
-          <span class="pill pill-sm pill-warn">${escapeHtml(pick(lang, `均值 D=${hist.mean_difficulty || 0}`, `Mean D=${hist.mean_difficulty || 0}`))}</span>
+          <span class="pill pill-sm pill-neutral">${escapeHtml(pick(lang, `均值 D=${hist.mean_difficulty || 0}`, `Mean D=${hist.mean_difficulty || 0}`))}</span>
         </div>
         ${diffChart}
       </section>
       <section class="stats-panel">
         <div class="stats-panel-header">
           <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.hist.retrievability'))}</div>
-          <span class="pill pill-sm pill-accent">${escapeHtml(pick(lang, `均值 R=${hist.mean_retrievability_pct || 0}%`, `Mean R=${hist.mean_retrievability_pct || 0}%`))}</span>
+          <span class="pill pill-sm pill-neutral">${escapeHtml(pick(lang, `均值 R=${hist.mean_retrievability_pct || 0}%`, `Mean R=${hist.mean_retrievability_pct || 0}%`))}</span>
         </div>
         ${retChart}
       </section>
@@ -633,73 +620,53 @@ function renderCardsTab(data, lang) {
   const total = Number(data.total_cards || 0);
 
   const segments = [
-    { label: t(lang, 'stats.maturity.new'), value: Number(mat.new_count || 0), color: '--info', browse: 'new', dsl: '' },
-    { label: t(lang, 'stats.maturity.learning'), value: Number(mat.learning || 0), color: '--warn', browse: 'learning', dsl: '' },
-    { label: t(lang, 'stats.maturity.young'), value: Number(mat.young || 0), color: '--accent', browse: 'all', dsl: 'is:young' },
-    { label: t(lang, 'stats.maturity.mature'), value: Number(mat.mature || 0), color: '--ok', browse: 'all', dsl: 'is:mature' },
-    { label: t(lang, 'stats.maturity.suspended'), value: Number(mat.suspended || 0), color: '--ink-subtle', browse: 'suspended', dsl: '' },
+    { label: t(lang, 'stats.maturity.new'), value: Number(mat.new_count || 0), color: '--mat-new', browse: 'new', dsl: '' },
+    { label: t(lang, 'stats.maturity.learning'), value: Number(mat.learning || 0), color: '--mat-learning', browse: 'learning', dsl: '' },
+    { label: t(lang, 'stats.maturity.young'), value: Number(mat.young || 0), color: '--mat-young', browse: 'all', dsl: 'is:young' },
+    { label: t(lang, 'stats.maturity.mature'), value: Number(mat.mature || 0), color: '--mat-mature', browse: 'all', dsl: 'is:mature' },
+    { label: t(lang, 'stats.maturity.suspended'), value: Number(mat.suspended || 0), color: '--mat-suspended', browse: 'suspended', dsl: '' },
   ];
+
+  const denom = Math.max(1, total);
+  const rowsHtml = segments
+    .map((s) => `
+      <div class="maturity-row">
+        <span class="donut-swatch" style="background:var(${s.color})"></span>
+        <span>${escapeHtml(s.label)}</span>
+        <b>${s.value}</b>
+        <span class="maturity-share">${Math.round((s.value / denom) * 1000) / 10}%</span>
+        <button type="button" class="btn btn-ghost btn-sm" data-browse-maturity="${s.browse}" data-browse-dsl="${escapeAttr(s.dsl)}">${escapeHtml(t(lang, 'nav.browser'))}</button>
+      </div>
+    `)
+    .join('');
 
   const donutHtml = renderDonutSvg({
     segments,
     centerValue: total,
     centerLabel: t(lang, 'stats.totalCards'),
+    legendHtml: `<div class="maturity-rows">${rowsHtml}</div>`,
   });
-
-  const denom = Math.max(1, total);
 
   const s7Badges = s7
     ? `
       <div style="display:flex;flex-wrap:wrap;gap:6px;padding-top:4px;">
-        <span class="pill pill-sm pill-info">${escapeHtml(pick(lang, `新卡 ${s7.new_count}`, `New ${s7.new_count}`))}</span>
-        <span class="pill pill-sm pill-warn">${escapeHtml(pick(lang, `学习中 ${s7.learning}`, `Learning ${s7.learning}`))}</span>
-        <span class="pill pill-sm pill-warn">${escapeHtml(pick(lang, `重学 ${s7.relearning}`, `Relearning ${s7.relearning}`))}</span>
-        <span class="pill pill-sm pill-accent">${escapeHtml(pick(lang, `近期 ${s7.young}`, `Young ${s7.young}`))}</span>
-        <span class="pill pill-sm pill-ok">${escapeHtml(pick(lang, `熟记 ${s7.mature}`, `Mature ${s7.mature}`))}</span>
+        <span class="pill pill-sm pill-neutral">${escapeHtml(pick(lang, `新卡 ${s7.new_count}`, `New ${s7.new_count}`))}</span>
+        <span class="pill pill-sm pill-neutral">${escapeHtml(pick(lang, `学习中 ${s7.learning}`, `Learning ${s7.learning}`))}</span>
+        <span class="pill pill-sm pill-neutral">${escapeHtml(pick(lang, `重学 ${s7.relearning}`, `Relearning ${s7.relearning}`))}</span>
+        <span class="pill pill-sm pill-neutral">${escapeHtml(pick(lang, `近期 ${s7.young}`, `Young ${s7.young}`))}</span>
+        <span class="pill pill-sm pill-neutral">${escapeHtml(pick(lang, `熟记 ${s7.mature}`, `Mature ${s7.mature}`))}</span>
         <span class="pill pill-sm pill-neutral">${escapeHtml(pick(lang, `已搁置 ${s7.buried}`, `Buried ${s7.buried}`))}</span>
-        <span class="pill pill-sm pill-danger">${escapeHtml(pick(lang, `已暂停 ${s7.suspended}`, `Suspended ${s7.suspended}`))}</span>
+        <span class="pill pill-sm pill-neutral">${escapeHtml(pick(lang, `已暂停 ${s7.suspended}`, `Suspended ${s7.suspended}`))}</span>
       </div>
     `
     : '';
 
   return `
-    <div class="stats-grid-2">
-      <section class="stats-panel">
-        <div class="stats-panel-header">
-          <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.cardMaturity'))}</div>
-          <span class="pill pill-sm pill-neutral">${escapeHtml(t(lang, 'decks.totalCards', { count: total }))}</span>
-        </div>
-        ${donutHtml}
-        ${s7Badges}
-      </section>
-
-      <section class="stats-panel">
-        <div class="stats-panel-header">
-          <div class="stats-panel-title">${escapeHtml(pick(lang, '成熟度明细', 'Maturity Breakdown'))}</div>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:8px;">
-          ${segments.map((s) => {
-            const share = Math.round((s.value / denom) * 1000) / 10;
-            return `
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:var(--r-sm);background:var(--bg-canvas);border:1px solid var(--border-subtle);">
-                <span style="display:inline-flex;align-items:center;gap:9px;font-weight:560;">
-                  <span class="donut-swatch" style="background:var(${s.color})"></span>
-                  <span>${escapeHtml(s.label)}</span>
-                </span>
-                <div style="display:flex;align-items:center;gap:14px;">
-                  <span class="tabular" style="font-weight:640;">${s.value}</span>
-                  <span class="tabular" style="min-width:44px;text-align:right;font-size:12px;color:var(--ink-subtle);">${share}%</span>
-                  <button type="button" class="btn btn-ghost btn-sm" data-browse-maturity="${s.browse}" data-browse-dsl="${escapeAttr(s.dsl)}">
-                    <span>${escapeHtml(t(lang, 'nav.browser'))}</span>
-                    ${icon('arrowRight', 13)}
-                  </button>
-                </div>
-              </div>
-            `;
-          }).join('')}
-        </div>
-      </section>
-    </div>
+    <section class="stats-panel">
+      <div class="stats-panel-title">${escapeHtml(t(lang, 'stats.cardMaturity'))}</div>
+      ${donutHtml}
+      ${s7Badges}
+    </section>
 
     ${renderFsrsHistogramsHtml(data.histograms, lang)}
   `;
@@ -715,7 +682,7 @@ export function renderStatisticsView(containerEl, state, actions) {
   const lang = state.lang;
   const st = state.stats;
   const decks = state.vault?.decks || [];
-  const sig = `${lang}|${st.tab}|${st.deckPrefix}|${st.periodDays}|${st.metric}|${st.forecastDays}|${st.calYear}|${st.calMonth}|${st.selectedDayIso}|${st.loading}|${Boolean(st.error)}|${hourlyMode}|${st.data ? `${st.data.day_iso}:${st.data.total_cards}:${st.data.today?.reviews}:${st.data.selected_day?.day_iso}:${st.data.selected_day?.reviews}:${(st.data.daily || []).length}:${st.data.calendar_month?.year}-${st.data.calendar_month?.month}` : 'null'}|${decks.length}`;
+  const sig = `${isCompactChart()}|${lang}|${st.tab}|${st.deckPrefix}|${st.periodDays}|${st.metric}|${st.forecastDays}|${st.calYear}|${st.calMonth}|${st.selectedDayIso}|${st.loading}|${Boolean(st.error)}|${hourlyMode}|${st.data ? `${st.data.day_iso}:${st.data.total_cards}:${st.data.today?.reviews}:${st.data.selected_day?.day_iso}:${st.data.selected_day?.reviews}:${(st.data.daily || []).length}:${st.data.calendar_month?.year}-${st.data.calendar_month?.month}` : 'null'}|${decks.length}`;
   if (sig === lastRenderSig && containerEl.querySelector('[data-stats-page="1"]')) return;
   lastRenderSig = sig;
 

@@ -72,20 +72,22 @@ static bool worker_ensure(void) {
         worker_shutdown();
     }
     const char *env_mj = g_getenv("RECOLO_MATHJAX_ROOT");
-    const char *mj_root = (env_mj && env_mj[0] == '/') ? env_mj : RECOLO_MATHJAX_ROOT;
+    const bool use_env_mj = env_mj && env_mj[0] == '/';
+    const char *mj_root = use_env_mj ? env_mj : RECOLO_MATHJAX_ROOT;
     char *mj_entry = g_build_filename(mj_root, "mathjax.js", NULL);
     bool mj_ok = g_file_test(mj_entry, G_FILE_TEST_IS_REGULAR);
     g_free(mj_entry);
-    if (!mj_ok && mj_root != RECOLO_MATHJAX_ROOT) {
+    if (!mj_ok && use_env_mj) {
         mj_root = RECOLO_MATHJAX_ROOT;
         mj_ok = g_file_test(RECOLO_MATHJAX_ROOT "/mathjax.js", G_FILE_TEST_IS_REGULAR);
     }
     if (!mj_ok) return false;
 
     const char *env_node = g_getenv("RECOLO_NODE_BIN");
-    const char *node_bin = (env_node && env_node[0] == '/') ? env_node : RECOLO_NODE_BIN;
+    const bool use_env_node = env_node && env_node[0] == '/';
+    const char *node_bin = use_env_node ? env_node : RECOLO_NODE_BIN;
     bool node_ok = g_file_test(node_bin, G_FILE_TEST_IS_EXECUTABLE);
-    if (!node_ok && node_bin != RECOLO_NODE_BIN) {
+    if (!node_ok && use_env_node) {
         node_bin = RECOLO_NODE_BIN;
         node_ok = g_file_test(RECOLO_NODE_BIN, G_FILE_TEST_IS_EXECUTABLE);
     }
@@ -200,8 +202,8 @@ static gboolean on_timeout(gpointer data) {
 static GBytes *evaluate(const char *latex, bool display, bool night) {
     size_t latex_len = strlen(latex);
     if (!worker_ensure()) return NULL;
-    /* Canonical Unified Design Tokens: Dark ink #f3f1ec, Light ink #1f1e1c. */
-    const char *color = night ? "#f3f1ec" : "#1f1e1c";
+    /* Canonical Unified Design Tokens: Dark ink #faf9f5, Light ink #141413. */
+    const char *color = night ? "#faf9f5" : "#141413";
     char header[64];
     int hlen = g_snprintf(header, sizeof header, "%d %s %zu\n", display ? 1 : 0, color, latex_len);
     if (hlen <= 0 || (size_t)hlen >= sizeof header) return NULL;

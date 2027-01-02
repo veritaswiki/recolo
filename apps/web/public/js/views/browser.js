@@ -34,11 +34,11 @@ let lastBulkSig = '';
 let lastPaginationSig = '';
 
 const DSL_PRESETS = [
-  { token: 'is:leech', zh: 'is:leech 顽固卡', en: 'is:leech' },
-  { token: 'is:young', zh: 'is:young 近期', en: 'is:young' },
-  { token: 'is:mature', zh: 'is:mature 熟记', en: 'is:mature' },
-  { token: 'prop:lapses>=2', zh: 'prop:lapses>=2', en: 'prop:lapses>=2' },
-  { token: 'tag:none', zh: 'tag:none 无标签', en: 'tag:none' },
+  { token: 'is:leech', zh: '顽固卡', en: 'Leech' },
+  { token: 'is:young', zh: '近期', en: 'Young' },
+  { token: 'is:mature', zh: '熟记', en: 'Mature' },
+  { token: 'prop:lapses>=2', zh: '遗忘 2 次以上', en: '2+ lapses' },
+  { token: 'tag:none', zh: '无标签', en: 'Untagged' },
 ];
 
 function stateBadgeClass(row) {
@@ -495,10 +495,10 @@ export function renderBrowserView(containerEl, state, actions) {
       const dslBtns = DSL_PRESETS
         .map((p) => {
           const active = qLowerTokens.has(p.token.toLowerCase());
-          return `<button type="button" class="dsl-chip${active ? ' is-active' : ''}" data-dsl-token="${escapeAttr(p.token)}">${escapeHtml(lang === 'en' ? p.en : p.zh)}</button>`;
+          return `<button type="button" class="dsl-chip${active ? ' is-active' : ''}" data-dsl-token="${escapeAttr(p.token)}" title="${escapeAttr(p.token)}">${escapeHtml(lang === 'en' ? p.en : p.zh)}</button>`;
         })
         .join('');
-      chipsEl.innerHTML = `${stateBtns}<span style="width:1px;height:16px;background:var(--border);margin:0 2px;"></span>${dslBtns}`;
+      chipsEl.innerHTML = `${stateBtns}<span class="chip-sep" aria-hidden="true"></span>${dslBtns}`;
     }
   }
 
@@ -543,8 +543,8 @@ export function renderBrowserView(containerEl, state, actions) {
           const isActive = b.activeCardUid === row.card_uid;
           const dueLabel = lang === 'en' ? (row.due_label_en || row.due_label_zh || '—') : (row.due_label_zh || row.due_label_en || '—');
           const tags = Array.isArray(row.tags) ? row.tags : [];
-          const tagsHtml = tags.slice(0, 2).map((tg) => `<span class="tag-chip">#${escapeHtml(tg)}</span>`).join(' ')
-            + (tags.length > 2 ? ` <span class="tag-chip">+${tags.length - 2}</span>` : '');
+          const tagsHtml = tags.slice(0, 1).map((tg) => `<span class="tag-chip">#${escapeHtml(tg)}</span>`).join(' ')
+            + (tags.length > 1 ? ` <span class="tag-more" title="${escapeAttr(tags.slice(1).map((tg) => `#${tg}`).join(' '))}">+${tags.length - 1}</span>` : '');
           const metaSuffix = typeof row.fsrs_s === 'number' && row.fsrs_s > 0
             ? ` · S ${row.fsrs_s >= 10 ? Math.round(row.fsrs_s) : row.fsrs_s.toFixed(1)}d`
             : '';

@@ -40,7 +40,7 @@ priv fn check_layout(app: AppState, width: f32, height: f32) fails { LayoutError
     let _ = in_view(scene, root.child("nav").child("cmd-palette-btn"), width, height)
     if app.route is .ReviewSession && app.current_card is .Some(_) {
         let panel = content.child("surface-card")
-        let surf = in_view(scene, panel.child("card-surface"), width, height)
+        let surf = in_view(scene, panel.child("face").child("card-surface"), width, height)
         assert scene.surfaces().len() == 1u64 && scene.surfaces()[0].visible
         let center = columns(app, width).center
         let reading = center - 2.0 * page_gutter(center, .ReviewSession)
@@ -173,11 +173,11 @@ test "Responsive UI keeps a typed answer and the card still until a deliberate r
     app.current_card = .Some(move card)
     let root = body_id().child("content").child("surface-card")
     let _ = scene.step_with(app, mut shell, text, draw)
-    let question = in_view(scene, root.child("card-surface"), 640.0, 480.0)
+    let question = in_view(scene, root.child("face").child("card-surface"), 640.0, 480.0)
     let dock = in_view(scene, root.child("card-actions"), 640.0, 480.0)
     scene.input_with(mut app, .Key { key: .Char { ch: 51 }, mods: ui.Mods {} }, draw, on_for_scene)
     assert app.pending_commands.is_empty()
-    let input = root.child("type-answer-input")
+    let input = root.child("face").child("type-answer-input")
     scene.input_with(mut app, .Focus { id: input }, draw, on_for_scene)
     assert scene.edit_field_with(mut app, input, ui.FieldChange {
         operation: .Type, text: "日本 3", selection: ui.doc.Selection {},
@@ -187,7 +187,7 @@ test "Responsive UI keeps a typed answer and the card still until a deliberate r
     scene.input_with(mut app, .Activate { id: root.child("card-actions").child("flip-btn") }, draw, on_for_scene)
     let _ = scene.step_with(app, mut shell, text, draw)
     assert app.card_revealed && app.typed_answer == "日本 3"
-    assert in_view(scene, root.child("card-surface"), 640.0, 480.0) == question
+    assert in_view(scene, root.child("face").child("card-surface"), 640.0, 480.0) == question
     assert in_view(scene, root.child("card-actions"), 640.0, 480.0) == dock
     let _ = drain_commands(mut app)
     scene.input_with(mut app, .Activate { id: root.child("card-actions").child("rate-3") }, draw, on_for_scene)
@@ -579,7 +579,7 @@ test "Typing ab 3 always belongs to a question even before focus or after a moda
     c.type_answer_expected = .Some("ab 3")
     app.current_card = .Some(move c)
     let cmds = ui.Cmds.new<Msg>()
-    let input = body_id().child("content").child("surface-card").child("type-answer-input")
+    let input = body_id().child("content").child("surface-card").child("face").child("type-answer-input")
     assert review_focus_key(app) == input
     assert !review_hotkeys_enabled(app)
     assert msg_from_surface_key(app, .Rating3) is .None

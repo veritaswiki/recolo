@@ -36,7 +36,7 @@ priv fn draw_editor_fields(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.T
     }
 
     field_caption(mut v, "cap-tags", tr(state, "标签", "Tags"), th)
-    let spec = field_spec(mut v, "editor-tags", th, 34.0)
+    let spec = field_spec(mut v, "editor-tags", th, 34.0, state.editor.tags_csv.is_empty())
     v.field(
         "editor-tags",
         tr(state, "用英文逗号分隔，例如 生物, 细胞", "Comma-separated, e.g. biology, cells"),
@@ -61,7 +61,7 @@ priv fn draw_editor_fields(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.T
     }
 
     if !state.editor.cloze_ordinals_preview.is_empty() {
-        fill_text(mut v, "cloze-cards", format_cloze_ordinals_badge(state, state.editor.cloze_ordinals_preview.view_of()), 12.0, ui.FACE_MEDIUM, p.accent, .Left)
+        fill_text(mut v, "cloze-cards", format_cloze_ordinals_badge(state, state.editor.cloze_ordinals_preview.view_of()), 12.0, ui.FACE_MEDIUM, p.info, .Left)
     }
     if state.editor.show_template_editor {
         divider_h(mut v, "template-rule", th)
@@ -85,12 +85,12 @@ priv fn draw_picker(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) {
     let p = palette(th)
     let decks = state.editor_picker is .Deck
     v.row("picker-header", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        fill_text(mut v, "title", if decks { tr(state, "选择卡组", "Choose deck") } else { tr(state, "选择笔记类型", "Choose note type") }, 16.0, ui.FACE_SEMIBOLD, p.text, .Left)
+        fill_text(mut v, "title", if decks { tr(state, "选择卡组", "Choose deck") } else { tr(state, "选择笔记类型", "Choose note type") }, 16.0, ui.FACE_MEDIUM, p.text, .Left)
         act_btn(mut v, "close", tr(state, "取消", "Cancel"), .Ghost, th, .EditorPick { picker: .Closed })
     }
     if decks {
         if state.decks.len() > 6u64 {
-            let spec = field_spec(mut v, "picker-search", th, 34.0)
+            let spec = field_spec(mut v, "picker-search", th, 34.0, state.deck_picker_query.is_empty())
             v.field("picker-search", tr(state, "搜索卡组…", "Find a deck…"), state.deck_picker_query, spec, |move val| Msg.DeckPickerQueryChanged { value: move val })
         }
         divider_h(mut v, "picker-rule", th)
@@ -150,7 +150,7 @@ priv fn draw_preview(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.Theme) 
     box.h = .Fill
     v.col("preview-pane", box) { mut v =>
         v.row("preview-head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            fill_text(mut v, "preview-label", tr(state, "实时预览", "Live preview"), 15.0, ui.FACE_SEMIBOLD, p.text, .Left)
+            fill_text(mut v, "preview-label", tr(state, "实时预览", "Live preview"), 15.0, ui.FACE_MEDIUM, p.text, .Left)
             if state.editor.cloze_ordinals_preview.len() > 1u64 {
                 let current_ord = active_editor_cloze_ord(state)
                 let limit = if state.editor.cloze_ordinals_preview.len() > 12u64 { 12u64 } else { state.editor.cloze_ordinals_preview.len() }
@@ -183,11 +183,11 @@ priv fn draw_card_editor(mut v: ui.View<Msg>, state: AppState, th: ui.tokens.The
     let save_key = shortcut(state, "S")
     v.row("editor-header", ui.Box { gap: if small { 6.0 } else { 10.0 }, align: .Center }) { mut v =>
         let title = if editing { tr(state, "编辑笔记", "Edit note") } else { tr(state, "新建笔记", "New note") }
-        fill_text(mut v, "title", title, if narrow { 17.0 } else { 20.5 }, ui.FACE_SEMIBOLD, p.text, .Left)
+        headline(mut v, "title", title, if narrow { 20.0 } else { 26.0 }, p.text)
         v.describe_heading()
         if dirty {
             if narrow {
-                let dot = v.style(ui.Style { bg: .Some(p.warn), radius: 4.0, corners: .Circle })
+                let dot = v.style(ui.Style { bg: .Some(p.now), radius: 4.0, corners: .Circle })
                 v.rect("dirty-dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
                 v.decorative()
             } else {

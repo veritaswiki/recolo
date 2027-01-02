@@ -35,7 +35,7 @@ export function escapeAttr(str) {
 }
 
 /**
- * Deterministic warm deck identity color CSS variable (`--deck-0`..`--deck-5`),
+ * Deterministic deck identity color CSS variable (`--deck-0`..`--deck-5`),
  * keyed by the top-level hierarchy segment so child decks share their family hue.
  * @param {string} path
  * @returns {string}
@@ -175,7 +175,7 @@ export function openConfirmModal({ title, description, confirmLabel, cancelLabel
   const lang = store.get().lang;
   openModal({
     title,
-    bodyHtml: `<p style="font-size:13.5px;color:var(--ink-muted);line-height:1.6;">${escapeHtml(description)}</p>`,
+    bodyHtml: `<p class="modal-text">${escapeHtml(description)}</p>`,
     footerHtml: `
       <button type="button" class="btn btn-secondary" data-action="cancel">${escapeHtml(cancelLabel || t(lang, 'common.cancel'))}</button>
       <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-accent'}" data-action="confirm" data-autofocus>${escapeHtml(confirmLabel || t(lang, 'common.confirm'))}</button>
@@ -853,7 +853,7 @@ export function mountShell(appEl, actions) {
           <button type="button" class="deck-tree-select" data-select-deck="">
             ${icon('layers', 13)}
             <span class="deck-tree-name">${escapeHtml(t(lang, 'nav.allDecks'))}</span>
-            <span class="deck-tree-count${readyCount === 0 ? ' is-zero' : ''}">${readyCount}</span>
+            <span class="deck-tree-count">${readyCount || ''}</span>
           </button>
         </div>
         ${treeRows.map(({ deck, depth, leaf, hasChildren, collapsed }) => {
@@ -868,7 +868,7 @@ export function mountShell(appEl, actions) {
               <button type="button" class="deck-tree-select" data-select-deck="${escapeAttr(deck.full_path)}" title="${escapeAttr(formatDeckPath(deck.full_path))}">
                 <span class="deck-tree-dot" style="--deck-color:${deckColorVar(deck.full_path)}"></span>
                 <span class="deck-tree-name">${escapeHtml(leaf)}</span>
-                <span class="deck-tree-count${count === 0 ? ' is-zero' : ''}">${count}</span>
+                <span class="deck-tree-count">${count || ''}</span>
               </button>
             </div>
           `;
@@ -877,7 +877,6 @@ export function mountShell(appEl, actions) {
       : `<div style="padding:6px 10px;font-size:12px;color:var(--ink-subtle);">${escapeHtml(pick(lang, '尚无卡组', 'No decks yet'))}</div>`;
 
     const connected = state.ready && !state.error;
-    const latencyStr = coreMs !== null ? `${coreMs.toFixed(1)}ms` : '—';
     const latencyTip = coreMs !== null ? t(lang, 'shell.coreLatency', { ms: coreMs.toFixed(1) }) : '';
 
     sidebarEl.innerHTML = `
@@ -909,12 +908,11 @@ export function mountShell(appEl, actions) {
           ${icon('settings', 17)}
           <span class="nav-item-label">${escapeHtml(t(lang, 'nav.settings'))}</span>
         </button>
-        <div class="sidebar-status-row" title="${escapeAttr(state.vault?.vault_path || '')}">
+        <div class="sidebar-status-row" title="${escapeAttr([state.vault?.vault_path, latencyTip].filter(Boolean).join('\n'))}">
           <span class="vault-pill truncate">
             <span class="vault-dot${connected ? '' : ' is-offline'}"></span>
             <span class="truncate">${escapeHtml(connected ? t(lang, 'shell.vaultConnected') : t(lang, 'shell.vaultOffline'))}</span>
           </span>
-          <span class="latency-pill" title="${escapeAttr(latencyTip)}">${escapeHtml(latencyStr)}</span>
         </div>
       </div>
     `;
@@ -957,7 +955,6 @@ export function mountShell(appEl, actions) {
         <button type="button" id="btn-sidebar-toggle" class="btn btn-ghost btn-icon desktop-sidebar-btn${state.sidebarOpen ? '' : ' is-active'}" title="${escapeAttr(t(lang, 'shell.toggleSidebar'))}" aria-label="${escapeAttr(t(lang, 'shell.toggleSidebar'))}">
           ${icon('sidebar', 17)}
         </button>
-        <span class="topbar-route-icon">${icon(meta.icon, 17)}</span>
         <span class="topbar-title">${escapeHtml(routeTitle)}</span>
         ${crumbHtml}
       </div>
@@ -975,7 +972,7 @@ export function mountShell(appEl, actions) {
           ${icon('help', 17)}
         </button>
         <button type="button" id="btn-lang" class="lang-toggle-btn" title="${escapeAttr(t(lang, 'shell.switchLang'))}" aria-label="${escapeAttr(t(lang, 'shell.switchLang'))}">
-          ${lang === 'zh' ? '中 / EN' : 'EN / 中'}
+          ${lang === 'zh' ? 'EN' : '中'}
         </button>
         <button type="button" id="btn-theme" class="btn btn-ghost btn-icon" title="${escapeAttr(t(lang, 'shell.toggleTheme'))}" aria-label="${escapeAttr(t(lang, 'shell.toggleTheme'))}">
           ${icon(state.theme === 'dark' ? 'sun' : 'moon', 17)}

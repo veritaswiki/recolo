@@ -237,10 +237,8 @@ fn icon_button(mut v: ui.View<Msg>, key: str, icon: str, title: str, active: boo
     let p = palette(th)
     let id = v.scope_id().child(key)
     let style = v.style(ui.Style {
-        radius: 8.0, corners: .Rounded, focus_for: id,
+        radius: 15.0, corners: .Circle, focus_for: id,
         bg: .Some(if active { p.accent_soft } else { ui.Color.clear() }),
-        border_w: if active { 1.0 } else { 0.0 },
-        border: .Some(if active { p.accent_border } else { ui.Color.clear() }),
         hover_bg: .Some(if active { p.accent_soft } else { p.hover_bg }),
         pressed_bg: .Some(p.hover_bg),
     })

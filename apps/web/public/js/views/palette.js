@@ -203,7 +203,7 @@ function buildCommands(state, actions) {
       group: 'actions',
       label: state.theme === 'dark'
         ? pick(lang, '切换到浅色纸张主题', 'Switch to Light Paper theme')
-        : pick(lang, '切换到深色黑曜石主题', 'Switch to Dark Obsidian theme'),
+        : pick(lang, '切换到深色主题', 'Switch to dark theme'),
       keywords: 'theme dark light appearance 主题 浅色 深色 暗黑',
       icon: state.theme === 'dark' ? 'sun' : 'moon',
       shortcut: '',

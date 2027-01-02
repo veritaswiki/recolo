@@ -58,6 +58,10 @@ blood --frozen build recolo.app.main --release -o build/recolo-web-core
 
 原生核心会先在同一文件系统的私有目录校验备份，再替换数据库和媒体。若切换期间进程中断，下次打开时会尝试回滚到原库。若看到恢复冲突，请退出所有相关进程，保留整个目录的独立副本，包括隐藏目录、SQLite 附属文件和媒体。不要手动移除 `.recolo-restore-pending`，其中可能保留原始数据。
 
+## 界面约定
+
+颜色、字体、图表和控件的规则见[设计系统](DESIGN-SYSTEM.md)。样式变量集中在 `apps/web/public/css/tokens.css`，页面使用的开放字体随程序在本机提供，不请求外部字体服务。
+
 ## 开发验证
 
 在仓库根目录运行。Node 测试使用临时学习库，显式指定 `RECOLO_BIN` 可以确保原生集成测试确实执行。浏览器测试只向临时目录写入示例内容和截图。
