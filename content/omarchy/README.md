@@ -17,6 +17,8 @@
 | Omarchy 官方用户手册（网页版） | https://omarchy.org/manual/ | 由 `omacom/omarchy` 仓库中的权威文档目录 `manual/` 生成；网页页脚声明 `Omarchy™. All rights reserved.` |
 | Omarchy 官方 GitHub 仓库 | https://github.com/omacom/omarchy （原 https://github.com/basecamp/omarchy 重定向至此） | **MIT License**（https://github.com/omacom/omarchy/blob/quattro/LICENSE）：`Copyright (c) David Heinemeier Hansson. Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction...` |
 
+Omarchy 仓库的 MIT 许可全文保存在 [OMARCHY-LICENSE](OMARCHY-LICENSE)。
+
 **编写原则**：无论来源许可如何，本卡包仅提炼事实、快捷键、命令、路径与操作概念，以原创简体中文问答与填空卡形式呈现，保留命令、按键名与界面名称为英文原名，每张卡片均附有对应的官方手册页面链接，不复制长段原文、图片或 Logo。涉及磁盘擦除、格式化、删除包/分支/快照/数据或覆盖配置等破坏性命令均标注了 `⚠️ 警告（破坏性操作）`。
 
 ## 目录文件说明

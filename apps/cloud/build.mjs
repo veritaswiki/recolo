@@ -16,7 +16,7 @@ if (!existsSync(join(here,'demo.generated.json'))) throw new Error('Run the clou
 const assets = {};
 const types = new Map(Object.entries({
   '.js':'text/javascript', '.css':'text/css', '.html':'text/html', '.json':'application/json',
-  '.svg':'image/svg+xml', '.woff2':'font/woff2', '.woff':'font/woff', '.ttf':'font/ttf',
+  '.svg':'image/svg+xml', '.woff2':'font/woff2', '.woff':'font/woff', '.ttf':'font/ttf', '.txt':'text/plain',
 }));
 async function add(path,file) {
   const type = types.get(extname(file)) ?? (path.endsWith('/LICENSE') ? 'text/plain' : null);
@@ -39,6 +39,7 @@ async function tree(prefix,dir) {
 await tree('',join(root,'apps/web/public'));
 await tree('/katex',join(root,'assets/katex'));
 await add('/favicon.svg',join(root,'assets/icons/Recolo.svg'));
+await add('/THIRD-PARTY-NOTICES.txt',join(here,'THIRD-PARTY-NOTICES.txt'));
 const outfile = join(out,'server/index.js');
 await build({
   entryPoints:[join(here,'src/worker.mjs')],bundle:true,format:'esm',platform:'browser',target:'es2022',

@@ -26,7 +26,7 @@ async function copy(path,destination=path) {
     }
     return;
   }
-  if (!entry.isFile() || !/(\.(mjs|js|css|html|json|sql|svg|woff2)|LICENSE)$/.test(path)) {
+  if (!entry.isFile() || !/(\.(mjs|js|css|html|json|sql|svg|woff2|txt)|LICENSE)$/.test(path)) {
     throw new Error('Unexpected source file ' + path);
   }
   await mkdir(dirname(to),{recursive:true});
@@ -36,7 +36,7 @@ async function copy(path,destination=path) {
   await copyFile(from,to);
 }
 for (const path of [
-  'LICENSE','apps/cloud/package.json','apps/cloud/package-lock.json','apps/cloud/build.mjs',
+  'LICENSE','apps/cloud/THIRD-PARTY-NOTICES.txt','apps/cloud/package.json','apps/cloud/package-lock.json','apps/cloud/build.mjs',
   'apps/cloud/src','apps/cloud/demo.generated.json','apps/web/gateway-policy.mjs','apps/web/public',
   'assets/katex','assets/icons/Recolo.svg',
 ]) await copy(path);

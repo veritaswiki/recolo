@@ -1,6 +1,7 @@
 namespace recolo.sched
 
-// Clean-room pure-Blood 5-level 16-layer RWKV-7 inference engine (`caps: []`, zero IO, zero FFI).
+// Pure-Blood 5-level 16-layer RWKV-7 inference engine (`caps: []`, zero IO, zero FFI).
+// Follows the model in `open-spaced-repetition/srs-benchmark` (`rwkv/`). See THIRD-PARTY-NOTICES.md.
 // Supports dual compute backends: `RwkvBackend.Blas` (`blas.Blas`) and `RwkvBackend.SimdF32x4`
 // (`std.simd.f32x4` hand-written microkernel, thread-shareable with zero BLAS dependency).
 
