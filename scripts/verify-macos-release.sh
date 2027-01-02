@@ -32,6 +32,7 @@ binary="$app/Contents/MacOS/recolo"
 test "$(readlink "$mount/Applications")" = /Applications
 test -s "$app/Contents/Resources/Sparkle-LICENSE.txt"
 grep -Fq 'Copyright (c) 2023, Open Spaced Repetition' "$app/Contents/Resources/THIRD-PARTY-NOTICES.md"
+test -s "$app/Contents/Resources/katex/fonts/LICENSE"
 test -s "$app/Contents/Resources/licenses/blood/THIRD-PARTY-NOTICES.md"
 test -s "$app/Contents/Resources/katex/katex.min.js"
 test -x "$framework/Versions/B/Autoupdate"
